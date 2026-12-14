@@ -238,7 +238,7 @@ impl Palette {
         } else {
             let panel = rgba(0.965, 0.973, 0.988, panel_a);
             let light = scale(accent, 1.15);
-            let fg = Color::from_rgb8(0x14, 0x17, 0x1F);
+            let fg = Color::from_rgb8(0x1D, 0x1D, 0x1F);
             let bg = rgba(0.965, 0.973, 0.988, glass);
             Palette {
                 dark,

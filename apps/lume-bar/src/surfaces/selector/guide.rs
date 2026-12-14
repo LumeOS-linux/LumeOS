@@ -71,7 +71,7 @@ pub(super) fn view<'a>(action: Action, pointer: Point, width_t: f32, text_opacit
 
     let text_color = Color { a: look.fg_on_accent.a * text_opacity.clamp(0.0, 1.0), ..look.fg_on_accent };
     let label_el = text(label(action))
-        .size(13)
+        .size(lume_ui::text::px(13.0))
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(text_color));
 

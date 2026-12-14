@@ -228,7 +228,7 @@ impl Surface for Display {
         col.push(kit::gap(8.0));
         if shared.sv.dim.supported {
             let label = text("Extra Dimming")
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(look.fg))
                 .width(Length::Fill);
@@ -245,7 +245,7 @@ impl Surface for Display {
         let rows = self.rows(shared);
         if !self.read && self.outputs.is_empty() {
             col.push(
-                container(text("Reading displays…").size(12).class(cosmic::style::Text::Color(look.fg_subtle)))
+                container(text("Reading displays…").size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
                     .padding([0, PAD as u16])
                     .height(40)
                     .align_y(Alignment::Center)
@@ -260,7 +260,7 @@ impl Surface for Display {
                     col.push(
                         container(
                             text(row.name.to_uppercase())
-                                .size(11)
+                                .size(lume_ui::text::px(11.0))
                                 .font(cosmic::font::bold())
                                 .class(cosmic::style::Text::Color(look.fg)),
                         )

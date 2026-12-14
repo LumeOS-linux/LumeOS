@@ -1572,14 +1572,14 @@ fn chip_style(look: &Look) -> cosmic::style::Container<'static> {
 fn target_chip<'a>(icon: Element<'a, Msg>, title: &str, size_label: &str, look: &Look) -> Element<'a, Msg> {
     let title_el = container(
         text(title.to_string())
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .wrapping(Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
             .class(cosmic::style::Text::Color(look.fg)),
     )
     .max_width(340.0);
     let size_el = text(size_label.to_string())
-        .size(12)
+        .size(lume_ui::text::px(12.0))
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(look.fg_subtle));
     let content = row![icon, title_el, size_el].spacing(8).align_y(Alignment::Center);
@@ -1595,7 +1595,7 @@ fn target_chip<'a>(icon: Element<'a, Msg>, title: &str, size_label: &str, look: 
 fn size_chip<'a>(size_text: &str, scale_text: &str, adjusting: bool, armed: bool, look: &Look) -> Element<'a, Msg> {
     let mut items: Vec<Element<'a, Msg>> = vec![
         text(size_text.to_string())
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .font(cosmic::font::semibold())
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg))
@@ -1604,7 +1604,7 @@ fn size_chip<'a>(size_text: &str, scale_text: &str, adjusting: bool, armed: bool
     if !scale_text.is_empty() {
         items.push(
             text(scale_text.to_string())
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),

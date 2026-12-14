@@ -236,7 +236,7 @@ impl Surface for TrayMenu {
         let look = &shared.look;
         if self.loading {
             return container(
-                container(text("Loading…").size(12).class(cosmic::style::Text::Color(look.fg_subtle)))
+                container(text("Loading…").size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
                     .padding([0, PAD as u16])
                     .height(ROW_H)
                     .align_y(Alignment::Center),
@@ -258,7 +258,7 @@ impl Surface for TrayMenu {
 
         if items.is_empty() {
             header_rows.push(
-                container(text("No menu items").size(12).class(cosmic::style::Text::Color(look.fg_subtle)))
+                container(text("No menu items").size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
                     .padding([0, PAD as u16])
                     .height(ROW_H)
                     .align_y(Alignment::Center)
@@ -339,7 +339,7 @@ fn back_row<'a>(look: &Look, title: String) -> Element<'a, Msg> {
         kit::icon("chevron_left", 12.0, look.fg_subtle),
         container(
             text(label)
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg)),
@@ -376,7 +376,7 @@ fn entry_row<'a>(
     cols.push(
         container(
             text(clean_label(&entry.label))
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(text_color)),
         )

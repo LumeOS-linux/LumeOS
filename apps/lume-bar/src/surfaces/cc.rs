@@ -1257,9 +1257,9 @@ impl ControlCenter {
             });
             let pct = format!("{}%", (level.clamp(0.0, 1.0) * 100.0).round() as i32);
             let heading = widget::row::with_children(vec![
-                text("Display").size(12).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
+                text("Display").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(pct).size(11.5).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+                text(pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1289,9 +1289,9 @@ impl ControlCenter {
             // popover); AudioView is reached by `lume-bar msg cc audio`.
             let vol_pct = if a.muted { "Muted".to_string() } else { format!("{}%", (level.clamp(0.0, 1.0) * 100.0).round() as i32) };
             let heading = widget::row::with_children(vec![
-                text("Sound").size(12).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
+                text("Sound").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(vol_pct).size(11.5).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+                text(vol_pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1531,13 +1531,13 @@ impl ControlCenter {
             let labels = container(
                 widget::column::with_children(vec![
                     text(slot.id.title())
-                        .size(11)
+                        .size(lume_ui::text::px(11.0))
                         .font(cosmic::font::bold())
                         .wrapping(Wrapping::None)
                         .class(cosmic::style::Text::Color(look.fg))
                         .into(),
                     text(sub_text)
-                        .size(10)
+                        .size(lume_ui::text::px(10.0))
                         .wrapping(Wrapping::None)
                         .class(cosmic::style::Text::Color(look.fg_subtle))
                         .into(),
@@ -1595,14 +1595,14 @@ impl ControlCenter {
         let hidden = self.settings.hidden_controls();
 
         let title: Element<'a, Msg> = text("Add Controls")
-            .size(12)
+            .size(lume_ui::text::px(12.0))
             .font(cosmic::font::bold())
             .class(cosmic::style::Text::Color(look.fg))
             .into();
 
         let body: Element<'a, Msg> = if hidden.is_empty() {
             text("Every control is in Control Center. Use \u{2212} to remove one.")
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::Word)
                 .width(Length::Fill)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
@@ -1614,7 +1614,7 @@ impl ControlCenter {
                     let row = widget::row::with_children(vec![
                         control_icon(key, shared, 15.0, look.fg),
                         text(control_label(key))
-                            .size(11)
+                            .size(lume_ui::text::px(11.0))
                             .font(cosmic::font::semibold())
                             .wrapping(Wrapping::None)
                             .class(cosmic::style::Text::Color(look.fg))
@@ -1670,13 +1670,13 @@ impl ControlCenter {
         let labels = container(
             widget::column::with_children(vec![
                 text(slot.id.title())
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .font(cosmic::font::bold())
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg))
                     .into(),
                 text(sub_text)
-                    .size(10)
+                    .size(lume_ui::text::px(10.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
@@ -1785,7 +1785,7 @@ impl ControlCenter {
             back_btn.into(),
             container(
                 text("Audio")
-                    .size(16)
+                    .size(lume_ui::text::px(16.0))
                     .font(cosmic::font::semibold())
                     .class(cosmic::style::Text::Color(look.fg)),
             )
@@ -1797,7 +1797,7 @@ impl ControlCenter {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let section = container(text("Output").size(13).class(cosmic::style::Text::Color(look.fg_subtle)))
+        let section = container(text("Output").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
             .padding(Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 5.0 });
 
         // Pin the default sink at the top of the list (AudioView.qml).
@@ -1811,7 +1811,7 @@ impl ControlCenter {
         }
 
         let list: Element<'a, Msg> = if ordered.is_empty() {
-            container(text("No output available").size(14).class(cosmic::style::Text::Color(look.fg_subtle)))
+            container(text("No output available").size(lume_ui::text::px(14.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -1828,7 +1828,7 @@ impl ControlCenter {
                         kit::icon(ic_name, ic_size, look.fg),
                         container(
                             text(s.description.clone())
-                                .size(15)
+                                .size(lume_ui::text::px(15.0))
                                 .font(if is_current { cosmic::font::semibold() } else { cosmic::font::default() })
                                 .wrapping(Wrapping::None)
                                 .class(cosmic::style::Text::Color(look.fg)),
@@ -1931,7 +1931,7 @@ fn edit_controls<'a>(look: &Look, editing: bool) -> Element<'a, Msg> {
         ..Default::default()
     };
     widget::button::custom(
-        container(text(label).size(11).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
+        container(text(label).size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
             .height(24)
             .padding([0, 12])
             .align_y(Alignment::Center),
@@ -1991,13 +1991,13 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
     let meta = container(
         widget::column::with_children(vec![
             text(title)
-                .size(12.5)
+                .size(lume_ui::text::px(12.5))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
             text(artist)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),

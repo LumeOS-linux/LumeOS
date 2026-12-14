@@ -33,7 +33,7 @@ pub fn phone_view<'a>(
     // Header: title left, battery % right (20 px tall, PAD inset).
     let mut header_items: Vec<Element<'a, Msg>> = vec![
         text(device.title().to_string())
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .font(cosmic::font::bold())
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg))
@@ -43,7 +43,7 @@ pub fn phone_view<'a>(
     if live && device.battery >= 0 {
         header_items.push(
             text(format!("{}%", device.battery))
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
@@ -62,7 +62,7 @@ pub fn phone_view<'a>(
     col.push(
         container(
             text(status_line(device, now_ms))
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .wrapping(Wrapping::Word)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         )
@@ -126,7 +126,7 @@ pub fn phone_view<'a>(
 
         let mut bt_header: Vec<Element<'a, Msg>> = vec![
             text("Bluetooth")
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .font(cosmic::font::semibold())
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .width(Length::Fill)
@@ -147,7 +147,7 @@ pub fn phone_view<'a>(
             col.push(
                 container(
                     text(format!("Reading the {}'s devices…", device.noun))
-                        .size(12)
+                        .size(lume_ui::text::px(12.0))
                         .class(cosmic::style::Text::Color(look.fg_subtle)),
                 )
                 .padding([0, PAD as u16])
@@ -165,7 +165,7 @@ pub fn phone_view<'a>(
             col.push(
                 container(
                     text(device.bt_error.clone())
-                        .size(11)
+                        .size(lume_ui::text::px(11.0))
                         .wrapping(Wrapping::Word)
                         .class(cosmic::style::Text::Color(look.danger)),
                 )
@@ -246,7 +246,7 @@ pub fn phone_view<'a>(
         let tip_shadow = look.card.shadow;
         let tip_box = container(
             text(hint)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::Word)
                 .class(cosmic::style::Text::Color(look.fg)),
         )
@@ -293,7 +293,7 @@ pub fn switch_cuts_link(device: &Phone, what: Switch, on: bool) -> bool {
 fn section_subtle<'a>(label: &'static str, color: Color) -> Element<'a, Msg> {
     container(
         text(label)
-            .size(11)
+            .size(lume_ui::text::px(11.0))
             .font(cosmic::font::semibold())
             .class(cosmic::style::Text::Color(color)),
     )
@@ -320,7 +320,7 @@ fn switch_row<'a>(
 
     let mut text_col: Vec<Element<'a, Msg>> = vec![
         text(label)
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg))
             .into(),
@@ -328,7 +328,7 @@ fn switch_row<'a>(
     if has_detail {
         text_col.push(
             text(detail)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -401,7 +401,7 @@ fn bt_row<'a>(
 
     // Line 1: device name across the full width.
     let name_el = text(info.name.clone())
-        .size(13)
+        .size(lume_ui::text::px(13.0))
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(look.fg));
 
@@ -427,7 +427,7 @@ fn bt_row<'a>(
     if !state_txt.is_empty() {
         sub_left.push(
             text(state_txt)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -444,7 +444,7 @@ fn bt_row<'a>(
         sub_left.push(svg(bat_handle).width(16.25).height(7.8).into());
         sub_left.push(
             text(format!("{}%", info.battery))
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -466,7 +466,7 @@ fn bt_row<'a>(
         if info.with == "none" {
             trail.push(
                 text("Connect to")
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
@@ -475,7 +475,7 @@ fn bt_row<'a>(
             if info.pc_paired {
                 trail.push(
                     text("·")
-                        .size(11)
+                        .size(lume_ui::text::px(11.0))
                         .wrapping(Wrapping::None)
                         .class(cosmic::style::Text::Color(look.fg_subtle))
                         .into(),
@@ -529,7 +529,7 @@ fn phone_link<'a>(
     };
     let label_str = label.into();
     let txt = text(label_str)
-        .size(11)
+        .size(lume_ui::text::px(11.0))
         .font(cosmic::font::semibold())
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(accent));
@@ -569,7 +569,7 @@ fn confirm_dialog<'a>(look: &crate::Look, device: &Phone, pending: Switch) -> El
     let cancel_hover = palette::over(card_bg, look.fg, if look.dark { 0.16 } else { 0.09 });
     let fg = look.fg;
     let cancel_btn = widget::button::custom(
-        container(text("Cancel").size(11).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
+        container(text("Cancel").size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
             .width(78)
             .height(24)
             .center_x(78)
@@ -609,7 +609,7 @@ fn confirm_dialog<'a>(look: &crate::Look, device: &Phone, pending: Switch) -> El
     let confirm_btn = widget::button::custom(
         container(
             text(confirm_label)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .font(cosmic::font::semibold())
                 .class(cosmic::style::Text::Color(Color::WHITE)),
         )
@@ -655,13 +655,13 @@ fn confirm_dialog<'a>(look: &crate::Look, device: &Phone, pending: Switch) -> El
 
     let card_col = widget::column::with_children(vec![
         text(title)
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .font(cosmic::font::semibold())
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg))
             .into(),
         text(message)
-            .size(11)
+            .size(lume_ui::text::px(11.0))
             .wrapping(Wrapping::Word)
             .class(cosmic::style::Text::Color(look.fg_subtle))
             .into(),

@@ -444,7 +444,7 @@ impl Surface for Overview {
         for label in &grid.labels {
             let el: Element<'a, Msg> = if label.special {
                 let here = specials_on.get(&focused_monitor).is_some_and(|s| s == ov::SPECIAL);
-                column![text("special").size(12).class(cosmic::style::Text::Color(if here { look.fg } else { look.fg_subtle }))]
+                column![text("special").size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(if here { look.fg } else { look.fg_subtle }))]
                     .align_x(Alignment::Center)
                     .into()
             } else {
@@ -459,9 +459,9 @@ impl Surface for Overview {
                     col = col.push(glyph_el(&glyph, size, if here { look.accent } else { look.fg_subtle }));
                 }
                 if !name.is_empty() {
-                    col = col.push(text(name).size(12).class(cosmic::style::Text::Color(if here { look.fg } else { look.fg_subtle })));
+                    col = col.push(text(name).size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(if here { look.fg } else { look.fg_subtle })));
                 }
-                col = col.push(text(format!("{}×{}", w.round(), h.round())).size(10).class(cosmic::style::Text::Color(faint)));
+                col = col.push(text(format!("{}×{}", w.round(), h.round())).size(lume_ui::text::px(10.0)).class(cosmic::style::Text::Color(faint)));
                 col.into()
             };
             let r = label.rect;
@@ -487,7 +487,7 @@ impl Surface for Overview {
             let empty = cell.kind == Kind::Home || (cell.kind == Kind::Special && !cell.exists);
             let inside: Element<'a, Msg> = if empty {
                 text(if cell.kind == Kind::Home { "free" } else { "empty" })
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .class(cosmic::style::Text::Color(if lit { look.fg_subtle } else { faint }))
                     .into()
             } else if cell.kind == Kind::Add {
@@ -588,7 +588,7 @@ impl Surface for Overview {
                 _ => cell.id.to_string(),
             };
             let accent = look.accent;
-            let badge = container(text(label).size(10).class(cosmic::style::Text::Color(ink)))
+            let badge = container(text(label).size(lume_ui::text::px(10.0)).class(cosmic::style::Text::Color(ink)))
                 .padding([0, 4])
                 .height(16.0)
                 .width(Length::Shrink)

@@ -413,7 +413,7 @@ impl Surface for WindowMenu {
         let (tip, tip_alpha) = self.title.at(now);
         let tip_ink = Color { a: look.fg_subtle.a * tip_alpha, ..look.fg_subtle };
         col.push(
-            container(text(tip).size(11).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(tip_ink)))
+            container(text(tip).size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(tip_ink)))
                 .height(TIP_H)
                 .padding(Padding { top: 2.0, left: tm::TEXT_PAD_L, right: 0.0, bottom: 0.0 })
                 .into(),
@@ -615,7 +615,7 @@ fn menu_row<'a>(
     let (glyph, size) = if active { ("checkmark_alt", 14.4) } else if icon == "xmark" { ("xmark", 14.4) } else { (icon, 16.0) };
     let row = widget::row::with_children(vec![
         container(kit::icon(glyph, size, ink)).width(tm::ICON_COL).align_x(Alignment::Center).into(),
-        text(title.to_string()).size(tm::FONT).class(cosmic::style::Text::Color(ink)).into(),
+        text(title.to_string()).size(lume_ui::text::px(tm::FONT)).class(cosmic::style::Text::Color(ink)).into(),
     ])
     .spacing(tm::ICON_GAP)
     .align_y(Alignment::Center);

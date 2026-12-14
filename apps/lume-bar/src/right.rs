@@ -462,7 +462,7 @@ impl Topbar {
             let fill = if low { look.danger } else { look.fg };
             let s = if count > 9 { "9+".to_string() } else { count.to_string() };
             let badge = container(
-                text(s).size(8).font(cosmic::font::bold()).class(cosmic::style::Text::Color(Color { a: 1.0, ..knockout })),
+                text(s).size(lume_ui::text::px(8.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(Color { a: 1.0, ..knockout })),
             )
             .padding([0, 2])
             .height(11)
@@ -581,14 +581,14 @@ impl Topbar {
         if media_present {
             if let Some((title, title_alpha, title_reveal, title_present)) = self.presence_media_title(s) {
                 let title_el = text(title)
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(Color { a: title_alpha, ..look.fg }));
                 c.push(reveal_box(title_el, title_reveal, 7.0, 0.0, title_present));
             }
         } else if snap.show_title && !snap.title.is_empty() {
             let title_el = text(snap.title)
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(Color { a: alpha, ..look.fg }));
             c.push(reveal_box(title_el, 1.0, 7.0, 0.0, false));
@@ -641,7 +641,7 @@ impl Topbar {
         let c = row![
             f7("cloud_upload_fill", 17.0, look.accent),
             text("transcribing")
-                .size(crate::FONT_PX)
+                .size(lume_ui::text::px(crate::FONT_PX))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         ]
@@ -678,7 +678,7 @@ impl Topbar {
         );
         c.push(
             text(format!("{}:{:02}", secs / 60, secs % 60))
-                .size(crate::FONT_PX)
+                .size(lume_ui::text::px(crate::FONT_PX))
                 .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
@@ -764,7 +764,7 @@ impl Topbar {
         if s.config.topbar_clock_date {
             parts.push(
                 text(date_str)
-                    .size(crate::FONT_PX)
+                    .size(lume_ui::text::px(crate::FONT_PX))
                     .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg))
@@ -772,14 +772,14 @@ impl Topbar {
             );
             parts.push(
                 text("·")
-                    .size(crate::FONT_PX)
+                    .size(lume_ui::text::px(crate::FONT_PX))
                     .class(cosmic::style::Text::Color(dot_color))
                     .into(),
             );
         }
         parts.push(
             text(time_str)
-                .size(crate::FONT_PX)
+                .size(lume_ui::text::px(crate::FONT_PX))
                 .font(cosmic::font::semibold())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
@@ -795,7 +795,7 @@ impl Topbar {
             parts.push(
                 container(
                     text(count_txt)
-                        .size(10)
+                        .size(lume_ui::text::px(10.0))
                         .font(cosmic::font::bold())
                         .class(cosmic::style::Text::Color(badge_fg)),
                 )
@@ -860,7 +860,7 @@ impl Topbar {
                 row![
                     svg(self.battery.clone()).width(25).height(12),
                     text(format!("{}%", (s.sv.power.level * 100.0).round() as i32))
-                        .size(11.5)
+                        .size(lume_ui::text::px(11.5))
                         .font(cosmic::font::semibold())
                         .class(cosmic::style::Text::Color(look.fg)),
                 ]

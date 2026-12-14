@@ -139,6 +139,11 @@ fn portal_changed(event: cosmic::theme::portal::Desktop) -> Option<Palette> {
 fn stream() -> impl cosmic::iced::futures::Stream<Item = Palette> {
     cosmic::iced::stream::channel(4, async |mut out| {
         let mut last = current();
+        let mut last_scale = crate::saved_text_scale();
+        if let Some(s) = last_scale {
+            crate::text::set_scale(s);
+            cosmic::font::set_text_scale(s * 13.0 / 14.0);
+        }
         if out.send(last).await.is_err() {
             return;
         }
@@ -154,8 +159,16 @@ fn stream() -> impl cosmic::iced::futures::Stream<Item = Palette> {
         while rx.next().await.is_some() {
             // A burst (write, rename) comes as one change.
             while rx.try_recv().is_ok() {}
+            let scale_now = crate::saved_text_scale();
+            let scale_changed = scale_now != last_scale;
+            if scale_changed {
+                last_scale = scale_now;
+                let s = scale_now.unwrap_or(1.0);
+                crate::text::set_scale(s);
+                cosmic::font::set_text_scale(s * 13.0 / 14.0);
+            }
             let now = current();
-            if now != last {
+            if now != last || scale_changed {
                 last = now;
                 if out.send(now).await.is_err() {
                     return;

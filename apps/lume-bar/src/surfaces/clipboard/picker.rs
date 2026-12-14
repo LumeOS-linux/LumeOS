@@ -22,10 +22,11 @@ pub fn font(weight: Weight) -> Font {
 
 /// A StyledText: Medium (Theme.fontWeightUi) on Qt's line height.
 pub fn label<'a>(s: impl Into<Cow<'a, str>> + 'a, px: f32, color: Color) -> widget::Text<'a, cosmic::Theme> {
+    let scaled = lume_ui::text::px(px);
     widget::text(s)
-        .size(px)
+        .size(scaled)
         .font(font(Weight::Medium))
-        .line_height(LineHeight::Absolute(line_px(px).into()))
+        .line_height(LineHeight::Absolute(line_px(scaled).into()))
         .class(cosmic::style::Text::Color(color))
 }
 

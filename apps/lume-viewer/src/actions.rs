@@ -150,7 +150,7 @@ pub fn toast(state: &State, look: ViewerLook) -> Option<Element<'_, crate::Messa
     let mut row = widget::row::with_capacity(3)
         .push(
             widget::text(&toast.text)
-                .size(13.0)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::Font { weight: Weight::Medium, ..cosmic::font::default() })
                 .class(cosmic::style::Text::Color(look.fg)),
         )
@@ -160,7 +160,7 @@ pub fn toast(state: &State, look: ViewerLook) -> Option<Element<'_, crate::Messa
         let undo_bg = look.accent_fill();
         let undo = widget::button::custom(
             widget::text("Undo")
-                .size(12.5)
+                .size(lume_ui::text::px(12.5))
                 .font(cosmic::font::semibold())
                 .class(cosmic::style::Text::Color(look.accent)),
         )

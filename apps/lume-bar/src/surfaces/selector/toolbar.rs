@@ -198,7 +198,7 @@ fn keycap(key: &str, on_accent: bool, look: &Look) -> Element<'static, Msg> {
     let width = if key.chars().count() <= 1 { Length::Fixed(KEYCAP_H) } else { Length::Shrink };
     container(
         text(key.to_string())
-            .size(10)
+            .size(lume_ui::text::px(10.0))
             .font(cosmic::font::semibold())
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(text_color)),
@@ -236,7 +236,7 @@ fn size_readout(size_text: &str, scale_text: &str, look: &Look) -> Element<'stat
     let mut items: Vec<Element<'static, Msg>> = vec![
         container(
             text(size_text.to_string())
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg)),
@@ -249,7 +249,7 @@ fn size_readout(size_text: &str, scale_text: &str, look: &Look) -> Element<'stat
     if !scale_text.is_empty() {
         items.push(
             text(scale_text.to_string())
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -321,7 +321,7 @@ fn seg(output: &str, spec: SegSpec<'_>, look: &Look) -> Element<'static, Msg> {
     } else {
         let mut items: Vec<Element<'static, Msg>> = vec![icon_el];
         let mut lbl = text(spec.label.to_string())
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(fg));
         if spec.on {
@@ -494,14 +494,14 @@ pub(super) fn view(p: ToolbarParams<'_>) -> Element<'static, Msg> {
             };
             let title_el = container(
                 text(target.title.clone())
-                    .size(13)
+                    .size(lume_ui::text::px(13.0))
                     .wrapping(Wrapping::None)
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                     .class(cosmic::style::Text::Color(look.fg)),
             )
             .max_width(200.0);
             let size_el = text(target.size_label.clone())
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle));
             let target_row: Element<'static, Msg> = row![icon_el, title_el, size_el].spacing(8).align_y(Alignment::Center).into();

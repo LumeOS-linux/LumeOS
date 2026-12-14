@@ -462,7 +462,7 @@ pub fn view<'a>(
             column = column.push(
                 widget::container(
                     widget::text(section.title)
-                        .size(11.0)
+                        .size(lume_ui::text::px(11.0))
                         .font(hdr_font)
                         .class(cosmic::style::Text::Custom(lume_ui::dim)),
                 )
@@ -678,7 +678,7 @@ fn row<'a>(
         ..cosmic::iced::Font::DEFAULT
     };
     let name_text = widget::text(place.name.as_str())
-        .size(13.0)
+        .size(lume_ui::text::px(13.0))
         .font(label_font)
         .wrapping(cosmic::iced::widget::text::Wrapping::None)
         .class(name_class)

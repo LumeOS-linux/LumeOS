@@ -170,7 +170,7 @@ pub fn view(state: &State, dims: Option<(u32, u32)>, animated: bool, look: Viewe
     let top = widget::container(
         widget::row::with_children(vec![
             widget::text("Properties")
-                .size(14.5)
+                .size(lume_ui::text::px(14.5))
                 .font(cosmic::font::semibold())
                 .class(cosmic::style::Text::Color(look.fg))
                 .width(Length::Fill)
@@ -249,7 +249,7 @@ pub fn view(state: &State, dims: Option<(u32, u32)>, animated: bool, look: Viewe
             .height(Length::Fill)
             .into()
     } else if state.path.is_none() {
-        widget::container(widget::text("No image open").size(12.5).class(cosmic::style::Text::Color(look.fg_subtle)))
+        widget::container(widget::text("No image open").size(lume_ui::text::px(12.5)).class(cosmic::style::Text::Color(look.fg_subtle)))
             .padding(16)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -269,7 +269,7 @@ pub fn view(state: &State, dims: Option<(u32, u32)>, animated: bool, look: Viewe
 fn prop_group(title: &'static str, rows: Vec<(&'static str, String)>, look: ViewerLook) -> Element<'static, crate::Message> {
     let heading = widget::container(
         widget::text(title)
-            .size(10.5)
+            .size(lume_ui::text::px(10.5))
             .font(cosmic::font::semibold())
             .class(cosmic::style::Text::Color(look.fg_subtle)),
     )
@@ -280,9 +280,9 @@ fn prop_group(title: &'static str, rows: Vec<(&'static str, String)>, look: View
     for (i, (label, value)) in rows.into_iter().enumerate() {
         let item = widget::container(
             widget::column::with_children(vec![
-                widget::text(label).size(11.0).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+                widget::text(label).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
                 widget::text(value)
-                    .size(12.5)
+                    .size(lume_ui::text::px(12.5))
                     .wrapping(Wrapping::WordOrGlyph)
                     .class(cosmic::style::Text::Color(look.fg))
                     .into(),

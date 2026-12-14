@@ -77,7 +77,7 @@ fn main() -> cosmic::iced::Result {
         };
         return preview_app::run(flags);
     }
-    let settings = Settings::default().no_main_window(true).exit_on_close(false).transparent(true);
+    let settings = lume_ui::settings(Settings::default().no_main_window(true).exit_on_close(false).transparent(true));
     cosmic::app::run::<Bar>(settings, ())
 }
 
@@ -800,6 +800,7 @@ impl Application for Bar {
                     self.sync_scrim_surface(),
                     self.surfaces(surfaces::Event::Services("settings")),
                     self.surfaces(surfaces::Event::Sync),
+                    self.surfaces.remeasure(),
                     self.sample_wallpaper(),
                 ]);
             }
@@ -860,12 +861,14 @@ impl Application for Bar {
                 return self.sample_wallpaper();
             }
             Message::Look(look) => {
+                let remeasure = self.surfaces.remeasure();
                 if look != self.look {
                     self.look = look;
                     self.last_bar_fg = self.effective_bar_look().fg;
                     self.topbar.rebuild_glyphs(&ctx!(self));
-                    return self.sample_wallpaper();
+                    return Task::batch([self.sample_wallpaper(), remeasure]);
                 }
+                return remeasure;
             }
             Message::Noop | Message::Demo(_) | Message::Shot => {}
         }
@@ -1106,7 +1109,7 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
 }
 
 fn label(s: String, color: Color) -> widget::Text<'static, cosmic::Theme> {
-    text(s).size(FONT_PX).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(color))
+    text(s).size(lume_ui::text::px(FONT_PX)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(color))
 }
 
 /// A system icon by its ligature name, tinted, `size` px square.

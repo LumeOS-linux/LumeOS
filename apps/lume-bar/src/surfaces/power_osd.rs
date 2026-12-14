@@ -289,7 +289,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
 
     let header = container(
         text(title)
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .font(cosmic::font::semibold())
             .class(cosmic::style::Text::Color(colors.fg)),
     )
@@ -346,7 +346,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
             container(tile.graphic).width(TILE_W).height(PLATE_H).center_x(TILE_W).center_y(PLATE_H);
         let label_box = container(
             text(tile.label)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(label_color)),
         )

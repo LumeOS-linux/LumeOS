@@ -301,7 +301,7 @@ fn menu_row<'a>(
         container(glyph).width(tm::ICON_COL).align_x(Alignment::Center).into(),
         container(
             text(title.to_string())
-                .size(tm::FONT)
+                .size(lume_ui::text::px(tm::FONT))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(ink)),
         )
@@ -312,7 +312,7 @@ fn menu_row<'a>(
     if let Some(k) = kbd {
         parts.push(
             text(k)
-                .size(11.5)
+                .size(lume_ui::text::px(11.5))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(kbd_ink))
                 .into(),

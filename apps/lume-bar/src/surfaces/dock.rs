@@ -2104,7 +2104,7 @@ impl Dock {
 
                 let min_glyph = if is_min { "↗" } else { "−" };
                 let min_btn = widget::button::custom(
-                    container(text(min_glyph).size(11).class(cosmic::style::Text::Color(Color::WHITE)))
+                    container(text(min_glyph).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(Color::WHITE)))
                         .center_x(22.0)
                         .center_y(22.0),
                 )
@@ -2120,7 +2120,7 @@ impl Dock {
                 .on_press(Msg::ToggleWinMin(w.address.clone(), w.workspace.name.clone(), w.workspace.id));
 
                 let close_btn = widget::button::custom(
-                    container(text("×").size(13).class(cosmic::style::Text::Color(Color::WHITE)))
+                    container(text("×").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(Color::WHITE)))
                         .center_x(22.0)
                         .center_y(22.0),
                 )

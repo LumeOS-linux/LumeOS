@@ -120,7 +120,7 @@ impl Surface for WsList {
         }
         head_left.push(
             text(format!("Workspace {ws} · {lead_app}"))
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::bold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
@@ -131,7 +131,7 @@ impl Surface for WsList {
             row(head_left).spacing(7).align_y(Alignment::Center),
             widget::Space::new().width(Length::Fill),
             text(count_txt)
-                .size(11.5)
+                .size(lume_ui::text::px(11.5))
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         ]
         .align_y(Alignment::Center)
@@ -153,7 +153,7 @@ impl Surface for WsList {
             list.push(
                 container(
                     text("No open windows on this workspace")
-                        .size(12)
+                        .size(lume_ui::text::px(12.0))
                         .class(cosmic::style::Text::Color(look.fg_subtle)),
                 )
                 .padding([12, 8])
@@ -177,12 +177,12 @@ impl Surface for WsList {
                     self.render_icon(&c.class, 28.0, look.fg),
                     column![
                         text(title)
-                            .size(12.5)
+                            .size(lume_ui::text::px(12.5))
                             .font(cosmic::font::semibold())
                             .wrapping(Wrapping::None)
                             .class(cosmic::style::Text::Color(look.fg)),
                         text(sub)
-                            .size(11)
+                            .size(lume_ui::text::px(11.0))
                             .wrapping(Wrapping::None)
                             .class(cosmic::style::Text::Color(look.fg_subtle)),
                     ]

@@ -145,7 +145,7 @@ fn main() -> cosmic::iced::Result {
         eprintln!("[lume-launcher-ui] already running");
         return Ok(());
     }
-    let settings = Settings::default().no_main_window(true).exit_on_close(false).transparent(true);
+    let settings = lume_ui::settings(Settings::default().no_main_window(true).exit_on_close(false).transparent(true));
     cosmic::app::run::<Launcher>(settings, arg == "--open")
 }
 
@@ -990,7 +990,7 @@ impl Application for Launcher {
             .always_active()
             .on_input(Message::Input)
             .on_tab(Message::Nop)
-            .size(18)
+            .size(lume_ui::text::px(18.0))
             .padding(0)
             .width(Length::Fill);
 
@@ -1650,6 +1650,10 @@ impl Launcher {
         self.open_requested_at = Some(Instant::now());
         self.open_anim = OpenAnim::new();
         self.look = Look::read();
+        if let Some(scale) = lume_ui::saved_text_scale() {
+            lume_ui::text::set_scale(scale);
+            cosmic::font::set_text_scale(scale * 13.0 / 14.0);
+        }
         let (screen_h, scale) = focused_monitor_metrics().unwrap_or((1080.0, 1.0));
         self.scale = scale;
         let ideal_top = BAR_H + ((screen_h - BAR_H) * 0.16).round();

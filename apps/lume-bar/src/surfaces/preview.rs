@@ -2059,7 +2059,7 @@ fn card_header<'a>(
     let fg = look.fg;
     let fg_subtle = look.fg_subtle;
     let title_el: Element<'a, Msg> = text(title)
-        .size(13)
+        .size(lume_ui::text::px(13.0))
         .wrapping(Wrapping::None)
         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
         .width(Length::Fill)
@@ -2075,7 +2075,7 @@ fn card_header<'a>(
         items.push(widget::Space::new().width(12).into());
         items.push(
             text(lbl)
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(fg_subtle))
                 .into(),
@@ -2125,7 +2125,7 @@ fn render_thumb_slot<'a>(
                 let title = hypr.clients.iter().find(|c| c.address == m.address).map_or(m.title.as_str(), |c| c.title.as_str());
                 let lit = marks.hovered == Some(i);
                 let caption = text(caption_title(title, &slot.app_name))
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::None)
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                     .width(w)

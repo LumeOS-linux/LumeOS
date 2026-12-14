@@ -88,7 +88,7 @@ pub fn usage() -> String {
 
 pub fn run(flags: Flags) -> cosmic::iced::Result {
     lume_shell_core::observer::set();
-    let settings = Settings::default().size(flags.size).exit_on_close(true);
+    let settings = lume_ui::settings(Settings::default().size(flags.size).exit_on_close(true));
     cosmic::app::run::<Preview>(settings, flags)
 }
 
@@ -378,7 +378,7 @@ impl Application for Preview {
 fn glass_sample<'a>(dark: bool) -> Element<'a, Message> {
     use lume_ui::glass;
     let look = glass::Look::new(dark, glass::Material::current());
-    let label = |s: &'static str| text(s).size(13);
+    let label = |s: &'static str| text(s).size(lume_ui::text::px(13.0));
     let bar = lume_ui::Toolbar {
         title: "Documents".into(),
         subtitle: None,
@@ -446,8 +446,8 @@ fn symbol_sheet<'a>(look: Look) -> Element<'a, Message> {
         }
         cosmic::widget::column::with_children(vec![
             cosmic::widget::row::with_children(glyphs).align_y(cosmic::iced::Alignment::Center).height(34).into(),
-            text(name).size(10).class(ink.clone()).into(),
-            text(format!("U+{:X}", s.char() as u32)).size(9).class(dim.clone()).into(),
+            text(name).size(lume_ui::text::px(10.0)).class(ink.clone()).into(),
+            text(format!("U+{:X}", s.char() as u32)).size(lume_ui::text::px(9.0)).class(dim.clone()).into(),
         ])
         .width(214)
         .padding(6)
@@ -461,7 +461,7 @@ fn symbol_sheet<'a>(look: Look) -> Element<'a, Message> {
         "{} symbols. Each: SF Pro Text 13 regular, semibold, bold | SF Pro Display 22 regular, semibold, bold",
         sym::ALL.len()
     ))
-    .size(12)
+    .size(lume_ui::text::px(12.0))
     .class(dim);
     cosmic::widget::scrollable(
         cosmic::widget::column::with_children(std::iter::once::<Element<'a, Message>>(head.into()).chain(rows).collect::<Vec<_>>())
@@ -494,7 +494,7 @@ fn switch_sheet<'a>(look: Look) -> Element<'a, Message> {
     };
     let line = |label: &'static str, tahoe: bool, size: u8| -> Element<'a, Message> {
         let mut items: Vec<Element<'a, Message>> =
-            vec![container(text(label).size(13).class(ink.clone())).width(150).into()];
+            vec![container(text(label).size(lume_ui::text::px(13.0)).class(ink.clone())).width(150).into()];
         for (on, enabled) in [(false, true), (true, true), (false, false), (true, false)] {
             items.push(container(sw(on, tahoe, size, enabled)).width(64).center_x(64).into());
         }
@@ -503,14 +503,14 @@ fn switch_sheet<'a>(look: Look) -> Element<'a, Message> {
     use lume_ui::shell::slider::tahoe;
     let slide = |label: &'static str, s: Element<'a, Message>| -> Element<'a, Message> {
         cosmic::widget::row::with_children(vec![
-            container(text(label).size(13).class(ink.clone())).width(150).into(),
+            container(text(label).size(lume_ui::text::px(13.0)).class(ink.clone())).width(150).into(),
             container(s).width(256).into(),
         ])
         .align_y(cosmic::iced::Alignment::Center)
         .height(35)
         .into()
     };
-    let head = text("off · on · disabled off · disabled on").size(11).class(cosmic::style::Text::Color(look.fg_subtle));
+    let head = text("off · on · disabled off · disabled on").size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle));
     let card = container(cosmic::widget::column::with_children(vec![
         head.into(),
         line("Round", false, 0),

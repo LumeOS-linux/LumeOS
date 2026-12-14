@@ -100,7 +100,7 @@ pub(super) fn view<'a>(
     let border_color = overlay(look, 0.14);
     let coords: Element<'a, Msg> = container(
         text(format!("{cx}, {cy}"))
-            .size(11)
+            .size(lume_ui::text::px(11.0))
             .font(cosmic::font::semibold())
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg)),

@@ -270,7 +270,7 @@ impl Surface for Wifi {
                         widget::row::with_children(vec![
                             spinner_svg(13.0, look.fg_subtle, self.spin_phase),
                             text("Searching for networks…")
-                                .size(11)
+                                .size(lume_ui::text::px(11.0))
                                 .wrapping(Wrapping::None)
                                 .class(cosmic::style::Text::Color(look.fg_subtle))
                                 .into(),
@@ -319,7 +319,7 @@ impl Surface for Wifi {
                     mouse_area(
                         container(
                             text("Scan")
-                                .size(11)
+                                .size(lume_ui::text::px(11.0))
                                 .font(cosmic::font::semibold())
                                 .wrapping(Wrapping::None)
                                 .class(cosmic::style::Text::Color(look.accent)),
@@ -335,7 +335,7 @@ impl Surface for Wifi {
                         widget::row::with_children(vec![
                             container(
                                 text(heading)
-                                    .size(11)
+                                    .size(lume_ui::text::px(11.0))
                                     .font(cosmic::font::semibold())
                                     .wrapping(Wrapping::None)
                                     .class(cosmic::style::Text::Color(look.fg_subtle)),
@@ -357,7 +357,7 @@ impl Surface for Wifi {
                     list_items.push(
                         container(
                             text(if self.show_scanning() { "Searching…" } else { "No other networks" })
-                                .size(11)
+                                .size(lume_ui::text::px(11.0))
                                 .wrapping(Wrapping::None)
                                 .class(cosmic::style::Text::Color(muted)),
                         )
@@ -445,19 +445,19 @@ impl Wifi {
             .secure(true)
             .on_input(Msg::PasswordChanged)
             .on_submit(Msg::SubmitPassword)
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .padding([7, 10])
             .width(Length::Fill);
 
         let mut dialog_items: Vec<Element<'a, Msg>> = vec![
             text("Connect to")
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
             container(
                 text(ssid)
-                    .size(14)
+                    .size(lume_ui::text::px(14.0))
                     .font(cosmic::font::semibold())
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg)),
@@ -471,7 +471,7 @@ impl Wifi {
         if self.connect_error {
             dialog_items.push(
                 text("Wrong password or connection failed. Try again.")
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .wrapping(Wrapping::Word)
                     .class(cosmic::style::Text::Color(look.danger))
                     .into(),
@@ -615,13 +615,13 @@ fn network_row<'a>(
     };
     let label_lines: Vec<Element<'a, Msg>> = vec![
         text(ap.ssid.clone())
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg))
             .into(),
         text(sub)
-            .size(11)
+            .size(lume_ui::text::px(11.0))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg_subtle))
             .into(),
@@ -635,7 +635,7 @@ fn network_row<'a>(
         trail.push(spinner_svg(13.0, look.fg_subtle, spin_phase));
         trail.push(
             text("Connecting…")
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -700,7 +700,7 @@ fn modal_button<'a>(
         s
     };
     widget::button::custom(
-        container(text(label).size(12).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
+        container(text(label).size(lume_ui::text::px(12.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
             .width(92)
             .height(32)
             .center_x(92)

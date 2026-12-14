@@ -226,14 +226,14 @@ impl Copilot {
             kit::icon("auto_awesome", 20.0, look.accent),
             widget::Space::new().width(10).into(),
             text("Copilot")
-                .size(15)
+                .size(lume_ui::text::px(15.0))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
             widget::Space::new().width(8).into(),
             text(format!("{} · {}", self.settings.model, self.settings.effort))
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .width(Length::Fill)
@@ -256,7 +256,7 @@ impl Copilot {
         if empty {
             return container(
                 text("Ask anything. Enter sends · Shift+Enter newline · Esc hides")
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::Word)
                     .align_x(Alignment::Center)
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
@@ -283,12 +283,12 @@ impl Copilot {
             } else {
                 (chat.partial.as_str(), look.fg)
             };
-            thread.push(text(s).size(13).wrapping(Wrapping::WordOrGlyph).class(cosmic::style::Text::Color(color)).into());
+            thread.push(text(s).size(lume_ui::text::px(13.0)).wrapping(Wrapping::WordOrGlyph).class(cosmic::style::Text::Color(color)).into());
         }
         if !chat.error_msg.is_empty() {
             thread.push(
                 text(chat.error_msg.as_str())
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::WordOrGlyph)
                     .class(cosmic::style::Text::Color(look.danger))
                     .into(),
@@ -322,7 +322,7 @@ impl Copilot {
             .id(self.input_id.clone())
             .placeholder(if busy { "Answering…" } else { "Ask Claude…" })
             .context_menu(false)
-            .size(13.0)
+            .size(lume_ui::text::px(13.0))
             .padding(Padding { top: 8.0, right: 12.0, bottom: 8.0, left: 12.0 })
             .height(Length::Shrink)
             .min_height(FIELD_MIN_H)
@@ -377,7 +377,7 @@ fn user_bubble<'a>(look: &Look, s: &'a str, failed: bool) -> Element<'a, Msg> {
     let alpha = if failed { 0.55 } else { 1.0 };
     let bg = Color { a: look.accent_soft.a * alpha, ..look.accent_soft };
     let fg = Color { a: alpha, ..look.fg };
-    let bubble = container(text(s).size(13).wrapping(Wrapping::WordOrGlyph).class(cosmic::style::Text::Color(fg)))
+    let bubble = container(text(s).size(lume_ui::text::px(13.0)).wrapping(Wrapping::WordOrGlyph).class(cosmic::style::Text::Color(fg)))
         .padding([8, 12])
         .max_width((WIDTH - 36.0) * 0.85)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -391,9 +391,9 @@ fn user_bubble<'a>(look: &Look, s: &'a str, failed: bool) -> Element<'a, Msg> {
 /// An answer: full width, its note (Stopped., Cut off…) under it.
 fn answer<'a>(look: &Look, s: &'a str, note: &'a str) -> Element<'a, Msg> {
     let mut col: Vec<Element<'a, Msg>> =
-        vec![text(s).size(13).wrapping(Wrapping::WordOrGlyph).class(cosmic::style::Text::Color(look.fg)).into()];
+        vec![text(s).size(lume_ui::text::px(13.0)).wrapping(Wrapping::WordOrGlyph).class(cosmic::style::Text::Color(look.fg)).into()];
     if !note.is_empty() {
-        col.push(text(note).size(11).font(italic()).class(cosmic::style::Text::Color(look.fg_subtle)).into());
+        col.push(text(note).size(lume_ui::text::px(11.0)).font(italic()).class(cosmic::style::Text::Color(look.fg_subtle)).into());
     }
     widget::column::with_children(col).spacing(4).width(Length::Fill).into()
 }
@@ -410,7 +410,7 @@ fn text_button<'a>(look: &Look, label: Option<&'static str>, icon: &'static str,
     if let Some(label) = label {
         parts.push(
             text(label)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(fg))

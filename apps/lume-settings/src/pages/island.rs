@@ -14,14 +14,14 @@ use crate::look::Look;
 use crate::widgets::{self, card, group, page, row, switch_row, text};
 
 const ORB_META: &[(&str, &str, Color)] = &[
-    ("media", "Mídia", Color::from_rgb(1.0, 0.42, 0.39)),
+    ("media", "Media", Color::from_rgb(1.0, 0.42, 0.39)),
     ("focus", "Focus", Color::from_rgb(0.96, 0.62, 0.04)),
     ("shelf", "Shelf", Color::from_rgb(0.38, 0.65, 0.98)),
     ("buds", "Buds", Color::from_rgb(0.19, 0.82, 0.35)),
 ];
 
 const MODULE_META: &[(&str, &str)] = &[
-    ("media", "Mídia"),
+    ("media", "Media"),
     ("shelf", "Shelf"),
     ("focus", "Focus"),
     ("mirror", "Mirror"),
@@ -266,8 +266,8 @@ impl Page {
 
         let general_card = card(
             vec![switch_row(
-                "Ativar Dynamic Island",
-                Some("Desligar remove a ilha da topbar e volta o controle de mídia discreto para a barra.".into()),
+                "Enable Dynamic Island",
+                Some("Turning this off removes the island from the top bar and restores the compact media control.".into()),
                 enabled,
                 |on| Msg::SetBool("island_enabled", on),
                 look,
@@ -275,13 +275,13 @@ impl Page {
             look,
         );
 
-        let mut blocks: Vec<Element<'a, Msg>> = vec![group("Geral", general_card, look)];
+        let mut blocks: Vec<Element<'a, Msg>> = vec![group("General", general_card, look)];
 
         if !enabled {
             return page(blocks);
         }
 
-        // ---- Aparência e Física ----
+        // ---- Appearance & Physics ----
         let attach_seg = widgets::segmented_control(
             &[("floating", "Floating"), ("notch", "Notch")],
             if style.eq_ignore_ascii_case("notch") { "notch" } else { "floating" },
@@ -307,20 +307,20 @@ impl Page {
         let appearance_card = card(
             vec![
                 row(
-                    "Encaixe no topo",
-                    Some("Cápsula flutuante dentro da barra ou notch acoplada à borda superior.".into()),
+                    "Top Placement",
+                    Some("Floating pill inside the top bar or a notch docked to the upper edge.".into()),
                     attach_seg,
                     look,
                 ),
                 row(
-                    "Curva de animação",
-                    Some("Mola líquida iOS (overshoot suave), Tahoe rápida ou Reduce Motion.".into()),
+                    "Animation Curve",
+                    Some("iOS liquid spring (soft overshoot), snappy Tahoe curve, or Reduce Motion.".into()),
                     phys_seg,
                     look,
                 ),
                 switch_row(
-                    "Brilho ambiente da capa",
-                    Some("Halo sutil colorido acompanhando a arte do álbum ao expandir.".into()),
+                    "Album Art Ambient Glow",
+                    Some("Subtle colored halo matching the album artwork when expanded.".into()),
                     ambient,
                     |on| Msg::SetBool("island_ambient", on),
                     look,
@@ -328,9 +328,9 @@ impl Page {
             ],
             look,
         );
-        blocks.push(group("Aparência e Física", appearance_card, look));
+        blocks.push(group("Appearance & Physics", appearance_card, look));
 
-        // ---- Comportamento e Orbs ----
+        // ---- Behavior & Orbs ----
         let max_orbs_seg = widgets::segmented_control(
             &[(0_u8, "0"), (1, "1"), (2, "2"), (3, "3"), (4, "4")],
             max_orbs,
@@ -351,7 +351,7 @@ impl Page {
             "both"
         };
         let orb_side_seg = widgets::segmented_control(
-            &[("left", "Esquerda"), ("both", "Ambos"), ("right", "Direita")],
+            &[("left", "Left"), ("both", "Both"), ("right", "Right")],
             preset_active,
             Msg::OrbPreset,
             false,
@@ -363,9 +363,9 @@ impl Page {
             widget::column::with_children(vec![
                 widget::row::with_children(vec![
                     widget::column::with_children(vec![
-                        text::<Msg>("Disposição das Orbs", 13.0, look.fg, Weight::Normal).into(),
+                        text::<Msg>("Orb Arrangement", 13.0, look.fg, Weight::Normal).into(),
                         text::<Msg>(
-                            "Arraste qualquer orb na topbar ou nos chips abaixo para mudar de lado ou reordenar (clique para inverter).",
+                            "Drag any orb in the top bar or on the chips below to switch sides or reorder (click to flip).",
                             11.5,
                             look.fg_subtle,
                             Weight::Normal,
@@ -393,15 +393,15 @@ impl Page {
         let behavior_card = card(
             vec![
                 row(
-                    "Máximo de Orbs simultâneas",
-                    Some("Até 4 bolinhas laterais ao vivo (música, timer, shelf, fones) — todas se fundem ao clicar.".into()),
+                    "Maximum Simultaneous Orbs",
+                    Some("Up to 4 live side orbs (music, timer, shelf, earbuds) — all merge on click.".into()),
                     max_orbs_seg,
                     look,
                 ),
                 orb_dispos_row,
                 switch_row(
-                    "Ocultar quando ociosa (Idle)",
-                    Some("Some completamente quando não há mídia, timer, voz ou HUD ativo.".into()),
+                    "Auto-Hide When Idle",
+                    Some("Hides completely when no media, timer, voice, or HUD is active.".into()),
                     auto_hide,
                     |on| Msg::SetBool("island_auto_hide_idle", on),
                     look,
@@ -409,9 +409,9 @@ impl Page {
             ],
             look,
         );
-        blocks.push(group("Comportamento e Orbs", behavior_card, look));
+        blocks.push(group("Behavior & Orbs", behavior_card, look));
 
-        // ---- Módulos e Integrações ----
+        // ---- Modules & Integrations ----
         let mod_pills: Vec<Element<'a, Msg>> = MODULE_META
             .iter()
             .map(|&(id, label)| {
@@ -465,21 +465,21 @@ impl Page {
         let modules_card = card(
             vec![
                 row(
-                    "Módulos ativos na ilha",
-                    Some("Apenas ações ao vivo — sem abas de configuração dentro da ilha.".into()),
+                    "Active Island Modules",
+                    Some("Live actions only — no settings tabs inside the island.".into()),
                     mod_track,
                     look,
                 ),
                 switch_row(
-                    "Notificações acionáveis na ilha",
-                    Some("Mostra respostas rápidas e ações de notificações direto na Dynamic Island.".into()),
+                    "Actionable Notifications in Island",
+                    Some("Show quick replies and notification actions directly in the Dynamic Island.".into()),
                     store.bool("island_actionable_toasts", true),
                     |on| Msg::SetBool("island_actionable_toasts", on),
                     look,
                 ),
                 switch_row(
-                    "HUDs do sistema na ilha",
-                    Some("Exibe Volume, Brilho e Clipboard acoplados à Dynamic Island.".into()),
+                    "System HUDs in Island",
+                    Some("Show Volume, Brightness, and Clipboard overlays docked to the Dynamic Island.".into()),
                     store.bool("island_huds", true),
                     |on| Msg::SetBool("island_huds", on),
                     look,
@@ -487,7 +487,7 @@ impl Page {
             ],
             look,
         );
-        blocks.push(group("Módulos e Integrações", modules_card, look));
+        blocks.push(group("Modules & Integrations", modules_card, look));
 
         page(blocks)
     }
@@ -502,7 +502,7 @@ impl Page {
                 .iter()
                 .find(|(k, _, _)| *k == id)
                 .copied()
-                .unwrap_or(("media", "Mídia", look.accent));
+                .unwrap_or(("media", "Media", look.accent));
             let is_dragged = dragging == Some(id);
             let bg = look.card_bg;
             let edge = if is_dragged { look.accent } else { look.card_edge };
@@ -586,7 +586,7 @@ impl Page {
             Some(mouse_area(inner).on_enter(Msg::OrbDragZone(is_left)).into())
         };
 
-        let center_pill = container(text::<Msg>("✦ Ilha", 11.5, Color::WHITE, Weight::Semibold))
+        let center_pill = container(text::<Msg>("✦ Island", 11.5, Color::WHITE, Weight::Semibold))
             .height(28)
             .padding([0, 14])
             .align_x(Alignment::Center)

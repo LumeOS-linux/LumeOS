@@ -1518,7 +1518,7 @@ impl Switcher {
         let pill_bg = look.accent_soft;
         let pill_edge = look.accent_outline;
         let slot_pill = container(
-            text(slot_tag).size(11).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.accent)),
+            text(slot_tag).size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.accent)),
         )
         .padding([3.0, 8.0])
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -1540,12 +1540,12 @@ impl Switcher {
             slot_pill.into(),
             widget::Space::new().width(10).into(),
             text(scope_label)
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::semibold())
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
             widget::Space::new().width(Length::Fill).into(),
-            text(right_parts.join("  ·  ")).size(12).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+            text(right_parts.join("  ·  ")).size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
         ])
         .align_y(Alignment::Center)
         .padding([0.0, PAD + 4.0]);
@@ -1572,7 +1572,7 @@ impl Switcher {
         };
         let content: Element<'a, Msg> = if count == 0 {
             let msg = if minimized { "Super+M minimizes the active window" } else { "No windows available" };
-            text(msg).size(11.5).class(cosmic::style::Text::Color(look.fg_subtle)).into()
+            text(msg).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
         } else if self.profile.quick_actions {
             let release_text = if self.holding {
                 format!("Release {mod_name} to switch")
@@ -1593,7 +1593,7 @@ impl Switcher {
                 hint_lbl(look, "Minimize"),
                 widget::Space::new().width(Length::Fill).into(),
                 text(release_text)
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .font(cosmic::font::semibold())
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
@@ -1608,7 +1608,7 @@ impl Switcher {
             } else {
                 "IJKL / Arrows Navigate  ·  Enter Switch  ·  Esc Close".into()
             };
-            text(hint).size(11).class(cosmic::style::Text::Color(look.fg_subtle)).into()
+            text(hint).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
         };
 
         container(content)
@@ -1769,7 +1769,7 @@ impl Switcher {
         if count == 0 {
             let empty = if self.mode == Mode::Minimized { "No minimized windows here" } else { "No windows here" };
             layers.push(
-                pin(container(text(empty).size(13).class(cosmic::style::Text::Color(look.fg_subtle)))
+                pin(container(text(empty).size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
                     .width(geo.card_w)
                     .height(EMPTY_H)
                     .align_x(Alignment::Center)
@@ -1835,13 +1835,13 @@ impl Switcher {
                 let app_icon = self.app_icon_el(&e.class, 24.0, icon_alpha);
                 let app_color = if e.is_minimized() { look.fg_subtle } else { look.fg };
                 let app_lbl = text(e.display_app())
-                    .size(12.5)
+                    .size(lume_ui::text::px(12.5))
                     .font(cosmic::font::semibold())
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                     .width(Length::Fill)
                     .class(cosmic::style::Text::Color(app_color));
                 let title_lbl = text(e.display_title())
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                     .width(Length::Fill)
                     .class(cosmic::style::Text::Color(look.fg_subtle));
@@ -1895,7 +1895,7 @@ impl Switcher {
         let count = self.entries.len();
 
         if count == 0 {
-            let empty = container(text("No windows here").size(13).class(cosmic::style::Text::Color(look.fg_subtle)))
+            let empty = container(text("No windows here").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
                 .width(geo.card_w)
                 .height(EMPTY_H)
                 .align_x(Alignment::Center)
@@ -1954,7 +1954,7 @@ impl Switcher {
                     let badge_w = if e.group_count >= 10 { 26.0 } else { 20.0 };
                     let count_badge = container(
                         text(e.group_count.to_string())
-                            .size(10.5)
+                            .size(lume_ui::text::px(10.5))
                             .font(cosmic::font::bold())
                             .class(cosmic::style::Text::Color(badge_fg)),
                     )
@@ -2000,7 +2000,7 @@ impl Switcher {
         let caption: Element<'a, Msg> = if let Some(sel) = self.entries.get(self.selected) {
             let mut title_row: Vec<Element<'a, Msg>> = vec![
                 text(sel.display_app())
-                    .size(14.5)
+                    .size(lume_ui::text::px(14.5))
                     .font(cosmic::font::semibold())
                     .class(cosmic::style::Text::Color(look.fg))
                     .into(),
@@ -2013,7 +2013,7 @@ impl Switcher {
                 title_row.push(subtle_chip(look, format!("{} windows", sel.group_count)));
             }
             let sub = text(sel.display_title())
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .width(Length::Fixed((geo.card_w - 64.0).max(200.0)))
                 .align_x(Alignment::Center)
@@ -2052,7 +2052,7 @@ impl Switcher {
         let count = self.entries.len();
 
         let body: Element<'a, Msg> = if count == 0 {
-            container(text("No windows here").size(13).class(cosmic::style::Text::Color(look.fg_subtle)))
+            container(text("No windows here").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
                 .width(geo.card_w)
                 .height(geo.body_h)
                 .align_x(Alignment::Center)
@@ -2100,13 +2100,13 @@ impl Switcher {
                 }
 
                 let app_lbl = text(e.display_app())
-                    .size(12.5)
+                    .size(lume_ui::text::px(12.5))
                     .font(if selected { cosmic::font::semibold() } else { cosmic::font::default() })
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                     .width(Length::Fill)
                     .class(cosmic::style::Text::Color(if e.is_minimized() { look.fg_subtle } else { look.fg }));
                 let title_lbl = text(e.display_title())
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                     .width(Length::Fill)
                     .class(cosmic::style::Text::Color(look.fg_subtle));
@@ -2145,7 +2145,7 @@ impl Switcher {
                 rows.push(
                     container(
                         text(format!("Showing {}–{} of {count}", win_start + 1, win_end))
-                            .size(10.5)
+                            .size(lume_ui::text::px(10.5))
                             .class(cosmic::style::Text::Color(look.fg_subtle)),
                     )
                     .width(Length::Fill)
@@ -2196,13 +2196,13 @@ impl Switcher {
                     self.app_icon_el(&sel.class, 28.0, if sel.is_minimized() { 0.55 } else { 1.0 }),
                     widget::column::with_children(vec![
                         text(sel.display_app())
-                            .size(14)
+                            .size(lume_ui::text::px(14.0))
                             .font(cosmic::font::semibold())
                             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                             .class(cosmic::style::Text::Color(look.fg))
                             .into(),
                         text(sel.display_title())
-                            .size(11.5)
+                            .size(lume_ui::text::px(11.5))
                             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
                             .class(cosmic::style::Text::Color(look.fg_subtle))
                             .into(),
@@ -2274,7 +2274,7 @@ impl Switcher {
         let count = self.entries.len();
 
         let body: Element<'a, Msg> = if count == 0 {
-            container(text("No windows here").size(13).class(cosmic::style::Text::Color(look.fg_subtle)))
+            container(text("No windows here").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
                 .width(geo.card_w)
                 .height(EMPTY_H)
                 .align_x(Alignment::Center)
@@ -2346,14 +2346,14 @@ impl Switcher {
                         self.app_icon_el(&e.class, 26.0, if e.is_minimized() { 0.55 } else { 1.0 }),
                         widget::column::with_children(vec![
                             text(e.display_app())
-                                .size(13.5)
+                                .size(lume_ui::text::px(13.5))
                                 .font(cosmic::font::semibold())
                                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                                 .width(Length::Fill)
                                 .class(cosmic::style::Text::Color(look.fg))
                                 .into(),
                             text(e.display_title())
-                                .size(11.5)
+                                .size(lume_ui::text::px(11.5))
                                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                                 .width(Length::Fill)
                                 .class(cosmic::style::Text::Color(look.fg_subtle))
@@ -2371,7 +2371,7 @@ impl Switcher {
                     widget::row::with_children(vec![
                         self.app_icon_el(&e.class, 18.0, opacity * if e.is_minimized() { 0.6 } else { 1.0 }),
                         text(e.display_app())
-                            .size(if abs_rel == 1 { 11.5 } else { 10.5 })
+                            .size(lume_ui::text::px(if abs_rel == 1 { 11.5 } else { 10.5 }))
                             .font(cosmic::font::semibold())
                             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                             .width(Length::Fill)
@@ -2448,7 +2448,7 @@ impl Switcher {
 }
 
 fn overlay_pill<'a>(label: String, bg: Color, fg: Color) -> Element<'a, Msg> {
-    container(text(label).size(10).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
+    container(text(label).size(lume_ui::text::px(10.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
         .padding([2.0, 6.0])
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(Background::Color(bg)),
@@ -2461,7 +2461,7 @@ fn overlay_pill<'a>(label: String, bg: Color, fg: Color) -> Element<'a, Msg> {
 fn subtle_chip<'a>(look: &Look, label: String) -> Element<'a, Msg> {
     let bg = look.plate;
     let edge = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.10) };
-    container(text(label).size(10.5).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)))
+    container(text(label).size(lume_ui::text::px(10.5)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)))
         .padding([2.5, 7.0])
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(Background::Color(bg)),
@@ -2476,7 +2476,7 @@ fn icon_chip<'a>(look: &Look, icon_name: &'static str, label: String) -> Element
     let edge = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.10) };
     let row = widget::row::with_children(vec![
         kit::icon(icon_name, 11.0, look.fg_subtle),
-        text(label).size(10.5).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+        text(label).size(lume_ui::text::px(10.5)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
     ])
     .spacing(5)
     .align_y(Alignment::Center);
@@ -2493,7 +2493,7 @@ fn icon_chip<'a>(look: &Look, icon_name: &'static str, label: String) -> Element
 fn keycap<'a>(look: &Look, label: &'static str) -> Element<'a, Msg> {
     let bg = look.plate;
     let edge = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.14) };
-    container(text(label).size(10).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg)))
+    container(text(label).size(lume_ui::text::px(10.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg)))
         .padding([2.0, 6.0])
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(Background::Color(bg)),
@@ -2504,11 +2504,11 @@ fn keycap<'a>(look: &Look, label: &'static str) -> Element<'a, Msg> {
 }
 
 fn hint_lbl<'a>(look: &Look, label: &'static str) -> Element<'a, Msg> {
-    text(label).size(11).class(cosmic::style::Text::Color(look.fg_subtle)).into()
+    text(label).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
 }
 
 fn hint_dot<'a>(look: &Look) -> Element<'a, Msg> {
-    text("·").size(11).class(cosmic::style::Text::Color(look.fg_subtle)).into()
+    text("·").size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
 }
 
 // ── Surface Trait Implementation ───────────────────────────────────────────

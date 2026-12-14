@@ -335,7 +335,7 @@ impl Surface for Vpn {
         col.push(
             container(
                 text(self.status_line())
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
             )
@@ -351,7 +351,7 @@ impl Surface for Vpn {
         if self.conns.is_empty() {
             let quiet = palette::over(look.card.bg, look.fg_subtle, 0.8);
             col.push(
-                container(text("No VPN connections").size(11).wrapping(Wrapping::None).class(cosmic::style::Text::Color(quiet)))
+                container(text("No VPN connections").size(lume_ui::text::px(11.0)).wrapping(Wrapping::None).class(cosmic::style::Text::Color(quiet)))
                     .padding([0, PAD as u16])
                     .height(28)
                     .align_y(Alignment::Center)
@@ -430,7 +430,7 @@ impl Vpn {
 
         let mut text_col: Vec<Element<'static, Msg>> = vec![
             text(c.name.clone())
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
@@ -450,7 +450,7 @@ impl Vpn {
             };
             sub.push(
                 text(sub_text)
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
@@ -511,7 +511,7 @@ impl Vpn {
             format!("{} · {}", ts.self_name, right)
         };
         let sub_label: Element<'static, Msg> = text(sub_text)
-            .size(11)
+            .size(lume_ui::text::px(11.0))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg_subtle))
             .into();
@@ -536,7 +536,7 @@ impl Vpn {
                     container(
                         widget::column::with_children(vec![
                             text("Tailscale")
-                                .size(13)
+                                .size(lume_ui::text::px(13.0))
                                 .wrapping(Wrapping::None)
                                 .class(cosmic::style::Text::Color(look.fg))
                                 .into(),
@@ -715,7 +715,7 @@ fn ts_switch_row(
         widget::row::with_children(vec![
             container(kit::icon(icon_name, 15.0, look.fg)).width(15).height(15).center_x(15).center_y(15).into(),
             text(label)
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
                 .width(Length::Fill)
@@ -775,7 +775,7 @@ fn ts_menu_row(
 
     let mut tail_items: Vec<Element<'static, Msg>> = Vec::new();
     if !detail.is_empty() {
-        tail_items.push(text(detail).size(12).wrapping(Wrapping::None).class(cosmic::style::Text::Color(subtle)).into());
+        tail_items.push(text(detail).size(lume_ui::text::px(12.0)).wrapping(Wrapping::None).class(cosmic::style::Text::Color(subtle)).into());
     }
     if let Some((icon_name, color)) = trailing {
         let c = if dim { palette::over(look.card.bg, color, 0.5) } else { color };
@@ -786,7 +786,7 @@ fn ts_menu_row(
         lead_el,
         widget::Space::new().width(15).into(),
         text(label)
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(fg))
             .width(Length::Fill)
@@ -830,7 +830,7 @@ fn ts_menu_row(
 }
 
 fn quiet_sub_line(look: &Look, msg: &'static str) -> Element<'static, Msg> {
-    container(text(msg).size(11).wrapping(Wrapping::None).class(cosmic::style::Text::Color(look.fg_subtle)))
+    container(text(msg).size(lume_ui::text::px(11.0)).wrapping(Wrapping::None).class(cosmic::style::Text::Color(look.fg_subtle)))
         .padding(Padding { top: 0.0, right: PAD, bottom: 0.0, left: PAD + 34.0 })
         .height(26)
         .align_y(Alignment::Center)
@@ -838,7 +838,7 @@ fn quiet_sub_line(look: &Look, msg: &'static str) -> Element<'static, Msg> {
 }
 
 fn error_line(look: &Look, msg: &str) -> Element<'static, Msg> {
-    container(text(msg.to_string()).size(11).class(cosmic::style::Text::Color(look.danger)))
+    container(text(msg.to_string()).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.danger)))
         .padding(Padding { top: 4.0, right: PAD, bottom: 2.0, left: PAD })
         .width(Length::Fill)
         .into()

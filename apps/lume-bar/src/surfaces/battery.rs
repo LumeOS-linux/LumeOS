@@ -46,7 +46,7 @@ impl Surface for Battery {
         }
         pct_parts.push(
             text(format!("{pct}%"))
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
@@ -67,7 +67,7 @@ impl Surface for Battery {
         col.push(
             container(
                 text(source_line(p))
-                    .size(11.5)
+                    .size(lume_ui::text::px(11.5))
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
             )
@@ -80,7 +80,7 @@ impl Surface for Battery {
         col.push(kit::gap(8.0));
         col.push(
             container(
-                text("Energy Mode").size(11).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)),
+                text("Energy Mode").size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)),
             )
             .padding([0, PAD as u16])
             .height(18)

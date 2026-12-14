@@ -240,7 +240,7 @@ impl Surface for TrayQuit {
 
         let title = container(
             text(format!("Quit {name}?"))
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::bold())
                 .wrapping(Wrapping::None)
                 .align_x(Horizontal::Center)
@@ -254,7 +254,7 @@ impl Surface for TrayQuit {
 
         let body = container(
             text(format!("{name} will stop running in the background."))
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::Word)
                 .align_x(Horizontal::Center)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
@@ -351,7 +351,7 @@ fn cancel_button<'a>(look: &Look) -> Element<'a, Msg> {
     widget::button::custom(
         container(
             text("Cancel")
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(fg)),
         )
@@ -390,7 +390,7 @@ fn quit_button<'a>(look: &Look, enabled: bool) -> Element<'a, Msg> {
     widget::button::custom(
         container(
             text("Quit")
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(fg)),
         )

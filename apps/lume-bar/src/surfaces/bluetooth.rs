@@ -192,7 +192,7 @@ impl Bluetooth {
         };
         let mut label_lines: Vec<Element<'a, Msg>> = vec![
             text(dev.name.clone())
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
@@ -201,7 +201,7 @@ impl Bluetooth {
         if let Some(sub) = sub_text {
             label_lines.push(
                 text(sub)
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(sub_color))
                     .into(),
@@ -223,7 +223,7 @@ impl Bluetooth {
             let color = if low { look.danger } else { look.fg_subtle };
             trail.push(
                 text(format!("{bat}%"))
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(color))
                     .into(),
@@ -306,7 +306,7 @@ impl Bluetooth {
         let cancel_btn = widget::button::custom(
             container(
                 text("Cancel")
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .font(cosmic::font::semibold())
                     .class(cosmic::style::Text::Color(fg)),
             )
@@ -327,7 +327,7 @@ impl Bluetooth {
         let forget_btn = widget::button::custom(
             container(
                 text("Forget")
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .font(cosmic::font::semibold())
                     .class(cosmic::style::Text::Color(on_danger)),
             )
@@ -348,13 +348,13 @@ impl Bluetooth {
         let msg = format!("\"{}\" will be unpaired. You'll have to pair it again to use it.", target.name);
         let body = widget::column::with_children(vec![
             text("Forget this device?")
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(fg))
                 .into(),
             text(msg)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
             kit::gap(4.0),
@@ -652,7 +652,7 @@ impl Surface for Bluetooth {
             list.push(
                 container(
                     text("My Devices")
-                        .size(11)
+                        .size(lume_ui::text::px(11.0))
                         .font(cosmic::font::semibold())
                         .class(cosmic::style::Text::Color(look.fg_subtle)),
                 )
@@ -663,7 +663,7 @@ impl Surface for Bluetooth {
             );
             if paired.is_empty() {
                 list.push(
-                    container(text("No paired devices").size(11).class(cosmic::style::Text::Color(subtle_dim)))
+                    container(text("No paired devices").size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(subtle_dim)))
                         .padding([0, PAD as u16])
                         .height(24)
                         .align_y(Alignment::Center)
@@ -686,7 +686,7 @@ impl Surface for Bluetooth {
                 mouse_area(
                     container(
                         text(if self.scanning { "Stop" } else { "Scan" })
-                            .size(11)
+                            .size(lume_ui::text::px(11.0))
                             .font(cosmic::font::semibold())
                             .class(cosmic::style::Text::Color(look.accent)),
                     )
@@ -702,7 +702,7 @@ impl Surface for Bluetooth {
                     widget::row::with_children(vec![
                         container(
                             text("Other Devices")
-                                .size(11)
+                                .size(lume_ui::text::px(11.0))
                                 .font(cosmic::font::semibold())
                                 .class(cosmic::style::Text::Color(look.fg_subtle)),
                         )
@@ -721,7 +721,7 @@ impl Surface for Bluetooth {
             if other.is_empty() {
                 let empty_label = if self.scanning { "Searching…" } else { "Scan to find nearby devices" };
                 list.push(
-                    container(text(empty_label).size(11).class(cosmic::style::Text::Color(subtle_dim)))
+                    container(text(empty_label).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(subtle_dim)))
                         .padding([0, PAD as u16])
                         .height(24)
                         .align_y(Alignment::Center)

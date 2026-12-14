@@ -248,7 +248,7 @@ fn medium_font() -> cosmic::font::Font {
 }
 
 fn section_header<'a>(label: String, color: Color, top_pad: f32) -> Element<'a, Msg> {
-    container(text(label).size(11).font(cosmic::font::semibold()).wrapping(Wrapping::None).class(cosmic::style::Text::Color(color)))
+    container(text(label).size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).wrapping(Wrapping::None).class(cosmic::style::Text::Color(color)))
         .padding(Padding { top: top_pad, right: 0.0, bottom: 4.0, left: 8.0 })
         .into()
 }
@@ -308,14 +308,14 @@ fn option_row<'a>(
 
     let labels = widget::column::with_children(vec![
         text(label)
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .font(medium_font())
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg))
             .width(Length::Fill)
             .into(),
         text(detail)
-            .size(11)
+            .size(lume_ui::text::px(11.0))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg_subtle))
             .width(Length::Fill)
@@ -373,7 +373,7 @@ fn error_row<'a>(look: &Look, msg: &'a str) -> Element<'a, Msg> {
         widget::row::with_children(vec![
             inline_svg(ERROR_SVG, 13.0, look.fg_subtle),
             text(msg)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .width(Length::Fill)

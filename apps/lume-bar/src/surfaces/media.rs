@@ -347,7 +347,7 @@ impl Surface for Media {
 
         let mut meta_col: Vec<Element<'a, Msg>> = vec![
             text(title_str.to_string())
-                .size(14)
+                .size(lume_ui::text::px(14.0))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
@@ -356,7 +356,7 @@ impl Surface for Media {
         if !artist_str.is_empty() {
             meta_col.push(
                 text(artist_str.to_string())
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
@@ -366,7 +366,7 @@ impl Surface for Media {
             let source_fg = palette::over(look.card.bg, look.fg_subtle, 0.7);
             meta_col.push(
                 text(identity_str.to_string())
-                    .size(9)
+                    .size(lume_ui::text::px(9.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(source_fg))
                     .into(),
@@ -424,13 +424,13 @@ impl Surface for Media {
         let times_row = container(
             widget::row::with_children(vec![
                 text(elapsed_lbl)
-                    .size(10)
+                    .size(lume_ui::text::px(10.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
                 widget::Space::new().width(Length::Fill).into(),
                 text(remaining_lbl)
-                    .size(10)
+                    .size(lume_ui::text::px(10.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),

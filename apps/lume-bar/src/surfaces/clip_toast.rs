@@ -622,7 +622,7 @@ impl Overlay for ClipToast {
 
 fn line<'a>(s: String, size: f32, color: Color) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
     text(s)
-        .size(size)
+        .size(lume_ui::text::px(size))
         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
         .class(cosmic::style::Text::Color(color))
 }
@@ -657,7 +657,7 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
     // Minimalist single-line toast: crisp heading + concise status/detail.
     let mut parts: Vec<Element<'a, Msg>> = vec![
         text(card.heading)
-            .size(12)
+            .size(lume_ui::text::px(12.0))
             .font(cosmic::font::semibold())
             .class(cosmic::style::Text::Color(look.fg))
             .into(),

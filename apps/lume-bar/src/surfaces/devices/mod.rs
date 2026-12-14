@@ -330,7 +330,7 @@ impl Surface for Devices {
         if tabs.is_empty() {
             return container(
                 text("No devices connected")
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
             )
             .width(Length::Fill)
@@ -622,14 +622,14 @@ fn generic_bt_view<'a>(look: &Look, d: &bluetooth::Device) -> Element<'a, Msg> {
         container(
             widget::row::with_children(vec![
                 text(d.name.clone())
-                    .size(13)
+                    .size(lume_ui::text::px(13.0))
                     .font(cosmic::font::bold())
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg))
                     .width(Length::Fill)
                     .into(),
                 text(pct)
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
@@ -642,7 +642,7 @@ fn generic_bt_view<'a>(look: &Look, d: &bluetooth::Device) -> Element<'a, Msg> {
         .into(),
         container(
             text("Connected · Bluetooth")
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         )

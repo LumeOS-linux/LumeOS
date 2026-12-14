@@ -58,7 +58,7 @@ impl Topbar {
         let app_hovered = self.hover == Some(Seg::AppMenu);
         let app_chip_box = container(
             widget::text(app_name)
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::bold())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg)),
@@ -191,7 +191,7 @@ impl Topbar {
         let active_ink = if look.dark { Color::WHITE } else { Color::from_rgb8(0x14, 0x17, 0x1F) };
         let num_color = mix(idle_ink, active_ink, act);
         let num_text = widget::text(id.to_string())
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .font(cosmic::font::bold())
             .class(cosmic::style::Text::Color(num_color));
         let num: Element<'a, Msg> = if has {
@@ -344,7 +344,7 @@ impl Topbar {
         let active_ink = if look.dark { Color::WHITE } else { Color::from_rgb8(0x14, 0x17, 0x1F) };
         let label_color = mix(idle_ink, active_ink, act);
         let badge_text: Element<'a, Msg> = widget::text("S")
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .font(cosmic::font::bold())
             .class(cosmic::style::Text::Color(label_color))
             .into();
@@ -511,7 +511,7 @@ fn counted<'a>(icon: Element<'a, Msg>, n: usize, chip: Color, ink: Color) -> Ele
     let size = 13.0;
     let badge = container(
         widget::text(if n > 9 { "9+".to_string() } else { n.to_string() })
-            .size(9)
+            .size(lume_ui::text::px(9.0))
             .font(cosmic::font::semibold())
             .class(cosmic::style::Text::Color(Color { a: 1.0, ..ink })),
     )

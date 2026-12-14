@@ -281,7 +281,7 @@ impl Surface for Clipsync {
         col.push(
             container(
                 text(self.status_line())
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
             )
@@ -313,7 +313,7 @@ impl Surface for Clipsync {
         if self.items.is_empty() {
             let quiet = palette::over(look.card.bg, look.fg_subtle, 0.8);
             col.push(
-                container(text("Nothing yet").size(11).class(cosmic::style::Text::Color(quiet)))
+                container(text("Nothing yet").size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(quiet)))
                     .padding([0, PAD as u16])
                     .height(28)
                     .align_y(Alignment::Center)
@@ -347,7 +347,7 @@ impl Surface for Clipsync {
         // --- Last error, only when there is one ---
         if let Some(err) = &self.last_error {
             col.push(
-                container(text(err.clone()).size(11).class(cosmic::style::Text::Color(look.danger)))
+                container(text(err.clone()).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.danger)))
                     .padding(Padding { top: 4.0, right: PAD, bottom: 2.0, left: PAD })
                     .width(Length::Fill)
                     .into(),
@@ -364,7 +364,7 @@ fn watch_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
 }
 
 fn section_heading<M: 'static>(label: &str, color: Color) -> Element<'static, M> {
-    container(text(label.to_string()).size(11).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(color)))
+    container(text(label.to_string()).size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(color)))
         .padding([0, PAD as u16])
         .height(18)
         .align_y(Alignment::Center)
@@ -416,12 +416,12 @@ fn device_row(look: &crate::Look, id: &str, sync_on: bool, on: bool, animations:
     let labels = container(
         widget::column::with_children(vec![
             text(clipsync::name_of(id).to_string())
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(fg))
                 .into(),
             text(subtitle)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(fg_subtle))
                 .into(),
@@ -474,12 +474,12 @@ fn history_row(
     let labels = container(
         widget::column::with_children(vec![
             text(primary_text(item))
-                .size(13)
+                .size(lume_ui::text::px(13.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(fg))
                 .into(),
             text(secondary_text(item, now))
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(fg_subtle))
                 .into(),
@@ -492,7 +492,7 @@ fn history_row(
     if busy {
         row_items.push(
             text("…")
-                .size(12)
+                .size(lume_ui::text::px(12.0))
                 .class(cosmic::style::Text::Color(fg_subtle))
                 .into(),
         );

@@ -105,7 +105,7 @@ pub fn ring_strip<'a>(
                 "Offline".into()
             };
             let pct_text = text(pct_label)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .font(if sel { cosmic::font::semibold() } else { cosmic::font::default() })
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(if tab.live { look.fg } else { look.fg_subtle }));

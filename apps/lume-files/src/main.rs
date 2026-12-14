@@ -486,6 +486,8 @@ pub enum Message {
     /// The window's state changed (or its size): libcosmic has just set
     /// its framed look back; take it away again once that has landed.
     Reframe,
+    /// Shell theme or UI font scale changed (`lume_ui::theme::subscription`).
+    ThemeChanged,
     /// File chooser sheet actions (`--chooser`).
     Chooser(chooser::Event),
 }
@@ -2164,7 +2166,7 @@ impl App {
                 }
             }
             Message::Frame => self.prune(Instant::now()),
-            Message::None => {}
+            Message::None | Message::ThemeChanged => {}
         }
         Task::none()
     }
@@ -4204,6 +4206,7 @@ impl Application for App {
         subscriptions.push(watch::subscription(!self.tabs.is_empty()).map(Message::Watch));
         subscriptions.push(self.starred.subscription().map(Message::Starred));
         subscriptions.push(gsettings::subscription().map(|()| Message::SettingsChanged));
+        subscriptions.push(lume_ui::theme::subscription().map(|_| Message::ThemeChanged));
         if self.col_resize.is_some() {
             subscriptions.push(event::listen_with(|event, _, _| match event {
                 Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(Message::ColumnResizeMove(position.x)),

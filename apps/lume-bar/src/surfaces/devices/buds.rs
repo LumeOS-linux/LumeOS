@@ -52,14 +52,14 @@ pub fn buds_view<'a>(
         container(
             widget::row::with_children(vec![
                 text(title.to_string())
-                    .size(13)
+                    .size(lume_ui::text::px(13.0))
                     .font(cosmic::font::bold())
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg))
                     .width(Length::Fill)
                     .into(),
                 text(state_txt)
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
@@ -94,7 +94,7 @@ pub fn buds_view<'a>(
         col.push(
             container(
                 text(line)
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(color)),
             )
@@ -222,13 +222,13 @@ pub fn buds_view<'a>(
                             widget::Space::new().width(26).into(),
                             kit::icon(bt_icon(&d.icon), 15.0, look.fg_subtle),
                             text(d.name.clone())
-                                .size(12)
+                                .size(lume_ui::text::px(12.0))
                                 .wrapping(Wrapping::None)
                                 .class(cosmic::style::Text::Color(look.fg))
                                 .width(Length::Fill)
                                 .into(),
                             text(pct_txt)
-                                .size(12)
+                                .size(lume_ui::text::px(12.0))
                                 .font(cosmic::font::semibold())
                                 .wrapping(Wrapping::None)
                                 .class(cosmic::style::Text::Color(pct_color))
@@ -324,7 +324,7 @@ fn bud_battery_col<'a>(
     }
     pct_row.push(
         text(pct_str)
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .font(cosmic::font::semibold())
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(level_color(look, level)))
@@ -349,7 +349,7 @@ fn bud_battery_col<'a>(
             .into(),
         container(
             text(sub)
-                .size(10)
+                .size(lume_ui::text::px(10.0))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         )
@@ -372,7 +372,7 @@ fn noise_option<'a>(
     let content = widget::row::with_children(vec![
         disc,
         text(label)
-            .size(13)
+            .size(lume_ui::text::px(13.0))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg))
             .width(Length::Fill)
@@ -418,7 +418,7 @@ fn divider_band<'a>(look: &Look) -> Element<'a, Msg> {
 fn section_22<'a>(label: &'static str, color: Color) -> Element<'a, Msg> {
     container(
         text(label)
-            .size(11)
+            .size(lume_ui::text::px(11.0))
             .font(cosmic::font::semibold())
             .class(cosmic::style::Text::Color(color)),
     )

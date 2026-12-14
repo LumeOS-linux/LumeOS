@@ -245,7 +245,7 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
     let mut title_row = widget::row::with_capacity(2)
         .push(
             widget::text(app.title())
-                .size(13.5)
+                .size(lume_ui::text::px(13.5))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg)),
@@ -263,7 +263,7 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
         };
         let badge = widget::container(
             widget::text(format!("{} / {total}", i + 1))
-                .size(11.5)
+                .size(lume_ui::text::px(11.5))
                 .font(cosmic::font::Font { weight: Weight::Medium, ..cosmic::font::default() })
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
@@ -287,7 +287,7 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
     let zoom_fg = if has_image { look.fg } else { Color { a: 0.30, ..look.fg } };
     let zoom_btn_content = widget::container(
         widget::text(percent)
-            .size(12.0)
+            .size(lume_ui::text::px(12.0))
             .font(cosmic::font::Font { weight: Weight::Medium, ..cosmic::font::default() })
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(zoom_fg)),
@@ -391,7 +391,7 @@ fn stage(app: &App, look: ViewerLook) -> Element<'_, Message> {
             )
             .push(
                 widget::text(title)
-                    .size(14.5)
+                    .size(lume_ui::text::px(14.5))
                     .font(cosmic::font::semibold())
                     .class(cosmic::style::Text::Color(if app.fullscreen { Color::WHITE } else { look.fg })),
             )
@@ -400,7 +400,7 @@ fn stage(app: &App, look: ViewerLook) -> Element<'_, Message> {
         if let Some(detail) = sub {
             col = col.push(
                 widget::text(detail)
-                    .size(12.5)
+                    .size(lume_ui::text::px(12.5))
                     .class(cosmic::style::Text::Color(hint))
                     .align_x(Alignment::Center),
             );
@@ -453,7 +453,7 @@ fn lume_menu_row<'a>(
         )
         .push(
             widget::text(label)
-                .size(13.0)
+                .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::Font { weight: Weight::Medium, ..cosmic::font::default() })
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(fg))
@@ -464,7 +464,7 @@ fn lume_menu_row<'a>(
     if !accel.is_empty() {
         r = r.push(
             widget::text(accel)
-                .size(11.5)
+                .size(lume_ui::text::px(11.5))
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         );

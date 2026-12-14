@@ -268,7 +268,7 @@ impl Surface for Sound {
                     container(kit::title("Sound", look.fg)).width(Length::Fill).into(),
                     mouse_area(
                         text(vol_label)
-                            .size(12)
+                            .size(lume_ui::text::px(12.0))
                             .font(cosmic::font::semibold())
                             .class(cosmic::style::Text::Color(look.fg_subtle)),
                     )
@@ -285,7 +285,7 @@ impl Surface for Sound {
         col.push(
             container(
                 text("System")
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .font(cosmic::font::bold())
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
@@ -434,7 +434,7 @@ fn mixer_row<M: Clone + 'static>(
     on_release: M,
 ) -> Element<'static, M> {
     let name = text(name)
-        .size(12)
+        .size(lume_ui::text::px(12.0))
         .wrapping(Wrapping::None)
         .class(cosmic::style::Text::Color(if muted { look.fg_subtle } else { look.fg }));
     widget::column::with_children(vec![

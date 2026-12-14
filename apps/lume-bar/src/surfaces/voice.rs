@@ -301,7 +301,7 @@ impl Surface for Voice {
             head_icon,
             widget::Space::new().width(13).into(),
             text(if is_error { "Transcription failed" } else { "Transcription" })
-                .size(16)
+                .size(lume_ui::text::px(16.0))
                 .font(cosmic::font::semibold())
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
@@ -310,7 +310,7 @@ impl Surface for Voice {
         if !is_error && self.char_count > 0 {
             head_items.push(
                 text(format!("{} characters", self.char_count))
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
             );
@@ -329,7 +329,7 @@ impl Surface for Voice {
                 widget::Space::new().width(0).height(EDITOR_MIN_H).into(),
                 container(
                     text(self.engine.error_msg())
-                        .size(13)
+                        .size(lume_ui::text::px(13.0))
                         .wrapping(Wrapping::Word)
                         .align_x(Horizontal::Center)
                         .class(cosmic::style::Text::Color(look.fg_subtle))
@@ -350,7 +350,7 @@ impl Surface for Voice {
             text_editor::text_editor(&self.editor)
                 .id(self.editor_id.clone())
                 .context_menu(false)
-                .size(15.0)
+                .size(lume_ui::text::px(15.0))
                 .padding(Padding { top: 18.0, right: 21.0, bottom: 18.0, left: 21.0 })
                 .height(Length::Shrink)
                 .min_height(EDITOR_MIN_H)
@@ -380,7 +380,7 @@ impl Surface for Voice {
                 "Enter copies · Shift+Enter newline · Esc discards"
             };
             text(hint_text)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
                 // Elided like the QML's: on a narrow card it ran under Discard.
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
@@ -473,7 +473,7 @@ fn action_button<'a>(
     let fg = if filled { Color::WHITE } else { look.fg };
     let mut parts: Vec<Element<'a, Msg>> = vec![
         text(label)
-            .size(11)
+            .size(lume_ui::text::px(11.0))
             .font(cosmic::font::semibold())
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(fg))

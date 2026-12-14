@@ -266,13 +266,14 @@ impl Emoji {
     // ===== view =====
 
     fn header<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let search_px = lume_ui::text::px(13.0);
         let input = widget::text_input::inline_input("Search", &self.query)
             .id(self.search_id.clone())
             .on_input(Msg::Query)
             .on_submit(|_| Msg::Activate(None))
             .on_tab(Msg::Move(1))
-            .size(13.0)
-            .line_height(LineHeight::Absolute(line_px(13.0).into()))
+            .size(search_px)
+            .line_height(LineHeight::Absolute(line_px(search_px).into()))
             .style(search_style(look))
             .padding(0)
             .width(Length::Fill);

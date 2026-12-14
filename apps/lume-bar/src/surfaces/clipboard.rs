@@ -483,13 +483,14 @@ impl Clipboard {
     // ===== view =====
 
     fn header<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let search_px = lume_ui::text::px(19.0);
         let input = widget::text_input::inline_input("Search Clipboard", &self.query)
             .id(self.search_id.clone())
             .on_input(Msg::Query)
             .on_submit(|_| Msg::Activate(None))
             .on_tab(Msg::Tab)
-            .size(19.0)
-            .line_height(LineHeight::Absolute(line_px(19.0).into()))
+            .size(search_px)
+            .line_height(LineHeight::Absolute(line_px(search_px).into()))
             .style(search_style(look))
             .padding(0)
             .width(Length::Fill);
@@ -647,7 +648,7 @@ impl Clipboard {
             let color = if info.kind == Kind::Link { look.accent } else { look.fg };
             // Text.lineHeight 1.15 over Qt's line.
             let t = label(body, 13.0, color)
-                .line_height(LineHeight::Absolute((line_px(13.0) * 1.15).into()))
+                .line_height(LineHeight::Absolute((line_px(lume_ui::text::px(13.0)) * 1.15).into()))
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill);
             let scroll =
@@ -656,7 +657,7 @@ impl Clipboard {
             edge_fade_strength(scroll, look.card.bg, above, below, 20.0)
         };
         // Qt adds Text.lineHeight's extra under the line, not around it.
-        let lead = if it.binary { 0.0 } else { line_px(13.0) * 0.15 / 2.0 };
+        let lead = if it.binary { 0.0 } else { line_px(lume_ui::text::px(13.0)) * 0.15 / 2.0 };
         let preview = container(preview)
             .padding(Padding { top: DETAIL_PAD - 1.0 - lead, left: DETAIL_PAD, right: DETAIL_PAD, bottom: 12.0 })
             .width(Length::Fill)

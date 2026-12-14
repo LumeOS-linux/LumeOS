@@ -176,7 +176,7 @@ impl Surface for Uplink {
                 widget::row::with_children(vec![
                     container(kit::title("Internet", look.fg)).width(Length::Fill).into(),
                     text(active_label(self.status.current))
-                        .size(13)
+                        .size(lume_ui::text::px(13.0))
                         .font(cosmic::font::semibold())
                         .class(cosmic::style::Text::Color(look.fg_subtle))
                         .into(),
@@ -192,7 +192,7 @@ impl Surface for Uplink {
         col.push(
             container(
                 text(self.status_line(&shared.sv.net))
-                    .size(12)
+                    .size(lume_ui::text::px(12.0))
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
             )
@@ -210,7 +210,7 @@ impl Surface for Uplink {
         col.push(
             container(
                 text("Connect via")
-                    .size(11)
+                    .size(lume_ui::text::px(11.0))
                     .font(cosmic::font::semibold())
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
             )
@@ -337,7 +337,7 @@ fn footer_row(leading: Element<'static, Msg>, label: String, color: Color) -> El
         widget::row::with_children(vec![
             leading,
             text(label)
-                .size(11)
+                .size(lume_ui::text::px(11.0))
                 .class(cosmic::style::Text::Color(color))
                 .width(Length::Fill)
                 .into(),

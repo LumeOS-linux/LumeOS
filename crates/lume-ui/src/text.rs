@@ -153,6 +153,12 @@ pub fn set_scale(scale: f32) {
     }
 }
 
+/// Scale a logical font size (authored at macOS's 13 px body baseline) by the
+/// live global UI text scale (`scale()`).
+pub fn px(base: f32) -> f32 {
+    base * scale()
+}
+
 /// A text widget in `style`.
 pub type Text<'a> = widget::Text<'a, cosmic::Theme, cosmic::Renderer>;
 

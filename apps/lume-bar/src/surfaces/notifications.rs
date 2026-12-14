@@ -720,14 +720,14 @@ impl NotificationCenter {
 
         let head = widget::row::with_children(vec![
             text(format!("{month_name} {year}"))
-                .size(13.5)
+                .size(lume_ui::text::px(13.5))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(red))
                 .width(Length::Fill)
                 .into(),
             widget::row::with_children(vec![
                 nav_btn(kit::icon("chevron_left", 10.0, fg), Msg::CalNav(-1)),
-                nav_btn(text("Today").size(11).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)).into(), Msg::CalNav(0)),
+                nav_btn(text("Today").size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)).into(), Msg::CalNav(0)),
                 nav_btn(kit::icon("chevron_right", 10.0, fg), Msg::CalNav(1)),
             ])
             .spacing(4)
@@ -741,7 +741,7 @@ impl NotificationCenter {
                 .map(|&d| {
                     container(
                         text(d)
-                            .size(10)
+                            .size(lume_ui::text::px(10.0))
                             .font(cosmic::font::bold())
                             .class(cosmic::style::Text::Color(look.fg_subtle)),
                     )
@@ -803,7 +803,7 @@ impl NotificationCenter {
                         let btn = widget::button::custom(
                             container(
                                 text(d.to_string())
-                                    .size(12)
+                                    .size(lume_ui::text::px(12.0))
                                     .font(if is_today || is_sel {
                                         cosmic::font::bold()
                                     } else {
@@ -877,16 +877,16 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
 
     let top = widget::row::with_children(vec![
         widget::column::with_children(vec![
-            text(weekday).size(13).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
-            text(time_str).size(34).font(cosmic::font::light()).class(cosmic::style::Text::Color(white)).into(),
+            text(weekday).size(lume_ui::text::px(13.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
+            text(time_str).size(lume_ui::text::px(34.0)).font(cosmic::font::light()).class(cosmic::style::Text::Color(white)).into(),
         ])
         .spacing(0)
         .width(Length::Fill)
         .into(),
         widget::column::with_children(vec![
-            text(date_str).size(12).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
-            text(bat_str).size(11).class(cosmic::style::Text::Color(soft)).into(),
-            text(net_str).size(11).class(cosmic::style::Text::Color(soft)).into(),
+            text(date_str).size(lume_ui::text::px(12.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
+            text(bat_str).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(soft)).into(),
+            text(net_str).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(soft)).into(),
         ])
         .spacing(3)
         .align_x(Alignment::End)
@@ -896,8 +896,8 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
 
     let stat = |label: &'static str, value: String, clickable: Option<Msg>| -> Element<'a, Msg> {
         let col = widget::column::with_children(vec![
-            text(label).size(10).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(soft)).into(),
-            text(value).size(12).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
+            text(label).size(lume_ui::text::px(10.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(soft)).into(),
+            text(value).size(lume_ui::text::px(12.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
         ])
         .spacing(3)
         .align_x(Alignment::Center);
