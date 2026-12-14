@@ -6,7 +6,7 @@
 pub enum Group {
     /// Wi-Fi, Bluetooth, Network, Power (Tahoe's first block).
     Connect,
-    /// General, Appearance, Multitasking (Desktop & Dock), Displays, Wallpapers.
+    /// General, Appearance, Desktop, Dock, Displays, Wallpapers.
     System,
     /// Notifications, Sound.
     Alerts,
@@ -32,6 +32,7 @@ pub enum Section {
     Decorations,
     Shortcuts,
     Multitasking,
+    Dock,
     Switcher,
     Island,
     Displays,
@@ -80,10 +81,11 @@ pub const ALL: &[Info] = &[
     Info { section: Power, id: "power", label: "Power", group: Connect, keywords: &["battery", "suspend", "sleep", "idle", "screen off", "energy"], symbolic: "apps/symbolic/org.gnome.Settings-power-symbolic.svg", sf: "battery.100percent", tint: 0x22C55E },
     Info { section: General, id: "general", label: "General", group: System, keywords: &["system", "about", "storage", "date", "time", "applications", "default apps", "login"], symbolic: "apps/symbolic/preferences-system-details-symbolic.svg", sf: "gearshape.fill", tint: 0x64748B },
     Info { section: Appearance, id: "appearance", label: "Appearance", group: System, keywords: &["theme", "color", "font", "icon", "cursor", "dark", "accent", "animations"], symbolic: "apps/symbolic/org.gnome.Settings-appearance-symbolic.svg", sf: "circle.lefthalf.filled", tint: 0x6366F1 },
-    Info { section: Multitasking, id: "multitasking", label: "Desktop & Dock", group: System, keywords: &["dock", "autohide", "magnification", "minimize", "icon size", "workspaces", "dwindle", "split", "layout", "virtual desktops"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "menubar.dock.rectangle", tint: 0x5E5CE6 },
+    Info { section: Multitasking, id: "multitasking", label: "Desktop", group: System, keywords: &["desktop", "topbar", "bar", "workspaces", "dwindle", "split", "layout", "virtual desktops", "pinned"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "desktopcomputer", tint: 0x5E5CE6 },
+    Info { section: Dock, id: "dock", label: "Dock", group: System, keywords: &["dock", "autohide", "magnification", "minimize", "icon size", "preview", "favorites"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "menubar.dock.rectangle", tint: 0x3B82F6 },
     Info { section: Switcher, id: "switcher", label: "Window Switcher", group: System, keywords: &["alt-tab", "super-tab", "switcher", "window switcher", "cycle", "windows", "app switcher", "cards", "cover", "spotlight"], symbolic: "actions/symbolic/window-symbolic.svg", sf: "rectangle.stack", tint: 0x0EA5E9 },
     Info { section: Island, id: "island", label: "Dynamic Island", group: System, keywords: &["island", "dynamic island", "notch", "obsidian", "orbs", "media", "whisper", "focus", "shelf", "topbar"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "star.fill", tint: 0x111319 },
-    Info { section: Displays, id: "displays", label: "Displays", group: System, keywords: &["monitor", "screen", "resolution", "scale", "brightness", "night light", "refresh"], symbolic: "apps/symbolic/org.gnome.Settings-display-symbolic.svg", sf: "sun.max.fill", tint: 0x2563EB },
+    Info { section: Displays, id: "displays", label: "Displays", group: System, keywords: &["monitor", "screen", "resolution", "scale", "brightness", "night light", "refresh", "dock", "edge", "shared edge", "sidebar", "pass-through", "stacked"], symbolic: "apps/symbolic/org.gnome.Settings-display-symbolic.svg", sf: "sun.max.fill", tint: 0x2563EB },
     Info { section: Wallpapers, id: "wallpapers", label: "Wallpapers", group: System, keywords: &["wallpaper", "background", "desktop", "image", "picture", "folder"], symbolic: "places/symbolic/folder-pictures-symbolic.svg", sf: "photo.on.rectangle", tint: 0x06B6D4 },
     Info { section: Notifications, id: "notifications", label: "Notifications", group: Alerts, keywords: &["dnd", "do not disturb", "popups", "alerts", "suppress"], symbolic: "apps/symbolic/org.gnome.Settings-notifications-symbolic.svg", sf: "bell.badge.fill", tint: 0xEF4444 },
     Info { section: Audio, id: "audio", label: "Sound", group: Alerts, keywords: &["volume", "speaker", "microphone", "input", "output", "mic"], symbolic: "apps/symbolic/org.gnome.Settings-sound-symbolic.svg", sf: "speaker.wave.3.fill", tint: 0xF43F5E },
@@ -113,6 +115,7 @@ impl Section {
             "alt-tab" | "alttab" | "window-switcher" => "switcher",
             "windows" | "focus" => "decorations",
             "lume-connect" | "syncthing" | "cross-device" => "devices",
+            "desktop" => "multitasking",
             other => other,
         };
         ALL.iter().find(|i| i.id == id).map(|i| i.section)
@@ -175,6 +178,8 @@ mod tests {
         assert!(hits.contains(&"storage"));
         assert_eq!(Section::from_id("about"), Some(Section::About));
         assert_eq!(Section::from_id("default-apps"), Some(Section::Defaults));
+        assert_eq!(Section::from_id("desktop"), Some(Section::Multitasking));
+        assert_eq!(Section::from_id("dock"), Some(Section::Dock));
     }
 
     #[test]

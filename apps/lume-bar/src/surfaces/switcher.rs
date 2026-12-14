@@ -1233,6 +1233,12 @@ impl Switcher {
                 if self.active && self.mode == Mode::Window && self.slot == slot {
                     self.holding = true;
                     self.step(d as i64);
+                    // A second Tab press within `tap_delay_ms` clearly signals
+                    // browsing intent — reveal the overlay right away instead
+                    // of waiting out the quick-tap timer.
+                    if !self.shown {
+                        return self.show(cx);
+                    }
                     return Task::none();
                 }
                 let was_active = self.active;

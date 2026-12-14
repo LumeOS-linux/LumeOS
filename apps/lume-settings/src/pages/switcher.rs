@@ -389,7 +389,7 @@ impl Page {
                 }
             }
             Msg::SetTapDelayMs(v) => {
-                let snapped = ((v / 10.0).round() * 10.0).clamp(0.0, 250.0) as u16;
+                let snapped = ((v / 10.0).round() * 10.0).clamp(0.0, 500.0) as u16;
                 let p = self.cfg.profile_mut(self.slot);
                 if p.tap_delay_ms != snapped {
                     p.tap_delay_ms = snapped;
@@ -902,10 +902,6 @@ impl Page {
             Msg::SetMonitor,
             look,
         );
-        let hold_key = match self.slot {
-            SwitcherSlot::AltTab => "Alt",
-            SwitcherSlot::SuperTab => "Super",
-        };
         let scrim_slider = slider(
             0.0..=60.0,
             f32::from(profile.scrim_pct),
@@ -914,16 +910,8 @@ impl Page {
             None,
             look,
         );
-        let delay_slider = slider(
-            0.0..=250.0,
-            f32::from(profile.tap_delay_ms),
-            10.0,
-            Msg::SetTapDelayMs,
-            None,
-            look,
-        );
         group(
-            "Appearance & Timing",
+            "Appearance",
             card(
                 vec![
                     row(
@@ -940,14 +928,6 @@ impl Page {
                         0.0,
                         look,
                     ),
-                    slider_row(
-                        "Quick-tap delay before showing UI",
-                        Some(format!("Releasing {hold_key} faster than this switches instantly without flashing the overlay").into()),
-                        format!("{} ms", profile.tap_delay_ms),
-                        delay_slider,
-                        0.0,
-                        look,
-                    ),
                 ],
                 look,
             ),
@@ -956,16 +936,43 @@ impl Page {
     }
 
     // -------------------------------------------------------------------------
-    // 6. Animation Card
+    // 6. Animation & Timing Card
     // -------------------------------------------------------------------------
     fn animation_card<'a>(&'a self, profile: &SwitcherProfile, look: &Look) -> Element<'a, Msg> {
-        let mut rows: Vec<Element<'a, Msg>> = vec![switch_row(
-            "Animate switcher",
-            Some("Play entrance motion and smooth selection highlight glide".into()),
-            profile.anim_enabled,
-            Msg::SetAnimEnabled,
+        let hold_key = match self.slot {
+            SwitcherSlot::AltTab => "Alt",
+            SwitcherSlot::SuperTab => "Super",
+        };
+        let delay_slider = slider(
+            0.0..=500.0,
+            f32::from(profile.tap_delay_ms),
+            10.0,
+            Msg::SetTapDelayMs,
+            None,
             look,
-        )];
+        );
+        let mut rows: Vec<Element<'a, Msg>> = vec![
+            slider_row(
+                "Quick-tap delay (before showing UI)",
+                Some(
+                    format!(
+                        "Releasing {hold_key} faster than this swaps the last two windows directly; pressing Tab twice opens immediately"
+                    )
+                    .into(),
+                ),
+                format!("{} ms", profile.tap_delay_ms),
+                delay_slider,
+                0.0,
+                look,
+            ),
+            switch_row(
+                "Animate switcher",
+                Some("Play entrance motion and smooth selection highlight glide".into()),
+                profile.anim_enabled,
+                Msg::SetAnimEnabled,
+                look,
+            ),
+        ];
 
         if profile.anim_enabled {
             let style_select = select(
@@ -1027,7 +1034,7 @@ impl Page {
             ));
         }
 
-        group("Animation", card(rows, look), look)
+        group("Animation & Timing", card(rows, look), look)
     }
 }
 

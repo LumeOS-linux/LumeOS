@@ -275,7 +275,7 @@ pub struct SwitcherProfile {
     pub monitor: SwitcherMonitor,
     /// Backdrop scrim opacity percentage (`0..=60`).
     pub scrim_pct: u8,
-    /// Quick-tap delay (ms, `0..=250`) before rendering the overlay.
+    /// Quick-tap delay (ms, `0..=500`) before rendering the overlay.
     pub tap_delay_ms: u16,
     /// Whether switcher entrance & selection-ring animations are enabled.
     pub anim_enabled: bool,
@@ -306,7 +306,7 @@ impl SwitcherProfile {
             quick_actions: true,
             monitor: SwitcherMonitor::Active,
             scrim_pct: 28,
-            tap_delay_ms: 110,
+            tap_delay_ms: 160,
             anim_enabled: true,
             anim_style: SwitcherAnimStyle::PopIn,
             anim_curve: SwitcherAnimCurve::Spring,
@@ -325,7 +325,7 @@ impl SwitcherProfile {
             quick_actions: true,
             monitor: SwitcherMonitor::Active,
             scrim_pct: 24,
-            tap_delay_ms: 90,
+            tap_delay_ms: 160,
             anim_enabled: true,
             anim_style: SwitcherAnimStyle::PopIn,
             anim_curve: SwitcherAnimCurve::Smooth,
@@ -336,7 +336,7 @@ impl SwitcherProfile {
 
     pub fn clamped(mut self) -> Self {
         self.scrim_pct = self.scrim_pct.min(60);
-        self.tap_delay_ms = self.tap_delay_ms.min(250);
+        self.tap_delay_ms = self.tap_delay_ms.min(500);
         self.anim_duration_ms = self.anim_duration_ms.clamp(60, 360);
         self.ring_duration_ms = self.ring_duration_ms.min(260);
         self
@@ -463,7 +463,7 @@ mod tests {
         let mut alt = SwitcherProfile::default_alt_tab();
         alt.style = SwitcherStyle::SpotlightList;
         alt.scrim_pct = 99; // clamped to 60
-        alt.tap_delay_ms = 500; // clamped to 250
+        alt.tap_delay_ms = 900; // clamped to 500
         alt.anim_style = SwitcherAnimStyle::SlideUp;
         alt.anim_curve = SwitcherAnimCurve::Snappy;
         alt.anim_duration_ms = 900; // clamped to 360
@@ -474,7 +474,7 @@ mod tests {
         let loaded = SwitcherConfig::read_at(&path);
         assert_eq!(loaded.alt_tab.style, SwitcherStyle::SpotlightList);
         assert_eq!(loaded.alt_tab.scrim_pct, 60);
-        assert_eq!(loaded.alt_tab.tap_delay_ms, 250);
+        assert_eq!(loaded.alt_tab.tap_delay_ms, 500);
         assert_eq!(loaded.alt_tab.anim_style, SwitcherAnimStyle::SlideUp);
         assert_eq!(loaded.alt_tab.anim_curve, SwitcherAnimCurve::Snappy);
         assert_eq!(loaded.alt_tab.anim_duration_ms, 360);
