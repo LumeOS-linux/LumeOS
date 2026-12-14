@@ -178,9 +178,97 @@ fn bar<'a, M: Clone + 'static>(
 /// `i` spans `i..i + 1`): apart from `(i, i + 1)` while the pill slides and
 /// stretches ([`TabMotion::edges`]); each tab's `glow` lights its name.
 pub fn header_tabs<'a, M: Clone + 'static>(tabs: Vec<HeaderTab<'a, M>>, edges: (f32, f32)) -> Element<'a, M> {
+    header_tabs_inner(tabs, edges, None, None, None::<fn(usize, Element<'a, M>) -> Element<'a, M>>)
+}
+
+/// Same as [`header_tabs`], capping each tab at `max_tab_w` logical pixels so
+/// fewer tabs stay centered at a comfortable width and shrink proportionally
+/// once the track fills the header.
+pub fn header_tabs_capped<'a, M: Clone + 'static>(
+    tabs: Vec<HeaderTab<'a, M>>,
+    edges: (f32, f32),
+    max_tab_w: f32,
+) -> Element<'a, M> {
+    header_tabs_inner(tabs, edges, Some(max_tab_w), None, None::<fn(usize, Element<'a, M>) -> Element<'a, M>>)
+}
+
+/// Translucent frosted-glass pill tabs for unified translucent headers (e.g.
+/// `lume-term`), using softer alpha for both the track and the active pill so
+/// the frosted header shows through while keeping crisp legibility.
+pub fn header_tabs_translucent<'a, M: Clone + 'static>(
+    tabs: Vec<HeaderTab<'a, M>>,
+    edges: (f32, f32),
+    max_tab_w: f32,
+    dark: bool,
+) -> Element<'a, M> {
+    header_tabs_inner(tabs, edges, Some(max_tab_w), Some(dark), None::<fn(usize, Element<'a, M>) -> Element<'a, M>>)
+}
+
+/// Same as [`header_tabs_translucent`], letting the caller wrap each tab pill
+/// (e.g., with `DndSource` / `DndDestination` for cross-window tab dragging).
+pub fn header_tabs_translucent_wrapped<'a, M: Clone + 'static>(
+    tabs: Vec<HeaderTab<'a, M>>,
+    edges: (f32, f32),
+    max_tab_w: f32,
+    dark: bool,
+    wrap_tab: impl Fn(usize, Element<'a, M>) -> Element<'a, M>,
+) -> Element<'a, M> {
+    header_tabs_inner(tabs, edges, Some(max_tab_w), Some(dark), Some(wrap_tab))
+}
+
+fn translucent_capsule_look(dark: bool, is_chip: bool) -> glass::Look {
+    let mut look = glass::Look::new(dark, glass_material());
+    if dark {
+        look.fill = if is_chip {
+            Color::from_rgba(0.18, 0.20, 0.25, 0.98)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+        };
+        look.edge = Some(Color::from_rgba(1.0, 1.0, 1.0, if is_chip { 0.13 } else { 0.10 }));
+        look.rim = Color::WHITE;
+        look.rim_hi = if is_chip { 0.16 } else { 0.10 };
+        look.rim_lo = 0.03;
+        look.shadow = Color::from_rgba(0.0, 0.0, 0.0, if is_chip { 0.28 } else { 0.14 });
+        look.fg = Color::from_rgba(0xF5 as f32 / 255.0, 0xF7 as f32 / 255.0, 0xFC as f32 / 255.0, 0.94);
+    } else {
+        look.fill = if is_chip {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.98)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.72)
+        };
+        look.edge = Some(Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, if is_chip { 0.09 } else { 0.08 }));
+        look.rim = Color::WHITE;
+        look.rim_hi = 0.65;
+        look.rim_lo = 0.15;
+        look.shadow = Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, if is_chip { 0.11 } else { 0.04 });
+        look.fg = Color::from_rgba(17.0 / 255.0, 19.0 / 255.0, 24.0 / 255.0, 0.92);
+    }
+    look
+}
+
+fn header_tabs_inner<'a, M: Clone + 'static, F>(
+    tabs: Vec<HeaderTab<'a, M>>,
+    edges: (f32, f32),
+    max_tab_w: Option<f32>,
+    translucent_dark: Option<bool>,
+    wrap_tab: Option<F>,
+) -> Element<'a, M>
+where
+    F: Fn(usize, Element<'a, M>) -> Element<'a, M>,
+{
     let n = tabs.len().max(1);
     let closable = n > 1;
-    let items: Vec<Element<'a, M>> = tabs.into_iter().map(|t| t.view(closable)).collect();
+    let items: Vec<Element<'a, M>> = tabs
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let el = t.view(closable, translucent_dark);
+            match &wrap_tab {
+                Some(f) => f(i, el),
+                None => el,
+            }
+        })
+        .collect();
     let row = widget::row::with_children(items).width(Length::Fill).align_y(Alignment::Center);
     // The plate, from edge to edge (portions of 1000 per tab, at most 60
     // tabs' worth; tabs have no spacing, each pads itself by TAB_GAP / 2, as
@@ -196,8 +284,12 @@ pub fn header_tabs<'a, M: Clone + 'static>(tabs: Vec<HeaderTab<'a, M>>, edges: (
         plate_row.push(widget::Space::new().width(Length::FillPortion(before)).into());
     }
     let chip = widget::Space::new().width(Length::Fill).height(CHIP_H);
+    let chip_style = match translucent_dark {
+        Some(dark) => translucent_capsule_look(dark, true),
+        None => chip_look(),
+    };
     plate_row.push(
-        widget::container(glass::capsule(chip, chip_look()).height(CHIP_H).padding(0.0))
+        widget::container(glass::capsule(chip, chip_style).height(CHIP_H).padding(0.0))
         .padding([0.0, TAB_GAP / 2.0])
         .width(Length::FillPortion(width))
         .into(),
@@ -208,11 +300,26 @@ pub fn header_tabs<'a, M: Clone + 'static>(tabs: Vec<HeaderTab<'a, M>>, edges: (
     let plate: Element<'a, M> = widget::row::with_children(plate_row).width(Length::Fill).into();
     let group = cosmic::iced::widget::Stack::with_children(vec![plate, row.into()]).width(Length::Fill);
     // The capsule all the tabs sit in, a tone off the header.
-    let track = widget::container(group)
+    let mut track = widget::container(group)
         .padding(tokens::TAB_INSET)
         .width(Length::Fill)
         .height(tokens::TAB_H)
-        .class(cosmic::style::Container::Custom(Box::new(|theme| {
+        .class(cosmic::style::Container::Custom(Box::new(move |theme| {
+            if let Some(dark) = translucent_dark {
+                let (bg, edge) = if dark {
+                    (Color::from_rgba(1.0, 1.0, 1.0, 0.06), Color::from_rgba(1.0, 1.0, 1.0, 0.08))
+                } else {
+                    (
+                        Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.065),
+                        Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.075),
+                    )
+                };
+                return cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border { radius: (tokens::TAB_H / 2.0).into(), width: 1.0, color: edge },
+                    ..Default::default()
+                };
+            }
             let mut tone = on_background(theme);
             tone.a = tokens::TAB_TRACK_TONES[tokens::TAB_TRACK];
             cosmic::iced::widget::container::Style {
@@ -221,6 +328,9 @@ pub fn header_tabs<'a, M: Clone + 'static>(tabs: Vec<HeaderTab<'a, M>>, edges: (
                 ..Default::default()
             }
         })));
+    if let Some(cap) = max_tab_w {
+        track = track.max_width((n as f32) * cap + 2.0 * tokens::TAB_INSET);
+    }
     widget::container(track).center_x(Length::Fill).center_y(Length::Fill).into()
 }
 
@@ -245,18 +355,22 @@ pub struct HeaderTab<'a, M> {
 }
 
 impl<'a, M: Clone + 'static> HeaderTab<'a, M> {
-    fn view(self, closable: bool) -> Element<'a, M> {
+    fn view(self, closable: bool, translucent_dark: Option<bool>) -> Element<'a, M> {
         // The close button's slot, kept on both sides so the label stays
         // centered and never moves when the button shows up.
         const SLOT: f32 = tokens::header::TAB_CLOSE_SLOT;
         let active = self.active;
         let glow = self.glow.clamp(0.0, 1.0);
         let close = |on_close: M| -> Element<'a, M> {
+            let close_class = match translucent_dark {
+                Some(dark) => translucent_flat_class(dark, 0.0, SLOT / 2.0),
+                None => flat_class(0.0, SLOT / 2.0),
+            };
             widget::button::custom(widget::icon::from_name("window-close-symbolic").size(tokens::header::TAB_CLOSE_ICON))
                 .width(SLOT)
                 .height(SLOT)
                 .padding(tokens::header::TAB_CLOSE_PAD)
-                .class(flat_class(0.0, SLOT / 2.0))
+                .class(close_class)
                 .on_press(on_close)
                 .into()
         };
@@ -277,7 +391,10 @@ impl<'a, M: Clone + 'static> HeaderTab<'a, M> {
         let rest_hover = if active { tokens::header::TAB_HOVER_ACTIVE } else { tokens::header::TAB_HOVER };
         let pill_style = move |alpha: f32| {
             move |t: &cosmic::Theme| {
-                let mut s = flat_style(alpha, CHIP_H / 2.0)(t);
+                let mut s = match translucent_dark {
+                    Some(dark) => translucent_flat_style(dark, alpha, CHIP_H / 2.0),
+                    None => flat_style(alpha, CHIP_H / 2.0)(t),
+                };
                 s.text_color = s.text_color.map(|c| Color { a: c.a * name_alpha, ..c });
                 s
             }
@@ -757,6 +874,42 @@ pub fn header_button<'a, M: Clone + 'static>(icon: widget::icon::Handle, active:
         .into()
 }
 
+fn translucent_ink(dark: bool) -> Color {
+    if dark {
+        Color::from_rgb8(0xF5, 0xF7, 0xFC)
+    } else {
+        Color::from_rgb8(0x14, 0x17, 0x1F)
+    }
+}
+
+fn translucent_flat_style(dark: bool, alpha: f32, radius: f32) -> widget::button::Style {
+    let ink = translucent_ink(dark);
+    let mut bg = ink;
+    bg.a = alpha;
+    let mut s = widget::button::Style::new();
+    s.background = (alpha > 0.0).then_some(Background::Color(bg));
+    s.border_radius = radius.into();
+    s.icon_color = Some(Color { a: if dark { 0.86 } else { 0.82 }, ..ink });
+    s.text_color = Some(ink);
+    s
+}
+
+fn translucent_flat_class(dark: bool, rest: f32, radius: f32) -> cosmic::style::Button {
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| translucent_flat_style(dark, rest, radius)),
+        disabled: Box::new(move |_| {
+            let mut s = translucent_flat_style(dark, rest * tokens::list::FLAT_DISABLED_REST, radius);
+            s.icon_color = s.icon_color.map(|mut c| {
+                c.a *= tokens::list::FLAT_DISABLED_ICON;
+                c
+            });
+            s
+        }),
+        hovered: Box::new(move |_, _| translucent_flat_style(dark, rest + tokens::list::FLAT_HOVER_STEP, radius)),
+        pressed: Box::new(move |_, _| translucent_flat_style(dark, rest + tokens::list::FLAT_PRESS_STEP, radius)),
+    }
+}
+
 /// A header button in a round glass capsule as tall as the tabs' capsule,
 /// level with the tabs (Tahoe's Finder +): a veil on hover and press, kept
 /// while what it opens is open (`active`).
@@ -768,6 +921,26 @@ pub fn header_round_button<'a, M: Clone + 'static>(icon: widget::icon::Handle, a
         .class(flat_class(if active { 0.10 } else { 0.0 }, tokens::TAB_H / 2.0))
         .on_press(on_press);
     glass::capsule(button, tab_glass_look(&cosmic::theme::active()))
+        .height(tokens::TAB_H)
+        .padding(0.0)
+        .into()
+}
+
+/// Translucent frosted-glass round header button (`+`, preferences gear) for
+/// unified translucent headers such as `lume-term`.
+pub fn header_round_button_translucent<'a, M: Clone + 'static>(
+    icon: widget::icon::Handle,
+    active: bool,
+    dark: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    let button = widget::button::custom(widget::icon::icon(icon).size(tokens::ROUND_ICON))
+        .width(tokens::TAB_H)
+        .height(tokens::TAB_H)
+        .padding((tokens::TAB_H - f32::from(tokens::ROUND_ICON)) / 2.0)
+        .class(translucent_flat_class(dark, if active { 0.10 } else { 0.0 }, tokens::TAB_H / 2.0))
+        .on_press(on_press);
+    glass::capsule(button, translucent_capsule_look(dark, false))
         .height(tokens::TAB_H)
         .padding(0.0)
         .into()

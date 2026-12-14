@@ -256,6 +256,23 @@ impl State {
         out
     }
 
+    /// The mapped windows currently in the default special workspace (`special:special`).
+    pub fn special_windows(&self) -> Vec<(&Client, bool)> {
+        let mut out: Vec<(&Client, bool)> = self
+            .clients
+            .iter()
+            .filter(|c| c.mapped && c.workspace.name == "special:special")
+            .map(|c| (c, false))
+            .collect();
+        out.sort_by_key(|(c, _)| (c.at[0], c.at[1]));
+        out
+    }
+
+    /// Whether the default special workspace (`special:special`) is open on any monitor.
+    pub fn special_open(&self) -> bool {
+        self.monitors.iter().any(|m| m.special_workspace.name == "special:special")
+    }
+
     /// The numbers the bar shows, grouped by monitor left to right: every
     /// home number with several screens; with one, only those in use. A
     /// number past the split shows while something is on it.

@@ -36,8 +36,8 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::{
 };
 use cosmic::iced::widget::stack;
 use cosmic::iced::{
-    Alignment, Border, Color, Event, Length, Limits, Padding, Shadow, Subscription, Vector, event,
-    window,
+    Alignment, Background, Border, Color, Event, Length, Limits, Padding, Radians, Shadow, Subscription, Vector, event,
+    gradient, window,
 };
 use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::widget::{self, container, svg, text};
@@ -47,9 +47,11 @@ use lume_shell_core::{media, shell};
 type WlOutput = cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 
 const NAMESPACE: &str = "lume_bar";
-const BAR_H: f32 = 32.0;
-const PILL_H: f32 = 24.0;
-const APP_ICON: f32 = 15.0;
+const SCRIM_NAMESPACE: &str = "lume_top_scrim";
+const BAR_H: f32 = 38.0;
+const SCRIM_H: f32 = 88.0;
+const PILL_H: f32 = 28.0;
+const APP_ICON: f32 = 18.0;
 const FONT_PX: f32 = 12.5;
 /// The QML shell's fallback order for the bar screen (Config.barScreens).
 const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
@@ -116,6 +118,7 @@ pub enum Seg {
     ScreenRec,
     Voice,
     Search,
+    SystemMenu,
     AppMenu,
     WsActive,
     Island,
@@ -133,10 +136,11 @@ impl Seg {
             Seg::Wifi => Some("wifi"),
             Seg::Bluetooth => Some("bluetooth"),
             Seg::Clipsync => Some("clipsync"),
-            Seg::Media => Some("media"),
+            Seg::Media => Some("island"),
             Seg::Fan => Some("fan"),
             Seg::Devices => Some("devices"),
             Seg::ControlCenter => Some("cc"),
+            Seg::SystemMenu => Some("system_menu"),
             Seg::AppMenu => Some("app_menu"),
             Seg::WsActive => Some("ws_list"),
             Seg::Island => Some("island"),
@@ -165,6 +169,7 @@ impl Seg {
             Seg::ScreenRec => "seg-screenrec",
             Seg::Voice => "seg-voice",
             Seg::Search => "seg-search",
+            Seg::SystemMenu => "seg-system-menu",
             Seg::AppMenu => "seg-app-menu",
             Seg::WsActive => "seg-ws-active",
             Seg::Island => "seg-island",
@@ -181,6 +186,10 @@ pub enum Message {
     Media(media::State),
     MediaCmd(media::Command),
     Minute,
+    ClockSecond,
+    SettingsChanged,
+    WallpaperChanged,
+    WallpaperSampled(Option<(String, u64)>, Option<bool>),
     Output(Option<String>, WlOutput, bool),
     PickOutput,
     /// The topbar's own messages (topbar.rs).
@@ -204,14 +213,23 @@ pub enum Message {
 /// What the topbar reads of the services: the fields themselves, so the
 /// topbar can be borrowed mutably next to it.
 macro_rules! ctx {
-    ($bar:expr) => {
+    ($bar:expr) => {{
         topbar::Ctx {
             sv: &$bar.sv,
             media: &$bar.media,
-            look: $bar.look,
+            island: $bar.surfaces.island.surface.pill_state(),
+            island_open: $bar.surfaces.is_open("island") && $bar.surfaces.island.surface.covers_topbar(),
+            island_orb_alpha: if $bar.surfaces.is_open("island") {
+                $bar.surfaces.island.surface.orb_visibility()
+            } else {
+                1.0
+            },
+            look: $bar.effective_bar_look(),
+            base_look: $bar.look,
+            config: $bar.config,
             now: $bar.now,
         }
-    };
+    }};
 }
 
 /// What the surfaces read: the services' states, borrowed field by field so
@@ -221,6 +239,7 @@ macro_rules! shared {
         surfaces::Shared {
             look: $bar.look,
             animations: $bar.animations,
+            config: $bar.config,
             sv: &$bar.sv,
             media: &$bar.media,
         }
@@ -231,9 +250,19 @@ struct Bar {
     sv: services::Services,
     core: Core,
     surface: Option<(window::Id, Option<String>)>,
+    /// Extended `Layer::Bottom` wallpaper scrim (88 px tall, click-through, behind windows)
+    /// used in Tahoe `Transparent` mode so the scrim feathers smoothly past the 38 px bar.
+    scrim_surface: Option<(window::Id, Option<String>)>,
     outputs: Vec<(Option<String>, WlOutput)>,
     now: chrono::DateTime<chrono::Local>,
     look: Look,
+    config: topbar::TopbarConfig,
+    /// Cached `(wallpaper_path, mtime_secs)` last sampled for Tahoe adaptive ink.
+    wallpaper_key: Option<(String, u64)>,
+    /// True when the top 8% band of the current wallpaper is dark (white Tahoe ink).
+    wallpaper_dark_top: Option<bool>,
+    /// Tracks the last `fg` built into the topbar's SVG glyphs so we rebuild on ink flip.
+    last_bar_fg: Color,
     animations: bool,
     surfaces: surfaces::Registry,
     media: media::State,
@@ -264,6 +293,7 @@ impl Bar {
         let focused = self.sv.hypr.monitors.iter().find(|m| m.focused).map(|m| m.name.as_str());
         surfaces::Env {
             bar: self.wanted_output().map(named),
+            bar_window: self.surface.as_ref().map(|(id, _)| *id),
             focused: focused.and_then(|f| self.outputs.iter().find(|(n, _)| n.as_deref() == Some(f))).map(named),
             panel: WidgetId::new(PANEL_ID),
             screens: self.screens(),
@@ -304,27 +334,127 @@ impl Bar {
         self.surfaces.handle(event, &shared, env)
     }
 
+    /// True when Tahoe `Transparent` mode should use light (white) ink on the wallpaper.
+    fn tahoe_white_ink(&self) -> bool {
+        match self.config.topbar_tahoe_ink {
+            topbar::TahoeInk::Light => true,
+            topbar::TahoeInk::Dark => false,
+            topbar::TahoeInk::Auto => self.wallpaper_dark_top.unwrap_or(self.look.dark),
+        }
+    }
+
+    /// Effective look for bare items directly on the topbar: applies adaptive Tahoe
+    /// ink in `Transparent` mode (windows are clamped strictly below topbar + outer gap).
+    fn effective_bar_look(&self) -> Look {
+        if self.config.topbar_style == topbar::TopbarStyle::Transparent {
+            let white = self.tahoe_white_ink();
+            let mut l = self.look;
+            l.dark = white;
+            l.fg = if white {
+                Color::from_rgb8(0xF5, 0xF7, 0xFC)
+            } else {
+                Color::from_rgb8(0x12, 0x15, 0x1C)
+            };
+            l.fg_subtle = if white {
+                Color::from_rgba(0.961, 0.969, 0.988, 0.74)
+            } else {
+                Color::from_rgba(0.071, 0.082, 0.110, 0.68)
+            };
+            l
+        } else {
+            self.look
+        }
+    }
+
+    /// Rebuilds the topbar's speaker/battery/CC SVG glyphs whenever the effective foreground ink changes.
+    fn sync_bar_glyphs(&mut self) {
+        let fg = self.effective_bar_look().fg;
+        if fg != self.last_bar_fg {
+            self.last_bar_fg = fg;
+            let c = ctx!(self);
+            self.topbar.rebuild_glyphs(&c);
+        }
+    }
+
+    /// Async task to sample the top 8% band luminance of the active wallpaper once.
+    fn sample_wallpaper(&self) -> Task<Message> {
+        let dark = self.look.dark;
+        let prev = self.wallpaper_key.clone();
+        cosmic::task::future(async move {
+            let res = tokio::task::spawn_blocking(move || sample_wallpaper_top_dark(dark, prev.as_ref()))
+                .await
+                .ok()
+                .flatten();
+            match res {
+                Some((key, dark_top)) => Message::WallpaperSampled(key, dark_top),
+                None => Message::Noop,
+            }
+        })
+    }
+
     /// Puts the bar on the wanted output, moving it if needed.
     fn place(&mut self) -> Task<Message> {
         let Some((name, output)) = self.wanted_output().cloned() else { return Task::none() };
-        if let Some((_, on)) = &self.surface
+        let bar_task = if let Some((_, on)) = &self.surface
+            && *on == name
+        {
+            Task::none()
+        } else {
+            let old = self.surface.take().map(|(id, _)| destroy_layer_surface(id)).unwrap_or_else(Task::none);
+            let id = window::Id::unique();
+            self.surface = Some((id, name.clone()));
+            old.chain(get_layer_surface(SctkLayerSurfaceSettings {
+                id,
+                layer: Layer::Top,
+                keyboard_interactivity: KeyboardInteractivity::None,
+                anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+                output: IcedOutput::Output(output.clone()),
+                namespace: NAMESPACE.to_string(),
+                size: Some((None, Some(BAR_H as u32))),
+                exclusive_zone: BAR_H as i32,
+                size_limits: Limits::NONE.min_width(1.0).min_height(BAR_H).max_width(16384.0).max_height(BAR_H),
+                ..Default::default()
+            }))
+        };
+        let scrim_task = self.sync_scrim_surface();
+        Task::batch([bar_task, scrim_task])
+    }
+
+    /// Mounts or removes the extended `Layer::Bottom` wallpaper scrim (`SCRIM_H` px tall,
+    /// click-through, strictly above `hyprpaper` and behind all app windows).
+    fn sync_scrim_surface(&mut self) -> Task<Message> {
+        let want = self.config.topbar_style == topbar::TopbarStyle::Transparent && self.config.topbar_tahoe_scrim;
+        if !want {
+            return self
+                .scrim_surface
+                .take()
+                .map(|(id, _)| destroy_layer_surface(id))
+                .unwrap_or_else(Task::none);
+        }
+        let Some((name, output)) = self.wanted_output().cloned() else { return Task::none() };
+        if let Some((_, on)) = &self.scrim_surface
             && *on == name
         {
             return Task::none();
         }
-        let old = self.surface.take().map(|(id, _)| destroy_layer_surface(id)).unwrap_or_else(Task::none);
+        let old = self
+            .scrim_surface
+            .take()
+            .map(|(id, _)| destroy_layer_surface(id))
+            .unwrap_or_else(Task::none);
         let id = window::Id::unique();
-        self.surface = Some((id, name));
+        self.scrim_surface = Some((id, name));
         old.chain(get_layer_surface(SctkLayerSurfaceSettings {
             id,
-            layer: Layer::Top,
+            layer: Layer::Bottom,
             keyboard_interactivity: KeyboardInteractivity::None,
             anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
             output: IcedOutput::Output(output),
-            namespace: NAMESPACE.to_string(),
-            size: Some((None, Some(BAR_H as u32))),
-            exclusive_zone: BAR_H as i32,
-            size_limits: Limits::NONE.min_width(1.0).min_height(BAR_H).max_width(16384.0).max_height(BAR_H),
+            namespace: SCRIM_NAMESPACE.to_string(),
+            size: Some((None, Some(SCRIM_H as u32))),
+            exclusive_zone: -1,
+            input_zone: Some(Vec::new()),
+            size_limits: Limits::NONE.min_width(1.0).min_height(SCRIM_H).max_width(16384.0).max_height(SCRIM_H),
             ..Default::default()
         }))
     }
@@ -366,6 +496,162 @@ fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
+/// A tick at every second boundary (active ONLY when `topbar_clock_seconds` is enabled).
+fn clock_second_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use chrono::Timelike;
+        use cosmic::iced::futures::SinkExt;
+        loop {
+            let now = chrono::Local::now();
+            let left = 1.0 - now.nanosecond() as f64 / 1e9;
+            tokio::time::sleep(Duration::from_secs_f64(left.max(0.05) + 0.01)).await;
+            if out.send(Message::ClockSecond).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Zero-polling inotify watcher on `~/.config/lumeos/settings.json` so
+/// topbar & Dynamic Island settings apply live the instant they are written.
+fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(4, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        std::thread::Builder::new()
+            .name("lume-bar-settings".into())
+            .spawn(move || {
+                let path = lume_settings_core::store::default_path();
+                let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
+                    let _ = tx.send(());
+                });
+            })
+            .ok();
+        while rx.recv().await.is_some() {
+            while rx.try_recv().is_ok() {}
+            if out.send(Message::SettingsChanged).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Zero-polling inotify watcher on `~/.config/hypr/wallpaper.conf` so Tahoe
+/// adaptive ink updates the instant the user switches wallpapers.
+fn wallpaper_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(4, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        std::thread::Builder::new()
+            .name("lume-bar-wallpaper".into())
+            .spawn(move || {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let path = std::path::PathBuf::from(home).join(".config/hypr/wallpaper.conf");
+                let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
+                    let _ = tx.send(());
+                });
+            })
+            .ok();
+        while rx.recv().await.is_some() {
+            while rx.try_recv().is_ok() {}
+            if out.send(Message::WallpaperChanged).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Resolves the active wallpaper from `~/.config/hypr/wallpaper.conf` and samples
+/// the average perceptual luminance of its top 8% band (`None` if unchanged).
+fn sample_wallpaper_top_dark(
+    is_dark_theme: bool,
+    prev_key: Option<&(String, u64)>,
+) -> Option<(Option<(String, u64)>, Option<bool>)> {
+    let home = std::env::var("HOME").ok()?;
+    let conf_path = std::path::PathBuf::from(home).join(".config/hypr/wallpaper.conf");
+    let raw = std::fs::read_to_string(&conf_path).ok()?;
+    let mut main_wall = String::new();
+    let mut light_wall = String::new();
+    let mut dark_wall = String::new();
+    let mut per_scheme = false;
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "wallpaper" => main_wall = v.to_string(),
+            "wallpaper_light" => light_wall = v.to_string(),
+            "wallpaper_dark" => dark_wall = v.to_string(),
+            "per_scheme" => per_scheme = matches!(v, "on" | "true" | "1"),
+            _ => {}
+        }
+    }
+    let chosen = if per_scheme {
+        let candidate = if is_dark_theme { &dark_wall } else { &light_wall };
+        if !candidate.is_empty() { candidate.clone() } else { main_wall }
+    } else {
+        main_wall
+    };
+    if chosen.is_empty() {
+        return Some((None, None));
+    }
+    let mtime = std::fs::metadata(&chosen)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = (chosen.clone(), mtime);
+    if prev_key == Some(&key) {
+        return None;
+    }
+    let Ok(img) = image::open(&chosen) else {
+        return Some((Some(key), None));
+    };
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return Some((Some(key), None));
+    }
+    // Sample the top 4% band (where the 32px topbar sits) focusing on the left 35% and
+    // right 35% where topbar text & icons actually live (center is covered by the Island).
+    // Uses true WCAG 2.1 linearized relative luminance so saturated blues/oranges (like
+    // macOS Sequoia Light) correctly get crisp white ink + dark scrim, flipping to dark
+    // ink only on genuinely pale/white top edges.
+    let srgb_to_linear = |c: u8| -> f64 {
+        let s = c as f64 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    let band_h = ((h as f32 * 0.04).round() as u32).clamp(1, h);
+    let step_x = (w / 48).max(1);
+    let step_y = (band_h / 6).max(1);
+    let left_end = (w as f32 * 0.35) as u32;
+    let right_start = (w as f32 * 0.65) as u32;
+    let mut sum = 0.0_f64;
+    let mut count = 0_u64;
+    let mut y = 0;
+    while y < band_h {
+        let mut x = 0;
+        while x < w {
+            if x <= left_end || x >= right_start {
+                let p = rgb.get_pixel(x, y);
+                let lum = 0.2126 * srgb_to_linear(p[0])
+                    + 0.7152 * srgb_to_linear(p[1])
+                    + 0.0722 * srgb_to_linear(p[2]);
+                sum += lum;
+                count += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let dark_top = (count > 0).then(|| (sum / count as f64) < 0.46);
+    Some((Some(key), dark_top))
+}
+
 impl Application for Bar {
     type Executor = executor::Default;
     type Flags = ();
@@ -386,9 +672,14 @@ impl Application for Bar {
             core,
             sv: services::Services::default(),
             surface: None,
+            scrim_surface: None,
             outputs: Vec::new(),
             now: chrono::Local::now(),
             look,
+            config: topbar::TopbarConfig::read(),
+            wallpaper_key: None,
+            wallpaper_dark_top: None,
+            last_bar_fg: look.fg,
             animations: read_animations(),
             surfaces: surfaces::Registry::default(),
             media: media::State::default(),
@@ -415,7 +706,8 @@ impl Application for Bar {
             tokio::time::sleep(SETTINGS_PREWARM_AFTER).await;
             lume_shell_core::shell::open_settings("prewarm");
         });
-        (bar, Task::batch([place, warm, monitor, settings]))
+        let sample_wall = bar.sample_wallpaper();
+        (bar, Task::batch([place, warm, monitor, settings, sample_wall]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -423,6 +715,13 @@ impl Application for Bar {
             self.sv.subscription().map(Message::Service),
             Subscription::run(media_stream),
             Subscription::run(minute_stream),
+            if self.config.topbar_clock_seconds {
+                Subscription::run(clock_second_stream)
+            } else {
+                Subscription::none()
+            },
+            Subscription::run(settings_stream),
+            Subscription::run(wallpaper_stream),
             // Light/dark, accent and opacity, live: the bar, every surface and
             // overlay repaint from `self.look`.
             lume_ui::theme::subscription().map(Message::Look),
@@ -470,15 +769,47 @@ impl Application for Bar {
                 // The overlays watching it (the OSDs).
                 let overlays = self.surfaces(surfaces::Event::Services(changed));
                 if glyphs {
+                    self.last_bar_fg = self.effective_bar_look().fg;
                     self.topbar.rebuild_glyphs(&ctx!(self));
                     return Task::batch([self.surfaces.remeasure(), overlays]);
                 }
+                self.sync_bar_glyphs();
                 return overlays;
             }
             Message::Minute => {
                 self.now = chrono::Local::now();
+                self.config = topbar::TopbarConfig::read();
                 self.topbar.read_settings();
                 self.animations = read_animations();
+            }
+            Message::ClockSecond => {
+                self.now = chrono::Local::now();
+            }
+            Message::SettingsChanged => {
+                self.config = topbar::TopbarConfig::read();
+                self.topbar.read_settings();
+                self.animations = read_animations();
+                self.sync_bar_glyphs();
+                let close_if_off = if !self.config.island_enabled && self.surfaces.is_open("island") {
+                    self.surfaces.close("island")
+                } else {
+                    Task::none()
+                };
+                return Task::batch([
+                    close_if_off,
+                    self.sync_scrim_surface(),
+                    self.surfaces(surfaces::Event::Services("settings")),
+                    self.surfaces(surfaces::Event::Sync),
+                    self.sample_wallpaper(),
+                ]);
+            }
+            Message::WallpaperChanged => {
+                return self.sample_wallpaper();
+            }
+            Message::WallpaperSampled(key, dark_top) => {
+                self.wallpaper_key = key;
+                self.wallpaper_dark_top = dark_top;
+                self.sync_bar_glyphs();
             }
             Message::Media(s) => {
                 self.media = s;
@@ -520,16 +851,20 @@ impl Application for Bar {
                     return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle(name, Some(seg.id()))));
                 }
             }
-            Message::ClosePopup => return self.surfaces.close_all(),
+            Message::ClosePopup => return self.surfaces.close_all_smooth(&shared!(self)),
             Message::Surfaces(event) => return self.surfaces(event),
             Message::ThemeChanged => {
                 self.look = read_look();
+                self.last_bar_fg = self.effective_bar_look().fg;
                 self.topbar.rebuild_glyphs(&ctx!(self));
+                return self.sample_wallpaper();
             }
             Message::Look(look) => {
                 if look != self.look {
                     self.look = look;
+                    self.last_bar_fg = self.effective_bar_look().fg;
                     self.topbar.rebuild_glyphs(&ctx!(self));
+                    return self.sample_wallpaper();
                 }
             }
             Message::Noop | Message::Demo(_) | Message::Shot => {}
@@ -545,6 +880,28 @@ impl Application for Bar {
         if let Some(view) = self.surfaces.view(id, &shared!(self)) {
             return view;
         }
+        if self.scrim_surface.as_ref().is_some_and(|(sid, _)| *sid == id) {
+            let white_ink = self.tahoe_white_ink();
+            let a = self.config.topbar_tahoe_scrim_opacity.clamp(0.04, 0.75);
+            let top_c = if white_ink {
+                Color::from_rgba(0.0, 0.0, 0.0, a)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, a)
+            };
+            let grad = gradient::Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, top_c)
+                .add_stop(0.36, Color { a: a * 0.62, ..top_c })
+                .add_stop(0.68, Color { a: a * 0.22, ..top_c })
+                .add_stop(1.0, Color { a: 0.0, ..top_c });
+            return container(widget::Space::new().width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(Background::Gradient(grad.into())),
+                    ..Default::default()
+                })))
+                .into();
+        }
         // A popover's surfaces still draw a frame or two between the end of
         // its exit (the popup is gone) and their destruction. Falling through
         // to the bar painted the panel across the fullscreen scrim: the whole
@@ -553,38 +910,137 @@ impl Application for Bar {
             return widget::Space::new().into();
         }
         let look = self.look;
+        let cfg = self.config;
+        let style = cfg.topbar_style;
         let content = self.topbar.view(&ctx!(self)).map(Message::Topbar);
-        // LumeOS clean calm glass bar (respects settings.json shell_opacity so
-        // Hyprland's blur shows cleanly through the topbar).
-        let bar_alpha = look.shell.clamp(0.42, 0.96);
-        let bar_bg = if look.dark {
-            Color::from_rgba(0.078, 0.086, 0.110, bar_alpha)
-        } else {
-            Color::from_rgba(0.965, 0.973, 0.988, bar_alpha)
-        };
         let bar_rule = if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+            Color::from_rgba(1.0, 1.0, 1.0, 0.065)
         } else {
             Color::from_rgba(0.059, 0.090, 0.165, 0.10)
         };
-        let panel = container(container(content).padding(Padding { top: 0.0, bottom: 0.0, left: 12.0, right: 12.0 }))
-            .id(WidgetId::new(PANEL_ID))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bar_bg.into()),
-                ..Default::default()
-            })));
-        // The 1 px rule along the bottom.
-        let rule = container(widget::Space::new())
-            .width(Length::Fill)
-            .height(1)
-            .class(fill(bar_rule, 0.0));
-        stack![
-            panel,
-            container(rule).height(Length::Fill).align_y(Alignment::End).width(Length::Fill)
-        ]
-        .into()
+
+        let bar: Element<'_, Message> = match style {
+            topbar::TopbarStyle::Transparent => {
+                // Tahoe bar-less mode over wallpaper: the extended 88 px gradient scrim
+                // runs on `Layer::Bottom` (`lume_top_scrim`) so it feathers smoothly past
+                // the 38 px bar without ever tinting application windows. Only the side
+                // (left/right) whose text/icons are actually overlapped by a window gets
+                // a floating tactile pill (`left_pill` / `right_pill` in `topbar::Ctx`).
+                container(container(content).padding(Padding { top: 0.0, bottom: 0.0, left: 10.0, right: 10.0 }))
+                    .id(WidgetId::new(PANEL_ID))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .class(cosmic::style::Container::Custom(Box::new(|_| container::Style {
+                        background: None,
+                        ..Default::default()
+                    })))
+                    .into()
+            }
+            topbar::TopbarStyle::Islands | topbar::TopbarStyle::MultiIslands => {
+                // Separated tactile islands: outer backdrop stays 100% transparent so Hyprland
+                // blur (ignore_alpha = 0.4) applies only to the rounded islands.
+                let margin = cfg.topbar_margin.clamp(0.0, 16.0);
+                container(container(content).padding(Padding { top: 0.0, bottom: 0.0, left: margin, right: margin }))
+                    .id(WidgetId::new(PANEL_ID))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .class(cosmic::style::Container::Custom(Box::new(|_| container::Style {
+                        background: None,
+                        ..Default::default()
+                    })))
+                    .into()
+            }
+            topbar::TopbarStyle::Floating => {
+                // Floating rounded glass bar inset inside the 32 px topbar layer.
+                let margin = cfg.topbar_margin.clamp(0.0, 16.0);
+                let radius = cfg.topbar_radius.clamp(6.0, 16.0);
+                let alpha = look.shell.clamp(0.62, 0.94);
+                let bg = if look.dark {
+                    Color::from_rgba(0.078, 0.086, 0.114, alpha)
+                } else {
+                    Color::from_rgba(0.965, 0.973, 0.992, alpha)
+                };
+                let edge = if cfg.topbar_border {
+                    if look.dark {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.095)
+                    } else {
+                        Color::from_rgba(0.059, 0.090, 0.165, 0.12)
+                    }
+                } else {
+                    Color::TRANSPARENT
+                };
+                let shadow = if look.dark {
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.24)
+                } else {
+                    Color::from_rgba(0.039, 0.078, 0.165, 0.12)
+                };
+                let inner = container(content)
+                    .padding(Padding { top: 0.0, bottom: 0.0, left: 10.0, right: 10.0 })
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                        background: Some(bg.into()),
+                        border: Border { radius: radius.into(), width: if cfg.topbar_border { 1.0 } else { 0.0 }, color: edge },
+                        shadow: Shadow { color: shadow, offset: Vector::new(0.0, 2.0), blur_radius: 10.0 },
+                        ..Default::default()
+                    })));
+                container(inner)
+                    .id(WidgetId::new(PANEL_ID))
+                    .padding(Padding { top: 2.0, bottom: 2.0, left: margin, right: margin })
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .class(cosmic::style::Container::Custom(Box::new(|_| container::Style {
+                        background: None,
+                        ..Default::default()
+                    })))
+                    .into()
+            }
+            topbar::TopbarStyle::Glass | topbar::TopbarStyle::Solid => {
+                let bar_alpha = if cfg.topbar_style == topbar::TopbarStyle::Solid {
+                    1.0
+                } else {
+                    look.shell.clamp(0.42, 0.96)
+                };
+                let bar_bg = if look.dark {
+                    Color::from_rgba(0.078, 0.086, 0.110, bar_alpha)
+                } else {
+                    Color::from_rgba(0.965, 0.973, 0.988, bar_alpha)
+                };
+                let panel = container(
+                    container(content).padding(Padding { top: 0.0, bottom: 0.0, left: 12.0, right: 12.0 }),
+                )
+                .id(WidgetId::new(PANEL_ID))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(bar_bg.into()),
+                    ..Default::default()
+                })));
+                if cfg.topbar_border {
+                    let rule = container(widget::Space::new())
+                        .width(Length::Fill)
+                        .height(1)
+                        .class(fill(bar_rule, 0.0));
+                    stack![
+                        panel,
+                        container(rule).height(Length::Fill).align_y(Alignment::End).width(Length::Fill)
+                    ]
+                    .into()
+                } else {
+                    panel.into()
+                }
+            }
+        };
+        // Clicking empty space on the topbar while any modal popup or Dynamic Island is
+        // open dismisses it immediately (buttons/pills capture clicks first).
+        if self.surfaces.any_open() {
+            cosmic::widget::mouse_area(bar)
+                .on_press(Message::ClosePopup)
+                .on_right_press(Message::ClosePopup)
+                .into()
+        } else {
+            bar
+        }
     }
 }
 

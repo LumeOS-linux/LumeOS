@@ -14,6 +14,7 @@
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargin, IcedOutput, SctkLayerSurfaceSettings};
+use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_anchor, set_input_zone,
     set_keyboard_interactivity, set_margin, set_size,
@@ -78,6 +79,13 @@ pub trait Overlay: Default + 'static {
     fn geometry(&self, screen: &Screen) -> Geometry;
     /// The parts of its layer on `output` that take the pointer.
     fn input(&self, output: &str) -> Vec<Rectangle>;
+    /// Regions of this layer that request compositor blur (`ext-background-effect`).
+    /// `None` leaves the layer under Hyprland's layer rules; `Some(vec![])`
+    /// advertises an empty blur region so Hyprland skips live blur on an idle
+    /// keep-warm surface.
+    fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
+        None
+    }
     /// Keyboard interactivity of its layer on `output` (None by default).
     fn keyboard(&self, _output: &str) -> KeyboardInteractivity {
         KeyboardInteractivity::None
@@ -94,6 +102,11 @@ pub trait Overlay: Default + 'static {
     /// A frame went by while it is `animating`: where an entrance whose card
     /// was just drawn for the first time starts its clock.
     fn frame(&mut self) {}
+    /// Returns `true` once when an island-docked overlay is being absorbed into
+    /// the Dynamic Island pill, triggering the pill's liquid swallow pulse.
+    fn take_absorbed(&mut self) -> bool {
+        false
+    }
     /// A service's new state was applied: `changed` is its field in
     /// services.rs (`audio`, `backlight`), its state `cx.shared.sv.<field>`;
     /// or "media", which has a channel of its own: `cx.shared.media`.
@@ -114,6 +127,7 @@ pub(super) struct OWin {
     pub(super) output: String,
     geometry: Geometry,
     input: Vec<Rectangle>,
+    blur: Option<Vec<Rectangle>>,
     keyboard: KeyboardInteractivity,
     pub(super) hidden: bool,
 }
@@ -135,6 +149,7 @@ pub(super) trait AnyOverlay {
     fn windows(&self) -> &[OWin];
     fn animating(&self) -> bool;
     fn frame(&mut self);
+    fn take_absorbed(&mut self) -> bool;
     fn piece(&self) -> Option<&'static str>;
     /// Brings its layers in line with what it wants (none unless `live`):
     /// made, moved, given their input, or destroyed.
@@ -152,6 +167,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
 
     fn frame(&mut self) {
         self.overlay.frame();
+    }
+
+    fn take_absorbed(&mut self) -> bool {
+        self.overlay.take_absorbed()
     }
 
     fn piece(&self) -> Option<&'static str> {
@@ -174,6 +193,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
             let Some((screen, output)) = screens.iter().find(|(s, _)| s.name == *name) else { continue };
             let geometry = self.overlay.geometry(screen);
             let input = if hidden { Vec::new() } else { self.overlay.input(name) };
+            let blur = match self.overlay.blur_region(name, geometry) {
+                Some(_) if hidden => Some(Vec::new()),
+                other => other,
+            };
             let keyboard = if hidden { KeyboardInteractivity::None } else { self.overlay.keyboard(name) };
             match self.windows.iter_mut().find(|w| w.output == *name) {
                 Some(w) => {
@@ -187,6 +210,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     if w.input != input {
                         tasks.push(set_input_zone(w.id, Some(input.clone())));
                         w.input = input;
+                    }
+                    if w.blur != blur {
+                        tasks.push(set_blur_region(w.id, blur.clone()).discard());
+                        w.blur = blur;
                     }
                     if w.keyboard != keyboard {
                         tasks.push(set_keyboard_interactivity(w.id, keyboard));
@@ -216,7 +243,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                             .max_height(sh as f32),
                         ..Default::default()
                     }));
-                    self.windows.push(OWin { id, output: name.clone(), geometry, input, keyboard, hidden });
+                    if blur.is_some() {
+                        tasks.push(set_blur_region(id, blur.clone()).discard());
+                    }
+                    self.windows.push(OWin { id, output: name.clone(), geometry, input, blur, keyboard, hidden });
                 }
             }
         }

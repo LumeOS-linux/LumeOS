@@ -1,7 +1,6 @@
-//! LumeOS top-left Application Menu (matches `data-pop="app"` in
-//! `docs/topbar-tahoe.html`): opens directly underneath the active app chip on
-//! the top-left of the bar with About, Settings, New Window, Full Screen /
-//! Tile, Hide, and Quit actions + right-aligned keyboard shortcut hints.
+//! LumeOS top-left Application Menu: opens directly underneath the active app
+//! name on the top-left of the bar with New Window, Full Screen / Tile, Hide,
+//! and Quit actions + right-aligned keyboard shortcut hints.
 
 use std::time::{Duration, Instant};
 
@@ -10,8 +9,7 @@ use cosmic::app::Task;
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::mouse_area;
 use cosmic::iced::{Alignment, Color, Event, Length, Padding, Subscription, event, window};
-use cosmic::widget::{self, container, svg, text};
-use lume_shell_core::detached;
+use cosmic::widget::{self, container, text};
 use lume_shell_core::winmenu::{self, Action as WinAction, Target};
 use lume_ui::palette;
 use lume_ui::shell::menu_plate::MenuPlate;
@@ -26,12 +24,6 @@ const CARD_RADIUS: f32 = 12.0;
 const ROW_H: f32 = tm::ROW_H;
 const PAD: f32 = tm::CARD_PAD;
 const AFTER_CLOSE: Duration = Duration::from_millis(40);
-
-static INFO_CIRCLE_SVG: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
-    svg::Handle::from_memory(
-        &br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><line x1="8" y1="7.2" x2="8" y2="11.2"/><circle cx="8" cy="4.9" r="0.7" fill="currentColor" stroke="none"/></svg>"##[..],
-    )
-});
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -53,8 +45,6 @@ pub enum KeyCmd {
 
 #[derive(Debug, Clone)]
 pub enum MenuAction {
-    About,
-    Settings,
     NewWindow,
     Window(WinAction),
 }
@@ -74,7 +64,6 @@ enum Row {
 #[derive(Debug, Clone, Copy)]
 enum IconKind {
     None,
-    InfoCircle,
     Symbol(&'static str),
 }
 
@@ -101,10 +90,6 @@ fn build_rows(app_name: &str, target: Option<&Target>) -> Vec<Row> {
         enabled,
     };
     vec![
-        item(IconKind::InfoCircle, format!("About {app_name}"), None, MenuAction::About, true),
-        Row::Sep,
-        item(IconKind::Symbol("gear_alt_fill"), "Settings…".into(), Some("⌘ ,"), MenuAction::Settings, true),
-        Row::Sep,
         item(IconKind::Symbol("desktop_windows"), "New Window".into(), Some("⌘ N"), MenuAction::NewWindow, has_win),
         item(
             IconKind::Symbol(if fullscreen { "fullscreen_exit" } else { "fullscreen" }),
@@ -152,8 +137,6 @@ impl AppMenu {
         run(async move {
             tokio::time::sleep(AFTER_CLOSE).await;
             match action {
-                MenuAction::About => detached::launch("lume-settings", ["about"]),
-                MenuAction::Settings => detached::launch("lume-settings", [] as [&str; 0]),
                 MenuAction::NewWindow => {
                     if !class.is_empty() {
                         let _ = tokio::process::Command::new("gtk-launch").arg(&class).spawn();
@@ -179,7 +162,7 @@ impl Surface for AppMenu {
     const RADIUS: f32 = CARD_RADIUS;
 
     fn max_height(&self, _screen: &Screen) -> f32 {
-        self.card_h().max(260.0)
+        self.card_h().max(180.0)
     }
 
     fn on_open(&mut self, shared: &Shared, _screen: &Screen) -> Task<Msg> {
@@ -311,11 +294,6 @@ fn menu_row<'a>(
 
     let glyph: Element<'a, Msg> = match icon {
         IconKind::None => widget::Space::new().width(14).height(14).into(),
-        IconKind::InfoCircle => svg(INFO_CIRCLE_SVG.clone())
-            .width(14)
-            .height(14)
-            .class(cosmic::style::Svg::Custom(std::rc::Rc::new(move |_| svg::Style { color: Some(ic_ink) })))
-            .into(),
         IconKind::Symbol(name) => kit::icon(name, 14.0, ic_ink),
     };
 

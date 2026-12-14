@@ -33,9 +33,17 @@ async fn focus(address: &str) {
     hypr::dispatch(&format!("hl.dsp.focus({{window={}}})", sel(address))).await;
 }
 
-/// A window to its desktop's minimized workspace.
+/// A window to its desktop's minimized workspace (runs `MinimizeWindow` Genie
+/// GPU animation via `lume-winanim` when available, else silent move).
 pub async fn minimize(address: &str, ws: i32) {
-    move_window(address, &format!("'special:min{ws}'"), false).await;
+    if address.is_empty() || address == "0x0" {
+        return;
+    }
+    let s = sel(address);
+    hypr::dispatch(&format!(
+        "function() if MinimizeWindow then MinimizeWindow({s}) else hl.dispatch(hl.dsp.window.move({{window={s}, workspace='special:min{ws}', follow=false}})) end end"
+    ))
+    .await;
 }
 
 /// A minimized window back to its desktop, focused.

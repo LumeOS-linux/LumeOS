@@ -137,6 +137,22 @@ impl Surface for Clipsync {
     type Msg = Msg;
     const WIDTH: f32 = 340.0;
 
+    fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
+        // One-shot initial snapshot of peers & clipboard history; stream drops immediately.
+        cosmic::iced::Task::future(async {
+            use cosmic::iced::futures::StreamExt;
+            let mut s = std::pin::pin!(clipsync::watch());
+            tokio::time::timeout(std::time::Duration::from_secs(5), s.next())
+                .await
+                .ok()
+                .flatten()
+        })
+        .then(|opt| match opt {
+            Some((hub, items)) => Task::done(cosmic::Action::App(Msg::Changed(hub, items))),
+            None => Task::none(),
+        })
+    }
+
     fn on_open(&mut self, _: &Shared, _: &Screen) -> Task<Msg> {
         self.now = chrono::Local::now();
         self.last_error = None;

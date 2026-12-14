@@ -16,5 +16,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 log = "0.4"
 env_logger = "0.11"
 resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

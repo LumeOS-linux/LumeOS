@@ -188,6 +188,14 @@ impl Surface for Wifi {
     const NAMESPACE: &'static str = "lume_wifi_island";
     const WIDTH: f32 = 300.0;
 
+    fn on_warm(&mut self, shared: &Shared) -> Task<Msg> {
+        if !shared.sv.net.wifi_enabled {
+            return Task::none();
+        }
+        // One-shot read of NetworkManager's cached AP list (no active radio scan).
+        cosmic::task::future(async { Msg::Aps(net::access_points().await) })
+    }
+
     fn on_open(&mut self, shared: &Shared, _: &Screen) -> Task<Msg> {
         self.animations = shared.animations;
         self.wifi_override = None;

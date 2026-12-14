@@ -850,6 +850,15 @@ impl Surface for ControlCenter {
         Self::MAX_HEIGHT.min((screen.height - super::TOP - super::BLEED).max(AUDIO_VIEW_H))
     }
 
+    fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
+        self.settings = CcSettings::load();
+        // Stagger slightly after Display's boot probe so two ddcutil runs never contend on /dev/i2c-*.
+        cosmic::task::future(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            Msg::BrightnessOutputs(brightness::outputs().await)
+        })
+    }
+
     fn on_open(&mut self, _: &Shared, _: &Screen) -> Task<Msg> {
         // View resets on open (while opacity is still ~0) rather than on close,
         // matching ControlCenter.qml's glitch-free exit fade.

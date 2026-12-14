@@ -17,7 +17,7 @@ use cosmic::iced::core::widget::{Operation, Tree, tree};
 use cosmic::iced::core::{Clipboard, Layout, Shell, Size, Vector, Widget, layout, overlay, renderer};
 use cosmic::iced::widget::{row, stack};
 use cosmic::iced::{Alignment, Border, Color, Event, Length, Padding, Point, Rectangle, Shadow, Subscription, event, mouse, window};
-use cosmic::widget::{self, container, image, mouse_area, svg, text};
+use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::Element;
 use lume_settings_core::store;
 use lume_shell_core::{audio, desks, hypr, icons, media, net, shell, tray};
@@ -25,13 +25,505 @@ use lume_ui::anim;
 
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
 
+/// Unified height (30 px inside the 38 px topbar -> 4 px top & bottom gap)
+/// shared by left/right islands, the floating Dynamic Island pill and its orb.
+const ISLAND_H: f32 = crate::PILL_H + 2.0;
+
+/// Visual style of the topbar surface (`settings.json` `topbar_style`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TopbarStyle {
+    #[default]
+    Glass,
+    Transparent,
+    Islands,
+    MultiIslands,
+    Floating,
+    Solid,
+}
+
+impl TopbarStyle {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "transparent" | "tahoe" | "none" => Self::Transparent,
+            "islands" => Self::Islands,
+            "multi_islands" | "multi-islands" | "multi" => Self::MultiIslands,
+            "floating" => Self::Floating,
+            "solid" => Self::Solid,
+            _ => Self::Glass,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Glass => "glass",
+            Self::Transparent => "transparent",
+            Self::Islands => "islands",
+            Self::MultiIslands => "multi_islands",
+            Self::Floating => "floating",
+            Self::Solid => "solid",
+        }
+    }
+}
+
+/// Adaptive text/icon ink in `Transparent` (Tahoe) topbar mode (`topbar_tahoe_ink`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TahoeInk {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl TahoeInk {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" | "white" => Self::Light,
+            "dark" | "black" => Self::Dark,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+/// Visual style of the Dynamic Island capsule (`settings.json` `island_style`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IslandStyle {
+    #[default]
+    Floating,
+    Notch,
+    Compact,
+    Hidden,
+}
+
+impl IslandStyle {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "notch" => Self::Notch,
+            "compact" => Self::Compact,
+            "hidden" | "auto-hide" | "autohide" => Self::Hidden,
+            _ => Self::Floating,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Floating => "floating",
+            Self::Notch => "notch",
+            Self::Compact => "compact",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
+/// Surface skin of the Dynamic Island (`settings.json` `island_skin`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IslandSkin {
+    #[default]
+    Obsidian,
+    Frosted,
+}
+
+impl IslandSkin {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "frosted" | "glass" | "adaptive" => Self::Frosted,
+            _ => Self::Obsidian,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Obsidian => "obsidian",
+            Self::Frosted => "frosted",
+        }
+    }
+}
+
+/// Spring animation curve of the Dynamic Island (`settings.json` `island_physics`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IslandPhysics {
+    #[default]
+    Ios,
+    Snappy,
+    Reduced,
+}
+
+impl IslandPhysics {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "snappy" | "fast" | "tahoe" => Self::Snappy,
+            "reduced" | "reduce" | "off" | "none" => Self::Reduced,
+            _ => Self::Ios,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Snappy => "snappy",
+            Self::Reduced => "reduced",
+        }
+    }
+}
+
+/// Live activity side orbs supported beside the Dynamic Island (up to 4 simultaneous).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OrbKind {
+    Media,
+    Focus,
+    Shelf,
+    Buds,
+}
+
+impl OrbKind {
+    pub const ALL: [OrbKind; 4] = [OrbKind::Media, OrbKind::Focus, OrbKind::Shelf, OrbKind::Buds];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "media" | "live" => Some(Self::Media),
+            "focus" | "pomo" | "timer" => Some(Self::Focus),
+            "shelf" => Some(Self::Shelf),
+            "buds" | "audio" | "headphones" => Some(Self::Buds),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::Focus => "focus",
+            Self::Shelf => "shelf",
+            Self::Buds => "buds",
+        }
+    }
+
+    pub fn tab(self) -> &'static str {
+        match self {
+            Self::Media => "live",
+            Self::Focus => "focus",
+            Self::Shelf => "shelf",
+            Self::Buds => "devices",
+        }
+    }
+}
+
+/// Side and inside-out order of the 4 Dynamic Island orbs (`island_orbs_left` / `island_orbs_right`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrbLayout {
+    pub left: [Option<OrbKind>; 4],
+    pub left_len: usize,
+    pub right: [Option<OrbKind>; 4],
+    pub right_len: usize,
+}
+
+impl Default for OrbLayout {
+    fn default() -> Self {
+        Self {
+            left: [None; 4],
+            left_len: 0,
+            right: [Some(OrbKind::Media), Some(OrbKind::Focus), Some(OrbKind::Shelf), Some(OrbKind::Buds)],
+            right_len: 4,
+        }
+    }
+}
+
+impl OrbLayout {
+    pub fn parse(v: &serde_json::Value) -> Self {
+        let mut out = Self { left: [None; 4], left_len: 0, right: [None; 4], right_len: 0 };
+        let mut seen = [false; 4];
+        let idx = |k: OrbKind| match k {
+            OrbKind::Media => 0,
+            OrbKind::Focus => 1,
+            OrbKind::Shelf => 2,
+            OrbKind::Buds => 3,
+        };
+        let has_any = v.get("island_orbs_left").is_some() || v.get("island_orbs_right").is_some();
+        if !has_any {
+            return Self::default();
+        }
+        if let Some(arr) = v.get("island_orbs_left").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(k) = item.as_str().and_then(OrbKind::parse)
+                    && !seen[idx(k)]
+                    && out.left_len < 4
+                {
+                    seen[idx(k)] = true;
+                    out.left[out.left_len] = Some(k);
+                    out.left_len += 1;
+                }
+            }
+        }
+        if let Some(arr) = v.get("island_orbs_right").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(k) = item.as_str().and_then(OrbKind::parse)
+                    && !seen[idx(k)]
+                    && out.right_len < 4
+                {
+                    seen[idx(k)] = true;
+                    out.right[out.right_len] = Some(k);
+                    out.right_len += 1;
+                }
+            }
+        }
+        // Any missing orb defaults to the right side so all 4 always have a home.
+        for k in OrbKind::ALL {
+            if !seen[idx(k)] && out.right_len < 4 {
+                seen[idx(k)] = true;
+                out.right[out.right_len] = Some(k);
+                out.right_len += 1;
+            }
+        }
+        out
+    }
+
+    pub fn left_items(&self) -> Vec<OrbKind> {
+        self.left[..self.left_len].iter().flatten().copied().collect()
+    }
+
+    pub fn right_items(&self) -> Vec<OrbKind> {
+        self.right[..self.right_len].iter().flatten().copied().collect()
+    }
+
+    pub fn side_of(&self, kind: OrbKind) -> bool {
+        // true = left, false = right
+        self.left[..self.left_len].iter().any(|k| *k == Some(kind))
+    }
+
+    pub fn move_orb(self, kind: OrbKind, to_left: bool, insert_at: Option<usize>) -> Self {
+        let mut l: Vec<OrbKind> = self.left_items().into_iter().filter(|&k| k != kind).collect();
+        let mut r: Vec<OrbKind> = self.right_items().into_iter().filter(|&k| k != kind).collect();
+        let target = if to_left { &mut l } else { &mut r };
+        let pos = insert_at.unwrap_or(target.len()).min(target.len());
+        target.insert(pos, kind);
+        let mut out = Self { left: [None; 4], left_len: 0, right: [None; 4], right_len: 0 };
+        for k in l.into_iter().take(4) {
+            out.left[out.left_len] = Some(k);
+            out.left_len += 1;
+        }
+        for k in r.into_iter().take(4) {
+            out.right[out.right_len] = Some(k);
+            out.right_len += 1;
+        }
+        out
+    }
+
+    pub fn save(self) {
+        let left_v: Vec<serde_json::Value> = self.left_items().into_iter().map(|k| serde_json::Value::String(k.as_str().into())).collect();
+        let right_v: Vec<serde_json::Value> = self.right_items().into_iter().map(|k| serde_json::Value::String(k.as_str().into())).collect();
+        let mut st = store::Store::open(store::default_path());
+        st.allow_create();
+        let _ = st.set("island_orbs_left", serde_json::Value::Array(left_v));
+        let _ = st.set("island_orbs_right", serde_json::Value::Array(right_v));
+    }
+}
+
+/// Active live modules shown inside the Dynamic Island (`settings.json` `island_modules`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IslandModules {
+    pub media: bool,
+    pub shelf: bool,
+    pub focus: bool,
+    pub mirror: bool,
+}
+
+impl Default for IslandModules {
+    fn default() -> Self {
+        Self { media: true, shelf: true, focus: true, mirror: true }
+    }
+}
+
+impl IslandModules {
+    pub fn parse(v: &serde_json::Value) -> Self {
+        let Some(arr) = v.get("island_modules").and_then(|x| x.as_array()) else {
+            return Self::default();
+        };
+        let mut m = Self { media: false, shelf: false, focus: false, mirror: false };
+        for item in arr {
+            match item.as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                "media" | "live" => m.media = true,
+                "shelf" => m.shelf = true,
+                "focus" => m.focus = true,
+                "mirror" => m.mirror = true,
+                _ => {}
+            }
+        }
+        if !m.media && !m.shelf && !m.focus && !m.mirror {
+            m.media = true;
+        }
+        m
+    }
+
+    pub fn enabled_keys(self) -> Vec<&'static str> {
+        let mut v = Vec::with_capacity(4);
+        if self.media { v.push("live"); }
+        if self.shelf { v.push("shelf"); }
+        if self.focus { v.push("focus"); }
+        if self.mirror { v.push("mirror"); }
+        if v.is_empty() { v.push("live"); }
+        v
+    }
+}
+
+/// Live Topbar & Dynamic Island configuration read from `~/.config/lumeos/settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TopbarConfig {
+    pub topbar_style: TopbarStyle,
+    pub island_enabled: bool,
+    pub island_skin: IslandSkin,
+    pub island_style: IslandStyle,
+    pub island_physics: IslandPhysics,
+    pub island_ambient: bool,
+    pub island_auto_hide_idle: bool,
+    pub island_max_orbs: u8,
+    pub island_orbs: OrbLayout,
+    pub island_modules: IslandModules,
+    pub topbar_tahoe_ink: TahoeInk,
+    pub topbar_tahoe_scrim: bool,
+    pub topbar_tahoe_scrim_opacity: f32,
+    pub topbar_border: bool,
+    pub topbar_radius: f32,
+    pub topbar_margin: f32,
+    pub island_dual_orb: bool,
+    pub island_actionable_toasts: bool,
+    pub island_huds: bool,
+    pub topbar_show_app: bool,
+    pub topbar_show_tray: bool,
+    pub topbar_battery_pct: bool,
+    pub topbar_clock_date: bool,
+    pub topbar_clock_seconds: bool,
+}
+
+impl Default for TopbarConfig {
+    fn default() -> Self {
+        Self {
+            topbar_style: TopbarStyle::Glass,
+            island_enabled: true,
+            island_skin: IslandSkin::Obsidian,
+            island_style: IslandStyle::Floating,
+            island_physics: IslandPhysics::Ios,
+            island_ambient: true,
+            island_auto_hide_idle: false,
+            island_max_orbs: 4,
+            island_orbs: OrbLayout::default(),
+            island_modules: IslandModules::default(),
+            topbar_tahoe_ink: TahoeInk::Auto,
+            topbar_tahoe_scrim: false,
+            topbar_tahoe_scrim_opacity: 0.22,
+            topbar_border: true,
+            topbar_radius: 11.0,
+            topbar_margin: 6.0,
+            island_dual_orb: true,
+            island_actionable_toasts: true,
+            island_huds: true,
+            topbar_show_app: true,
+            topbar_show_tray: true,
+            topbar_battery_pct: true,
+            topbar_clock_date: true,
+            topbar_clock_seconds: false,
+        }
+    }
+}
+
+impl TopbarConfig {
+    pub fn read() -> Self {
+        let Some(v) = shell::settings() else {
+            return Self::default();
+        };
+        let flag = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
+        let num = |k: &str, d: f32, lo: f32, hi: f32| {
+            v.get(k)
+                .and_then(|x| x.as_f64())
+                .map(|n| (n as f32).clamp(lo, hi))
+                .unwrap_or(d)
+        };
+        let island_style = v
+            .get("island_style")
+            .and_then(|x| x.as_str())
+            .map(IslandStyle::parse)
+            .unwrap_or_default();
+        let island_dual_orb = flag("island_dual_orb", true);
+        let island_max_orbs = v
+            .get("island_max_orbs")
+            .and_then(|x| x.as_u64())
+            .map(|n| n.min(4) as u8)
+            .unwrap_or(if island_dual_orb { 4 } else { 0 });
+        let island_auto_hide_idle = flag("island_auto_hide_idle", island_style == IslandStyle::Hidden);
+        Self {
+            topbar_style: v
+                .get("topbar_style")
+                .and_then(|x| x.as_str())
+                .map(TopbarStyle::parse)
+                .unwrap_or_default(),
+            island_enabled: flag("island_enabled", true),
+            // Locked to 100% opaque Obsidian design for maximum fluidity & zero blur overhead.
+            island_skin: IslandSkin::Obsidian,
+            island_style,
+            island_physics: v
+                .get("island_physics")
+                .and_then(|x| x.as_str())
+                .map(IslandPhysics::parse)
+                .unwrap_or_default(),
+            island_ambient: flag("island_ambient", true),
+            island_auto_hide_idle,
+            island_max_orbs,
+            island_orbs: OrbLayout::parse(&v),
+            island_modules: IslandModules::parse(&v),
+            topbar_tahoe_ink: v
+                .get("topbar_tahoe_ink")
+                .and_then(|x| x.as_str())
+                .map(TahoeInk::parse)
+                .unwrap_or_default(),
+            topbar_tahoe_scrim: flag("topbar_tahoe_scrim", false),
+            topbar_tahoe_scrim_opacity: num("topbar_tahoe_scrim_opacity", 0.22, 0.04, 0.75),
+            topbar_border: flag("topbar_border", true),
+            topbar_radius: num("topbar_radius", 11.0, 6.0, 16.0),
+            topbar_margin: num("topbar_margin", 6.0, 0.0, 16.0),
+            island_dual_orb,
+            island_actionable_toasts: flag("island_actionable_toasts", true),
+            island_huds: flag("island_huds", true),
+            topbar_show_app: flag("topbar_show_app", true),
+            topbar_show_tray: flag("topbar_show_tray", true),
+            topbar_battery_pct: flag("topbar_battery_pct", true),
+            topbar_clock_date: flag("topbar_clock_date", true),
+            topbar_clock_seconds: flag("topbar_clock_seconds", false),
+        }
+    }
+
+    /// Atomically writes one key into `~/.config/lumeos/settings.json`.
+    pub fn write_setting(key: &str, value: serde_json::Value) {
+        let mut st = store::Store::open(store::default_path());
+        st.allow_create();
+        if let Err(e) = st.set(key, value) {
+            log::warn!("topbar setting write ({key}): {e}");
+        }
+    }
+}
+
 /// What the topbar reads of the services (main keeps them).
+#[derive(Clone)]
 pub struct Ctx<'a> {
     /// The services' states (services.rs): a new service there is a new
     /// field here, with nothing else to wire.
     pub sv: &'a crate::services::Services,
     pub media: &'a media::State,
+    pub island: surfaces::island::PillState,
+    /// True while the unified expanded Dynamic Island layer surface is open.
+    pub island_open: bool,
+    /// Smooth opacity `[0..1]` for companion side orbs while the Dynamic Island
+    /// expands/collapses so neighbor orbs emerge smoothly instead of vanishing.
+    pub island_orb_alpha: f32,
+    /// Effective look for bare items sitting on the topbar (may have adaptive Tahoe ink).
     pub look: Look,
+    /// Base system palette for self-backed Tactile Card surfaces (Dynamic Island pill, floating islands).
+    pub base_look: Look,
+    pub config: TopbarConfig,
     pub now: chrono::DateTime<chrono::Local>,
 }
 
@@ -51,6 +543,8 @@ pub enum Dragged {
     App { addresses: Vec<String>, ws: i32, minimized: bool },
     /// A segment of the connections group, to another place in it.
     Group(Seg),
+    /// A Dynamic Island side orb dragged between Left and Right sides of the pill.
+    Orb(OrbKind),
 }
 
 #[derive(Debug)]
@@ -93,6 +587,8 @@ pub enum Msg {
     /// Middle click on a tray item (SNI `SecondaryActivate`).
     TrayMiddle(usize),
     FocusWorkspace(i32),
+    /// Toggle Hyprland's default special workspace (`special:special`, Super+A).
+    ToggleSpecial,
     FocusWindow(String),
     /// A press on a pill or an app icon: a drag or, released in place, a click.
     DragStart(Dragged),
@@ -142,8 +638,16 @@ pub enum Msg {
     TrayMeasured(u64, Option<Rectangle>, Option<Rectangle>),
     /// Click action forwarded from `surfaces::trayflyout`.
     TrayFlyoutAction(surfaces::trayflyout::Action),
-    /// Lightweight ~4.5 fps tick for the Dynamic Island audio equalizer while playing.
+    /// Smooth ~36 fps tick for the native GPU Dynamic Island audio equalizer while playing.
     EqTick,
+    /// Open the Dynamic Island directly on a specific tab (e.g. clicking the Pomodoro orb).
+    OpenIslandTab(&'static str),
+    /// Scroll wheel on the collapsed Dynamic Island pill cycles between live views.
+    IslandScroll(f32),
+    /// Measured bounds of the main Dynamic Island pill (for orb left/right drag).
+    IslandBounds(Option<Rectangle>),
+    /// Liquid swallow pulse on the Dynamic Island pill when a popup is absorbed into it.
+    IslandAbsorb,
 }
 
 #[allow(dead_code)]
@@ -210,6 +714,22 @@ pub struct Topbar {
     pub ws_switch: RefCell<crate::halo::Switch>,
     /// Phase accumulator for the Dynamic Island audio equalizer bars.
     eq_phase: f32,
+    /// Currently scrolled compact preview tab on the collapsed Dynamic Island (`None` = auto priority).
+    island_view: Option<&'static str>,
+    /// Debounce timestamp for collapsed Dynamic Island scroll cycling.
+    island_scroll_at: Option<Instant>,
+    /// Measured bounds of the main Dynamic Island pill during an orb drag.
+    island_bounds: Option<Rectangle>,
+    /// Live preview of orb layout while dragging a side orb across the pill.
+    orb_drag_layout: Option<OrbLayout>,
+    /// Start timestamp of the liquid swallow pulse when a popup is absorbed by the island.
+    island_absorb_at: Option<Instant>,
+    /// Smoothly animated wake progress for the dormant frosted idle island (`0.0` = 48×7 handle, `1.0` = 88×23 "Open Hub").
+    island_idle_hover: f32,
+    /// Velocity for the 2nd-order spring waking/sleeping the idle handle.
+    island_idle_vel: f32,
+    /// Last animation frame timestamp while waking/sleeping the idle handle (`None` = 0 FPS at rest).
+    island_idle_anim_at: Option<Instant>,
 }
 
 impl Topbar {
@@ -251,6 +771,14 @@ impl Topbar {
             presence: RefCell::new(Presence::new()),
             ws_switch: RefCell::new(crate::halo::Switch::default()),
             eq_phase: 0.0,
+            island_view: None,
+            island_scroll_at: None,
+            island_bounds: None,
+            orb_drag_layout: None,
+            island_absorb_at: None,
+            island_idle_hover: 0.0,
+            island_idle_vel: 0.0,
+            island_idle_anim_at: None,
         };
         t.read_settings();
         t
@@ -337,121 +865,264 @@ impl Topbar {
         }
     }
 
-    /// LumeOS Dynamic Island: deep obsidian top-center capsule showing live
-    /// recording, active media (with animated 4-bar equalizer), or calm focused
-    /// app status, plus a detached secondary orb when two activities coexist.
+    /// LumeOS Dynamic Island (iOS Obsidian default / Frosted): minimalist idle
+    /// capsule, scroll-to-cycle compact views, normal SF Pro typography, and up
+    /// to 4 simultaneous draggable side orbs (`media`, `focus`, `shelf`, `buds`).
+    /// Hides cleanly when disabled (`island_enabled = false`) or while the
+    /// unified expanded island surface is open (`s.island_open`).
     fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
+        use lume_ui::text::{self as ui_text, Style as TextStyle};
+
+        if !s.config.island_enabled {
+            return widget::Space::new().width(0).height(0).into();
+        }
+        if s.island_open && s.island_orb_alpha <= 0.01 {
+            return widget::Space::new().width(0).height(0).into();
+        }
+
+        let style = s.config.island_style;
+        let is_compact = style == IslandStyle::Compact;
+        let is_notch = style == IslandStyle::Notch;
+        let obsidian = s.config.island_skin == IslandSkin::Obsidian;
+
+        let pill_look = s.base_look;
         let hovered = self.hover == Some(Seg::Island);
-        let bg = if hovered {
-            Color::from_rgba(0.095, 0.110, 0.145, 0.96)
+        let dark = obsidian || pill_look.dark;
+
+        let (bg, edge, shadow_color, fg, fg_muted, eq_color) = if obsidian {
+            let bg = if hovered {
+                Color::from_rgb(0.048, 0.055, 0.076)
+            } else {
+                Color::from_rgb(0.020, 0.024, 0.035)
+            };
+            let edge = if hovered {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.04)
+            };
+            (
+                bg,
+                edge,
+                Color::from_rgba(0.0, 0.0, 0.0, 0.22),
+                Color::WHITE,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.62),
+                Color::from_rgb8(0xFF, 0x6B, 0x63),
+            )
+        } else if pill_look.dark {
+            let bg = if hovered {
+                Color::from_rgb(0.130, 0.142, 0.182)
+            } else {
+                Color::from_rgb(0.095, 0.104, 0.135)
+            };
+            let edge = if hovered {
+                Color { a: 0.16, ..pill_look.accent }
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+            };
+            (
+                bg,
+                edge,
+                Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+                Color::from_rgb8(0xF5, 0xF7, 0xFC),
+                Color::from_rgba(0.922, 0.941, 0.980, 0.66),
+                Color::from_rgb8(0xFF, 0x6B, 0x63),
+            )
         } else {
-            Color::from_rgba(0.051, 0.059, 0.078, 0.94)
+            let bg = if hovered {
+                Color::WHITE
+            } else {
+                Color::from_rgb(0.962, 0.972, 0.990)
+            };
+            let edge = if hovered {
+                Color { a: 0.18, ..pill_look.accent }
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.08)
+            };
+            (
+                bg,
+                edge,
+                Color::from_rgba(0.039, 0.078, 0.165, 0.12),
+                Color::from_rgb8(0x12, 0x15, 0x1C),
+                Color::from_rgba(0.071, 0.082, 0.110, 0.62),
+                pill_look.accent,
+            )
         };
-        let edge = Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.18 } else { 0.12 });
-        let fg = Color::from_rgb(0.945, 0.961, 0.980);
-        let fg_muted = Color::from_rgba(0.922, 0.922, 0.961, 0.62);
-        let green = Color::from_rgb(0.188, 0.820, 0.345);
-        let coral = Color::from_rgb(0.984, 0.443, 0.522);
-        let warm_eq = Color::from_rgb(1.0, 0.431, 0.306);
+
+        let accent = pill_look.accent;
+        let good = Color::from_rgb8(0x30, 0xD1, 0x58);
+        let amber = Color::from_rgb8(0xF5, 0x9E, 0x0B);
+        let red = if dark { Color::from_rgb8(0xFF, 0x45, 0x3A) } else { Color::from_rgb8(0xE5, 0x39, 0x35) };
 
         let now_unix = chrono::Utc::now().timestamp();
         let rec_since = s.sv.sys.screenrec.or(s.sv.sys.voice);
-        let is_rec = rec_since.is_some() || s.sv.sys.transcribing;
         let media = s.media.current();
+        let pomo_on = s.island.pomo_running;
+        let activity = s.island.activity.as_ref();
 
-        let (inner, on_right): (Element<'a, Msg>, Msg) = if let Some(since) = rec_since {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Primary {
+            Rec,
+            Activity,
+            Media,
+            Shelf,
+            Focus,
+            Mirror,
+            Idle,
+        }
+
+        let make_dot = |sz: f32, c: Color| -> Element<'a, Msg> {
+            container(widget::Space::new())
+                .width(sz)
+                .height(sz)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(c.into()),
+                    border: Border { radius: (sz / 2.0).into(), ..Default::default() },
+                    ..Default::default()
+                })))
+                .into()
+        };
+
+        // Resolve scrolled preview override (cleared automatically if disabled)
+        let scrolled_view = self.island_view.filter(|&v| match v {
+            "live" => s.config.island_modules.media,
+            "shelf" => s.config.island_modules.shelf,
+            "focus" => s.config.island_modules.focus,
+            "mirror" => s.config.island_modules.mirror,
+            _ => false,
+        });
+
+        let (primary, inner, on_left, on_right): (Primary, Element<'a, Msg>, Msg, Msg) = if let Some(since) = rec_since {
             let secs = (now_unix - since).max(0);
             let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
             let is_screen = s.sv.sys.screenrec.is_some();
             let alpha = self.rec_dot_opacity();
-            let dot_color = Color { a: alpha, ..coral };
-            let dot = container(widget::Space::new())
-                .width(7)
-                .height(7)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(dot_color.into()),
-                    border: Border { radius: 4.0.into(), ..Default::default() },
-                    ..Default::default()
-                })));
-            let label_txt = if is_screen { "REC" } else { "Voice" };
+            let dot_color = Color { a: alpha, ..red };
+            let label_txt = if is_screen { "REC" } else { "Whisper" };
             let el = row![
-                dot,
-                text(label_txt)
-                    .size(11.5)
-                    .font(cosmic::font::bold())
-                    .class(cosmic::style::Text::Color(coral)),
-                text(clock)
-                    .size(11.5)
-                    .font(cosmic::font::semibold())
+                make_dot(7.0, dot_color),
+                ui_text::emphasized(label_txt, TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
+                ui_text::subheadline(clock)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg_muted)),
             ]
-            .spacing(7)
+            .spacing(6)
             .align_y(Alignment::Center)
             .into();
-            let right_action = if is_screen {
-                Msg::Press(Seg::ScreenRec)
-            } else {
-                Msg::Press(Seg::Voice)
-            };
-            (el, right_action)
+            let right_action = if is_screen { Msg::Press(Seg::ScreenRec) } else { Msg::Press(Seg::Voice) };
+            (Primary::Rec, el, Msg::OpenIslandTab("live"), right_action)
         } else if s.sv.sys.transcribing {
-            let dot = container(widget::Space::new())
-                .width(7)
-                .height(7)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(coral.into()),
-                    border: Border { radius: 4.0.into(), ..Default::default() },
-                    ..Default::default()
-                })));
             let el = row![
-                dot,
-                text("Transcribing…")
-                    .size(12)
-                    .font(cosmic::font::semibold())
+                make_dot(7.0, accent),
+                ui_text::emphasized("Transcrevendo…", TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
             ]
-            .spacing(7)
+            .spacing(6)
             .align_y(Alignment::Center)
             .into();
-            (el, Msg::VoiceCancel)
+            (Primary::Rec, el, Msg::OpenIslandTab("live"), Msg::VoiceCancel)
+        } else if let Some(act) = activity {
+            let lead = svg(glyphs::lume_logo(eq_color)).width(11).height(11);
+            let mut parts: Vec<Element<'a, Msg>> = vec![
+                lead.into(),
+                ui_text::emphasized(surfaces::island::truncate_chars(&act.title, 18), TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg))
+                    .into(),
+            ];
+            if !act.badge.is_empty() {
+                let badge_bg = Color { a: if dark { 0.18 } else { 0.12 }, ..accent };
+                parts.push(
+                    container(
+                        ui_text::emphasized(surfaces::island::truncate_chars(&act.badge, 8), TextStyle::Footnote)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                            .class(cosmic::style::Text::Color(if dark { Color::WHITE } else { accent })),
+                    )
+                    .padding([1, 6])
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                        background: Some(badge_bg.into()),
+                        border: Border { radius: 5.0.into(), ..Default::default() },
+                        ..Default::default()
+                    })))
+                    .into(),
+                );
+            }
+            let el = row(parts).spacing(7).align_y(Alignment::Center).into();
+            (Primary::Activity, el, Msg::OpenIslandTab("live"), Msg::Noop)
+        } else if scrolled_view == Some("shelf") {
+            let n = s.island.shelf_count;
+            let cnt = if n == 1 { "1 arquivo".to_string() } else { format!("{n} arquivos") };
+            let el = row![
+                right::sym("folder_open", 12.0, Color::from_rgb8(0x60, 0xA5, 0xFA)),
+                ui_text::emphasized("Shelf", TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg)),
+                ui_text::subheadline(cnt)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg_muted)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into();
+            (Primary::Shelf, el, Msg::OpenIslandTab("shelf"), Msg::Noop)
+        } else if scrolled_view == Some("focus") {
+            let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
+            let el = row![
+                make_dot(7.0, amber),
+                ui_text::emphasized("Focus", TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg)),
+                ui_text::emphasized(clock, TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg_muted)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into();
+            (Primary::Focus, el, Msg::OpenIslandTab("focus"), Msg::Noop)
+        } else if scrolled_view == Some("mirror") {
+            let el = row![
+                right::sym("picture_in_picture", 12.0, fg_muted),
+                ui_text::emphasized("Mirror", TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg)),
+                ui_text::subheadline("Câmera")
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg_muted)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into();
+            (Primary::Mirror, el, Msg::OpenIslandTab("mirror"), Msg::Noop)
         } else if let Some(p) = media {
-            use cosmic::iced::gradient::Linear;
-            let raw = if p.title.trim().is_empty() {
-                p.identity.trim()
-            } else {
-                p.title.trim()
-            };
-            let title = surfaces::island::truncate_chars(raw, 18);
-            let artist = surfaces::island::truncate_chars(p.artist.trim(), 14);
-            let eq = svg(glyphs::equalizer(self.eq_phase, p.playing, warm_eq))
-                .width(14)
-                .height(12);
-            let art = container(right::sym("music_note", 10.0, Color::WHITE))
-                .width(18)
-                .height(18)
+            let raw = if p.title.trim().is_empty() { p.identity.trim() } else { p.title.trim() };
+            let title = surfaces::island::truncate_chars(raw, if is_compact { 12 } else { 17 });
+            let artist = if is_compact { String::new() } else { surfaces::island::truncate_chars(p.artist.trim(), 12) };
+            let eq = equalizer_bars(p.playing, self.animations, eq_color, 11.0);
+            let art_side = if is_compact { 16.0 } else { 19.0 };
+            let art_note = if is_compact { 9.0 } else { 10.0 };
+            let art_bg = Color::from_rgb8(0x93, 0x25, 0x1D);
+            let art = container(right::sym("music_note", art_note, Color::WHITE))
+                .width(art_side)
+                .height(art_side)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(|_| container::Style {
-                    background: Some(cosmic::iced::Background::Gradient(cosmic::iced::Gradient::Linear(
-                        Linear::new(cosmic::iced::Degrees(135.0))
-                            .add_stop(0.0, Color::from_rgb8(0xE8, 0x5D, 0x6F))
-                            .add_stop(1.0, Color::from_rgb8(0xC0, 0x39, 0x4E)),
-                    ))),
-                    border: Border { radius: 5.0.into(), ..Default::default() },
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(art_bg.into()),
+                    border: Border { radius: 5.5.into(), ..Default::default() },
                     ..Default::default()
                 })));
             let mut label_parts: Vec<Element<'a, Msg>> = vec![
-                text(title)
-                    .size(12)
-                    .font(cosmic::font::semibold())
+                ui_text::emphasized(title, TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg))
                     .into(),
             ];
             if !artist.is_empty() {
                 label_parts.push(
-                    text(format!("· {artist}"))
-                        .size(11.5)
+                    ui_text::subheadline(format!("· {artist}"))
                         .wrapping(cosmic::iced::widget::text::Wrapping::None)
                         .class(cosmic::style::Text::Color(fg_muted))
                         .into(),
@@ -459,64 +1130,172 @@ impl Topbar {
             }
             let el = row![
                 art,
-                row(label_parts).spacing(4).align_y(Alignment::Center),
+                row(label_parts).spacing(5).align_y(Alignment::Center),
                 eq,
             ]
             .spacing(8)
             .align_y(Alignment::Center)
             .into();
-            (el, Msg::MediaCmd(media::Command::PlayPause))
-        } else {
-            // Calm LumeOS idle island matching `compact-idle` in docs/topbar-tahoe.html.
-            let cyan = Color::from_rgb8(0x64, 0xD2, 0xFF);
-            let lead = cosmic::widget::svg(glyphs::sparkles(cyan)).width(12).height(12);
-            let status_dot = container(widget::Space::new())
-                .width(6)
-                .height(6)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(green.into()),
-                    border: Border { radius: 3.0.into(), ..Default::default() },
-                    ..Default::default()
-                })));
+            (Primary::Media, el, Msg::OpenIslandTab("live"), Msg::MediaCmd(media::Command::PlayPause))
+        } else if scrolled_view == Some("live") {
             let el = row![
-                lead,
-                text("LumeOS")
-                    .size(12)
-                    .font(cosmic::font::semibold())
-                    .class(cosmic::style::Text::Color(fg_muted)),
-                widget::Space::new().width(24),
-                status_dot,
+                right::sym("music_note", 11.5, fg_muted),
+                ui_text::emphasized("Now Playing", TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg)),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
             .into();
-            (el, Msg::Noop)
+            (Primary::Media, el, Msg::OpenIslandTab("live"), Msg::Noop)
+        } else if pomo_on {
+            let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
+            let el = row![
+                make_dot(7.0, amber),
+                ui_text::emphasized("Focus", TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg)),
+                ui_text::emphasized(clock, TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg_muted)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into();
+            (Primary::Focus, el, Msg::OpenIslandTab("focus"), Msg::OpenIslandTab("focus"))
+        } else {
+            // Ultra-minimalist iOS idle capsule: pure empty pill with no icon inside.
+            (Primary::Idle, widget::Space::new().width(0).height(0).into(), Msg::Press(Seg::Island), Msg::Noop)
         };
 
-        let capsule = container(inner)
+        let is_idle = primary == Primary::Idle;
+        if is_idle && (s.config.island_auto_hide_idle || style == IslandStyle::Hidden) {
+            return widget::Space::new().width(0).height(0).into();
+        }
+
+        // Subtle liquid swallow pulse when an island-docked popup gets absorbed into the pill!
+        let absorb_swell: f32 = self
+            .island_absorb_at
+            .and_then(|t0| {
+                let t = self.frame_now.saturating_duration_since(t0).as_secs_f32();
+                (t < 0.42).then(|| {
+                    // Single elastic swell + soft settle: peaks ~+0.55 around t=80ms, settles cleanly
+                    ((-9.5 * t).exp() * (16.0 * t).sin() * 1.85).clamp(-0.18, 1.0)
+                })
+            })
+            .unwrap_or(0.0);
+
+        let idle_h = if s.island_open { 0.0 } else { self.island_idle_hover.clamp(0.0, 1.0) };
+        let inner: Element<'a, Msg> = if is_idle {
+            if idle_h >= 0.35 {
+                let txt_a = ((idle_h - 0.35) / 0.65).clamp(0.0, 1.0);
+                ui_text::emphasized("Open Hub", TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94 * txt_a)))
+                    .into()
+            } else {
+                widget::Space::new().width(0).height(0).into()
+            }
+        } else {
+            inner
+        };
+
+        let base_pill_h = if is_idle {
+            let open_h = if is_notch { 24.0 } else { 24.0 };
+            8.0 + (open_h - 8.0) * idle_h
+        } else if is_notch {
+            32.0
+        } else if is_compact {
+            26.0
+        } else {
+            ISLAND_H
+        };
+        let pill_h = (base_pill_h + 2.2 * absorb_swell).clamp(8.0, 34.0);
+        let extra_pad = (7.5 * absorb_swell).max(0.0);
+        let pad_x = if is_idle {
+            (0.0, 0.0)
+        } else if is_compact {
+            (8.0 + extra_pad, 9.0 + extra_pad)
+        } else if is_notch {
+            (13.0 + extra_pad, 14.0 + extra_pad)
+        } else {
+            (9.0 + extra_pad, 11.0 + extra_pad)
+        };
+
+        // Solid Obsidian black idle capsule (exact integer 48×8 @ y=15, r=4) with the same
+        // crisp opaque rim border as "Open Hub" — 100% opaque fill + 100% opaque border means
+        // bit-identical pixel handoff with `island.rs` (zero double-blending, zero blink).
+        let (capsule_bg, pill_edge, capsule_shadow, border_w) = if is_idle {
+            let fbg = Color::from_rgb(0.020, 0.024, 0.035);
+            let boost = (0.12 * absorb_swell).max(0.0);
+            let fedge = Color::from_rgb(
+                (0.22 + boost).min(0.45),
+                (0.24 + boost).min(0.47),
+                (0.29 + boost).min(0.52),
+            );
+            let fshadow = Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.18 * idle_h),
+                offset: Vector::new(0.0, 1.0 * idle_h),
+                blur_radius: 5.0 * idle_h,
+            };
+            (fbg, fedge, fshadow, if is_notch { 0.0 } else { 0.75 })
+        } else {
+            let pe = if absorb_swell > 0.02 {
+                let boost = 0.16 * absorb_swell;
+                Color { a: (edge.a + boost).min(0.32), ..edge }
+            } else {
+                edge
+            };
+            let sh = Shadow {
+                color: shadow_color,
+                offset: Vector::new(0.0, 0.5),
+                blur_radius: 3.5,
+            };
+            (bg, pe, sh, if is_notch { 0.0 } else { 0.5 })
+        };
+
+        let radius = if is_notch {
+            let br = if is_idle { 7.0 + 5.0 * idle_h } else { 14.0 };
+            cosmic::iced::border::Radius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: br,
+                bottom_left: br,
+            }
+        } else {
+            (pill_h / 2.0).into()
+        };
+
+        let mut capsule = container(inner)
             .id(Seg::Island.id())
-            .height(26)
-            .padding(Padding { top: 0.0, bottom: 0.0, left: 10.0, right: 11.0 })
+            .height(pill_h)
+            .padding(Padding { top: 0.0, bottom: 0.0, left: pad_x.0, right: pad_x.1 })
+            .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bg.into()),
-                border: Border { radius: 13.0.into(), width: 1.0, color: edge },
-                shadow: Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.36),
-                    offset: Vector::new(0.0, 2.0),
-                    blur_radius: 12.0,
+                background: Some(capsule_bg.into()),
+                border: Border {
+                    radius,
+                    width: border_w,
+                    color: if is_notch { Color::TRANSPARENT } else { pill_edge },
                 },
+                shadow: capsule_shadow,
                 ..Default::default()
             })));
+        if is_idle {
+            let (rest_w, open_w) = if is_notch { (54.0, 94.0) } else { (48.0, 88.0) };
+            let idle_w = rest_w + (open_w - rest_w) * idle_h + 16.0 * absorb_swell;
+            capsule = capsule.width(idle_w.max(44.0));
+        }
 
         let mut main_area = mouse_area(capsule)
             .interaction(mouse::Interaction::Pointer)
             .on_enter(Msg::Hover(Some(Seg::Island)))
             .on_exit(Msg::HoverExit(Seg::Island))
-            .on_press(Msg::Press(Seg::Island))
+            .on_press(on_left)
             .on_right_press(on_right)
             .on_scroll(|d| {
-                Msg::Volume(match d {
+                Msg::IslandScroll(match d {
                     mouse::ScrollDelta::Lines { y, .. } => y,
                     mouse::ScrollDelta::Pixels { y, .. } => y,
                 })
@@ -524,39 +1303,167 @@ impl Topbar {
         if media.is_some() {
             main_area = main_area.on_middle_press(Msg::MediaCmd(media::Command::Next));
         }
-        let main_pill = bar_hit(main_area);
+        let main_pill: Element<'a, Msg> = if s.island_open {
+            // Preserve exact horizontal width for companion side orbs while
+            // `lume_island` owns the pill visuals on `Layer::Overlay`.
+            widget::motion(main_area).opacity(0.0).into()
+        } else if is_idle {
+            // Generous invisible hover target around the dormant 48×7 handle so
+            // waking it up is effortless and never flickers during growth.
+            let pad = (22.0 * (1.0 - idle_h)).max(4.0);
+            bar_hit_x(main_area, pad, pad)
+        } else {
+            bar_hit(main_area)
+        };
 
-        // Dual-activity mode: when recording and media run together, split a
-        // detached 26x26 obsidian squircle orb for live media next to the island.
-        if is_rec && let Some(p) = media {
-            let orb_bg = Color::from_rgba(0.051, 0.059, 0.078, 0.94);
-            let orb_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.13);
-            let orb = container(svg(glyphs::equalizer(self.eq_phase, p.playing, warm_eq)).width(13).height(11))
-                .id(Seg::Media.id())
-                .width(26)
-                .height(26)
+        // Up to 4 simultaneous live draggable side orbs (`media`, `focus`, `shelf`, `buds`).
+        let max_orbs = s.config.island_max_orbs as usize;
+        if max_orbs == 0 {
+            return main_pill;
+        }
+
+        let buds_pct: Option<i32> = if s.sv.buds.connected {
+            let l = s.sv.buds.left;
+            let r = s.sv.buds.right;
+            match (l >= 0, r >= 0) {
+                (true, true) => Some((l + r) / 2),
+                (true, false) => Some(l),
+                (false, true) => Some(r),
+                (false, false) => None,
+            }
+        } else {
+            None
+        };
+
+        let is_orb_active = |k: OrbKind| -> bool {
+            match k {
+                OrbKind::Media => media.is_some() && primary != Primary::Media,
+                OrbKind::Focus => pomo_on && primary != Primary::Focus,
+                OrbKind::Shelf => s.island.shelf_count > 0 && primary != Primary::Shelf,
+                OrbKind::Buds => s.sv.buds.connected,
+            }
+        };
+
+        // Respect max_orbs priority order (Media, Focus, Shelf, Buds)
+        let mut allowed = Vec::with_capacity(max_orbs);
+        for k in OrbKind::ALL {
+            if is_orb_active(k) && allowed.len() < max_orbs {
+                allowed.push(k);
+            }
+        }
+        if allowed.is_empty() {
+            return main_pill;
+        }
+
+        let orb_h = if is_compact { 26.0 } else { ISLAND_H };
+        let layout = self.orb_drag_layout.unwrap_or(s.config.island_orbs);
+        let dragging_orb = match &self.drag {
+            Some(Drag { what: Dragged::Orb(k), active: true, .. }) => Some(*k),
+            _ => None,
+        };
+
+        let build_orb = |kind: OrbKind| -> Element<'a, Msg> {
+            let is_dragged = dragging_orb == Some(kind);
+            let orb_edge = if is_dragged {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.42)
+            } else {
+                edge
+            };
+            let content: Element<'a, Msg> = match kind {
+                OrbKind::Media => {
+                    let playing = media.is_some_and(|p| p.playing);
+                    equalizer_bars(playing, self.animations, eq_color, 10.0)
+                }
+                OrbKind::Focus => {
+                    let clock = format!("{:02}:{:02}", s.island.pomo_secs / 60, s.island.pomo_secs % 60);
+                    row![
+                        make_dot(6.5, amber),
+                        ui_text::emphasized(clock, TextStyle::Footnote)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                            .class(cosmic::style::Text::Color(fg)),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+                OrbKind::Shelf => {
+                    row![
+                        right::sym("folder_open", 11.0, Color::from_rgb8(0x60, 0xA5, 0xFA)),
+                        ui_text::emphasized(s.island.shelf_count.to_string(), TextStyle::Footnote)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                            .class(cosmic::style::Text::Color(fg)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+                OrbKind::Buds => {
+                    let pct_txt = buds_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "Buds".to_string());
+                    row![
+                        right::sym("headphones", 11.5, good),
+                        ui_text::emphasized(pct_txt, TextStyle::Footnote)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                            .class(cosmic::style::Text::Color(good)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+            };
+
+            let pad_h = match kind {
+                OrbKind::Media => 0.0,
+                _ => 8.0,
+            };
+            let mut orb = container(content)
+                .height(orb_h)
+                .padding(Padding { top: 0.0, bottom: 0.0, left: pad_h, right: pad_h })
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(orb_bg.into()),
-                    border: Border { radius: 10.0.into(), width: 1.0, color: orb_edge },
+                    background: Some(bg.into()),
+                    border: Border { radius: (orb_h / 2.0).into(), width: 0.5, color: orb_edge },
                     shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.30),
-                        offset: Vector::new(0.0, 2.0),
-                        blur_radius: 10.0,
+                        color: shadow_color,
+                        offset: Vector::new(0.0, 0.5),
+                        blur_radius: 3.5,
                     },
                     ..Default::default()
                 })));
-            let orb_hit = bar_hit(
-                mouse_area(orb)
-                    .interaction(mouse::Interaction::Pointer)
-                    .on_press(Msg::Press(Seg::Media))
-                    .on_right_press(Msg::MediaCmd(media::Command::PlayPause)),
-            );
-            return row![main_pill, orb_hit].spacing(6).align_y(Alignment::Center).into();
+            if kind == OrbKind::Media {
+                orb = orb.width(orb_h);
+            }
+
+            let mut area = mouse_area(orb)
+                .interaction(if is_dragged { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
+                .on_press(Msg::DragStart(Dragged::Orb(kind)));
+            if kind == OrbKind::Media {
+                area = area.on_right_press(Msg::MediaCmd(media::Command::PlayPause));
+            }
+            let hit = bar_hit(area);
+            if s.island_orb_alpha < 0.995 {
+                widget::motion(hit).opacity(s.island_orb_alpha.clamp(0.0, 1.0)).into()
+            } else {
+                hit
+            }
+        };
+
+        // Left orbs: inside-out order means index 0 sits right next to the pill,
+        // so visual left-to-right order is `left.rev()`.
+        let mut cluster: Vec<Element<'a, Msg>> = Vec::new();
+        for kind in layout.left_items().into_iter().rev() {
+            if allowed.contains(&kind) {
+                cluster.push(build_orb(kind));
+            }
+        }
+        cluster.push(main_pill);
+        for kind in layout.right_items() {
+            if allowed.contains(&kind) {
+                cluster.push(build_orb(kind));
+            }
         }
 
-        main_pill
+        row(cluster).spacing(6).align_y(Alignment::Center).into()
     }
 
     /// The bar's content (exact docs/topbar-tahoe.html order):
@@ -565,24 +1472,105 @@ impl Topbar {
     pub fn view<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         self.sync_presence(s);
         self.ws_switch.borrow_mut().see(s.sv.hypr.active, self.animations, Instant::now());
-        let mut pills = self.right_pills(s);
-        pills.push(self.status_pill(s));
-        pills.push(widget::Space::new().width(2).into());
-        pills.push(self.calendar_pill(s));
+        let radius = s.config.topbar_radius;
+        let dark = s.base_look.dark;
+        let opaque_mode = s.base_look.card.bg.a >= 0.995;
+        let alpha = if opaque_mode { 1.0 } else { s.base_look.shell.clamp(0.76, 0.94) };
+        let pill_bg = if dark {
+            Color::from_rgba(0.086, 0.094, 0.125, alpha)
+        } else {
+            Color::from_rgba(0.965, 0.976, 0.996, alpha)
+        };
+        let pill_edge = if dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.095)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.16)
+        };
+        let pill_shadow = if dark {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.30)
+        } else {
+            Color::from_rgba(0.039, 0.078, 0.165, 0.15)
+        };
+        let wrap = move |el: Element<'a, Msg>| -> Element<'a, Msg> {
+            container(el)
+                .height(ISLAND_H)
+                .padding([0, 7])
+                .align_y(Alignment::Center)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(pill_bg.into()),
+                    border: Border { radius: radius.into(), width: 1.0, color: pill_edge },
+                    shadow: Shadow { color: pill_shadow, offset: Vector::new(0.0, 3.0), blur_radius: 12.0 },
+                    ..Default::default()
+                })))
+                .into()
+        };
+
+        let (left_section, right_section) = if matches!(s.config.topbar_style, TopbarStyle::Islands | TopbarStyle::MultiIslands) {
+            if s.config.topbar_style == TopbarStyle::MultiIslands {
+                // Separate tactile island per module: [App] [Workspaces] · [Island] · [Controls] [Status+Clock]
+                let mut left_islands: Vec<Element<'a, Msg>> = Vec::new();
+                if s.config.topbar_show_app {
+                    left_islands.push(wrap(self.app_chip_only(s)));
+                }
+                left_islands.push(wrap(self.ws_strip_only(s)));
+
+                let ctrl_pills = self.right_pills(s);
+                let mut right_islands: Vec<Element<'a, Msg>> = Vec::new();
+                if !ctrl_pills.is_empty() {
+                    right_islands.push(wrap(row(ctrl_pills).spacing(0).align_y(Alignment::Center).into()));
+                }
+                right_islands.push(wrap(
+                    row![
+                        self.status_pill(s),
+                        widget::Space::new().width(2),
+                        self.calendar_pill(s),
+                    ]
+                    .spacing(0)
+                    .align_y(Alignment::Center)
+                    .into(),
+                ));
+                (
+                    row(left_islands).spacing(6).align_y(Alignment::Center).into(),
+                    row(right_islands).spacing(6).align_y(Alignment::Center).into(),
+                )
+            } else {
+                let left_el: Element<'a, Msg> = self.workspaces(s);
+                let mut pills = self.right_pills(s);
+                pills.push(self.status_pill(s));
+                pills.push(widget::Space::new().width(2).into());
+                pills.push(self.calendar_pill(s));
+                let right_el: Element<'a, Msg> = row(pills).spacing(0).align_y(Alignment::Center).into();
+                (wrap(left_el), wrap(right_el))
+            }
+        } else {
+            let left_el: Element<'a, Msg> = self.workspaces(s);
+            let mut pills = self.right_pills(s);
+            pills.push(self.status_pill(s));
+            pills.push(widget::Space::new().width(2).into());
+            pills.push(self.calendar_pill(s));
+            let right_el: Element<'a, Msg> = row(pills).spacing(0).align_y(Alignment::Center).into();
+            (left_el, right_el)
+        };
+
         let base = row![
-            self.workspaces(s),
+            left_section,
             widget::Space::new().width(Length::Fill),
-            row(pills).spacing(0).align_y(Alignment::Center),
+            right_section,
         ]
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .height(Length::Fill);
 
+        let center_align = if s.config.island_style == IslandStyle::Notch {
+            Alignment::Start
+        } else {
+            Alignment::Center
+        };
         let center = container(self.dynamic_island(s))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
-            .align_y(Alignment::Center);
+            .align_y(center_align);
 
         stack![base, center]
             .width(Length::Fill)
@@ -599,18 +1587,20 @@ impl Topbar {
             sw.running(now)
         };
         let recording = s.sv.sys.screenrec.is_some() || s.sv.sys.voice.is_some();
-        let playing = s.media.current().is_some_and(|p| p.playing);
-        let animating =
-            (recording && self.animations) || !self.group_slides.is_empty() || self.presence_animating() || switching;
+        let absorbing = self
+            .island_absorb_at
+            .is_some_and(|t0| now.saturating_duration_since(t0) < Duration::from_millis(440));
+        let idle_waking = self.island_idle_anim_at.is_some();
+        let animating = (recording && self.animations)
+            || !self.group_slides.is_empty()
+            || self.presence_animating()
+            || switching
+            || absorbing
+            || idle_waking;
         let tray_key = self.tray_layout_key(s);
         Subscription::batch([
             if recording {
                 Subscription::run(seconds_stream)
-            } else {
-                Subscription::none()
-            },
-            if playing && self.animations {
-                Subscription::run(eq_stream)
             } else {
                 Subscription::none()
             },
@@ -690,18 +1680,58 @@ impl Topbar {
             }
             Msg::VoiceCancel => return surface_ipc("voice", "cancel"),
             Msg::EqTick => {
-                self.eq_phase = (self.eq_phase + 0.85) % (std::f32::consts::TAU * 8.0);
+                self.eq_phase = (self.eq_phase + 0.42) % (std::f32::consts::TAU * 16.0);
+            }
+            Msg::OpenIslandTab(tab) => return surface_ipc("island", &format!("tab\t{tab}")),
+            Msg::IslandScroll(dy) => {
+                let now = Instant::now();
+                if self.island_scroll_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(180)) {
+                    return Task::none();
+                }
+                if dy.abs() < 0.05 {
+                    return Task::none();
+                }
+                self.island_scroll_at = Some(now);
+                let tabs = s.config.island_modules.enabled_keys();
+                if tabs.len() <= 1 {
+                    return Task::none();
+                }
+                let dir: isize = if dy < 0.0 { 1 } else { -1 };
+                let cur_idx = self.island_view.and_then(|v| tabs.iter().position(|&t| t == v));
+                let next_idx = match cur_idx {
+                    Some(i) => (i as isize + dir).rem_euclid(tabs.len() as isize) as usize,
+                    None => if dir > 0 { 1 % tabs.len() } else { tabs.len() - 1 },
+                };
+                self.island_view = Some(tabs[next_idx]);
+                return Task::none();
+            }
+            Msg::IslandBounds(b) => {
+                self.island_bounds = b;
+            }
+            Msg::IslandAbsorb => {
+                if self.animations {
+                    let now = Instant::now();
+                    self.frame_now = now;
+                    self.island_absorb_at = Some(now);
+                }
             }
             Msg::Second | Msg::Noop => {}
             Msg::TrayMenu(i) => return self.update_menu(s, i),
             Msg::TrayMiddle(i) => return close_popup().chain(self.tray_middle(s, i)),
             Msg::FocusWorkspace(id) => return run(async move { hypr::focus_workspace(id).await }),
+            Msg::ToggleSpecial => {
+                self.preview_target = None;
+                return close_popup()
+                    .chain(preview_msg(surfaces::preview::Msg::Press))
+                    .chain(run(async move { hypr::dispatch("hl.dsp.workspace.toggle_special()").await }));
+            }
             Msg::FocusWindow(address) => {
                 let ws = s.sv.hypr.clients.iter().find(|c| c.address == address).map(|c| c.workspace.name.clone()).unwrap_or_default();
                 return run(async move { hypr::raise_window(&address, &ws).await });
             }
             Msg::DragStart(what) => {
                 let is_group = matches!(what, Dragged::Group(_));
+                let is_orb = matches!(what, Dragged::Orb(_));
                 self.drag = Some(Drag { what, origin: None, current: None, active: false });
                 // A press on the strip closes the preview at once (Workspaces.qml).
                 self.preview_target = None;
@@ -712,11 +1742,19 @@ impl Topbar {
                     self.group_drag_gen = self.group_drag_gen.wrapping_add(1);
                     return close.chain(measure_group_slots(self.group_drag_gen));
                 }
+                if is_orb {
+                    self.orb_drag_layout = Some(s.config.island_orbs);
+                    let measure = surfaces::container_bounds(Seg::Island.id(), None)
+                        .map(|b| Message::Topbar(Msg::IslandBounds(b)))
+                        .map(cosmic::Action::App);
+                    return close.chain(measure);
+                }
                 return close;
             }
             Msg::DragMove(p) => {
                 let mut activated = false;
                 let mut is_group_active = false;
+                let mut orb_active: Option<OrbKind> = None;
                 if let Some(d) = &mut self.drag {
                     d.current = Some(p);
                     match d.origin {
@@ -728,6 +1766,17 @@ impl Topbar {
                         _ => {}
                     }
                     is_group_active = d.active && matches!(d.what, Dragged::Group(_));
+                    if d.active && let Dragged::Orb(k) = d.what {
+                        orb_active = Some(k);
+                    }
+                }
+                if let Some(kind) = orb_active {
+                    let cur = self.orb_drag_layout.unwrap_or(s.config.island_orbs);
+                    let center_x = self.island_bounds.map(|r| r.center_x()).unwrap_or(960.0);
+                    let to_left = p.x < center_x;
+                    if cur.side_of(kind) != to_left {
+                        self.orb_drag_layout = Some(cur.move_orb(kind, to_left, Some(0)));
+                    }
                 }
                 if is_group_active {
                     if activated {
@@ -743,8 +1792,16 @@ impl Topbar {
             Msg::PointerLeft => {
                 // A drag keeps its target: the release still lands on the bar.
                 if self.drag.is_none() {
+                    let was_island = self.hover == Some(Seg::Island);
                     self.hover = None;
                     self.ws_hover = None;
+                    if s.island_open {
+                        self.island_idle_hover = 0.0;
+                        self.island_idle_vel = 0.0;
+                        self.island_idle_anim_at = None;
+                    } else if was_island {
+                        self.sync_island_idle_hover();
+                    }
                 }
             }
             Msg::DragEnd => {
@@ -759,7 +1816,15 @@ impl Topbar {
                 self.group_slots.clear();
                 self.group_slides.clear();
                 if !d.active {
+                    self.orb_drag_layout = None;
                     return match d.what {
+                        Dragged::Orb(kind) => {
+                            if kind == OrbKind::Buds {
+                                Task::done(cosmic::Action::App(Message::Press(Seg::Devices)))
+                            } else {
+                                surface_ipc("island", &format!("tab\t{}", kind.tab()))
+                            }
+                        }
                         Dragged::Group(seg) => self.update(Msg::Press(seg), s),
                         Dragged::Desk(id) => {
                             if id == s.sv.hypr.active {
@@ -770,6 +1835,27 @@ impl Topbar {
                         }
                         // Which window has the focus now: the bar's state is not
                         // read again on a focus change, so ask Hyprland.
+                        Dragged::App { addresses, ws, .. } if ws == left::SPECIAL_WS => {
+                            let open = s.sv.hypr.special_open();
+                            run(async move {
+                                let now = hypr::clients().await;
+                                let members: Vec<&hypr::Client> =
+                                    addresses.iter().filter_map(|a| now.iter().find(|c| c.address == *a)).collect();
+                                if open && members.len() == 1 && members[0].focus_history_id == 0 {
+                                    hypr::dispatch("hl.dsp.workspace.toggle_special()").await;
+                                    return;
+                                }
+                                let pick = members
+                                    .iter()
+                                    .min_by_key(|c| if c.focus_history_id < 0 { i32::MAX } else { c.focus_history_id })
+                                    .map(|c| c.address.clone())
+                                    .or_else(|| addresses.into_iter().next());
+                                lume_shell_core::overview::go_special(lume_shell_core::overview::SPECIAL, "").await;
+                                if let Some(address) = pick {
+                                    lume_shell_core::overview::bring_window(&address).await;
+                                }
+                            })
+                        }
                         Dragged::App { addresses, ws, .. } => run(async move {
                             let now = hypr::clients().await;
                             let members: Vec<&hypr::Client> =
@@ -789,6 +1875,15 @@ impl Topbar {
                         }),
                     };
                 }
+                if let Dragged::Orb(_) = d.what {
+                    if let Some(next) = self.orb_drag_layout.take() && next != s.config.island_orbs {
+                        return run(async move {
+                            next.save();
+                        })
+                        .chain(Task::done(cosmic::Action::App(Message::SettingsChanged)));
+                    }
+                    return Task::none();
+                }
                 if let Dragged::Group(_) = d.what {
                     // The previewed order is the new one (Bar.qml's groupRow).
                     let next = self.group_display(Some(&d.what), over);
@@ -801,12 +1896,18 @@ impl Topbar {
                 let Some(target) = self.ws_hover else { return Task::none() };
                 let state = s.sv.hypr.clone();
                 match d.what {
-                    Dragged::Desk(src) if src != target => return run(async move { desks::swap(&state, src, target).await }),
-                    // An app's icon takes all its windows there.
+                    Dragged::Desk(src) if src != target && target != left::SPECIAL_WS => {
+                        return run(async move { desks::swap(&state, src, target).await });
+                    }
+                    // An app's icon takes all its windows there (including into/out of special).
                     Dragged::App { addresses, ws, .. } if ws != target => {
                         return run(async move {
                             for address in addresses {
-                                desks::move_window(&address, &target.to_string(), false).await;
+                                if target == left::SPECIAL_WS {
+                                    lume_shell_core::overview::move_to_special(&address, lume_shell_core::overview::SPECIAL).await;
+                                } else {
+                                    desks::move_window(&address, &target.to_string(), false).await;
+                                }
                             }
                         });
                     }
@@ -865,6 +1966,9 @@ impl Topbar {
             Msg::Hover(seg) => {
                 let prev = self.hover;
                 self.hover = seg;
+                if (seg == Some(Seg::Island)) != (prev == Some(Seg::Island)) {
+                    self.sync_island_idle_hover();
+                }
                 // Fallback hover-based swap only if base slot rects haven't arrived yet.
                 if self.group_slots.is_empty()
                     && let Some(Drag { what: Dragged::Group(dragged), active: true, .. }) = &self.drag
@@ -918,6 +2022,9 @@ impl Topbar {
             Msg::HoverExit(seg) => {
                 if self.hover == Some(seg) {
                     self.hover = None;
+                    if seg == Seg::Island {
+                        self.sync_island_idle_hover();
+                    }
                     if seg == Seg::Ram {
                         self.ram_hover_gen = self.ram_hover_gen.wrapping_add(1);
                     }
@@ -948,13 +2055,44 @@ impl Topbar {
             Msg::Frame => {
                 let now = Instant::now();
                 self.frame_now = now;
+                if self
+                    .island_absorb_at
+                    .is_some_and(|t0| now.saturating_duration_since(t0) >= Duration::from_millis(440))
+                {
+                    self.island_absorb_at = None;
+                }
                 let quick = anim::ms(anim::QUICK);
                 self.group_slides.retain(|(_, sl)| now.saturating_duration_since(sl.start) < quick);
                 self.advance_presence(now);
                 if let Some(h) = self.hover
                     && !self.seg_present(h)
                 {
+                    let was_island = h == Seg::Island;
                     self.hover = None;
+                    if was_island {
+                        self.sync_island_idle_hover();
+                    }
+                }
+                if let Some(prev_t) = self.island_idle_anim_at {
+                    // Deduplicate multi-surface `window::frames()` callbacks firing within the
+                    // same VSync tick (<4 ms) so the spring advances cleanly once per refresh.
+                    let raw = now.saturating_duration_since(prev_t).as_secs_f32();
+                    if raw >= 0.004 {
+                        let dt = raw.min(0.025);
+                        let target = if self.hover == Some(Seg::Island) { 1.0 } else { 0.0 };
+                        // Silky iOS damped spring (ω ≈ 16.5, ζ ≈ 0.84) for wake/sleep morph.
+                        let (k, d) = if target > self.island_idle_hover { (280.0, 27.0) } else { (240.0, 26.5) };
+                        let acc = (target - self.island_idle_hover) * k - self.island_idle_vel * d;
+                        self.island_idle_vel += acc * dt;
+                        self.island_idle_hover = (self.island_idle_hover + self.island_idle_vel * dt).clamp(-0.04, 1.06);
+                        if (target - self.island_idle_hover).abs() < 0.003 && self.island_idle_vel.abs() < 0.02 {
+                            self.island_idle_hover = target;
+                            self.island_idle_vel = 0.0;
+                            self.island_idle_anim_at = None;
+                        } else {
+                            self.island_idle_anim_at = Some(now);
+                        }
+                    }
                 }
             }
             // Topbar app/workspace hover previews disabled by user request:
@@ -975,9 +2113,9 @@ impl Topbar {
                 }
                 let panel_id = cosmic::iced::core::widget::Id::new(crate::PANEL_ID);
                 let chev_id = Seg::TrayChevron.id();
-                return cosmic::iced::widget::container::visible_bounds(panel_id)
+                return surfaces::container_bounds(panel_id, None)
                     .then(move |panel| {
-                        cosmic::iced::widget::container::visible_bounds(chev_id.clone())
+                        surfaces::container_bounds(chev_id.clone(), None)
                             .map(move |chev| Message::Topbar(Msg::TrayMeasured(key, panel, chev)))
                     })
                     .map(cosmic::Action::App);
@@ -1063,6 +2201,23 @@ impl Topbar {
         let left = self.group_slots.iter().map(|(_, r)| r.x).reduce(f32::min)?;
         let seg_x = self.group_slots.iter().find(|(s, _)| *s == seg)?.1.x;
         Some(seg_x - left)
+    }
+
+    fn sync_island_idle_hover(&mut self) {
+        let target = if self.hover == Some(Seg::Island) { 1.0 } else { 0.0 };
+        if !self.animations {
+            self.island_idle_hover = target;
+            self.island_idle_vel = 0.0;
+            self.island_idle_anim_at = None;
+        } else if (self.island_idle_hover - target).abs() > 0.003 || self.island_idle_vel.abs() > 0.02 {
+            let now = Instant::now();
+            self.frame_now = now;
+            self.island_idle_anim_at = Some(now);
+        } else {
+            self.island_idle_hover = target;
+            self.island_idle_vel = 0.0;
+            self.island_idle_anim_at = None;
+        }
     }
 
     /// Current horizontal slide offset (px) for a neighbor segment during a group drag.
@@ -1158,7 +2313,7 @@ impl Topbar {
 
 fn measure_group_slots(token: u64) -> Task<Message> {
     Task::batch(GROUP_SEGS.into_iter().map(|seg| {
-        cosmic::iced::widget::container::visible_bounds(seg.id())
+        surfaces::container_bounds(seg.id(), None)
             .map(move |b| Message::Topbar(Msg::GroupBounds(token, seg, b)))
             .map(cosmic::Action::App)
     }))
@@ -1391,7 +2546,17 @@ fn preview_msg(msg: surfaces::preview::Msg) -> Task<Message> {
 pub(crate) fn pill_knockout(look: &Look) -> Color {
     let (p, q) = (look.panel, look.pill);
     let mix = |a: f32, b: f32| a + (b - a) * q.a;
-    Color { r: mix(p.r, q.r), g: mix(p.g, q.g), b: mix(p.b, q.b), a: 1.0 }
+    let mixed = Color { r: mix(p.r, q.r), g: mix(p.g, q.g), b: mix(p.b, q.b), a: 1.0 };
+    // In Tahoe Transparent mode with adaptive ink, `look.fg` can flip to white
+    // while `look.panel`/`look.pill` remain light-mode white: keep badge text
+    // contrasting with `look.fg`.
+    let fg_luma = 0.2126 * look.fg.r + 0.7152 * look.fg.g + 0.0722 * look.fg.b;
+    let bg_luma = 0.2126 * mixed.r + 0.7152 * mixed.g + 0.0722 * mixed.b;
+    if (fg_luma > 0.5) == (bg_luma > 0.5) {
+        if fg_luma > 0.5 { Color::from_rgb8(0x16, 0x18, 0x1E) } else { Color::from_rgb8(0xF4, 0xF7, 0xFC) }
+    } else {
+        mixed
+    }
 }
 
 pub(crate) fn color_rgba8(c: Color) -> [u8; 4] {
@@ -1461,16 +2626,114 @@ fn seconds_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-fn eq_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
-    cosmic::iced::stream::channel(1, async |mut out| {
-        use cosmic::iced::futures::SinkExt;
-        loop {
-            tokio::time::sleep(Duration::from_millis(220)).await;
-            if out.send(Message::Topbar(Msg::EqTick)).await.is_err() {
-                return;
-            }
+/// Native GPU 4-bar audio equalizer (zero SVG XML parsing/allocation per frame).
+/// Native 60fps GPU-only equalizer widget: requests redraws directly inside
+/// `Widget::update(RedrawRequested)` WITHOUT publishing an `App` message, so
+/// `Bar::update`, `Topbar::view`, `Tree::diff` and `layout()` NEVER run — just
+/// 4 GPU quads per VSync on `lume_bar` (just like CoreAnimation / Metal!).
+/// Process-wide phase clock shared by `topbar.rs` and `surfaces/island.rs` so
+/// the 4 equalizer bars stay 100% phase-locked across expand/collapse handoffs.
+fn shared_eq_epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+struct Equalizer {
+    epoch: Instant,
+    playing: bool,
+    animated: bool,
+    color: Color,
+    max_h: f32,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
+    fn size(&self) -> Size<Length> {
+        // 4 bars × 2.0px + 3 gaps × 1.6px = 12.8px wide
+        Size::new(Length::Fixed(12.8), Length::Fixed(self.max_h))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut cosmic::iced::core::widget::Tree,
+        _renderer: &cosmic::Renderer,
+        _limits: &cosmic::iced::core::layout::Limits,
+    ) -> cosmic::iced::core::layout::Node {
+        cosmic::iced::core::layout::Node::new(Size::new(12.8, self.max_h))
+    }
+
+    fn update(
+        &mut self,
+        _tree: &mut cosmic::iced::core::widget::Tree,
+        event: &Event,
+        _layout: cosmic::iced::core::Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &cosmic::Renderer,
+        _clipboard: &mut dyn cosmic::iced::core::Clipboard,
+        shell: &mut cosmic::iced::core::Shell<'_, M>,
+        _viewport: &Rectangle,
+    ) {
+        if self.playing
+            && self.animated
+            && matches!(event, Event::Window(cosmic::iced::window::Event::RedrawRequested(_)))
+        {
+            shell.request_redraw();
         }
-    })
+    }
+
+    fn draw(
+        &self,
+        _tree: &cosmic::iced::core::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        _style: &cosmic::iced::core::renderer::Style,
+        layout: cosmic::iced::core::Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        use cosmic::iced::core::renderer::Renderer as _;
+        let b = layout.bounds();
+        let bar_color = if self.playing {
+            self.color
+        } else {
+            Color { a: self.color.a * 0.48, ..self.color }
+        };
+        let scale = self.max_h / 11.0;
+        let heights = if self.playing {
+            let phase = self.epoch.elapsed().as_secs_f32() * 4.6;
+            let wave = |f1: f32, o1: f32, f2: f32, o2: f32| -> f32 {
+                let a = (phase * f1 + o1).sin() * 0.5 + 0.5;
+                let b = (phase * f2 + o2).cos() * 0.5 + 0.5;
+                a * 0.68 + b * 0.32
+            };
+            [
+                (2.8 + 7.8 * wave(1.15, 0.0, 2.35, 0.7)) * scale,
+                (3.2 + 7.8 * wave(1.48, 1.3, 0.72, 2.1)) * scale,
+                (2.8 + 7.8 * wave(1.26, 2.7, 2.10, 0.4)) * scale,
+                (2.6 + 6.8 * wave(1.64, 4.1, 0.88, 1.5)) * scale,
+            ]
+        } else {
+            [3.0 * scale, 4.6 * scale, 3.6 * scale, 2.8 * scale]
+        };
+        let bar_w = 2.0_f32;
+        let gap = 1.6_f32;
+        for (i, h) in heights.into_iter().enumerate() {
+            let bh = h.clamp(2.4, self.max_h);
+            let x = b.x + i as f32 * (bar_w + gap);
+            let y = b.y + (b.height - bh) * 0.5;
+            renderer.fill_quad(
+                cosmic::iced::core::renderer::Quad {
+                    bounds: Rectangle::new(Point::new(x, y), Size::new(bar_w, bh)),
+                    border: Border { radius: 1.0.into(), ..Default::default() },
+                    ..Default::default()
+                },
+                cosmic::iced::Background::Color(bar_color),
+            );
+        }
+    }
+}
+
+pub fn equalizer_bars<'a, M: 'static>(playing: bool, animated: bool, color: Color, max_h: f32) -> Element<'a, M> {
+    Element::new(Equalizer { epoch: shared_eq_epoch(), playing, animated, color, max_h })
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]

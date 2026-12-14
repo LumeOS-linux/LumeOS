@@ -163,7 +163,7 @@ impl Surface for Clipboard {
     const PLACEMENT: Placement = Placement::Spotlight;
     const KEYBOARD: bool = true;
     /// Theme.radiusHuge: the central cards (launcher, clipboard, emoji).
-    const RADIUS: f32 = 18.0;
+    const RADIUS: f32 = 22.0;
     const SHORTCUT: Option<(&'static str, &'static str)> = Some(("clipboard-toggle", "Clipboard history: show / hide"));
 
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {

@@ -222,6 +222,75 @@ impl Notification {
     pub fn text_key(&self) -> String {
         format!("{}\u{0}{}", self.summary, self.body)
     }
+
+    /// True when the sender advertised the freedesktop/KDE `inline-reply` action.
+    pub fn has_inline_reply(&self) -> bool {
+        !self.frozen && self.actions.iter().any(|(k, _)| k == "inline-reply")
+    }
+
+    /// Optional custom placeholder/label for the `inline-reply` action.
+    pub fn inline_reply_label(&self) -> Option<&str> {
+        if self.frozen {
+            return None;
+        }
+        self.hint_str("x-kde-reply-placeholder-text")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.actions
+                    .iter()
+                    .find(|(k, _)| k == "inline-reply")
+                    .map(|(_, v)| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+    }
+
+    /// Explicit interactive action buttons (excluding `default` and `inline-reply`).
+    pub fn button_actions(&self) -> Vec<(&str, &str)> {
+        if self.frozen {
+            return Vec::new();
+        }
+        self.actions
+            .iter()
+            .filter(|(k, label)| !k.eq_ignore_ascii_case("default") && k != "inline-reply" && !label.trim().is_empty())
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+
+    /// True when this notification originates from a messaging/chat app (WhatsApp,
+    /// Telegram, Slack, Teams, Discord, Signal).
+    pub fn is_chat_app(&self) -> bool {
+        let fields = [
+            self.app.key.as_str(),
+            self.app.name.as_str(),
+            self.app.host.as_str(),
+            self.app_name.as_str(),
+            self.desktop_entry.as_str(),
+        ];
+        fields.iter().any(|raw| {
+            let s = raw.to_ascii_lowercase();
+            s.contains("whatsapp")
+                || s.contains("telegram")
+                || s.contains("slack")
+                || s.contains("teams")
+                || s.contains("discord")
+                || s.contains("vesktop")
+                || s.contains("signal")
+        })
+    }
+
+    /// True when this notification should route through the Dynamic Island
+    /// actionable banner (`TopCenter`) rather than the corner toast stack:
+    /// any live notification with `inline-reply`, explicit non-default action
+    /// buttons, or an actionable chat-app message (excluding local screenshot
+    /// and color-picker cards which keep their specialized corner toast UI).
+    pub fn is_island_actionable(&self) -> bool {
+        if self.frozen || !self.shot_kind().is_empty() || self.color().is_some() {
+            return false;
+        }
+        self.has_inline_reply()
+            || !self.button_actions().is_empty()
+            || (self.is_chat_app() && !self.actions.is_empty())
+    }
 }
 
 /// One toast pill: one app's notifications, newest first.
@@ -300,6 +369,8 @@ pub enum Command {
     Activate(Id),
     /// One of the notification's own buttons.
     InvokeAction(Id, String),
+    /// Inline reply text (`NotificationReplied` D-Bus signal).
+    Reply(Id, String),
     SetDnd(bool),
     /// A toast pill goes (its notifications stay in the history).
     DismissPopup(String),

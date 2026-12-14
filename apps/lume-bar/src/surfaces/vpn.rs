@@ -108,6 +108,29 @@ impl Surface for Vpn {
         (screen.height - 100.0).clamp(300.0, 960.0)
     }
 
+    fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
+        // One-shot initial snapshot of NetworkManager VPNs + Tailscale; both streams drop immediately.
+        let vpns = cosmic::iced::Task::future(async {
+            use cosmic::iced::futures::StreamExt;
+            let mut s = std::pin::pin!(vpn::watch());
+            tokio::time::timeout(Duration::from_secs(5), s.next()).await.ok().flatten()
+        })
+        .then(|opt| match opt {
+            Some(list) => Task::done(cosmic::Action::App(Msg::Vpns(list))),
+            None => Task::none(),
+        });
+        let ts = cosmic::iced::Task::future(async {
+            use cosmic::iced::futures::StreamExt;
+            let mut s = std::pin::pin!(tailscale::watch());
+            tokio::time::timeout(Duration::from_secs(5), s.next()).await.ok().flatten()
+        })
+        .then(|opt| match opt {
+            Some(st) => Task::done(cosmic::Action::App(Msg::Tailscale(st))),
+            None => Task::none(),
+        });
+        Task::batch([vpns, ts])
+    }
+
     fn on_open(&mut self, _: &Shared, _: &Screen) -> Task<Msg> {
         self.vpn_error.clear();
         self.ts_error.clear();

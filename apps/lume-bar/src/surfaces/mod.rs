@@ -21,17 +21,17 @@ pub mod overlay;
 #[allow(unused_imports)]
 pub use overlay::{Geometry, Overlay, OverlayCx, Screen};
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargin, IcedOutput, SctkLayerSurfaceSettings};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
-    Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_anchor, set_input_zone,
-    set_keyboard_interactivity, set_size,
+    Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_input_zone,
+    set_keyboard_interactivity,
 };
-use cosmic::iced::{Color, Length, Limits, Padding, Point, Rectangle, Size, Subscription, window};
+use cosmic::iced::{Color, Length, Limits, Padding, Point, Rectangle, Size, Subscription, Vector, window};
 use cosmic::widget::{self, container, mouse_area};
 // Aliased: `surfaces!` may declare a surface module named `media`.
 use lume_shell_core::media as core_media;
@@ -40,8 +40,8 @@ use lume_ui::anim::{self, Reveal};
 use crate::services::Services;
 use crate::{BAR_H, Look, Message, WlOutput};
 
-/// The card's screen-Y gap under the monitor top (4 px under the 32 px LumeOS bar).
-pub const TOP: f32 = 36.0;
+/// The card's screen-Y gap under the monitor top (6 px under the 38 px LumeOS bar).
+pub const TOP: f32 = BAR_H + 6.0;
 /// Top padding inside a popup's own layer surface (the layer starts at `BAR_H`,
 /// strictly below `lume_bar`, so popup blur/shadow never overlaps the topbar).
 const TOP_PAD: f32 = TOP - BAR_H;
@@ -56,6 +56,8 @@ pub struct Shared<'a> {
     pub look: Look,
     /// settings.json `shell_animations`.
     pub animations: bool,
+    /// Live topbar & Dynamic Island preferences from `settings.json`.
+    pub config: crate::topbar::TopbarConfig,
     /// The services (services.rs); `shared.audio` reads through.
     pub sv: &'a Services,
     pub media: &'a core_media::State,
@@ -80,6 +82,9 @@ pub enum Placement {
     TopRight,
     /// Centered on the screen's width, under the bar.
     TopCenter,
+    /// Centered on the screen's width, flush at the very top edge (`y = 0`,
+    /// overlapping the bar's center on `Layer::Overlay` for unified Dynamic Island morph).
+    TopEdge,
     /// In the middle of the focused screen, both ways, the bar ignored (the
     /// power and display-mode pickers). The card is `MAX_HEIGHT` tall: give
     /// it the card's exact height.
@@ -120,8 +125,8 @@ pub trait Surface: Default + 'static {
     /// A menu (the window menu, the tray's): it shows at once and leaves
     /// with a fade (`Reveal::menu`), where a popup grows in.
     const MENU: bool = false;
-    /// The card's corner radius (LumeOS balanced 16 px, matches `--r-pop` in topbar-tahoe.html).
-    const RADIUS: f32 = 16.0;
+    /// The card's corner radius (generous macOS Tahoe 22 px popover rounding).
+    const RADIUS: f32 = 22.0;
     /// When true, `Slot::view` does NOT wrap the surface in `kit::card_frame`:
     /// the surface paints its own individual floating cards (Notification Center).
     const FRAMELESS: bool = false;
@@ -162,6 +167,12 @@ pub trait Surface: Default + 'static {
     /// window menu, under the title bar's button).
     fn anchor(&self, _screen: &Screen) -> Option<Point> {
         None
+    }
+    /// Called once shortly after bar startup (`WARM_AFTER`) to preload slow
+    /// data off the UI thread so the first click opens immediately with cached
+    /// content and 0% idle CPU.
+    fn on_warm(&mut self, _shared: &Shared) -> Task<Self::Msg> {
+        Task::none()
     }
     /// Called as it opens, with the screen it opens on (reset transient
     /// state, fetch what is read on open).
@@ -257,8 +268,8 @@ pub enum Event {
     Ipc(String, String),
     Msg(SurfaceMsg),
     /// The bounds of the widget it opens under and of the bar's panel, and
-    /// whether it was asked for under a widget.
-    Placed(&'static str, Option<Rectangle>, Option<Rectangle>, bool),
+    /// whether it was asked for under a widget (tagged with `place_gen`).
+    Placed(u64, &'static str, Option<Rectangle>, Option<Rectangle>, bool),
     /// The card's bounds, to make only it take clicks.
     Measured(&'static str, Option<Rectangle>),
     Frame,
@@ -273,6 +284,8 @@ pub enum Event {
     Button(bool),
     /// A press seen this long ago never got its release: settle anyway.
     PressTimeout(u64),
+    /// A popover's GPU close glide finished (matched by its close generation).
+    PopoverClosed(&'static str, u64),
     Overlay(OverlayMsg),
     /// The outputs changed: the overlays' layers follow.
     Sync,
@@ -285,6 +298,9 @@ pub enum Event {
 pub struct Env {
     /// The bar's output: cards opened under a pill go there.
     pub bar: Option<(String, WlOutput)>,
+    /// The bar layer's iced window id (isolates pill/panel bounds queries from
+    /// open popup windows).
+    pub bar_window: Option<window::Id>,
     /// The focused monitor's output: cards opened without a pill go there
     /// (pinned before the map, as the QML pins `screen` in onOpenChanged).
     pub focused: Option<(String, WlOutput)>,
@@ -292,6 +308,334 @@ pub struct Env {
     pub panel: WidgetId,
     /// Every monitor, with its output.
     pub screens: Vec<(Screen, WlOutput)>,
+}
+
+/// Window-isolated container bounds query.
+///
+/// Iced's built-in `container::visible_bounds` keeps a `scrollables` stack that
+/// is never cleared between windows in multi-window apps: whenever an open popup
+/// containing a `Scrollable`/`FastWheel` (e.g. Notification Center) happens to
+/// be visited before the bar in `interfaces.iter_mut()`'s HashMap order, its
+/// viewport clips `seg-*` to `None` and clips `bar-panel` down to the popup's
+/// width (~416 px), sending the next popup to the far left of the screen.
+pub(crate) fn container_bounds(
+    id: WidgetId,
+    only_window: Option<window::Id>,
+) -> cosmic::iced::Task<Option<Rectangle>> {
+    use cosmic::iced::core::widget::operation::{Operation, Outcome};
+
+    struct ContainerBounds {
+        target: WidgetId,
+        only_window: Option<window::Id>,
+        current_window: Option<window::Id>,
+        bounds: Option<Rectangle>,
+    }
+
+    impl Operation<Option<Rectangle>> for ContainerBounds {
+        fn set_window_id(&mut self, id: window::Id) {
+            self.current_window = Some(id);
+        }
+
+        fn container(&mut self, id: Option<&WidgetId>, bounds: Rectangle) {
+            if self.bounds.is_some() {
+                return;
+            }
+            if let Some(wanted) = self.only_window
+                && self.current_window != Some(wanted)
+            {
+                return;
+            }
+            if id == Some(&self.target) {
+                self.bounds = Some(bounds);
+            }
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Option<Rectangle>>)) {
+            if self.bounds.is_some() {
+                return;
+            }
+            if let Some(wanted) = self.only_window
+                && self.current_window != Some(wanted)
+            {
+                return;
+            }
+            operate(self);
+        }
+
+        fn finish(&self) -> Outcome<Option<Rectangle>> {
+            Outcome::Some(self.bounds)
+        }
+    }
+
+    cosmic::iced::runtime::task::widget(ContainerBounds {
+        target: id,
+        only_window,
+        current_window: None,
+        bounds: None,
+    })
+}
+
+/// Modal topbar popovers & menus that receive our crisp macOS/iOS spring
+/// open/close animation in place directly under their own topbar button.
+fn uses_popover_spring(name: &str, placement: Placement, modal: bool) -> bool {
+    name != "island"
+        && modal
+        && matches!(placement, Placement::UnderPill | Placement::TopRight | Placement::TopLeft | Placement::TopCenter)
+}
+
+/// Shared state between `Host` and the per-popover GPU `PopoverMotion` widget.
+/// Driven strictly by the popover window's own `RedrawRequested` VSync callback
+/// (zero `App::update`, zero `App::view`, zero `Tree::diff`, zero `lume_bar`
+/// redraws) and starts its clock on the popover's VERY FIRST real frame after
+/// Wayland configure so no frames are ever dropped during surface creation.
+struct PopoverAnim {
+    animated: bool,
+    slide_from_right: bool,
+    glide_dx: f32,
+    open_started: std::cell::Cell<Option<Instant>>,
+    close_started: std::cell::Cell<Option<(Instant, f32, f32, f32)>>,
+    close_gen: u64,
+}
+
+impl PopoverAnim {
+    fn open(animated: bool, slide_from_right: bool, glide_dx: f32, close_gen: u64) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            animated,
+            slide_from_right,
+            glide_dx,
+            open_started: std::cell::Cell::new(None),
+            close_started: std::cell::Cell::new(None),
+            close_gen,
+        })
+    }
+
+    fn start_close(&self, now: Instant) {
+        if self.close_started.get().is_some() {
+            return;
+        }
+        let (x, y, op, _) = self.eval(now);
+        self.close_started.set(Some((now, x, y, op)));
+    }
+
+    fn is_closing(&self) -> bool {
+        self.close_started.get().is_some()
+    }
+
+    /// Evaluates `(offset_x, offset_y, opacity, still_animating)` analytically at `now`.
+    fn eval(&self, now: Instant) -> (f32, f32, f32, bool) {
+        if !self.animated {
+            return if self.close_started.get().is_some() {
+                (0.0, 0.0, 0.0, false)
+            } else {
+                (0.0, 0.0, 1.0, false)
+            };
+        }
+        if let Some((t0, x0, y0, op0)) = self.close_started.get() {
+            let t = now.saturating_duration_since(t0).as_secs_f32();
+            if self.slide_from_right {
+                // macOS Notification Center: smooth slide out toward the right screen edge.
+                let u = (t / 0.18).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - u).powi(3);
+                let x = x0 + (54.0 - x0) * ease;
+                let y = y0 * (1.0 - ease);
+                let op = (op0 * (1.0 - ease)).clamp(0.0, 1.0);
+                return (x, y, op, u < 1.0 && op > 0.008);
+            }
+            let u = (t / 0.125).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - u).powi(3);
+            let x = x0 * (1.0 - ease);
+            let y = y0 + (-10.0 - y0) * ease;
+            let op = (op0 * (1.0 - ease)).clamp(0.0, 1.0);
+            return (x, y, op, u < 1.0 && op > 0.008);
+        }
+        let is_glide = !self.slide_from_right && self.glide_dx.abs() >= 4.0;
+        let Some(t0) = self.open_started.get() else {
+            return if self.slide_from_right {
+                (56.0, 0.0, 0.0, true)
+            } else if is_glide {
+                (self.glide_dx, -3.0, 0.35, true)
+            } else {
+                (0.0, -12.0, 0.0, true)
+            };
+        };
+        let t = now.saturating_duration_since(t0).as_secs_f32();
+        if self.slide_from_right {
+            if t >= 0.28 {
+                return (0.0, 0.0, 1.0, false);
+            }
+            // macOS Notification Center: silky right-edge drawer spring (ω = 21.0, ζ = 0.88).
+            let decay = (-18.48 * t).exp();
+            let p = 1.0 - decay * ((9.974 * t).cos() + 1.853 * (9.974 * t).sin());
+            let x = 56.0 * (1.0 - p);
+            let op = (1.0 - (-20.0 * t).exp()).clamp(0.0, 1.0);
+            return (x, 0.0, op, true);
+        }
+        if is_glide {
+            if t >= 0.23 {
+                return (0.0, 0.0, 1.0, false);
+            }
+            // Silky horizontal glide spring between adjacent topbar icons (ω = 26.0, ζ = 0.84)
+            let decay = (-21.84 * t).exp();
+            let p = 1.0 - decay * ((14.106 * t).cos() + 1.548 * (14.106 * t).sin());
+            let x = self.glide_dx * (1.0 - p);
+            let y = -3.0 * (1.0 - p);
+            let op = (0.35 + 0.65 * (1.0 - (-28.0 * t).exp())).clamp(0.0, 1.0);
+            return (x, y, op, true);
+        }
+        if t >= 0.21 {
+            return (0.0, 0.0, 1.0, false);
+        }
+        // Closed-form damped spring (ω = 28.0, ζ = 0.86, ~175ms crisp settle, zero wobble)
+        let decay = (-24.08 * t).exp();
+        let p = 1.0 - decay * ((14.287 * t).cos() + 1.685 * (14.287 * t).sin());
+        let y = -12.0 * (1.0 - p);
+        let op = (1.0 - (-26.0 * t).exp()).clamp(0.0, 1.0);
+        (0.0, y, op, true)
+    }
+
+    fn is_active(&self, now: Instant) -> bool {
+        self.eval(now).3
+    }
+}
+
+/// Self-driving native 60/120 FPS GPU animation wrapper for topbar popovers.
+/// Keeps `scale = 1.0` so fonts and SVG icons stay razor-sharp with zero
+/// re-rasterization glitches, and redraws ONLY its own popover window.
+struct PopoverMotion<'a, M> {
+    content: Element<'a, M>,
+    anim: std::rc::Rc<PopoverAnim>,
+}
+
+impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for PopoverMotion<'_, M> {
+    fn tag(&self) -> cosmic::iced::core::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> cosmic::iced::core::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<cosmic::iced::core::widget::Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&mut self, tree: &mut cosmic::iced::core::widget::Tree) {
+        self.content.as_widget_mut().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut cosmic::iced::core::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &Limits,
+    ) -> cosmic::iced::core::layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut cosmic::iced::core::widget::Tree,
+        layout: cosmic::iced::core::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::core::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut cosmic::iced::core::widget::Tree,
+        event: &cosmic::iced::Event,
+        layout: cosmic::iced::core::Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::core::Clipboard,
+        shell: &mut cosmic::iced::core::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(event, cosmic::iced::Event::Window(window::Event::RedrawRequested(_))) {
+            let now = Instant::now();
+            if self.anim.animated
+                && self.anim.open_started.get().is_none()
+                && self.anim.close_started.get().is_none()
+            {
+                self.anim.open_started.set(Some(now));
+            }
+            if self.anim.is_active(now) {
+                shell.request_redraw();
+            }
+        }
+        self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &cosmic::iced::core::widget::Tree,
+        layout: cosmic::iced::core::Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &cosmic::iced::core::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &cosmic::iced::core::renderer::Style,
+        layout: cosmic::iced::core::Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::core::renderer::Renderer as _;
+        let now = Instant::now();
+        if self.anim.animated
+            && self.anim.open_started.get().is_none()
+            && self.anim.close_started.get().is_none()
+        {
+            self.anim.open_started.set(Some(now));
+        }
+        let (x, y, opacity, active) = self.anim.eval(now);
+        if opacity <= 0.005 {
+            return;
+        }
+        let draw_inner = |renderer: &mut cosmic::Renderer| {
+            if !active && x.abs() < 0.05 && y.abs() < 0.05 {
+                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            } else {
+                let vp = viewport.expand(self.anim.glide_dx.abs() + 32.0);
+                renderer.with_translation(Vector::new(x, y), |renderer| {
+                    self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &vp);
+                });
+            }
+        };
+        if opacity >= 0.995 {
+            draw_inner(renderer);
+        } else {
+            renderer.with_opacity(opacity, draw_inner);
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut cosmic::iced::core::widget::Tree,
+        layout: cosmic::iced::core::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<cosmic::iced::core::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(tree, layout, renderer, viewport, translation)
+    }
 }
 
 /// A surface's window and motion.
@@ -333,6 +677,11 @@ struct Host {
     origin: Option<f32>,
     /// The card's height as last measured (0 until then).
     card_h: f32,
+    /// Smooth macOS/iOS GPU spring animation for topbar popovers in place under their button.
+    popover_anim: Option<std::rc::Rc<PopoverAnim>>,
+    popover_gen: u64,
+    /// Last screen center X of this card (for smooth horizontal Glide between adjacent topbar icons).
+    card_cx: Option<f32>,
 }
 
 impl Host {
@@ -363,6 +712,7 @@ impl Host {
     }
 
     /// Something to move: an entrance or exit, or a clock to start.
+    /// (`popover_anim` drives itself via per-window `RedrawRequested`.)
     fn moving(&self) -> bool {
         self.unseen || self.reveal.is_some_and(|r| r.running() || !r.opening())
     }
@@ -431,19 +781,32 @@ impl<S: Surface> Slot<S> {
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Message> {
         let wrap = self.wrap;
-        let content = self.surface.view(shared).map(move |m| Message::Surfaces(Event::Msg(wrap(m))));
         let width = self.host.screen.as_ref().map_or(S::WIDTH, |s| self.surface.width(shared, s));
+        let content = self.surface.view(shared).map(move |m| Message::Surfaces(Event::Msg(wrap(m))));
         let card: Element<'a, Message> = if S::FRAMELESS {
             container(content).width(width).into()
         } else {
             kit::card_frame(width, S::RADIUS, &shared.look, content)
         };
         let card = container(card).id(card_id(self.name));
-        container(card)
-            .padding(Padding { top: TOP_PAD, left: self.host.inset, right: 0.0, bottom: 0.0 })
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let card: Element<'a, Message> = if let Some(anim) = &self.host.popover_anim {
+            Element::new(PopoverMotion { content: card.into(), anim: std::rc::Rc::clone(anim) })
+        } else {
+            card.into()
+        };
+        if S::PLACEMENT == Placement::TopEdge {
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(cosmic::iced::Alignment::Center)
+                .into()
+        } else {
+            container(card)
+                .padding(Padding { top: TOP_PAD, left: self.host.inset, right: 0.0, bottom: 0.0 })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
     }
 }
 
@@ -462,6 +825,7 @@ trait AnySlot {
     fn menu(&self) -> bool;
     fn piece(&self) -> Option<&'static str>;
     fn layer(&self, id: window::Id, output: WlOutput, open_at: Option<(f32, f32, f32, (u32, u32))>) -> SctkLayerSurfaceSettings;
+    fn warmed(&mut self, shared: &Shared) -> Task<Message>;
     fn opened(&mut self, shared: &Shared, screen: &Screen) -> Task<Message>;
     fn ipc(&self, verb: &str, arg: &str) -> Option<Event>;
     fn closing(&mut self);
@@ -489,7 +853,8 @@ impl<S: Surface> AnySlot for Slot<S> {
     fn size(&self, shared: &Shared, screen: Option<&Screen>) -> (u32, u32) {
         let h = screen.map_or(S::MAX_HEIGHT, |s| self.surface.max_height(s));
         let w = screen.map_or(S::WIDTH, |s| self.surface.width(shared, s));
-        ((w + 2.0 * BLEED).ceil() as u32, (TOP_PAD + h + BLEED).ceil() as u32)
+        let top_pad = if S::PLACEMENT == Placement::TopEdge { 0.0 } else { TOP_PAD };
+        ((w + 2.0 * BLEED).ceil() as u32, (top_pad + h + BLEED).ceil() as u32)
     }
     fn placement(&self) -> Placement {
         S::PLACEMENT
@@ -519,11 +884,23 @@ impl<S: Surface> AnySlot for Slot<S> {
     /// at once at `open_at` (its left margin and the card's inset), so a new
     /// surface is never resized before its first configure.
     fn layer(&self, id: window::Id, output: WlOutput, open_at: Option<(f32, f32, f32, (u32, u32))>) -> SctkLayerSurfaceSettings {
+        let is_top_edge = S::PLACEMENT == Placement::TopEdge;
+        let top_pad = if is_top_edge { 0.0 } else { TOP_PAD };
         let (size, margin, input) = match open_at {
             Some((top, left, inset, size)) => (
                 size,
-                IcedMargin { top: top as i32, right: 0, bottom: 0, left: left as i32 },
-                vec![Rectangle::new(Point::new(inset, TOP_PAD), Size::new(S::WIDTH, 300.0))],
+                if is_top_edge {
+                    IcedMargin { top: 0, right: 0, bottom: 0, left: 0 }
+                } else {
+                    IcedMargin { top: top as i32, right: 0, bottom: 0, left: left as i32 }
+                },
+                vec![Rectangle::new(
+                    Point::new(if is_top_edge { 0.0 } else { inset }, top_pad),
+                    Size::new(
+                        if is_top_edge { S::WIDTH + 2.0 * BLEED } else { S::WIDTH },
+                        if is_top_edge { S::MAX_HEIGHT + BLEED } else { 300.0 },
+                    ),
+                )],
             ),
             None => ((1, 1), IcedMargin::default(), Vec::new()),
         };
@@ -531,7 +908,7 @@ impl<S: Surface> AnySlot for Slot<S> {
             id,
             layer: Layer::Overlay,
             keyboard_interactivity: if open_at.is_some() { self.keyboard() } else { KeyboardInteractivity::None },
-            anchor: Anchor::TOP | Anchor::LEFT,
+            anchor: if is_top_edge && open_at.is_some() { Anchor::TOP } else { Anchor::TOP | Anchor::LEFT },
             output: IcedOutput::Output(output),
             namespace: S::NAMESPACE.to_string(),
             margin,
@@ -542,6 +919,9 @@ impl<S: Surface> AnySlot for Slot<S> {
             size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
             ..Default::default()
         }
+    }
+    fn warmed(&mut self, shared: &Shared) -> Task<Message> {
+        lift(self.surface.on_warm(shared), self.wrap)
     }
     fn opened(&mut self, shared: &Shared, screen: &Screen) -> Task<Message> {
         lift(self.surface.on_open(shared, screen), self.wrap)
@@ -555,24 +935,20 @@ impl<S: Surface> AnySlot for Slot<S> {
     }
 }
 
-/// The shared click-outside catcher (PopupScrim.qml): made with the first
-/// surface and kept. Stretched over the bar's screen while a surface is
-/// open, its input everything below the bar's strip; when the last one
-/// closes, click-through at once and, after a 2 s grace (a run of opens
-/// reuses it), parked at 1 × 1 again.
+/// The shared click-outside catchers (one per connected output): stretched over
+/// every monitor while a modal surface is open (starting below `BAR_H` on the
+/// bar's output and from `y = 0` on secondary monitors). When the last modal
+/// closes, they go click-through immediately and are destroyed after `SCRIM_GRACE`.
 struct Scrim {
     id: window::Id,
     output: String,
-    stretched: bool,
-    /// Bumped on every stretch and release: a grace timer only parks the
-    /// scrim if nothing happened since it started.
-    epoch: u64,
+    active: bool,
 }
 
 const SCRIM_GRACE: Duration = Duration::from_millis(2000);
-/// The preload: the surfaces are made parked this long after start, so the
-/// first open is as smooth as the next (StatusPopover.qml, 3400 ms).
-pub const WARM_AFTER: Duration = Duration::from_millis(3400);
+/// Startup data preload delay: warm slow popovers once off the UI thread so
+/// the first click opens immediately with cached data and 0% idle CPU.
+pub const WARM_AFTER: Duration = Duration::from_millis(1500);
 
 impl Registry {
     /// The registered name for `name`, if any.
@@ -594,7 +970,7 @@ impl Registry {
     }
 
     /// A popup open (a MODAL one: the scrim is theirs).
-    fn any_open(&self) -> bool {
+    pub fn any_open(&self) -> bool {
         self.slots().iter().any(|s| s.modal() && s.host().is_open())
     }
 
@@ -659,7 +1035,7 @@ impl Registry {
 
     fn event(&mut self, event: Event, shared: &Shared, env: Env) -> Task<Message> {
         match event {
-            Event::Request(r) => self.request(r, env),
+            Event::Request(r) => self.request(r, shared.config.island_enabled, env),
             Event::Ipc(verb, name) => {
                 let request = match (verb.as_str(), Registry::resolve(&name)) {
                     ("close-all", _) => Request::CloseAll,
@@ -683,7 +1059,7 @@ impl Registry {
                         };
                     }
                 };
-                self.request(request, env)
+                self.request(request, shared.config.island_enabled, env)
             }
             Event::Overlay(msg) => {
                 let open = self.open_names();
@@ -732,12 +1108,28 @@ impl Registry {
                     },
                     _ => Task::none(),
                 };
-                let open = if fx.open && !fx.close { self.request(Request::Open(name, None), env) } else { Task::none() };
+                let open = if fx.open && !fx.close {
+                    self.request(Request::Open(name, None), shared.config.island_enabled, env)
+                } else {
+                    Task::none()
+                };
                 let sent = Task::batch(fx.outbox.into_iter().map(|m| Task::done(cosmic::Action::App(m))).collect::<Vec<_>>());
                 Task::batch([task, close, measure, keyboard, open]).chain(sent)
             }
-            Event::Placed(name, seg, bar, under) => self.open(name, seg, bar, under, shared, env),
+            Event::Placed(gen_id, name, seg, bar, under) => {
+                if gen_id != self.place_gen {
+                    return Task::none();
+                }
+                self.open(name, seg, bar, under, shared, env)
+            }
             Event::Measured(name, bounds) => {
+                // Never let a mid-morph measurement shrink `lume_island`'s Wayland
+                // input zone while it is expanding or collapsing!
+                if name == "island" && self.island.surface.is_morphing() {
+                    if bounds.is_some_and(|b| b.height < 180.0) {
+                        return Task::none();
+                    }
+                }
                 let Some(slot) = self.slot_mut(name) else { return Task::none() };
                 if let Some(b) = bounds {
                     slot.host_mut().card_h = b.height;
@@ -755,18 +1147,20 @@ impl Registry {
             // A press on the scrim (its own message may beat Button(true)):
             // its input must not go while the button is still down there.
             Event::Scrim => {
+                self.place_gen = self.place_gen.wrapping_add(1);
                 if !self.press.down {
                     self.press.down = true;
                     self.press.epoch += 1;
                 }
                 let epoch = self.press.epoch;
-                self.close_all().chain(
+                let close_task = self.close_all_smooth(shared);
+                close_task.chain(
                     cosmic::iced::Task::future(tokio::time::sleep(PRESS_TIMEOUT))
                         .map(move |()| cosmic::Action::App(Message::Surfaces(Event::PressTimeout(epoch)))),
                 )
             }
             Event::ScrimIdle(epoch) => self.scrim_park(epoch),
-            Event::Warm => self.warm(env),
+            Event::Warm => self.warm(shared, env),
             Event::Button(true) => {
                 self.press.down = true;
                 self.press.epoch += 1;
@@ -787,29 +1181,71 @@ impl Registry {
                 self.settle()
             }
             Event::PressTimeout(_) => Task::none(),
+            Event::PopoverClosed(name, gen_id) => {
+                let finish = self
+                    .slot(name)
+                    .and_then(|s| s.host().popover_anim.as_ref())
+                    .is_some_and(|a| a.close_gen == gen_id && a.is_closing());
+                if finish {
+                    if let Some(s) = self.slot_mut(name) {
+                        s.host_mut().popover_anim = None;
+                    }
+                    self.unmap_when_up(name)
+                } else {
+                    Task::none()
+                }
+            }
         }
     }
 
-    fn request(&mut self, request: Request, env: Env) -> Task<Message> {
+    fn request(&mut self, request: Request, island_enabled: bool, env: Env) -> Task<Message> {
+        // When Dynamic Island is enabled, media routes into it; when disabled,
+        // keep the standalone compact `media` popover working for the fallback pill.
+        let norm = |n: &'static str| {
+            if n == "media" && island_enabled {
+                "island"
+            } else {
+                n
+            }
+        };
         let (name, widget) = match request {
-            Request::CloseAll => return self.close_all(),
-            Request::Close(n) => return self.close(n),
-            Request::Toggle(n, _) if self.is_open(n) => return self.close(n),
-            Request::Open(n, _) if self.is_open(n) => return Task::none(),
-            Request::Toggle(n, w) | Request::Open(n, w) => (n, w),
+            Request::CloseAll => {
+                self.place_gen = self.place_gen.wrapping_add(1);
+                return self.close_all();
+            }
+            Request::Close(n) => {
+                self.place_gen = self.place_gen.wrapping_add(1);
+                return self.close(norm(n));
+            }
+            Request::Toggle(n, _) if self.is_open(norm(n)) => {
+                self.place_gen = self.place_gen.wrapping_add(1);
+                return self.close(norm(n));
+            }
+            Request::Open(n, _) if self.is_open(norm(n)) => return Task::none(),
+            Request::Toggle(n, w) | Request::Open(n, w) => (norm(n), w),
         };
         if let Some(piece) = self.slot(name).and_then(|s| s.piece()).filter(|p| !self.pieces.owns(p)) {
             log::info!("lume-bar: {name} is the QML shell's (piece {piece} is not in settings.json rust_owns)");
             return Task::none();
         }
-        // Measured first: where the widget is, and the panel's width.
+        // Measured first: where the widget is, and the panel's width, strictly
+        // scoped to the bar's own window so open popups cannot corrupt bounds.
+        self.place_gen = self.place_gen.wrapping_add(1);
+        let gen_id = self.place_gen;
+        let widget = if name == "island" && widget.is_none() {
+            Some(crate::Seg::Island.id())
+        } else {
+            widget
+        };
         let under = widget.is_some();
         let panel = env.panel;
+        let bar_window = env.bar_window;
         let place = move |seg: Option<Rectangle>| {
-            container::visible_bounds(panel.clone()).map(move |bar| Message::Surfaces(Event::Placed(name, seg, bar, under)))
+            container_bounds(panel.clone(), bar_window)
+                .map(move |bar| Message::Surfaces(Event::Placed(gen_id, name, seg, bar, under)))
         };
         match widget {
-            Some(w) => container::visible_bounds(w).then(place).map(cosmic::Action::App),
+            Some(w) => container_bounds(w, bar_window).then(place).map(cosmic::Action::App),
             None => place(None).map(cosmic::Action::App),
         }
     }
@@ -827,6 +1263,9 @@ impl Registry {
         shared: &Shared,
         env: Env,
     ) -> Task<Message> {
+        if name == "island" && !shared.config.island_enabled {
+            return Task::none();
+        }
         let Some(slot) = self.slot(name) else { return Task::none() };
         if slot.host().is_open() {
             return Task::none();
@@ -844,53 +1283,89 @@ impl Registry {
             bar: bar_screen,
             focused: false,
         });
-        // The panel's bounds are the bar screen's width as the bar lays out.
-        let screen_w = bar.filter(|_| bar_screen).map(|b| b.x + b.width).unwrap_or(screen.width);
+        // The panel's bounds are the bar screen's width as the bar lays out
+        // (sanity-checked against `screen.width` as defense in depth).
+        let screen_w = bar
+            .filter(|b| bar_screen && b.width >= screen.width * 0.5)
+            .map(|b| b.x + b.width)
+            .unwrap_or(screen.width);
 
         let modal = slot.modal();
         let mut tasks: Vec<Task<Message>> = Vec::new();
         let mut parked = Vec::new();
+        let mut prev_cx: Option<f32> = None;
         for s in self.slots_mut() {
-            if modal && s.modal() && s.name() != name && s.host().reveal.is_some() {
+            if modal && s.modal() && s.name() != name && (s.host().reveal.is_some() || s.host().popover_anim.is_some()) {
                 if s.host().is_open() {
+                    if prev_cx.is_none()
+                        && uses_popover_spring(s.name(), s.placement(), s.modal())
+                        && s.host().window.as_ref().is_some_and(|(_, o)| *o == output_name)
+                    {
+                        prev_cx = s.host().card_cx;
+                    }
                     s.closing();
                 }
                 s.host_mut().reveal = None;
+                s.host_mut().popover_anim = None;
                 parked.push(s.name());
             }
         }
-        for n in parked {
-            tasks.push(self.unmap_when_up(n));
-        }
 
+        if name == "island" {
+            let pill_dx = seg
+                .map(|s| s.center_x() - screen_w / 2.0)
+                .unwrap_or(0.0);
+            self.island.surface.set_anchor_rect(seg, pill_dx);
+        }
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         let w = slot.width(shared, &screen);
+        let spring_pop = uses_popover_spring(name, slot.placement(), slot.modal());
         slot.host_mut().screen = Some(screen.clone());
         let corner = screen_w - w / 2.0 - 16.0;
         let center = match slot.placement() {
             Placement::UnderPill => seg.map(|s| s.center_x()).unwrap_or(corner),
-            Placement::TopLeft => EDGE + w / 2.0,
+            Placement::TopLeft => seg.map(|s| s.x + w / 2.0).unwrap_or(EDGE + w / 2.0),
             Placement::TopRight => corner,
-            Placement::TopCenter | Placement::Center | Placement::Spotlight => screen_w / 2.0,
+            Placement::TopCenter | Placement::TopEdge | Placement::Center | Placement::Spotlight => screen_w / 2.0,
         };
         let anchor = slot.anchor(&screen);
         let card_x = anchor.map_or(center - w / 2.0, |p| p.x).clamp(EDGE, (screen_w - w - EDGE).max(EDGE));
-        let left = (card_x - BLEED).max(0.0).round();
+        let new_cx = card_x + w / 2.0;
+        let glide_dx = if spring_pop && shared.animations && anchor.is_none()
+            && let Some(old_cx) = prev_cx
+        {
+            let raw = (old_cx - new_cx).clamp(-180.0, 180.0);
+            if raw.abs() >= 6.0 {
+                let max_l = (card_x - BLEED).max(0.0);
+                let max_r = (screen_w - (card_x + w) - BLEED).max(0.0);
+                raw.clamp(-max_l, max_r)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let extra_l = (-glide_dx).max(0.0).ceil();
+        let extra_r = glide_dx.max(0.0).ceil();
+        let left = (card_x - BLEED - extra_l).max(0.0).round();
         let inset = card_x - left;
-        let (sw, sh) = slot.size(shared, Some(&screen));
+        let (base_sw, sh) = slot.size(shared, Some(&screen));
+        let sw = base_sw + extra_l as u32 + extra_r as u32;
         // Start bar-anchored popups strictly at `BAR_H` (below `lume_bar`) so
         // their layer surface and blur pass never overlap or glitch the topbar.
         let placed = match slot.placement() {
             Placement::Center => ((screen.height - (sh as f32 - TOP_PAD - BLEED)) / 2.0 - TOP_PAD).max(BAR_H).round(),
             // The card sits TOP_PAD down its surface.
             Placement::Spotlight => (BAR_H + ((screen.height - BAR_H) * 0.16).round() - TOP_PAD).max(BAR_H),
+            Placement::TopEdge => 0.0,
             _ => BAR_H,
         };
         // At its anchor: the card sits TOP_PAD down its surface.
-        let top = anchor.map_or(placed, |p| (p.y - TOP_PAD).max(BAR_H).round());
-        // Create a fresh layer surface at the final card size so Hyprland maps
-        // the completed alpha=1.0 buffer and runs its compositor-native GPU
-        // `fadeLayersIn` cross-dissolve atomically across every pixel.
+        let top = if slot.placement() == Placement::TopEdge {
+            0.0
+        } else {
+            anchor.map_or(placed, |p| (p.y - TOP_PAD).max(BAR_H).round())
+        };
         if let Some((old, _)) = slot.host_mut().window.take() {
             tasks.push(destroy_layer_surface(old));
         }
@@ -899,23 +1374,35 @@ impl Registry {
         slot.host_mut().window = Some((id, output_name.clone()));
         let origin = match slot.placement() {
             Placement::Center | Placement::Spotlight => None,
+            Placement::TopCenter | Placement::TopEdge => Some(w / 2.0),
             _ => Some(seg.map_or(w / 2.0, |s| s.center_x() - card_x).clamp(0.0, w)),
         };
         let host = slot.host_mut();
         host.inset = inset;
         host.origin = origin;
-        // Compositor owns the fade animation; Rust renders frame 1 at full
-        // alpha=1.0 with zero per-frame iced redraw loop.
+        host.card_cx = Some(new_cx);
+        host.popover_gen = host.popover_gen.wrapping_add(1);
+        let gen_id = host.popover_gen;
+        host.popover_anim = if spring_pop {
+            Some(PopoverAnim::open(shared.animations, name == "notifications", glide_dx, gen_id))
+        } else {
+            None
+        };
         host.reveal_open(false, false, true);
         let opened = slot.opened(shared, &screen);
-        if modal {
-            tasks.push(self.scrim_stretch(&output_name, output));
+        for n in parked {
+            tasks.push(self.unmap_when_up(n));
         }
-        Task::batch([chain(tasks).chain(self.measure_soon(name)), opened])
+        if modal {
+            let bar_name = env.bar.as_ref().map(|(n, _)| n.as_str());
+            tasks.push(self.scrim_stretch(&output_name, output, &env.screens, bar_name));
+        }
+        let measure = if name == "island" { Task::none() } else { self.measure_soon(name) };
+        Task::batch([chain(tasks).chain(measure), opened])
     }
 
-    /// Closes `name`: destroys the layer surface so Hyprland snapshots the
-    /// rendered texture and plays `fadeLayersOut` atomically on the GPU.
+    /// Closes `name`: topbar popovers lift & fade smoothly back toward their button;
+    /// other surfaces unmap immediately.
     pub fn close(&mut self, name: &str) -> Task<Message> {
         let Some(s) = self.slot_mut(name) else { return Task::none() };
         if s.host().reveal.is_none() {
@@ -926,11 +1413,25 @@ impl Registry {
         }
         s.host_mut().reveal = None;
         let static_name = s.name();
+        if let Some(anim) = s.host().popover_anim.as_ref()
+            && anim.animated
+        {
+            anim.start_close(Instant::now());
+            let gen_id = anim.close_gen;
+            let close_ms = if anim.slide_from_right { 195 } else { 135 };
+            let unmap = cosmic::iced::Task::future(tokio::time::sleep(Duration::from_millis(close_ms)))
+                .map(move |()| cosmic::Action::App(Message::Surfaces(Event::PopoverClosed(static_name, gen_id))));
+            return Task::batch([self.scrim_release(), unmap]);
+        }
+        s.host_mut().popover_anim = None;
         self.unmap_when_up(static_name).chain(self.scrim_release())
     }
 
-    /// Closes `name` immediately.
+    /// Closes `name` immediately without spring exit.
     fn snap_close(&mut self, name: &str) -> Task<Message> {
+        if let Some(s) = self.slot_mut(name) {
+            s.host_mut().popover_anim = None;
+        }
         self.close(name)
     }
 
@@ -940,47 +1441,98 @@ impl Registry {
         Task::batch(names.into_iter().map(|n| self.close(n)).collect::<Vec<_>>())
     }
 
-    /// No-op: popups create fresh layer surfaces on open so Hyprland's GPU
-    /// `fadeLayersIn`/`fadeLayersOut` animates map/unmap cleanly.
-    fn warm(&mut self, _env: Env) -> Task<Message> {
-        Task::none()
+    /// Closes every modal popup, letting the Dynamic Island spring-collapse smoothly
+    /// back into the topbar pill when animations are active.
+    pub fn close_all_smooth(&mut self, shared: &Shared) -> Task<Message> {
+        let smooth_island = self.is_open("island")
+            && shared.animations
+            && shared.config.island_physics != crate::topbar::IslandPhysics::Reduced;
+        let mut tasks = Vec::new();
+        if smooth_island {
+            let (_, t, fx) = self.dispatch(SurfaceMsg::island(island::Msg::Close), shared);
+            tasks.push(if fx.close { t.chain(self.close("island")) } else { t });
+        }
+        let others: Vec<&'static str> = self
+            .slots()
+            .iter()
+            .filter(|s| s.modal() && (!smooth_island || s.name() != "island"))
+            .map(|s| s.name())
+            .collect();
+        for n in others {
+            tasks.push(self.close(n));
+        }
+        Task::batch(tasks)
     }
 
-    /// The scrim over `output`, made there if needed, stretched, taking the
-    /// clicks below the bar.
-    fn scrim_stretch(&mut self, output_name: &str, output: WlOutput) -> Task<Message> {
-        let mut tasks = Vec::new();
-        if self.scrim.as_ref().is_some_and(|s| s.output != output_name) {
-            let old = self.scrim.take().expect("checked");
-            tasks.push(destroy_layer_surface(old.id));
+    /// One-shot startup preload: populates cached data in slow popovers off the
+    /// UI thread (0% idle CPU afterwards) without creating parked layer surfaces.
+    fn warm(&mut self, shared: &Shared, _env: Env) -> Task<Message> {
+        let pieces = self.pieces.clone();
+        let tasks: Vec<Task<Message>> = self
+            .slots_mut()
+            .into_iter()
+            .filter(|s| s.piece().is_none_or(|p| pieces.owns(p)))
+            .map(|s| s.warmed(shared))
+            .collect();
+        Task::batch(tasks)
+    }
+
+    /// Click-outside scrims across every connected output (below `BAR_H` on the
+    /// bar's monitor, full screen on secondary monitors).
+    fn scrim_stretch(
+        &mut self,
+        output_name: &str,
+        output: WlOutput,
+        screens: &[(Screen, WlOutput)],
+        bar_output: Option<&str>,
+    ) -> Task<Message> {
+        let mut targets: Vec<(String, WlOutput, bool)> = screens
+            .iter()
+            .map(|(s, wl)| (s.name.clone(), wl.clone(), bar_output.is_some_and(|b| b == s.name)))
+            .collect();
+        if targets.is_empty() {
+            targets.push((
+                output_name.to_string(),
+                output,
+                bar_output.is_some_and(|b| b == output_name),
+            ));
         }
-        let below_bar = vec![Rectangle::new(Point::new(0.0, 0.0), Size::new(16384.0, 16384.0))];
-        match &mut self.scrim {
-            Some(s) => {
-                s.epoch += 1;
-                if !s.stretched {
-                    s.stretched = true;
-                    tasks.push(set_anchor(s.id, Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT));
-                    tasks.push(set_size(s.id, None, None));
-                }
-                tasks.push(set_input_zone(s.id, Some(below_bar)));
+
+        let mut tasks = Vec::new();
+        // Destroy scrims for any disconnected outputs.
+        let keep_names: Vec<&str> = targets.iter().map(|(n, _, _)| n.as_str()).collect();
+        let mut i = 0;
+        while i < self.scrims.len() {
+            if keep_names.contains(&self.scrims[i].output.as_str()) {
+                i += 1;
+            } else {
+                let old = self.scrims.remove(i);
+                tasks.push(destroy_layer_surface(old.id));
             }
-            None => {
+        }
+
+        self.scrim_epoch += 1;
+        let full_area = vec![Rectangle::new(Point::new(0.0, 0.0), Size::new(16384.0, 16384.0))];
+        for (name, wl, has_bar) in targets {
+            if let Some(s) = self.scrims.iter_mut().find(|s| s.output == name) {
+                s.active = true;
+                tasks.push(set_input_zone(s.id, Some(full_area.clone())));
+            } else {
                 let id = window::Id::unique();
-                self.scrim = Some(Scrim { id, output: output_name.to_string(), stretched: true, epoch: 0 });
+                self.scrims.push(Scrim { id, output: name, active: true });
                 tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
                     id,
                     layer: Layer::Top,
                     keyboard_interactivity: KeyboardInteractivity::None,
                     anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                    output: IcedOutput::Output(output),
+                    output: IcedOutput::Output(wl),
                     namespace: "lume_popup_scrim".to_string(),
-                    // Start strictly below the 32 px topbar so the scrim never
-                    // overlaps `lume_bar` or disturbs its xray blur damage.
-                    margin: IcedMargin { top: BAR_H as i32, right: 0, bottom: 0, left: 0 },
+                    // Start strictly below the topbar on the bar's output so the scrim
+                    // never overlaps `lume_bar`; cover full screen on other outputs.
+                    margin: IcedMargin { top: if has_bar { BAR_H as i32 } else { 0 }, right: 0, bottom: 0, left: 0 },
                     size: Some((None, None)),
                     exclusive_zone: -1,
-                    input_zone: Some(below_bar),
+                    input_zone: Some(full_area.clone()),
                     size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
                     ..Default::default()
                 }));
@@ -989,21 +1541,25 @@ impl Registry {
         chain(tasks)
     }
 
-    /// Nothing open any more: the scrim lets clicks through at once and
-    /// parks after the grace.
+    /// Nothing open any more: all scrims go click-through at once and destroy
+    /// cleanly after the grace period (avoiding 1×1 re-stretch quirks).
     fn scrim_release(&mut self) -> Task<Message> {
-        // With a button down on it, the scrim keeps its input: the release
-        // settles (`settle`).
         if self.any_open() || self.press.down {
             return Task::none();
         }
-        let Some(s) = &mut self.scrim else { return Task::none() };
-        if !s.stretched {
+        if self.scrims.is_empty() || !self.scrims.iter().any(|s| s.active) {
             return Task::none();
         }
-        s.epoch += 1;
-        let epoch = s.epoch;
-        set_input_zone(s.id, Some(Vec::new())).chain(
+        self.scrim_epoch += 1;
+        let epoch = self.scrim_epoch;
+        let mut tasks = Vec::new();
+        for s in &mut self.scrims {
+            if s.active {
+                s.active = false;
+                tasks.push(set_input_zone(s.id, Some(Vec::new())));
+            }
+        }
+        chain(tasks).chain(
             cosmic::iced::Task::future(tokio::time::sleep(SCRIM_GRACE))
                 .map(move |()| cosmic::Action::App(Message::Surfaces(Event::ScrimIdle(epoch)))),
         )
@@ -1011,14 +1567,11 @@ impl Registry {
 
     fn scrim_park(&mut self, epoch: u64) -> Task<Message> {
         let any_live = self.slots().iter().any(|s| s.modal() && s.host().reveal.is_some());
-        let Some(s) = &mut self.scrim else { return Task::none() };
-        if s.epoch != epoch || !s.stretched || any_live || self.press.down {
+        if self.scrim_epoch != epoch || self.scrims.is_empty() || any_live || self.press.down {
             return Task::none();
         }
-        s.stretched = false;
-        // Size first: anchored to the corner only, a 0 × 0 size is a
-        // protocol error.
-        set_size(s.id, Some(1), Some(1)).chain(set_anchor(s.id, Anchor::TOP | Anchor::LEFT))
+        let gone = std::mem::take(&mut self.scrims);
+        chain(gone.into_iter().map(|s| destroy_layer_surface(s.id)).collect())
     }
 
     /// The open cards' bounds again, once the view caught up with a change
@@ -1028,11 +1581,13 @@ impl Registry {
     }
 
     fn measure_soon(&self, name: &'static str) -> Task<Message> {
-        if !self.is_open(name) {
+        let Some(slot) = self.slot(name) else { return Task::none() };
+        if !slot.host().is_open() {
             return Task::none();
         }
+        let win = slot.host().id();
         cosmic::iced::Task::future(tokio::time::sleep(Duration::from_millis(40)))
-            .then(move |()| container::visible_bounds(card_id(name)).map(move |b| Message::Surfaces(Event::Measured(name, b))))
+            .then(move |()| container_bounds(card_id(name), win).map(move |b| Message::Surfaces(Event::Measured(name, b))))
             .map(cosmic::Action::App)
     }
 
@@ -1132,10 +1687,15 @@ impl Registry {
         }
     }
 
-    /// A frame while something moves: overlays and any closing surface settle.
+    /// A frame while something moves: overlays (including island absorption),
+    /// closing surfaces, and topbar popover spring animations advance here.
     fn frame(&mut self) -> Task<Message> {
+        let mut fire_absorb = false;
         for o in self.overlays.slots_mut() {
             o.frame();
+            if o.take_absorbed() {
+                fire_absorb = true;
+            }
         }
         let mut done = Vec::new();
         for s in self.slots_mut() {
@@ -1145,7 +1705,11 @@ impl Registry {
                 done.push(s.name());
             }
         }
-        chain(done.into_iter().map(|n| self.unmap_when_up(n)).collect())
+        let mut tasks: Vec<Task<Message>> = done.into_iter().map(|n| self.unmap_when_up(n)).collect();
+        if fire_absorb {
+            tasks.push(Task::done(cosmic::Action::App(Message::Topbar(crate::topbar::Msg::IslandAbsorb))));
+        }
+        Task::batch(tasks)
     }
 
     /// The surface's (or the scrim's) view for this window, if it is one of
@@ -1153,7 +1717,7 @@ impl Registry {
     /// view must never fall through to it: that painted the panel over the
     /// screen).
     pub fn view<'a>(&'a self, id: window::Id, shared: &Shared<'a>) -> Option<Element<'a, Message>> {
-        if self.scrim.as_ref().is_some_and(|s| s.id == id) {
+        if self.scrims.iter().any(|s| s.id == id) {
             // The dim of an open surface that asks for one, faded with it.
             let dim = self
                 .slots()
@@ -1277,22 +1841,28 @@ macro_rules! surfaces {
 
         pub struct Registry {
             $(pub $name: Slot<$name::$ty>,)*
-            scrim: Option<Scrim>,
+            scrims: Vec<Scrim>,
+            scrim_epoch: u64,
             overlays: Overlays,
             /// The pieces Rust runs (settings.json rust_owns), as of the last
             /// `Event::Services("pieces")`.
             pieces: lume_shell_core::pieces::State,
             press: Press,
+            /// Bumped on every placement/close so rapid sequential clicks drop
+            /// stale in-flight bounds measurements.
+            place_gen: u64,
         }
 
         impl Default for Registry {
             fn default() -> Self {
                 Registry {
                     $($name: Slot::new(stringify!($name), SurfaceMsg::$name),)*
-                    scrim: None,
+                    scrims: Vec::new(),
+                    scrim_epoch: 0,
                     overlays: Overlays::default(),
                     pieces: Default::default(),
                     press: Press::default(),
+                    place_gen: 0,
                 }
             }
         }
@@ -1331,7 +1901,7 @@ macro_rules! surfaces {
 
             fn view_of<'a>(&'a self, id: window::Id, shared: &Shared<'a>) -> Option<Element<'a, Message>> {
                 $(if self.$name.host.id() == Some(id) {
-                    return Some(if self.$name.host.reveal.is_some() || self.$name.host.warm_once() {
+                    return Some(if self.$name.host.reveal.is_some() || self.$name.host.popover_anim.is_some() || self.$name.host.warm_once() {
                         self.$name.view(shared)
                     } else {
                         widget::Space::new().into()
@@ -1394,6 +1964,7 @@ surfaces! {
     shot => Shot,
     sound => Sound,
     switcher => Switcher,
+    system_menu => SystemMenu,
     trayflyout => TrayFlyout,
     traymenu => TrayMenu,
     trayquit => TrayQuit,
@@ -1524,6 +2095,7 @@ overlays! {
     clip_toast => ClipToast,
     dock => Dock,
     fps => Fps,
+    island_toasts => IslandToasts,
     preview => Preview,
     selector => Selector,
     toasts => Toasts,

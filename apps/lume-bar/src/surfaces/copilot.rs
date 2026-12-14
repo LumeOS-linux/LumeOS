@@ -103,7 +103,7 @@ impl Surface for Copilot {
     /// must not grab the seat.
     const KEYBOARD: bool = true;
     /// Theme.radiusHuge.
-    const RADIUS: f32 = 18.0;
+    const RADIUS: f32 = 22.0;
     /// No scrim: you read the answer while working in a window, and a
     /// popup opening or dismissed leaves it there (CopilotIsland.qml).
     const MODAL: bool = false;

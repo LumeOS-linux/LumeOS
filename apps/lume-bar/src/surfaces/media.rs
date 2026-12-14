@@ -164,7 +164,7 @@ impl Surface for Media {
     const MAX_HEIGHT: f32 = 170.0;
     const PLACEMENT: Placement = Placement::UnderPill;
     /// Theme.qml `radiusIsland`: rounder than the popovers.
-    const RADIUS: f32 = 18.0;
+    const RADIUS: f32 = 22.0;
 
     fn on_open(&mut self, shared: &Shared, _: &Screen) -> Task<Msg> {
         self.seek_drag = None;

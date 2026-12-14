@@ -132,8 +132,16 @@ impl Surface for Display {
     type Msg = Msg;
     const WIDTH: f32 = 290.0;
 
-    /// The displays are read on every open (DDC is slow: the list shows
-    /// "Reading displays…" until they answer the first time).
+    fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
+        cosmic::task::future(async {
+            let extra = tokio::task::spawn_blocking(|| Store::open(store::default_path()).bool(EXTRA_DIMMING, true));
+            let outputs = brightness::outputs().await;
+            Msg::Outputs(outputs, extra.await.unwrap_or(true))
+        })
+    }
+
+    /// The displays are preloaded at boot and refreshed silently on open so
+    /// cached sliders show immediately without a "Reading displays…" stall.
     fn on_open(&mut self, _: &Shared, _: &Screen) -> Task<Msg> {
         self.drag = None;
         cosmic::task::future(async {

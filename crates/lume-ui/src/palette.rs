@@ -103,7 +103,7 @@ impl PopupSurface {
         if dark {
             Self {
                 bg: Color::from_rgba(0.086, 0.094, 0.118, a),
-                edge: Color::from_rgba(1.0, 1.0, 1.0, 0.24),
+                edge: Color::from_rgba(1.0, 1.0, 1.0, 0.095),
                 shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.34),
             }
         } else {
@@ -174,11 +174,11 @@ impl Palette {
 
     pub fn new_with_blur(dark: bool, accent: Color, shell_opacity: f32, blur_enabled: bool) -> Palette {
         let shell = shell_opacity.clamp(0.0, 1.0);
-        let surface = 1.0 - (1.0 - shell) * (1.0 - shell);
+        let surface = if blur_enabled { 1.0 - (1.0 - shell) * (1.0 - shell) } else { 1.0 };
         // Unified popup/card alpha across lume-bar, lume-launcher-ui and lume-settings.
         let glass = popup_alpha(shell, blur_enabled);
-        let panel_a = if !blur_enabled && shell >= 0.94 { 1.0 } else { shell.clamp(0.50, 1.0) };
-        let plate_a = if !blur_enabled && shell >= 0.94 { 1.0 } else { shell };
+        let panel_a = if blur_enabled { shell.clamp(0.50, 1.0) } else { 1.0 };
+        let plate_a = if blur_enabled { shell } else { 1.0 };
         let rgba = Color::from_rgba;
         if dark {
             let panel = rgba(0.078, 0.086, 0.110, panel_a);
@@ -191,9 +191,9 @@ impl Palette {
                 shell,
                 surface,
                 panel,
-                rule: over(panel, Color::WHITE, 0.09),
+                rule: over(panel, Color::WHITE, 0.065),
                 pill,
-                pill_edge: over(pill, Color::WHITE, 0.11),
+                pill_edge: over(pill, Color::WHITE, 0.085),
                 pill_shadow: rgba(0.0, 0.0, 0.0, 0.30),
                 hover: rgba(0.24, 0.26, 0.31, 1.0),
                 fg,
@@ -201,14 +201,14 @@ impl Palette {
                 active_bg: Color { a: 0.85, ..scale(accent, 1.0 / 1.3) },
                 active_edge: accent,
                 danger: Color::from_rgb8(0xFF, 0x45, 0x3A),
-                divider: over(panel, Color::WHITE, 0.16),
+                divider: over(panel, Color::WHITE, 0.085),
                 card: CardColors {
                     bg,
-                    edge: over(bg, Color::WHITE, 0.24),
-                    // Keep shadow alpha <= 0.34 so drop-shadow pixels never
-                    // cross Hyprland's 0.40 ignore_alpha and flicker blur.
-                    shadow: rgba(0.0, 0.0, 0.0, 0.34),
-                    divider: over(bg, Color::WHITE, 0.11),
+                    edge: over(bg, Color::WHITE, 0.095),
+                    // Keep shadow alpha <= 0.34 when blur is on so drop-shadow pixels
+                    // stay below Hyprland's 0.40 ignore_alpha; richer depth when opaque.
+                    shadow: rgba(0.0, 0.0, 0.0, if blur_enabled { 0.34 } else { 0.42 }),
+                    divider: over(bg, Color::WHITE, 0.065),
                     track: over(bg, Color::WHITE, 0.16),
                     row_hover: Color { a: 0.08, ..fg },
                     row_pressed: Color { a: 0.12, ..fg },
@@ -259,8 +259,8 @@ impl Palette {
                 divider: over(panel, Color::BLACK, 0.22),
                 card: CardColors {
                     bg,
-                    edge: over(bg, Color::BLACK, 0.18),
-                    shadow: rgba(0.0, 0.0, 0.0, 0.18),
+                    edge: over(bg, Color::BLACK, if blur_enabled { 0.18 } else { 0.14 }),
+                    shadow: rgba(0.0, 0.0, 0.0, if blur_enabled { 0.18 } else { 0.22 }),
                     divider: over(bg, Color::BLACK, 0.09),
                     track: over(bg, Color::BLACK, 0.12),
                     row_hover: Color { a: 0.08, ..fg },

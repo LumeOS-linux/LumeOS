@@ -169,6 +169,31 @@ impl Topbar {
     /// the bar, matching docs/topbar-tahoe.html rightHtml.
     pub fn right_pills<'a>(&'a self, s: &Ctx<'a>) -> Vec<Element<'a, Msg>> {
         let mut out = Vec::new();
+        // When Dynamic Island is turned OFF, show a discrete fallback media chip in the topbar.
+        if !s.config.island_enabled
+            && let Some(p) = s.media.current()
+        {
+            let raw = if p.title.trim().is_empty() { p.identity.trim() } else { p.title.trim() };
+            let title = crate::surfaces::island::truncate_chars(raw, 18);
+            let look = s.look;
+            let content: Element<'a, Msg> = row![
+                sym("music_note", 12.0, if p.playing { look.accent } else { look.fg }),
+                label(title, look.fg),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .into();
+            out.push(segment(
+                self,
+                s,
+                Seg::Media,
+                content,
+                (6.0, 6.0),
+                Some(Msg::MediaCmd(lume_shell_core::media::Command::PlayPause)),
+                None,
+            ));
+            out.push(widget::Space::new().width(2).into());
+        }
         if let Some(t) = self.tray_pill(s) {
             out.push(t);
             out.push(widget::Space::new().width(2).into());
@@ -181,7 +206,7 @@ impl Topbar {
     }
 
     fn tray_pill<'a>(&'a self, s: &Ctx<'a>) -> Option<Element<'a, Msg>> {
-        if Self::tray_count(s) == 0 {
+        if !s.config.topbar_show_tray || Self::tray_count(s) == 0 {
             return None;
         }
         let look = s.look;
@@ -729,26 +754,37 @@ impl Topbar {
         let wd = weekday(&s.now);
         let wd_clean = wd.trim_end_matches('.');
         let date_str = format!("{wd_clean}, {} {}", s.now.format("%-d"), month_short(&s.now));
-        let time_str = s.now.format("%H:%M").to_string();
+        let time_str = if s.config.topbar_clock_seconds {
+            s.now.format("%H:%M:%S").to_string()
+        } else {
+            s.now.format("%H:%M").to_string()
+        };
         let dot_color = Color { a: 0.45, ..look.fg };
-        let mut parts: Vec<Element<'a, Msg>> = vec![
-            text(date_str)
-                .size(crate::FONT_PX)
-                .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg))
-                .into(),
-            text("·")
-                .size(crate::FONT_PX)
-                .class(cosmic::style::Text::Color(dot_color))
-                .into(),
+        let mut parts: Vec<Element<'a, Msg>> = Vec::new();
+        if s.config.topbar_clock_date {
+            parts.push(
+                text(date_str)
+                    .size(crate::FONT_PX)
+                    .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(look.fg))
+                    .into(),
+            );
+            parts.push(
+                text("·")
+                    .size(crate::FONT_PX)
+                    .class(cosmic::style::Text::Color(dot_color))
+                    .into(),
+            );
+        }
+        parts.push(
             text(time_str)
                 .size(crate::FONT_PX)
                 .font(cosmic::font::semibold())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
-        ];
+        );
         let unread = s.sv.notifications.list.len();
         if s.sv.notifications.dnd {
             parts.push(glyph("bell_slash_fill", 13.0, look.fg_subtle));
@@ -820,8 +856,7 @@ impl Topbar {
         };
         segs.push((Seg::Sound, sound_icon));
         if s.sv.power.present {
-            segs.push((
-                Seg::Battery,
+            let bat_el: Element<'a, Msg> = if s.config.topbar_battery_pct {
                 row![
                     svg(self.battery.clone()).width(25).height(12),
                     text(format!("{}%", (s.sv.power.level * 100.0).round() as i32))
@@ -831,8 +866,11 @@ impl Topbar {
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center)
-                .into(),
-            ));
+                .into()
+            } else {
+                svg(self.battery.clone()).width(25).height(12).into()
+            };
+            segs.push((Seg::Battery, bat_el));
         }
         segs.push((Seg::Search, svg(glyphs::search(look.fg)).width(14.5).height(14.5).into()));
         let cc: Element<'a, Msg> = svg(self.cc.0.clone()).width(self.cc.1).height(15).into();

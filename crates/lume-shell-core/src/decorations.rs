@@ -274,10 +274,19 @@ async fn apply(settings: &Store, mode: &Mode, dark: bool, leaving: Option<f64>) 
     send_eval("decorations", &req).await;
 }
 
+/// Temporarily locks Hyprland blur completely OFF while blur & transparency
+/// are being reworked (matches the locked toggles in `lume-settings`).
+const BLUR_LOCKED_OFF: bool = true;
+
 /// Applies Hyprland master blur (`blur_enabled`, `blur_intensity`,
 /// `blur_windows`) from `settings.json`, matching `HyprBlur.qml`.
 async fn apply_blur(settings: &Store) {
     if !settings.is_read() {
+        return;
+    }
+    if BLUR_LOCKED_OFF {
+        let req = "eval hl.config({decoration={blur={enabled=false}}}) hl.window_rule({name=\"shell-only-blur\",match={class=\".*\"},no_blur=true}) hl.window_rule({name=\"lumeos-popup-blur\",match={class=\"^(org\\\\.lumeos\\\\.Settings|org\\\\.lumeos\\\\.Term)$\"},no_blur=true})";
+        send_eval("blur", req).await;
         return;
     }
     if settings.get("blur_enabled").is_none()
@@ -295,18 +304,22 @@ async fn apply_blur(settings: &Store) {
     let (size, passes) = LEVELS[level - 1];
     let win = enabled && settings.bool("blur_windows", false);
     // Keep `popups=true` whenever shell blur is enabled (independent of
-    // `blur_windows`) and exempt LumeOS Settings/Files from `no_blur` so their
-    // translucent `xdg_popup` menus always receive real Kawase GPU blur while
-    // their opaque main windows incur zero blur cost.
+    // `blur_windows`) so translucent Wayland `xdg_popup` menus across our apps
+    // always receive Kawase GPU blur (CPopup::shouldBlur ignores parent
+    // `no_blur`). Exempt `org.lumeos.Settings` (frosted sidebar) and
+    // `org.lumeos.Term` (frosted topbar replacing `hyprbars:no_bar=1`) from
+    // `no_blur`; both clip their blur region strictly via
+    // `ext-background-effect` so the content body never incurs live blur when
+    // `blur_windows` is off.
     let blur = if enabled {
         format!("{{enabled=true,size={size},passes={passes},popups=true}}")
     } else {
         "{enabled=false}".to_string()
     };
     let win_rule = if win { "no_blur=false" } else { "no_blur=true" };
-    let app_popups_rule = if enabled { "no_blur=false" } else { "no_blur=true" };
+    let settings_sidebar_rule = if enabled { "no_blur=false" } else { "no_blur=true" };
     let req = format!(
-        "eval hl.config({{decoration={{blur={blur}}}}}) hl.window_rule({{name=\"shell-only-blur\",match={{class=\".*\"}},{win_rule}}}) hl.window_rule({{name=\"lumeos-popup-blur\",match={{class=\"^(com\\\\.lume\\\\.Settings|com\\\\.lume\\\\.Files)$\"}},{app_popups_rule}}})"
+        "eval hl.config({{decoration={{blur={blur}}}}}) hl.window_rule({{name=\"shell-only-blur\",match={{class=\".*\"}},{win_rule}}}) hl.window_rule({{name=\"lumeos-popup-blur\",match={{class=\"^(org\\\\.lumeos\\\\.Settings|org\\\\.lumeos\\\\.Term)$\"}},{settings_sidebar_rule}}})"
     );
     send_eval("blur", &req).await;
 }

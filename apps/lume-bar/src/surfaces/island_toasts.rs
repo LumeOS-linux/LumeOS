@@ -1,0 +1,792 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Dynamic Island actionable notification banners: routes interactive D-Bus
+//! notifications (those with `inline-reply`, explicit non-default action buttons,
+//! or actionable chat messages from WhatsApp/Telegram/Slack/Teams/Discord)
+//! directly under the Dynamic Island (`TopCenter`, strictly below `BAR_H`),
+//! while ordinary informational notifications stay in the top-right `toasts`
+//! overlay.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use cosmic::Element;
+use cosmic::app::Task;
+use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, KeyboardInteractivity};
+use cosmic::iced::widget::{column, row, text::Wrapping, text_input};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Shadow, Size, Subscription, Vector};
+use cosmic::widget::{self, container, mouse_area};
+use lume_shell_core::notifications::{self, Command, Id, Notification, State};
+use lume_ui::anim::{self, ease};
+use lume_ui::text::{self as ui_text, Style as TextStyle};
+
+use super::island::truncate_chars;
+use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit};
+use crate::{BAR_H, Look};
+
+const WIDTH: f32 = 396.0;
+const RADIUS: f32 = 20.0;
+const TOP_GAP: f32 = 6.0;
+const GAP: f32 = 8.0;
+const BLEED: f32 = 32.0;
+const LAYER_H: u32 = 460;
+const DEFAULT_LIFE: Duration = Duration::from_millis(7000);
+
+const BASE_CARD_H: f32 = 76.0;
+const ACTIONS_ROW_H: f32 = 36.0;
+const REPLY_ROW_H: f32 = 40.0;
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    State(Box<State>),
+    Tick,
+    Hover { key: String, output: String, on: bool },
+    Activate { key: String, id: Id },
+    InvokeAction { key: String, id: Id, action: String },
+    ReplyInput { key: String, output: String, text: String },
+    ReplySubmit { key: String, id: Id },
+    Dismiss(String),
+}
+
+#[derive(Debug, Clone)]
+struct Banner {
+    born: Instant,
+    exit_at: Option<Instant>,
+    touched: i64,
+    deadline: Option<Instant>,
+    life: Duration,
+    hovered: HashSet<String>,
+    draft: String,
+    typing_on: Option<String>,
+    held_sent: HashSet<String>,
+    pending_activate: Option<Id>,
+    pending_action: Option<(Id, String)>,
+    pending_reply: Option<(Id, String)>,
+}
+
+#[derive(Default)]
+pub struct IslandToasts {
+    banners: HashMap<String, Banner>,
+    monitors: Vec<String>,
+    focused: String,
+    animations: bool,
+    disabled: bool,
+    state: State,
+}
+
+impl Overlay for IslandToasts {
+    type Msg = Msg;
+    const NAMESPACE: &'static str = "lume_island_banner";
+    const PIECE: Option<&'static str> = Some("notifications");
+    const HIDE_UNDER: &'static [&'static str] = &["notifications", "cc", "island"];
+
+    fn outputs(&self) -> Vec<String> {
+        self.monitors.clone()
+    }
+
+    fn geometry(&self, screen: &Screen) -> Geometry {
+        let top_margin = if screen.bar { BAR_H as i32 } else { 0 };
+        let layer_w = WIDTH + 2.0 * BLEED;
+        Geometry {
+            anchor: Anchor::TOP,
+            margin: (top_margin, 0, 0, 0),
+            size: (layer_w as u32, LAYER_H.min(screen.height.round() as u32)),
+        }
+    }
+
+    fn keyboard(&self, output: &str) -> KeyboardInteractivity {
+        let wants_kb = self.keys_on(output).into_iter().any(|k| {
+            self.banner_of(&k)
+                .is_some_and(|(b, n)| b.exit_at.is_none() && n.has_inline_reply())
+        });
+        if wants_kb {
+            KeyboardInteractivity::OnDemand
+        } else {
+            KeyboardInteractivity::None
+        }
+    }
+
+    fn input(&self, output: &str) -> Vec<Rectangle> {
+        let now = Instant::now();
+        let mut y = TOP_GAP;
+        let mut out = Vec::new();
+        for key in self.keys_on(output) {
+            let Some((b, n)) = self.banner_of(&key) else { continue };
+            let reveal = self.reveal(b, now);
+            let h = card_height(n);
+            if reveal > 0.01 {
+                out.push(Rectangle::new(Point::new(BLEED, y), Size::new(WIDTH, h * reveal)));
+            }
+            y += (h + GAP) * reveal;
+        }
+        out
+    }
+
+    fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
+        if changed == "settings" {
+            self.disabled = !cx.shared.config.island_actionable_toasts;
+            self.sync(Instant::now());
+        }
+        Task::none()
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut OverlayCx) -> Task<Msg> {
+        let now = Instant::now();
+        self.animations = cx.shared.animations;
+        self.disabled = !cx.shared.config.island_actionable_toasts;
+        match msg {
+            Msg::State(state) => {
+                self.monitors = cx.shared.sv.hypr.monitors.iter().map(|m| m.name.clone()).collect();
+                self.focused = cx.shared.sv.hypr.monitors.iter().find(|m| m.focused).map(|m| m.name.clone()).unwrap_or_default();
+                self.state = *state;
+                self.sync(now);
+            }
+            Msg::Tick => {}
+            Msg::Hover { key, output, on } => {
+                if let Some(b) = self.banners.get_mut(&key) {
+                    if on {
+                        b.hovered.insert(output);
+                    } else {
+                        b.hovered.remove(&output);
+                    }
+                }
+                self.send_holds(&key);
+            }
+            Msg::Activate { key, id } => {
+                if let Some(b) = self.banners.get_mut(&key) {
+                    b.pending_activate = Some(id);
+                }
+                self.start_exit(&key, now);
+            }
+            Msg::InvokeAction { key, id, action } => {
+                if let Some(b) = self.banners.get_mut(&key) {
+                    b.pending_action = Some((id, action));
+                }
+                self.start_exit(&key, now);
+            }
+            Msg::ReplyInput { key, output, text } => {
+                if let Some(b) = self.banners.get_mut(&key) {
+                    b.draft = text;
+                    b.typing_on = if b.draft.is_empty() { None } else { Some(output) };
+                }
+                self.send_holds(&key);
+            }
+            Msg::ReplySubmit { key, id } => {
+                let text = self
+                    .banners
+                    .get(&key)
+                    .map(|b| b.draft.trim().to_string())
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    return Task::none();
+                }
+                if let Some(b) = self.banners.get_mut(&key) {
+                    b.draft.clear();
+                    b.typing_on = None;
+                    b.pending_reply = Some((id, text));
+                }
+                self.send_holds(&key);
+                self.start_exit(&key, now);
+            }
+            Msg::Dismiss(key) => self.start_exit(&key, now),
+        }
+        self.reap(now);
+        Task::none()
+    }
+
+    fn view<'a>(&'a self, output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
+        let now = Instant::now();
+        let look = kit::obsidian_popup_look(&shared.look, 1.0);
+        let mut col: Vec<Element<'a, Msg>> = Vec::new();
+        for key in self.keys_on(output) {
+            let Some((banner, latest)) = self.banner_of(&key) else { continue };
+            let reveal = self.reveal(banner, now);
+            let h = card_height(latest);
+            let card = banner_card(&look, &key, output, latest, &banner.draft, h);
+            let wrapped = mouse_area(card)
+                .on_enter(Msg::Hover { key: key.clone(), output: output.to_string(), on: true })
+                .on_exit(Msg::Hover { key: key.clone(), output: output.to_string(), on: false });
+            let inv = (1.0 - reveal).clamp(0.0, 1.0);
+            let dy = if banner.exit_at.is_some() { -32.0 * inv } else { -16.0 * inv };
+            let sc = if banner.exit_at.is_some() { 1.0 - 0.36 * inv } else { 0.86 + 0.14 * reveal };
+            let animated = widget::motion(wrapped)
+                .opacity(reveal)
+                .scale(sc)
+                .offset(Vector::new(0.0, dy));
+            col.push(
+                container(animated)
+                    .height((h + GAP) * reveal)
+                    .clip(reveal < 0.999)
+                    .into(),
+            );
+        }
+        container(widget::column::with_children(col).width(WIDTH))
+            .padding(Padding { top: TOP_GAP, right: BLEED, left: BLEED, bottom: 0.0 })
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
+    }
+
+    fn subscription(&self) -> Subscription<Msg> {
+        let state = Subscription::run(state_stream);
+        let tick = if self.banners.values().any(|b| b.exit_at.is_some()) || self.animating() {
+            cosmic::iced::time::every(Duration::from_millis(30)).map(|_| Msg::Tick)
+        } else if !self.banners.is_empty() {
+            cosmic::iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([state, tick])
+    }
+
+    fn animating(&self) -> bool {
+        let now = Instant::now();
+        let base = Duration::from_millis(anim::BASE);
+        self.banners
+            .values()
+            .any(|b| now.duration_since(b.born) < base || b.exit_at.is_some())
+    }
+}
+
+fn card_height(n: &Notification) -> f32 {
+    let mut h = BASE_CARD_H;
+    let has_reply = n.has_inline_reply();
+    let has_buttons = !n.button_actions().is_empty() || (!has_reply && n.is_chat_app() && !n.actions.is_empty());
+    if has_buttons {
+        h += ACTIONS_ROW_H;
+    }
+    if has_reply {
+        h += REPLY_ROW_H;
+    }
+    h
+}
+
+fn banner_card<'a>(
+    look: &Look,
+    key: &str,
+    output: &str,
+    n: &Notification,
+    draft: &str,
+    height: f32,
+) -> Element<'a, Msg> {
+    let dark = true;
+    let shell_bg = Color::from_rgb(0.020, 0.024, 0.035);
+    let shell_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.045);
+    let shell_shadow = Color::from_rgba(0.0, 0.0, 0.0, 0.48);
+    let elev_bg = Color::from_rgb(0.082, 0.088, 0.105);
+    let ctl_bg = elev_bg;
+    let ctl_hover = Color::from_rgb(0.135, 0.143, 0.168);
+    let edge_crisp = Color::from_rgba(1.0, 1.0, 1.0, 0.08);
+    let sh_card = Shadow::default();
+    let divider = edge_crisp;
+    let good = if dark { Color::from_rgb8(0x30, 0xD1, 0x58) } else { Color::from_rgb8(0x22, 0xA7, 0x48) };
+    let good_soft = Color { a: if dark { 0.16 } else { 0.12 }, ..good };
+    let good_edge = Color { a: 0.32, ..good };
+    let accent_soft = Color { a: if dark { 0.18 } else { 0.12 }, ..look.accent };
+    let accent_edge = Color { a: if dark { 0.42 } else { 0.34 }, ..look.accent };
+
+    let app_label = if !n.app.name.trim().is_empty() {
+        n.app.name.trim()
+    } else if !n.app_name.trim().is_empty() {
+        n.app_name.trim()
+    } else {
+        "Notification"
+    };
+    let title = if n.summary.trim().is_empty() {
+        app_label.to_string()
+    } else {
+        n.summary.trim().to_string()
+    };
+    let body_raw = notifications::apps::plain_body(n);
+    let body_line = body_raw.lines().map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+
+    let is_chat = n.is_chat_app();
+    let initial = title
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .or_else(|| app_label.chars().find(|c| c.is_alphanumeric()))
+        .unwrap_or('L')
+        .to_uppercase()
+        .to_string();
+
+    let (av_bg, av_edge, av_fg) = if is_chat {
+        (good_soft, good_edge, good)
+    } else {
+        (accent_soft, accent_edge, look.accent)
+    };
+    let avatar = container(
+        ui_text::emphasized(initial, TextStyle::Headline)
+            .class(cosmic::style::Text::Color(av_fg)),
+    )
+    .width(34)
+    .height(34)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        background: Some(av_bg.into()),
+        border: Border { radius: 9.0.into(), width: 1.0, color: av_edge },
+        ..Default::default()
+    })));
+
+    let close_btn = {
+        let fg = look.fg_subtle;
+        let fg_h = look.fg;
+        let mk = move |bg: Color, ic: Color| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(bg));
+            s.border_radius = 7.0.into();
+            s.border_width = 1.0;
+            s.border_color = divider;
+            s.icon_color = Some(ic);
+            s
+        };
+        widget::button::custom(
+            container(kit::icon("xmark", 10.0, fg))
+                .width(24)
+                .height(24)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| mk(ctl_bg, fg)),
+            disabled: Box::new(move |_| mk(ctl_bg, fg)),
+            hovered: Box::new(move |_, _| mk(ctl_hover, fg_h)),
+            pressed: Box::new(move |_, _| mk(ctl_hover, fg_h)),
+        })
+        .on_press(Msg::Dismiss(key.to_string()))
+    };
+
+    let heading_row = row![
+        ui_text::emphasized(truncate_chars(&title, 28), TextStyle::Callout)
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg)),
+        ui_text::footnote(format!("· {}", truncate_chars(app_label, 14)))
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg_subtle)),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+
+    let text_col = column![
+        heading_row,
+        ui_text::subheadline(truncate_chars(&body_line, 56))
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg_subtle)),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+
+    let header_clickable = mouse_area(
+        row![avatar, text_col]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+    )
+    .interaction(cosmic::iced::mouse::Interaction::Pointer)
+    .on_press(Msg::Activate { key: key.to_string(), id: n.id });
+
+    let top_row = container(
+        row![header_clickable, close_btn]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+    )
+    .padding([9, 11])
+    .width(Length::Fill)
+    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        background: Some(elev_bg.into()),
+        border: Border { radius: 14.0.into(), width: 1.0, color: edge_crisp },
+        shadow: sh_card,
+        ..Default::default()
+    })));
+
+    let mut content: Vec<Element<'a, Msg>> = vec![top_row.into()];
+
+    // Action buttons row (real D-Bus `InvokeAction` or Open for chat apps without custom buttons).
+    let actions = n.button_actions();
+    let has_reply = n.has_inline_reply();
+    if !actions.is_empty() || (!has_reply && is_chat && !n.actions.is_empty()) {
+        let mut btns: Vec<Element<'a, Msg>> = vec![widget::Space::new().width(Length::Fill).into()];
+        if !actions.is_empty() {
+            let total = actions.len().min(3);
+            for (idx, (act_key, act_label)) in actions.into_iter().take(3).enumerate() {
+                let primary = idx + 1 == total;
+                btns.push(action_btn(
+                    look,
+                    ctl_bg,
+                    ctl_hover,
+                    divider,
+                    truncate_chars(act_label, 18),
+                    primary,
+                    Msg::InvokeAction {
+                        key: key.to_string(),
+                        id: n.id,
+                        action: act_key.to_string(),
+                    },
+                ));
+            }
+        } else {
+            btns.push(action_btn(
+                look,
+                ctl_bg,
+                ctl_hover,
+                divider,
+                format!("Open {}", truncate_chars(app_label, 12)),
+                true,
+                Msg::Activate { key: key.to_string(), id: n.id },
+            ));
+        }
+        content.push(row(btns).spacing(6).align_y(Alignment::Center).height(26).into());
+    }
+
+    // Inline Quick Reply form when sender supports `inline-reply`.
+    if has_reply {
+        let placeholder = n
+            .inline_reply_label()
+            .unwrap_or("Reply without leaving current app…");
+        let k_in = key.to_string();
+        let out_in = output.to_string();
+        let k_sub = key.to_string();
+        let nid = n.id;
+        let field = text_input(placeholder, draft)
+            .on_input(move |s| Msg::ReplyInput {
+                key: k_in.clone(),
+                output: out_in.clone(),
+                text: s,
+            })
+            .on_submit(Msg::ReplySubmit { key: k_sub.clone(), id: nid })
+            .size(TextStyle::Callout.size())
+            .padding([5, 10])
+            .width(Length::Fill);
+
+        let send = action_btn(
+            look,
+            ctl_bg,
+            ctl_hover,
+            divider,
+            "Send".to_string(),
+            true,
+            Msg::ReplySubmit { key: key.to_string(), id: n.id },
+        );
+
+        content.push(
+            row![field, send]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .height(30)
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+
+    container(column(content).spacing(9).width(Length::Fill))
+        .padding([11, 12])
+        .width(WIDTH)
+        .height(height)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(shell_bg.into()),
+            border: Border { radius: RADIUS.into(), width: 1.0, color: shell_edge },
+            shadow: Shadow { color: shell_shadow, offset: Vector::new(0.0, 10.0), blur_radius: 26.0 },
+            ..Default::default()
+        })))
+        .into()
+}
+
+fn action_btn<'a>(
+    look: &Look,
+    ctl_bg: Color,
+    ctl_hover: Color,
+    divider: Color,
+    label: String,
+    primary: bool,
+    on_press: Msg,
+) -> Element<'a, Msg> {
+    let (bg, hover, edge, fg) = if primary {
+        (look.accent, look.accent, Color::from_rgba(0.0, 0.0, 0.0, 0.08), Color::WHITE)
+    } else {
+        (ctl_bg, ctl_hover, divider, look.fg)
+    };
+    let mk = move |c: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(c));
+        s.border_radius = 9.5.into();
+        s.border_width = if edge.a > 0.0 { 1.0 } else { 0.0 };
+        s.border_color = edge;
+        s.text_color = Some(fg);
+        s
+    };
+    let sh = if look.dark {
+        Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.24), offset: Vector::new(0.0, 1.5), blur_radius: 5.0 }
+    } else {
+        Shadow { color: Color::from_rgba(0.059, 0.090, 0.165, 0.09), offset: Vector::new(0.0, 1.0), blur_radius: 3.0 }
+    };
+    container(
+        widget::button::custom(
+            container(
+                ui_text::styled(label, TextStyle::Callout, primary)
+                    .wrapping(Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg)),
+            )
+            .padding([0, 11])
+            .height(28)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| mk(bg)),
+            disabled: Box::new(move |_| mk(bg)),
+            hovered: Box::new(move |_, _| mk(hover)),
+            pressed: Box::new(move |_, _| mk(hover)),
+        })
+        .on_press(on_press),
+    )
+    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        border: Border { radius: 9.5.into(), ..Default::default() },
+        shadow: sh,
+        ..Default::default()
+    })))
+    .into()
+}
+
+impl IslandToasts {
+    fn keys_on(&self, output: &str) -> Vec<String> {
+        let anywhere = !self.monitors.iter().any(|m| m == output);
+        self.state
+            .popups
+            .iter()
+            .filter(|p| {
+                let screen = if self.monitors.contains(&p.screen) { p.screen.as_str() } else { self.focused.as_str() };
+                (anywhere || screen == output) && self.banners.contains_key(&p.key)
+            })
+            .map(|p| p.key.clone())
+            .collect()
+    }
+
+    fn banner_of(&self, key: &str) -> Option<(&Banner, &Notification)> {
+        let b = self.banners.get(key)?;
+        let p = self.state.popups.iter().find(|p| p.key == key)?;
+        Some((b, p.members.first()?.as_ref()))
+    }
+
+    fn reveal(&self, b: &Banner, now: Instant) -> f32 {
+        if let Some(at) = b.exit_at {
+            let p = now.duration_since(at).as_secs_f32() * 1000.0 / anim::EXIT as f32;
+            return 1.0 - ease::in_quad(p.clamp(0.0, 1.0));
+        }
+        let ms = anim::open_ms(anim::BASE, self.animations) as f32;
+        let p = now.duration_since(b.born).as_secs_f32() * 1000.0 / ms.max(1.0);
+        ease::out_quint(p.clamp(0.0, 1.0))
+    }
+
+    fn sync(&mut self, now: Instant) {
+        if self.disabled {
+            self.banners.clear();
+            return;
+        }
+        let actionable = |p: &&notifications::Popup| p.members.first().is_some_and(|n| n.is_island_actionable());
+        let keys: HashSet<&str> = self.state.popups.iter().filter(actionable).map(|p| p.key.as_str()).collect();
+        self.banners.retain(|k, _| keys.contains(k.as_str()));
+
+        for p in self.state.popups.iter().filter(actionable) {
+            let life = p
+                .members
+                .first()
+                .map(|n| n.expire_timeout)
+                .filter(|ms| *ms > 0)
+                .map_or(DEFAULT_LIFE, |ms| Duration::from_millis(ms as u64));
+            let held = self.state.is_held(&p.key);
+            let b = self.banners.entry(p.key.clone()).or_insert_with(|| Banner {
+                born: now,
+                exit_at: None,
+                touched: p.touched,
+                deadline: Some(now + life),
+                life,
+                hovered: HashSet::new(),
+                draft: String::new(),
+                typing_on: None,
+                held_sent: HashSet::new(),
+                pending_activate: None,
+                pending_action: None,
+                pending_reply: None,
+            });
+            b.life = life;
+            if b.touched != p.touched {
+                b.touched = p.touched;
+                if b.exit_at.is_some()
+                    && b.pending_activate.is_none()
+                    && b.pending_action.is_none()
+                    && b.pending_reply.is_none()
+                {
+                    b.exit_at = None;
+                    b.born = now;
+                }
+                if b.deadline.is_some() {
+                    b.deadline = Some(now + life);
+                }
+            }
+            if held || !b.draft.is_empty() {
+                b.deadline = None;
+            } else if b.deadline.is_none() && b.exit_at.is_none() {
+                b.deadline = Some(now + life);
+            }
+        }
+    }
+
+    fn start_exit(&mut self, key: &str, now: Instant) {
+        let Some(b) = self.banners.get_mut(key) else { return };
+        if b.exit_at.is_some() {
+            return;
+        }
+        b.deadline = None;
+        b.exit_at = Some(now);
+        if !self.animations {
+            b.exit_at = Some(now - Duration::from_secs(1));
+        }
+    }
+
+    fn reap(&mut self, now: Instant) {
+        let expired: Vec<String> = self
+            .banners
+            .iter()
+            .filter(|(_, b)| b.deadline.is_some_and(|d| now >= d) && b.exit_at.is_none())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            self.start_exit(&k, now);
+        }
+        let done = Duration::from_millis(anim::EXIT + 20);
+        let finished: Vec<String> = self
+            .banners
+            .iter()
+            .filter(|(_, b)| b.exit_at.is_some_and(|at| now.duration_since(at) >= done))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in finished {
+            let Some(b) = self.banners.remove(&k) else { continue };
+            for output in &b.held_sent {
+                notifications::send(Command::HoldPopup { key: k.clone(), screen: output.clone(), held: false });
+            }
+            notifications::send(Command::DismissPopup(k));
+            if let Some((id, text)) = b.pending_reply {
+                notifications::send(Command::Reply(id, text));
+            } else if let Some((id, action)) = b.pending_action {
+                notifications::send(Command::InvokeAction(id, action));
+            } else if let Some(id) = b.pending_activate {
+                notifications::send(Command::Activate(id));
+            }
+        }
+    }
+
+    fn send_holds(&mut self, key: &str) {
+        let Some(b) = self.banners.get_mut(key) else { return };
+        let mut want: HashSet<String> = b.hovered.clone();
+        if let Some(o) = &b.typing_on {
+            want.insert(o.clone());
+        }
+        if b.exit_at.is_some() {
+            want.clear();
+        }
+        for o in want.difference(&b.held_sent) {
+            notifications::send(Command::HoldPopup { key: key.to_string(), screen: o.clone(), held: true });
+        }
+        for o in b.held_sent.difference(&want) {
+            notifications::send(Command::HoldPopup { key: key.to_string(), screen: o.clone(), held: false });
+        }
+        b.held_sent = want;
+    }
+}
+
+fn state_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
+    cosmic::iced::stream::channel(4, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut rx = None;
+        for _ in 0..20 {
+            rx = notifications::watch();
+            if rx.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(mut rx) = rx else { return };
+        loop {
+            let state = rx.borrow_and_update().clone();
+            if out.send(Msg::State(Box::new(state))).await.is_err() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use lume_shell_core::notifications::{AppInfo, Popup};
+
+    use super::*;
+
+    fn notif(app_name: &str, actions: Vec<(&str, &str)>) -> Notification {
+        Notification {
+            id: 1,
+            app_name: app_name.into(),
+            summary: "Alice".into(),
+            body: "Ping!".into(),
+            actions: actions.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            app: AppInfo { key: app_name.to_ascii_lowercase(), name: app_name.into(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn routes_actionable_and_chat_notifications_to_island() {
+        let plain = notif("Calendar", vec![]);
+        assert!(!plain.is_island_actionable());
+
+        let default_only = notif("System", vec![("default", "Open")]);
+        assert!(!default_only.is_island_actionable());
+
+        let with_btn = notif("GitLab CI", vec![("view", "View Pipeline")]);
+        assert!(with_btn.is_island_actionable());
+
+        let with_reply = notif("WhatsApp", vec![("inline-reply", "Reply")]);
+        assert!(with_reply.has_inline_reply());
+        assert!(with_reply.is_island_actionable());
+
+        let chat_default = notif("WhatsApp", vec![("default", "Open")]);
+        assert!(chat_default.is_island_actionable());
+    }
+
+    #[test]
+    fn sync_accepts_only_actionable_popups_and_holds_while_typing() {
+        let now = Instant::now();
+        let mut t = IslandToasts { animations: true, monitors: vec!["DP-1".into()], ..Default::default() };
+        let plain = Popup {
+            key: "sys".into(),
+            screen: "DP-1".into(),
+            members: vec![Arc::new(notif("System", vec![]))],
+            count: 1,
+            touched: 1,
+        };
+        let chat = Popup {
+            key: "whatsapp".into(),
+            screen: "DP-1".into(),
+            members: vec![Arc::new(notif("WhatsApp", vec![("inline-reply", "Reply")]))],
+            count: 1,
+            touched: 1,
+        };
+        t.state.popups = vec![plain, chat];
+        t.sync(now);
+        assert!(!t.banners.contains_key("sys"));
+        assert!(t.banners.contains_key("whatsapp"));
+        assert!(t.banners["whatsapp"].deadline.is_some());
+
+        // Typing a reply holds the banner open (clears deadline).
+        t.banners.get_mut("whatsapp").unwrap().draft = "On my way!".into();
+        t.sync(now + Duration::from_secs(1));
+        assert!(t.banners["whatsapp"].deadline.is_none());
+    }
+}

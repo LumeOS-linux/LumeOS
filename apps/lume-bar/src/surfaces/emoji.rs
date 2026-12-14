@@ -113,7 +113,7 @@ impl Surface for Emoji {
     const MAX_HEIGHT: f32 = CARD_H;
     const PLACEMENT: Placement = Placement::Spotlight;
     const KEYBOARD: bool = true;
-    const RADIUS: f32 = 18.0;
+    const RADIUS: f32 = 22.0;
     const SHORTCUT: Option<(&'static str, &'static str)> = Some(("emoji-toggle", "Emoji picker: show / hide"));
 
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {

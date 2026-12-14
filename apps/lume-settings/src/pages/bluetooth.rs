@@ -110,6 +110,7 @@ pub struct Page {
     power_pending: Option<bool>,
     discoverable_pending: Option<bool>,
     scanning: bool,
+    spin_step: u8,
     scan_epoch: u64,
     busy: Option<Busy>,
     action_epoch: u64,
@@ -136,6 +137,7 @@ pub enum Msg {
     ToggleDiscoverable(bool),
     DiscoverableDone(Result<(), String>),
     ToggleScan,
+    SpinTick,
     ScanFailed(u64, String),
     ScanExpired(u64),
     ActionClicked(String),
@@ -235,6 +237,7 @@ impl Page {
             power_pending: None,
             discoverable_pending: None,
             scanning: false,
+            spin_step: 0,
             scan_epoch: 0,
             busy: None,
             action_epoch: 0,
@@ -441,6 +444,7 @@ impl Page {
                 self.discoverable_pending = None;
                 return read_adapter_task();
             }
+            Msg::SpinTick => self.spin_step = self.spin_step.wrapping_add(1),
             Msg::ToggleScan => {
                 if self.scanning {
                     self.scanning = false;
@@ -685,7 +689,9 @@ impl Page {
                 .padding(Padding { top: 4.0, left: 4.0, ..Padding::ZERO })
                 .push(text::<Msg>("Nearby Devices", 13.0, look.fg, Weight::Semibold));
             if self.scanning {
-                nearby_header = nearby_header.push(label("Scanning…", 11.0, look.fg_subtle));
+                nearby_header = nearby_header
+                    .push(crate::widgets::spinner(14.0, self.spin_step, look.accent))
+                    .push(label("Scanning…", 11.0, look.fg_subtle));
             }
             nearby_header = nearby_header.push(widget::Space::new().width(Length::Fill)).push(
                 crate::widgets::text_button(if self.scanning { "Stop" } else { "Scan" })
@@ -1123,6 +1129,7 @@ impl Page {
         ];
         if self.scanning {
             subs.push(Subscription::run_with(ScanKey(self.scan_epoch), |k| scan_stream(k.0)));
+            subs.push(cosmic::iced::time::every(Duration::from_millis(85)).map(|_| Msg::SpinTick));
         }
         if let Some(job) = &self.pair_job {
             subs.push(Subscription::run_with(job.clone(), |j| pair_stream(j.epoch, j.mac.clone())));

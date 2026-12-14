@@ -20,7 +20,7 @@ use crate::topbar::AppIcon;
 
 const WIDTH: f32 = 284.0;
 const MAX_HEIGHT: f32 = 420.0;
-const RADIUS: f32 = 16.0;
+const RADIUS: f32 = 22.0;
 
 #[derive(Debug, Clone)]
 pub enum Msg {

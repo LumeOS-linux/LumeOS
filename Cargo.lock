@@ -5390,6 +5390,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "env_logger",
+ "image",
  "libcosmic",
  "log",
  "lume-resources",
@@ -5591,6 +5592,7 @@ dependencies = [
  "log",
  "lume-ui",
  "paste",
+ "serde",
  "serde_json",
  "tokio",
 ]

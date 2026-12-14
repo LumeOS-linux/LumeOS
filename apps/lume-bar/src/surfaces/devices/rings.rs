@@ -3,15 +3,15 @@
 //! menu icon disc (`MenuIconDisc.qml`).
 
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::fmt::Write as _;
 
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer::{self, Renderer as _};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, overlay};
-use cosmic::iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, Path, Stroke, path::Arc};
-use cosmic::iced::widget::stack;
-use cosmic::iced::{Alignment, Background, Border, Color, Event, Length, Padding, Point, Radians, Rectangle, Size, Vector, mouse};
+use cosmic::iced::widget::{stack, svg};
+use cosmic::iced::{Alignment, Background, Border, Color, Event, Length, Padding, Rectangle, Size, Vector, mouse};
 use cosmic::widget::{self, container, text};
 use lume_ui::palette;
 
@@ -53,14 +53,8 @@ pub fn ring_strip<'a>(
                 green
             };
 
-            let ring_canvas: Element<'a, Msg> = Canvas::new(BatteryRing {
-                level: tab.level,
-                track_color,
-                arc_color,
-            })
-            .width(Length::Fixed(ring_size))
-            .height(Length::Fixed(ring_size))
-            .into();
+            let ring_canvas: Element<'a, Msg> =
+                battery_ring_svg(tab.level, track_color, arc_color, ring_size);
 
             // QML: (icon === "airpods" ? 22 : 17) * ring.width / 40
             let base_glyph = if tab.icon == "airpods" { 22.0 } else { 17.0 };
@@ -173,113 +167,80 @@ pub fn ring_strip<'a>(
     widget::column::with_children(vec![strip_row.into(), kit::divider(look)]).into()
 }
 
-struct BatteryRing {
-    level: i32,
-    track_color: Color,
-    arc_color: Color,
+fn hex_rgb(c: Color) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8
+    )
 }
 
-impl<M> canvas::Program<M, cosmic::Theme, cosmic::Renderer> for BatteryRing {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &cosmic::Renderer,
-        _theme: &cosmic::Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<cosmic::Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let lw = 3.5_f32;
-        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
-        let radius = ((bounds.width.min(bounds.height) - lw) / 2.0).max(1.0);
-
-        frame.stroke(
-            &Path::circle(center, radius),
-            Stroke::default().with_color(self.track_color).with_width(lw),
-        );
-
-        if self.level > 0 {
-            let pct = (self.level as f32).clamp(0.0, 100.0);
-            let path = if pct >= 99.9 {
-                Path::circle(center, radius)
-            } else {
-                let sweep = pct / 100.0 * TAU;
-                Path::new(|b| {
-                    b.arc(Arc {
-                        center,
-                        radius,
-                        start_angle: Radians(-FRAC_PI_2),
-                        end_angle: Radians(-FRAC_PI_2 + sweep),
-                    });
-                })
-            };
-            frame.stroke(
-                &path,
-                Stroke::default()
-                    .with_color(self.arc_color)
-                    .with_width(lw)
-                    .with_line_cap(LineCap::Round),
+/// Renders the battery ring as an inline SVG so it participates natively in
+/// `renderer.with_opacity(opacity)` during popover open/close transitions
+/// (unlike `iced::widget::Canvas`, whose mesh pipeline ignores group opacity).
+fn battery_ring_svg<'a, M: 'a>(level: i32, track_color: Color, arc_color: Color, size: f32) -> Element<'a, M> {
+    let lw = 3.5_f32;
+    let r = (20.0 - lw / 2.0).max(1.0);
+    let circ = TAU * r;
+    let track_hex = hex_rgb(track_color);
+    let mut doc = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><circle cx="20" cy="20" r="{r:.2}" fill="none" stroke="{track_hex}" stroke-opacity="{:.3}" stroke-width="{lw:.2}"/>"#,
+        track_color.a.clamp(0.0, 1.0),
+    );
+    if level > 0 {
+        let pct = (level as f32).clamp(0.0, 100.0);
+        let arc_hex = hex_rgb(arc_color);
+        let arc_a = arc_color.a.clamp(0.0, 1.0);
+        if pct >= 99.9 {
+            let _ = write!(
+                doc,
+                r#"<circle cx="20" cy="20" r="{r:.2}" fill="none" stroke="{arc_hex}" stroke-opacity="{arc_a:.3}" stroke-width="{lw:.2}"/>"#,
+            );
+        } else {
+            let dash = (pct / 100.0) * circ;
+            let _ = write!(
+                doc,
+                r#"<circle cx="20" cy="20" r="{r:.2}" fill="none" stroke="{arc_hex}" stroke-opacity="{arc_a:.3}" stroke-width="{lw:.2}" stroke-linecap="round" stroke-dasharray="{dash:.2} {circ:.2}" transform="rotate(-90 20 20)"/>"#,
             );
         }
-
-        vec![frame.into_geometry()]
     }
-}
-
-/// 8-spoke macOS-style activity indicator (`Spinner.qml`).
-pub fn spinner<'a, M: 'a>(size: f32, color: Color, phase: u8) -> Element<'a, M> {
-    Canvas::new(SpokeSpinner { color, phase })
+    doc.push_str("</svg>");
+    svg(svg::Handle::from_memory(doc.into_bytes()))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .into()
 }
 
-struct SpokeSpinner {
-    color: Color,
-    phase: u8,
-}
-
-impl<M> canvas::Program<M, cosmic::Theme, cosmic::Renderer> for SpokeSpinner {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &cosmic::Renderer,
-        _theme: &cosmic::Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<cosmic::Renderer>> {
-        const SPOKES: usize = 8;
-        let mut frame = Frame::new(renderer, bounds.size());
-        let size = bounds.width.min(bounds.height);
-        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
-        let bar_w = (size * 0.15).max(1.8);
-        let outer_r = size * 0.48 - bar_w / 2.0;
-        let inner_r = (outer_r - size * 0.24).max(1.0);
-        let phase = (self.phase as usize) % SPOKES;
-
-        for i in 0..SPOKES {
-            let angle = (i as f32) * TAU / (SPOKES as f32) - FRAC_PI_2;
-            let (sin, cos) = angle.sin_cos();
-            let p0 = Point::new(center.x + inner_r * cos, center.y + inner_r * sin);
-            let p1 = Point::new(center.x + outer_r * cos, center.y + outer_r * sin);
-            let lag = (phase + SPOKES - i) % SPOKES;
-            let alpha = 1.0 - (lag as f32) * (0.8 / (SPOKES - 1) as f32);
-            let c = Color { a: self.color.a * alpha, ..self.color };
-            frame.stroke(
-                &Path::line(p0, p1),
-                Stroke::default()
-                    .with_color(c)
-                    .with_width(bar_w)
-                    .with_line_cap(LineCap::Round),
-            );
-        }
-
-        vec![frame.into_geometry()]
+/// 8-spoke macOS-style activity indicator (`Spinner.qml`), rendered via SVG so
+/// popover fade transitions apply cleanly to every spoke.
+pub fn spinner<'a, M: 'a>(size: f32, color: Color, phase: u8) -> Element<'a, M> {
+    const SPOKES: usize = 8;
+    let hex = hex_rgb(color);
+    let phase = (phase as usize) % SPOKES;
+    let bar_w = 3.2_f32;
+    let outer_r = 10.0_f32;
+    let inner_r = 5.2_f32;
+    let mut doc = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">"#);
+    for i in 0..SPOKES {
+        let angle = (i as f32) * TAU / (SPOKES as f32) - FRAC_PI_2;
+        let (sin, cos) = angle.sin_cos();
+        let x0 = 12.0 + inner_r * cos;
+        let y0 = 12.0 + inner_r * sin;
+        let x1 = 12.0 + outer_r * cos;
+        let y1 = 12.0 + outer_r * sin;
+        let lag = (phase + SPOKES - i) % SPOKES;
+        let alpha = (color.a * (1.0 - (lag as f32) * (0.8 / (SPOKES - 1) as f32))).clamp(0.0, 1.0);
+        let _ = write!(
+            doc,
+            r#"<line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}" stroke="{hex}" stroke-opacity="{alpha:.3}" stroke-width="{bar_w:.2}" stroke-linecap="round"/>"#,
+        );
     }
+    doc.push_str("</svg>");
+    svg(svg::Handle::from_memory(doc.into_bytes()))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
 }
 
 /// Circular icon disc (`MenuIconDisc.qml`): solid accent when `on`, opaque neutral when off.

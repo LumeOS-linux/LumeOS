@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 use cosmic::Element;
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Subscription, Task};
+use cosmic::iced::widget::{Stack, mouse_area};
+use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Shadow, Subscription, Task, Vector};
 use cosmic::widget;
 
 use super::Ctx;
 use crate::look::{Look, mix};
-use crate::widgets::{RADIUS_CTL, button_class, card_pad, card_raw, group, label, line_px, list_row, page, sized_button, small_button, switch, text, value_row};
+use crate::widgets::{RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, sized_button, switch, text, value_row};
 use lume_settings_core::wifi::{self, ActiveConnection, SavedNetwork, WifiNetwork, WifiSnapshot};
 
 const NM_BUS: &str = "org.freedesktop.NetworkManager";
@@ -27,7 +28,9 @@ const RESCAN_WATCHDOG: Duration = Duration::from_secs(20);
 const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 const SCAN_WAIT_RETRY: Duration = Duration::from_secs(2);
 const POST_ACTION_REFRESH: Duration = Duration::from_millis(1500);
-const COPY_FLASH: Duration = Duration::from_millis(1200);
+const COPY_FLASH: Duration = Duration::from_millis(1400);
+const MODAL_IN_MS: f32 = 220.0;
+const MODAL_OUT_MS: f32 = 150.0;
 const COLLAPSED_NETS: usize = 5;
 
 static PASSWORD_INPUT_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("wifi-password-input"));
@@ -72,6 +75,7 @@ pub struct Page {
     show_all: bool,
 
     rescanning: bool,
+    spin_step: u8,
     last_scan: Option<Instant>,
     /// True after toggling the radio on until the first scan yields networks or
     /// `SCAN_WAIT_TIMEOUT` elapses, avoiding a false "No networks available".
@@ -83,6 +87,7 @@ pub struct Page {
     /// Password connect dialog state.
     pending_ssid: Option<String>,
     password_input: Secret,
+    connect_show_pw: bool,
     connecting_ssid: Option<String>,
     connect_error: bool,
     busy: bool,
@@ -96,6 +101,10 @@ pub struct Page {
     details_show_pw: bool,
     details_copied: bool,
     copy_gen: u64,
+
+    /// Smooth spring-scale + fade open/close animation state for the Tahoe sheet.
+    modal_born: Option<Instant>,
+    modal_closing: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -105,6 +114,7 @@ pub enum Msg {
     Refresh,
     Rescan,
     RescanDone(Option<Vec<WifiNetwork>>),
+    SpinTick,
     ToggleWifi(bool),
     RadioToggled,
     ScanWaitRetry(u64),
@@ -129,6 +139,9 @@ pub enum Msg {
     CopyPassword,
     CopyFlashDone(u64),
     CloseDetails,
+    ToggleConnectReveal,
+    ModalTick,
+    Noop,
 }
 
 impl fmt::Debug for Msg {
@@ -139,6 +152,7 @@ impl fmt::Debug for Msg {
             Msg::Refresh => f.write_str("Refresh"),
             Msg::Rescan => f.write_str("Rescan"),
             Msg::RescanDone(v) => f.debug_tuple("RescanDone").field(&v.as_ref().map(Vec::len)).finish(),
+            Msg::SpinTick => f.write_str("SpinTick"),
             Msg::ToggleWifi(on) => f.debug_tuple("ToggleWifi").field(on).finish(),
             Msg::RadioToggled => f.write_str("RadioToggled"),
             Msg::ScanWaitRetry(g) => f.debug_tuple("ScanWaitRetry").field(g).finish(),
@@ -164,6 +178,9 @@ impl fmt::Debug for Msg {
             Msg::CopyPassword => f.write_str("CopyPassword"),
             Msg::CopyFlashDone(g) => f.debug_tuple("CopyFlashDone").field(g).finish(),
             Msg::CloseDetails => f.write_str("CloseDetails"),
+            Msg::ToggleConnectReveal => f.write_str("ToggleConnectReveal"),
+            Msg::ModalTick => f.write_str("ModalTick"),
+            Msg::Noop => f.write_str("Noop"),
         }
     }
 }
@@ -222,6 +239,7 @@ impl Page {
             active: ActiveConnection::default(),
             show_all: false,
             rescanning: false,
+            spin_step: 0,
             last_scan: None,
             scan_wait: false,
             scan_wait_gen: 0,
@@ -229,6 +247,7 @@ impl Page {
             refresh_queued: false,
             pending_ssid: None,
             password_input: Secret::default(),
+            connect_show_pw: false,
             connecting_ssid: None,
             connect_error: false,
             busy: false,
@@ -240,6 +259,8 @@ impl Page {
             details_show_pw: false,
             details_copied: false,
             copy_gen: 0,
+            modal_born: None,
+            modal_closing: None,
         };
         let t1 = page.trigger_refresh();
         let t2 = page.start_rescan(false);
@@ -306,6 +327,7 @@ impl Page {
             }
             Msg::NmChanged | Msg::Refresh => return self.trigger_refresh(),
             Msg::Rescan => return self.start_rescan(true),
+            Msg::SpinTick => self.spin_step = self.spin_step.wrapping_add(1),
             Msg::RescanDone(nets) => {
                 self.rescanning = false;
                 self.last_scan = Some(Instant::now());
@@ -390,7 +412,7 @@ impl Page {
                     Msg::ConnectDone { generation, ssid, used_password: true, ok }
                 });
             }
-            Msg::CancelPassword => self.cancel_password(),
+            Msg::CancelPassword => self.begin_modal_close(),
             Msg::ConnectDone { generation, ssid, used_password, ok } => {
                 if generation != self.connect_gen {
                     if ok {
@@ -403,14 +425,20 @@ impl Page {
                 if ok {
                     self.pending_ssid = None;
                     self.connect_error = false;
+                    self.connect_show_pw = false;
                     self.password_input.clear();
+                    self.modal_born = None;
+                    self.modal_closing = None;
                     return Task::batch([self.trigger_refresh(), refresh_after(POST_ACTION_REFRESH)]);
                 } else {
                     let opening_fresh = self.pending_ssid.as_deref() != Some(ssid.as_str());
                     if opening_fresh {
                         self.password_input.clear();
+                        self.connect_show_pw = false;
                         self.pending_ssid = Some(ssid);
                         self.connect_error = used_password;
+                        self.modal_born = Some(Instant::now());
+                        self.modal_closing = None;
                         return widget::text_input::focus(PASSWORD_INPUT_ID.clone());
                     }
                     self.connect_error = used_password || !self.password_input.is_empty();
@@ -440,6 +468,8 @@ impl Page {
                 self.details_loading = true;
                 self.details_show_pw = false;
                 self.details_copied = false;
+                self.modal_born = Some(Instant::now());
+                self.modal_closing = None;
                 return Task::future(async move {
                     let name_run = name.clone();
                     let pw = tokio::task::spawn_blocking(move || wifi::read_saved_password(&name_run))
@@ -481,9 +511,53 @@ impl Page {
                     self.details_copied = false;
                 }
             }
-            Msg::CloseDetails => self.close_details(),
+            Msg::CloseDetails => self.begin_modal_close(),
+            Msg::ToggleConnectReveal => self.connect_show_pw = !self.connect_show_pw,
+            Msg::ModalTick => {
+                if let Some(at) = self.modal_closing
+                    && at.elapsed().as_secs_f32() * 1000.0 >= MODAL_OUT_MS
+                {
+                    if self.pending_ssid.is_some() {
+                        self.cancel_password();
+                    }
+                    self.close_details();
+                    self.modal_born = None;
+                    self.modal_closing = None;
+                }
+            }
+            Msg::Noop => {}
         }
         Task::none()
+    }
+
+    fn begin_modal_close(&mut self) {
+        if self.modal_closing.is_none() && self.modal_open() {
+            self.modal_closing = Some(Instant::now());
+        }
+    }
+
+    fn modal_animating(&self) -> bool {
+        if !self.modal_open() {
+            return false;
+        }
+        if self.modal_closing.is_some() {
+            return true;
+        }
+        self.modal_born.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < MODAL_IN_MS + 16.0)
+    }
+
+    /// Evaluates smooth Tahoe sheet animation progress `[0..1]`.
+    fn modal_progress(&self) -> f32 {
+        if let Some(at) = self.modal_closing {
+            let u = (at.elapsed().as_secs_f32() * 1000.0 / MODAL_OUT_MS).clamp(0.0, 1.0);
+            return 1.0 - u * u * u;
+        }
+        let Some(born) = self.modal_born else {
+            return 1.0;
+        };
+        let u = (born.elapsed().as_secs_f32() * 1000.0 / MODAL_IN_MS).clamp(0.0, 1.0);
+        // Smooth macOS spring-like cubic ease-out (fast launch, silky cushion settle).
+        1.0 - (1.0 - u).powi(3)
     }
 
     fn cancel_password(&mut self) {
@@ -491,8 +565,11 @@ impl Page {
         self.pending_ssid = None;
         self.connecting_ssid = None;
         self.connect_error = false;
+        self.connect_show_pw = false;
         self.busy = false;
         self.password_input.clear();
+        self.modal_born = None;
+        self.modal_closing = None;
     }
 
     fn close_details(&mut self) {
@@ -502,6 +579,8 @@ impl Page {
         self.details_loading = false;
         self.details_show_pw = false;
         self.details_copied = false;
+        self.modal_born = None;
+        self.modal_closing = None;
     }
 
     /// Off screen: the password dialog goes as with Cancel (what was typed
@@ -514,14 +593,21 @@ impl Page {
         self.close_details();
     }
 
-    pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
+    pub fn modal_open(&self) -> bool {
+        self.pending_ssid.is_some() || self.details_name.is_some()
+    }
+
+    pub fn modal_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
         if let Some(ssid) = self.pending_ssid.as_deref() {
-            return self.password_dialog(ssid, &ctx.look);
+            return Some(self.password_dialog(ssid, look));
         }
         if let Some(name) = self.details_name.as_deref() {
-            return self.details_dialog(name, &ctx.look);
+            return Some(self.details_dialog(name, look));
         }
+        None
+    }
 
+    pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
         let mut blocks: Vec<Element<'a, Msg>> = Vec::with_capacity(5);
 
@@ -548,32 +634,40 @@ impl Page {
     }
 
     fn top_controls<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let can_scan = self.wifi_enabled && !self.rescanning;
-        let icon_path = if self.rescanning {
-            "status/symbolic/content-loading-symbolic.svg"
+        use lume_ui::symbol::{sym, symbol};
+        let busy = self.rescanning || self.scan_wait;
+        let can_scan = self.wifi_enabled && !busy;
+        let icon_color = if self.wifi_enabled { look.fg } else { Color { a: 0.45, ..look.fg } };
+        let inner: Element<'a, Msg> = if busy {
+            crate::widgets::spinner(15.0, self.spin_step, look.accent)
         } else {
-            "actions/symbolic/edit-find-symbolic.svg"
+            symbol(sym::MAGNIFYINGGLASS, 13.0, Weight::Medium)
+                .class(cosmic::style::Text::Color(icon_color))
+                .into()
         };
-        let icon_color = if self.wifi_enabled { look.fg } else { Color { a: 0.5, ..look.fg } };
-        // Compact crisp LumeOS square-rounded icon button (no Tahoe circle shadow).
-        let scan_btn = widget::button::custom(widget::container(symbolic_icon(icon_path, 15, icon_color)).center(28))
+        // Full circular LumeOS icon button (28×28, radius 14, subtle 1 px glass edge).
+        let scan_btn = widget::button::custom(widget::container(inner).center(28))
             .width(28)
             .height(28)
             .padding(0)
-            .class(button_class(look, RADIUS_CTL))
+            .class(crate::widgets::round_button_class(look, 14.0))
             .on_press_maybe(can_scan.then_some(Msg::Rescan));
+
+        let mut controls: Vec<Element<'a, Msg>> = Vec::with_capacity(4);
+        controls.push(widget::Space::new().width(Length::Fill).into());
+        if busy {
+            controls.push(text::<Msg>("Scanning…", 11.5, look.fg_subtle, Weight::Medium).into());
+        }
+        controls.push(scan_btn.into());
+        controls.push(switch(self.wifi_enabled, Msg::ToggleWifi, look));
 
         // An Item 38 px tall, 2 px under the page top, the controls
         // centred on its right.
         widget::container(
-            widget::row::with_children(vec![
-                widget::Space::new().width(Length::Fill).into(),
-                scan_btn.into(),
-                switch(self.wifi_enabled, Msg::ToggleWifi, look),
-            ])
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
+            widget::row::with_children(controls)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
         )
         .padding(cosmic::iced::Padding { top: 2.0, ..cosmic::iced::Padding::ZERO })
         .height(40)
@@ -706,56 +800,142 @@ impl Page {
 
     fn password_dialog<'a>(&'a self, ssid: &'a str, look: &Look) -> Element<'a, Msg> {
         let can_connect = !self.password_input.is_empty() && !self.busy;
-        let input = widget::text_input("Password", self.password_input.as_str())
+        let mut input = widget::text_input("Digite a senha", self.password_input.as_str())
             .id(PASSWORD_INPUT_ID.clone())
-            .password()
             .on_input(Msg::PasswordInput)
             .on_submit(|_| Msg::SubmitPassword)
             .width(Length::Fill);
+        if !self.connect_show_pw {
+            input = input.password();
+        }
+        let reveal_icon = if self.connect_show_pw {
+            "actions/symbolic/view-conceal-symbolic.svg"
+        } else {
+            "actions/symbolic/view-reveal-symbolic.svg"
+        };
+        let field_row = widget::row::with_children(vec![
+            crate::widgets::text_field(input, 13.0, crate::widgets::FieldEdge::Filled, look).into(),
+            sheet_eye_btn(reveal_icon, look, Some(Msg::ToggleConnectReveal)),
+        ])
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
-        let mut col = widget::column::with_capacity(5)
-            .spacing(8)
-            .push(label("Connect to", 11.0, look.fg_subtle))
-            .push(text::<Msg>(ssid, 14.0, look.fg, Weight::Semibold))
-            .push(crate::widgets::text_field(input, 12.0, crate::widgets::FieldEdge::Filled, look));
+        let mut col = widget::column::with_capacity(6)
+            .align_x(Alignment::Center)
+            .spacing(0)
+            .push(wifi_sheet_badge(false, look))
+            .push(widget::Space::new().height(13))
+            .push(
+                text::<Msg>(format!("Conectar a \"{ssid}\""), 15.0, look.fg, Weight::Bold)
+                    .align_x(cosmic::iced::alignment::Horizontal::Center),
+            )
+            .push(widget::Space::new().height(4))
+            .push(
+                text::<Msg>("A rede Wi-Fi exige uma senha.", 12.0, look.fg_subtle, Weight::Normal)
+                    .align_x(cosmic::iced::alignment::Horizontal::Center),
+            )
+            .push(widget::Space::new().height(15))
+            .push(field_row);
 
         if self.connect_error {
-            col = col.push(text::<Msg>(
-                "Wrong password or connection failed.",
-                11.0,
-                look.palette.danger,
-                Weight::Normal,
-            ));
+            col = col
+                .push(widget::Space::new().height(8))
+                .push(
+                    text::<Msg>(
+                        "Senha incorreta ou falha ao conectar.",
+                        11.5,
+                        look.palette.danger,
+                        Weight::Normal,
+                    )
+                    .width(Length::Fill),
+                );
         }
 
-        let connect_label = if self.busy { "…" } else { "Connect" };
+        let connect_label = if self.busy { "Conectando…" } else { "Conectar" };
         let buttons = widget::row::with_children(vec![
-            widget::Space::new().width(Length::Fill).into(),
-            small_button("Cancel", Some(Msg::CancelPassword), look),
-            accent_button(connect_label, can_connect.then_some(Msg::SubmitPassword), look),
+            tahoe_sheet_btn("Cancelar", false, false, Some(Msg::CancelPassword), look),
+            tahoe_sheet_btn(connect_label, true, false, can_connect.then_some(Msg::SubmitPassword), look),
         ])
         .spacing(8)
+        .width(Length::Fill)
         .align_y(Alignment::Center);
 
-        col = col.push(widget::container(buttons).padding([4, 0, 0, 0]));
-        dialog_frame(col.into(), look)
+        col = col.push(widget::Space::new().height(16)).push(buttons);
+        dialog_frame(col.into(), Msg::CancelPassword, self.modal_progress(), look)
     }
 
     fn details_dialog<'a>(&'a self, name: &'a str, look: &Look) -> Element<'a, Msg> {
-        let mut col = widget::column::with_capacity(5)
-            .spacing(8)
-            .push(label("Saved password", 11.0, look.fg_subtle))
-            .push(text::<Msg>(name, 13.0, look.fg, Weight::Semibold));
+        let is_open_net = !self.details_loading && !self.details_has_pw;
+        let subtitle = if self.details_loading {
+            "Carregando senha salva…"
+        } else if is_open_net {
+            "Rede aberta · Sem proteção por senha"
+        } else {
+            "Senha salva · WPA2/WPA3 Pessoal"
+        };
 
-        if self.details_loading {
-            col = col.push(label("Loading…", 12.0, look.fg_subtle));
-        } else if !self.details_has_pw {
-            col = col.push(text::<Msg>(
-                "This network has no saved password (open network).",
-                12.0,
-                look.fg_subtle,
-                Weight::Normal,
-            ));
+        let mut col = widget::column::with_capacity(8)
+            .align_x(Alignment::Center)
+            .spacing(0)
+            .push(wifi_sheet_badge(is_open_net, look))
+            .push(widget::Space::new().height(13))
+            .push(
+                text::<Msg>(name, 15.0, look.fg, Weight::Bold)
+                    .align_x(cosmic::iced::alignment::Horizontal::Center),
+            )
+            .push(widget::Space::new().height(4))
+            .push(
+                text::<Msg>(subtitle, 12.0, look.fg_subtle, Weight::Normal)
+                    .align_x(cosmic::iced::alignment::Horizontal::Center),
+            )
+            .push(widget::Space::new().height(15));
+
+        let buttons: Element<'a, Msg> = if self.details_loading {
+            let field_bg = sheet_field_bg(look);
+            let field_edge = sheet_field_edge(look);
+            let loading_box = widget::container(label("Carregando…", 12.0, look.fg_subtle))
+                .width(Length::Fill)
+                .height(38)
+                .center(Length::Fill)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                    cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(field_bg)),
+                        border: Border { radius: 10.0.into(), width: 1.0, color: field_edge },
+                        ..Default::default()
+                    }
+                })));
+            col = col.push(loading_box);
+            tahoe_sheet_btn("Fechar", false, false, Some(Msg::CloseDetails), look)
+        } else if is_open_net {
+            let field_bg = sheet_field_bg(look);
+            let field_edge = sheet_field_edge(look);
+            let info_box = widget::container(
+                widget::row::with_children(vec![
+                    symbolic_icon("status/symbolic/changes-allow-symbolic.svg", 16, look.fg_subtle),
+                    text::<Msg>(
+                        "Esta rede não possui senha salva porque é uma rede aberta.",
+                        12.0,
+                        look.fg_subtle,
+                        Weight::Normal,
+                    )
+                    .width(Length::Fill)
+                    .into(),
+                ])
+                .spacing(9)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 12])
+            .width(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(field_bg)),
+                    border: Border { radius: 10.0.into(), width: 1.0, color: field_edge },
+                    ..Default::default()
+                }
+            })));
+            col = col.push(info_box);
+            tahoe_sheet_btn("OK", true, false, Some(Msg::CloseDetails), look)
         } else {
             let shown_pw = if self.details_show_pw {
                 self.details_password.as_str().to_string()
@@ -767,61 +947,262 @@ impl Page {
             } else {
                 "actions/symbolic/view-reveal-symbolic.svg"
             };
-            let (copy_icon, copy_color) = if self.details_copied {
-                ("actions/symbolic/object-select-symbolic.svg", look.accent)
-            } else {
-                ("actions/symbolic/edit-copy-symbolic.svg", look.fg_subtle)
-            };
-
+            let pw_color = if self.details_show_pw { look.fg } else { look.fg_subtle };
             let pw_text = widget::container(
                 widget::text(shown_pw)
-                    .size(13.0)
+                    .size(if self.details_show_pw { 13.0 } else { 14.0 })
                     .font(Font::MONOSPACE)
-                    .class(cosmic::style::Text::Color(look.fg))
+                    .class(cosmic::style::Text::Color(pw_color))
                     .wrapping(Wrapping::None),
             )
             .width(Length::Fill)
             .clip(true);
 
-            let reveal_btn = icon_button(reveal_icon, 14, look.fg_subtle, 28, Some(Msg::ToggleRevealPassword), look);
-            let copy_btn = icon_button(copy_icon, 14, copy_color, 28, Some(Msg::CopyPassword), look);
+            let pw_row = widget::row::with_children(vec![
+                pw_text.into(),
+                sheet_eye_btn(reveal_icon, look, Some(Msg::ToggleRevealPassword)),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center);
 
-            let pw_row = widget::row::with_children(vec![pw_text.into(), reveal_btn, copy_btn])
-                .spacing(6)
-                .align_y(Alignment::Center);
-
-            let (bg, edge) = (look.control_bg, look.card_edge);
+            let field_bg = sheet_field_bg(look);
+            let field_edge = sheet_field_edge(look);
             let pw_box = widget::container(pw_row)
-                .padding([4, 6, 4, 10])
+                .padding([0, 6, 0, 12])
+                .height(38)
                 .width(Length::Fill)
+                .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| {
                     cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(bg)),
-                        border: Border { radius: RADIUS_CTL.into(), width: 1.0, color: edge },
+                        background: Some(Background::Color(field_bg)),
+                        border: Border { radius: 10.0.into(), width: 1.0, color: field_edge },
                         ..Default::default()
                     }
                 })));
             col = col.push(pw_box);
-        }
 
-        let buttons = widget::row::with_children(vec![
-            widget::Space::new().width(Length::Fill).into(),
-            small_button("Close", Some(Msg::CloseDetails), look),
-        ])
-        .align_y(Alignment::Center);
+            let copy_label = if self.details_copied { "Copiado ✓" } else { "Copiar Senha" };
+            widget::row::with_children(vec![
+                tahoe_sheet_btn("Fechar", false, false, Some(Msg::CloseDetails), look),
+                tahoe_sheet_btn(copy_label, true, self.details_copied, Some(Msg::CopyPassword), look),
+            ])
+            .spacing(8)
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .into()
+        };
 
-        col = col.push(widget::container(buttons).padding([4, 0, 0, 0]));
-        dialog_frame(col.into(), look)
+        col = col.push(widget::Space::new().height(16)).push(buttons);
+        dialog_frame(col.into(), Msg::CloseDetails, self.modal_progress(), look)
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        Subscription::run(nm_changes)
+        let mut subs = vec![Subscription::run(nm_changes)];
+        if self.rescanning || self.scan_wait {
+            subs.push(cosmic::iced::time::every(Duration::from_millis(85)).map(|_| Msg::SpinTick));
+        }
+        if self.modal_animating() {
+            subs.push(cosmic::iced::time::every(Duration::from_millis(12)).map(|_| Msg::ModalTick));
+        }
+        Subscription::batch(subs)
     }
 }
 
-fn dialog_frame<'a>(inner: Element<'a, Msg>, look: &Look) -> Element<'a, Msg> {
-    let dialog = widget::container(card_raw(widget::container(inner).padding([13, 0]), look)).max_width(360.0).width(Length::Fill);
-    page(vec![widget::container(dialog).center_x(Length::Fill).padding([24, 0]).into()])
+fn sheet_field_bg(look: &Look) -> Color {
+    if look.dark {
+        Color::from_rgb8(0x16, 0x18, 0x1D)
+    } else {
+        Color::from_rgb8(0xF1, 0xF3, 0xF6)
+    }
+}
+
+fn sheet_field_edge(look: &Look) -> Color {
+    if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.11)
+    }
+}
+
+fn wifi_sheet_badge<'a>(open_net: bool, look: &Look) -> Element<'a, Msg> {
+    let fill = if open_net {
+        Color::from_rgb8(0x74, 0x7C, 0x8A)
+    } else {
+        look.accent
+    };
+    let rim = Color::from_rgba(1.0, 1.0, 1.0, 0.28);
+    let shadow_col = if open_net {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.18)
+    } else {
+        Color { a: 0.34, ..look.accent }
+    };
+    widget::container(symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 24, Color::WHITE))
+        .center(48)
+        .width(48)
+        .height(48)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(fill)),
+                border: Border { radius: 13.0.into(), width: 1.0, color: rim },
+                shadow: Shadow { color: shadow_col, offset: Vector::new(0.0, 6.0), blur_radius: 16.0 },
+                ..Default::default()
+            }
+        })))
+        .into()
+}
+
+fn sheet_eye_btn<'a>(icon_path: &'static str, look: &Look, on_press: Option<Msg>) -> Element<'a, Msg> {
+    let hover = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.08)
+    };
+    let style = move |bg: Option<Color>| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.border_radius = 7.0.into();
+        s
+    };
+    widget::button::custom(widget::container(symbolic_icon(icon_path, 15, look.fg_subtle)).center(28))
+        .width(28)
+        .height(28)
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(None)),
+            disabled: Box::new(move |_| style(None)),
+            hovered: Box::new(move |_, _| style(Some(hover))),
+            pressed: Box::new(move |_, _| style(Some(hover))),
+        })
+        .on_press_maybe(on_press)
+        .into()
+}
+
+fn tahoe_sheet_btn<'a>(
+    label_text: &'a str,
+    primary: bool,
+    copied: bool,
+    on_press: Option<Msg>,
+    look: &Look,
+) -> Element<'a, Msg> {
+    let enabled = on_press.is_some();
+    let success = Color::from_rgb8(0x34, 0xC7, 0x59);
+    let (rest, hover, pressed, fg) = if copied {
+        (success, success, success, Color::WHITE)
+    } else if primary {
+        let base = look.accent;
+        let hov = mix(Color::WHITE, base, 0.08);
+        let prs = mix(Color::BLACK, base, 0.12);
+        (base, hov, prs, Color::WHITE)
+    } else if look.dark {
+        (
+            Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.17),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+            look.fg,
+        )
+    } else {
+        (
+            Color::from_rgba(0.059, 0.090, 0.165, 0.075),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.13),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.18),
+            look.fg,
+        )
+    };
+    let alpha = if enabled { 1.0 } else { 0.45 };
+    let style = move |bg: Color, a: f32| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(Color { a: bg.a * a, ..bg }));
+        s.border_radius = 999.0.into();
+        s.text_color = Some(Color { a: fg.a * a, ..fg });
+        s
+    };
+    let weight = if primary || copied { Weight::Semibold } else { Weight::Medium };
+    let content = widget::container(text::<Msg>(label_text, 13.0, Color { a: fg.a * alpha, ..fg }, weight))
+        .width(Length::Fill)
+        .height(32)
+        .center(Length::Fill);
+    widget::button::custom(content)
+        .width(Length::Fill)
+        .height(32)
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(rest, alpha)),
+            disabled: Box::new(move |_| style(rest, 0.45)),
+            hovered: Box::new(move |_, _| style(hover, alpha)),
+            pressed: Box::new(move |_, _| style(pressed, alpha)),
+        })
+        .on_press_maybe(on_press)
+        .into()
+}
+
+fn dialog_frame<'a>(inner: Element<'a, Msg>, on_dismiss: Msg, progress: f32, look: &Look) -> Element<'a, Msg> {
+    let t = progress.clamp(0.0, 1.0);
+    let dark = look.dark;
+    let card_bg = if dark {
+        Color::from_rgb8(0x26, 0x29, 0x32)
+    } else {
+        Color::from_rgb8(0xFB, 0xFC, 0xFD)
+    };
+    let card_edge = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.11)
+    };
+    let card_shadow = Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.56 } else { 0.24 });
+
+    let card = widget::container(inner)
+        .padding([22, 20, 18, 20])
+        .width(312.0)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border { radius: 20.0.into(), width: 1.0, color: card_edge },
+                shadow: Shadow { color: card_shadow, offset: Vector::new(0.0, 16.0), blur_radius: 40.0 },
+                ..Default::default()
+            }
+        })));
+
+    // Keep clicks inside the popup card from hitting the backdrop scrim.
+    let card_shield: Element<'a, Msg> = mouse_area(card).on_press(Msg::Noop).into();
+    let animated_card: Element<'a, Msg> = if t < 0.999 {
+        let scale = 0.91 + 0.09 * t;
+        let offset_y = (1.0 - t) * 8.0;
+        widget::motion(card_shield)
+            .opacity(t)
+            .scale(scale)
+            .offset(Vector::new(0.0, offset_y))
+            .into()
+    } else {
+        card_shield
+    };
+
+    let scrim_alpha = (if dark { 0.44 } else { 0.22 }) * t;
+    let scrim_bg = Color::from_rgba(0.0, 0.0, 0.0, scrim_alpha);
+    let scrim = mouse_area(
+        widget::container(widget::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(scrim_bg)),
+                    ..Default::default()
+                }
+            }))),
+    )
+    .on_press(on_dismiss);
+
+    Stack::new()
+        .push(scrim)
+        .push(
+            widget::container(animated_card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([24, 24])
+                .center(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn symbolic_icon<'a>(path: &'static str, size: u16, color: Color) -> Element<'a, Msg> {

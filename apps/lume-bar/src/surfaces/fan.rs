@@ -73,6 +73,10 @@ impl Surface for Fan {
     const WIDTH: f32 = 300.0;
     const PLACEMENT: Placement = Placement::UnderPill;
 
+    fn on_warm(&mut self, _shared: &Shared) -> Task<Msg> {
+        self.read_now()
+    }
+
     fn on_open(&mut self, _shared: &Shared, _: &Screen) -> Task<Msg> {
         self.fan_error.clear();
         self.gpu_error.clear();

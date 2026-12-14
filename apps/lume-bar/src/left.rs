@@ -15,16 +15,13 @@ use crate::surfaces::preview;
 use crate::topbar::{AppIcon, Ctx, Dragged, Msg, Topbar, bar_hit, bar_hit_x};
 use crate::{APP_ICON, Look, PILL_H, Seg, fill, halo, label, mix};
 
-impl Topbar {
-    /// LumeOS left cluster (matches docs/topbar-tahoe.html):
-    /// `[16px app icon] ActiveApp` + `1px` separator + compact `.ws-strip` glass pill.
-    pub(crate) fn workspaces<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
-        let look = s.look;
-        let now = Instant::now();
-        let sw = *self.ws_switch.borrow();
-        let (mut from, mut to) = (None, None);
+/// Sentinel workspace id representing Hyprland's default special workspace (`special:special`, Super+A).
+pub(crate) const SPECIAL_WS: i32 = 0;
 
-        // 1. Minimalist monochrome LumeOS system emblem + bold active app name.
+impl Topbar {
+    /// Monochrome LumeOS system emblem (macOS Apple menu equivalent) + separate bold active app name.
+    pub(crate) fn app_chip_only<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
+        let look = s.look;
         let focused = s.sv.hypr.clients.iter().min_by_key(|c| c.focus_history_id);
         let app_name = focused
             .map(|c| {
@@ -33,31 +30,48 @@ impl Topbar {
             })
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "LumeOS".to_string());
-        let app_parts: Vec<Element<'a, Msg>> = vec![
-            svg(crate::glyphs::lume_logo(look.fg)).width(15).height(15).into(),
-            widget::text(app_name)
-                .size(13)
-                .font(cosmic::font::bold())
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg))
-                .into(),
-        ];
-        let app_hovered = self.hover == Some(Seg::AppMenu);
-        let app_hover_bg = if look.dark {
+        let chip_hover_bg = if look.dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.14)
         } else {
             Color::from_rgba(0.059, 0.090, 0.165, 0.08)
         };
-        let app_chip_box = container(row(app_parts).spacing(6).align_y(Alignment::Center))
-            .id(Seg::AppMenu.id())
+
+        let sys_hovered = self.hover == Some(Seg::SystemMenu);
+        let system_chip_box = container(svg(crate::glyphs::lume_logo(look.fg)).width(15).height(15))
+            .id(Seg::SystemMenu.id())
             .height(PILL_H)
             .padding([0, 7])
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: app_hovered.then_some(app_hover_bg.into()),
+                background: sys_hovered.then_some(chip_hover_bg.into()),
                 border: cosmic::iced::Border { radius: 7.0.into(), ..Default::default() },
                 ..Default::default()
             })));
+        let system_chip = bar_hit(
+            mouse_area(system_chip_box)
+                .interaction(mouse::Interaction::Pointer)
+                .on_enter(Msg::Hover(Some(Seg::SystemMenu)))
+                .on_exit(Msg::HoverExit(Seg::SystemMenu))
+                .on_press(Msg::Press(Seg::SystemMenu)),
+        );
+
+        let app_hovered = self.hover == Some(Seg::AppMenu);
+        let app_chip_box = container(
+            widget::text(app_name)
+                .size(13)
+                .font(cosmic::font::bold())
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg)),
+        )
+        .id(Seg::AppMenu.id())
+        .height(PILL_H)
+        .padding([0, 7])
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: app_hovered.then_some(chip_hover_bg.into()),
+            border: cosmic::iced::Border { radius: 7.0.into(), ..Default::default() },
+            ..Default::default()
+        })));
         let app_chip = bar_hit(
             mouse_area(app_chip_box)
                 .interaction(mouse::Interaction::Pointer)
@@ -66,18 +80,24 @@ impl Topbar {
                 .on_press(Msg::Press(Seg::AppMenu)),
         );
 
+        row![system_chip, app_chip]
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// Compact `.ws-strip` workspace pill row (reused by `workspaces` and `MultiIslands`).
+    pub(crate) fn ws_strip_only<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
+        let look = s.look;
+        let now = Instant::now();
+        let sw = *self.ws_switch.borrow();
+        let (mut from, mut to) = (None, None);
         let sep_color = if look.dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.16)
         } else {
             Color::from_rgba(0.059, 0.090, 0.165, 0.16)
         };
-        let sep = container(widget::Space::new())
-            .width(1)
-            .height(12)
-            .class(fill(sep_color, 0.0));
 
-        // 2. Unified `.ws-strip` container: show occupied + active workspaces
-        // (matching docs/topbar-tahoe.html), expanding to all slots during drag.
         let dragging_ws = self.drag.as_ref().is_some_and(|d| d.active && !matches!(d.what, Dragged::Group(_)));
         let mut items: Vec<Element<'a, Msg>> = Vec::new();
         let mut shown_groups = 0usize;
@@ -116,25 +136,15 @@ impl Topbar {
         }
 
         let pills = halo::over_row(row(items).spacing(2).align_y(Alignment::Center), sw.ring(now), from, to, look.accent);
-        let strip_bg = if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.09)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.055)
-        };
-        let strip_edge = if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.13)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.10)
-        };
-        let ws_strip = container(pills)
+        let special_sep = container(widget::Space::new())
+            .width(1)
+            .height(12)
+            .class(fill(sep_color, 0.0));
+        let special = self.special_pill(s, look);
+        let ws_strip = container(row![pills, special_sep, special].spacing(2).align_y(Alignment::Center))
             .height(PILL_H)
             .padding([0, 2])
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(strip_bg.into()),
-                border: cosmic::iced::Border { radius: 8.0.into(), width: 1.0, color: strip_edge },
-                ..Default::default()
-            })));
+            .align_y(Alignment::Center);
 
         let interactive = bar_hit(mouse_area(ws_strip).on_scroll(|d| {
             Msg::ScrollWorkspaces(match d {
@@ -142,12 +152,31 @@ impl Topbar {
                 mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
             })
         }));
-        let tracked = preview::strip_tracker(interactive, self.preview_in_strip, Msg::PreviewStripMove, Msg::PreviewStripLeave);
+        preview::strip_tracker(interactive, self.preview_in_strip, Msg::PreviewStripMove, Msg::PreviewStripLeave)
+    }
 
-        row![app_chip, sep, tracked]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
+    /// LumeOS left cluster (matches docs/topbar-tahoe.html):
+    /// `[16px app icon] ActiveApp` + `1px` separator + compact `.ws-strip` glass pill.
+    pub(crate) fn workspaces<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
+        let look = s.look;
+        let tracked = self.ws_strip_only(s);
+        if s.config.topbar_show_app {
+            let sep_color = if look.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.16)
+            };
+            let sep = container(widget::Space::new())
+                .width(1)
+                .height(12)
+                .class(fill(sep_color, 0.0));
+            row![self.app_chip_only(s), sep, tracked]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into()
+        } else {
+            tracked
+        }
     }
 
     /// A compact workspace button inside `.ws-strip` (matches docs/topbar-tahoe.html `.ws-btn`).
@@ -162,8 +191,8 @@ impl Topbar {
         let active_ink = if look.dark { Color::WHITE } else { Color::from_rgb8(0x14, 0x17, 0x1F) };
         let num_color = mix(idle_ink, active_ink, act);
         let num_text = widget::text(id.to_string())
-            .size(11.5)
-            .font(cosmic::font::semibold())
+            .size(13)
+            .font(cosmic::font::bold())
             .class(cosmic::style::Text::Color(num_color));
         let num: Element<'a, Msg> = if has {
             preview::hover_probe(
@@ -228,28 +257,31 @@ impl Topbar {
                 .collect();
             content.push(row(icons).spacing(4).align_y(Alignment::Center).into());
         }
-        let drag = self.drag.as_ref().filter(|d| d.active && !matches!(d.what, Dragged::Group(_)));
+        let drag = self.drag.as_ref().filter(|d| d.active && !matches!(d.what, Dragged::Group(_) | Dragged::Orb(_)));
         let source = drag.is_some_and(|d| matches!(d.what, Dragged::Desk(s) if s == id));
         let from = drag.and_then(|d| match &d.what {
             Dragged::Desk(s) => Some(*s),
             Dragged::App { ws, .. } => Some(*ws),
-            Dragged::Group(_) => None,
+            Dragged::Group(_) | Dragged::Orb(_) => None,
         });
         let drop_here = drag.is_some() && self.ws_hover == Some(id) && from != Some(id);
 
         // LumeOS `.ws-slider` active chip inside `.ws-strip` (calm frosted slider, no blue blob).
+        let tahoe_light = s.config.topbar_style == crate::topbar::TopbarStyle::Transparent && !look.dark;
         let (bg, edge, shadow) = if drop_here {
             (Color { a: 0.28, ..look.accent }, look.accent, 0.0)
         } else if act > 0.01 {
             let active_fill = if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.24 * act)
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16 * act)
+            } else if tahoe_light {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.44 * act)
             } else {
                 Color::from_rgba(1.0, 1.0, 1.0, 0.92 * act)
             };
             let active_edge = if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.20 * act)
+                Color::from_rgba(1.0, 1.0, 1.0, 0.095 * act)
             } else {
-                Color::from_rgba(0.059, 0.090, 0.165, 0.12 * act)
+                Color::from_rgba(0.059, 0.090, 0.165, if tahoe_light { 0.10 } else { 0.12 } * act)
             };
             (active_fill, active_edge, act)
         } else {
@@ -270,7 +302,12 @@ impl Topbar {
                 },
                 shadow: if shadow > 0.05 {
                     cosmic::iced::Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.20 } else { 0.09 } * shadow),
+                        color: Color::from_rgba(
+                            0.0,
+                            0.0,
+                            0.0,
+                            if dark { 0.20 } else if tahoe_light { 0.05 } else { 0.09 } * shadow,
+                        ),
                         offset: cosmic::iced::Vector::new(0.0, 1.0),
                         blur_radius: 4.0,
                     }
@@ -290,6 +327,130 @@ impl Topbar {
                 .on_exit(Msg::WsHover(id, false))
                 .on_press(Msg::DragStart(Dragged::Desk(id)))
                 .on_right_press(Msg::WsToMonitor(id)),
+        )
+    }
+
+    /// Pill for Hyprland's default special workspace / scratchpad (`special:special`, Super+A).
+    pub(crate) fn special_pill<'a>(&'a self, s: &Ctx<'a>, look: Look) -> Element<'a, Msg> {
+        let windows = s.sv.hypr.special_windows();
+        let has = !windows.is_empty();
+        let open = s.sv.hypr.special_open();
+        let act = if open { 1.0_f32 } else { 0.0_f32 };
+        let idle_ink = if has {
+            Color { a: 0.78, ..look.fg }
+        } else {
+            Color { a: 0.46, ..look.fg }
+        };
+        let active_ink = if look.dark { Color::WHITE } else { Color::from_rgb8(0x14, 0x17, 0x1F) };
+        let label_color = mix(idle_ink, active_ink, act);
+        let badge_text: Element<'a, Msg> = widget::text("S")
+            .size(13)
+            .font(cosmic::font::bold())
+            .class(cosmic::style::Text::Color(label_color))
+            .into();
+
+        let mut content: Vec<Element<'a, Msg>> = vec![badge_text];
+        if has {
+            let groups = groups(windows);
+            let n_icons = groups.len();
+            let icons: Vec<Element<'a, Msg>> = groups
+                .into_iter()
+                .enumerate()
+                .map(|(i, members)| {
+                    let c = members[0].0;
+                    let addresses: Vec<String> = members.iter().map(|(w, _)| w.address.clone()).collect();
+                    let icon: Element<'a, Msg> = match self.icons.get(&c.class).cloned().flatten() {
+                        Some(AppIcon::Svg(h)) => svg(h).width(APP_ICON).height(APP_ICON).into(),
+                        Some(AppIcon::Raster(h)) => image(h).width(APP_ICON).height(APP_ICON).border_radius([4.0; 4]).into(),
+                        None => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), look.fg_subtle))
+                            .center(APP_ICON)
+                            .into(),
+                    };
+                    let icon = if addresses.len() > 1 {
+                        let (chip, ink) = (look.fg, if look.dark { Color::from_rgb8(0x18, 0x1A, 0x22) } else { Color::WHITE });
+                        counted(icon, addresses.len(), chip, ink)
+                    } else {
+                        icon
+                    };
+                    let dragged = self.drag.as_ref().is_some_and(|d| {
+                        d.active && matches!(&d.what, Dragged::App { addresses: a, .. } if a.first() == addresses.first())
+                    });
+                    let icon: Element<'a, Msg> = if dragged { widget::motion(icon).opacity(0.35).into() } else { icon };
+                    let pad_l = 2.0;
+                    let pad_r = if i + 1 == n_icons { 4.0 } else { 2.0 };
+                    let key = preview::hash_key(&addresses.join(" "));
+                    let enter = addresses.clone();
+                    let exit = addresses[0].clone();
+                    let area = mouse_area(icon)
+                        .on_press(Msg::DragStart(Dragged::App { addresses: addresses.clone(), ws: SPECIAL_WS, minimized: false }));
+                    preview::hover_probe(
+                        bar_hit_x(area, pad_l, pad_r),
+                        key,
+                        (pad_l, pad_r),
+                        move |x| Msg::PreviewApp(enter.clone(), Some(x)),
+                        Msg::PreviewApp(vec![exit.clone()], None),
+                    )
+                })
+                .collect();
+            content.push(row(icons).spacing(4).align_y(Alignment::Center).into());
+        }
+
+        let drag_app = self.drag.as_ref().filter(|d| d.active && matches!(d.what, Dragged::App { ws, .. } if ws != SPECIAL_WS));
+        let drop_here = drag_app.is_some() && self.ws_hover == Some(SPECIAL_WS);
+        let tahoe_light = s.config.topbar_style == crate::topbar::TopbarStyle::Transparent && !look.dark;
+        let (bg, edge, shadow) = if drop_here {
+            (Color { a: 0.28, ..look.accent }, look.accent, 0.0)
+        } else if open {
+            let active_fill = if look.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+            } else if tahoe_light {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.44)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.92)
+            };
+            let active_edge = if look.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.095)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, if tahoe_light { 0.10 } else { 0.12 })
+            };
+            (active_fill, active_edge, 1.0)
+        } else {
+            (Color::TRANSPARENT, Color::TRANSPARENT, 0.0)
+        };
+        let dark = look.dark;
+        let pill = container(row(content).spacing(4).align_y(Alignment::Center))
+            .padding([0, 6])
+            .height(PILL_H - 4.0)
+            .align_y(Alignment::Center)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: (bg.a > 0.0).then_some(bg.into()),
+                border: cosmic::iced::Border {
+                    radius: 6.0.into(),
+                    width: if edge.a > 0.0 { 1.0 } else { 0.0 },
+                    color: edge,
+                },
+                shadow: if shadow > 0.05 {
+                    cosmic::iced::Shadow {
+                        color: Color::from_rgba(
+                            0.0,
+                            0.0,
+                            0.0,
+                            if dark { 0.20 } else if tahoe_light { 0.05 } else { 0.09 } * shadow,
+                        ),
+                        offset: cosmic::iced::Vector::new(0.0, 1.0),
+                        blur_radius: 4.0,
+                    }
+                } else {
+                    cosmic::iced::Shadow::default()
+                },
+                ..Default::default()
+            })));
+        bar_hit(
+            mouse_area(pill)
+                .interaction(if drag_app.is_some() { mouse::Interaction::Grabbing } else { mouse::Interaction::Pointer })
+                .on_enter(Msg::WsHover(SPECIAL_WS, true))
+                .on_exit(Msg::WsHover(SPECIAL_WS, false))
+                .on_press(Msg::ToggleSpecial),
         )
     }
 }

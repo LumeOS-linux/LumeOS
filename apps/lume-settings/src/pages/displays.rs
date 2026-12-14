@@ -16,7 +16,7 @@ use cosmic::Element;
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{mouse_area, pin, responsive, stack};
-use cosmic::iced::{Alignment, Border, Color, Length, Point, Subscription, Task, event, mouse};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Shadow, Subscription, Task, Vector, event, mouse};
 use cosmic::widget;
 
 use super::Ctx;
@@ -30,7 +30,7 @@ use lume_shell_core::monitors::{self, Monitor, Spec};
 const CONFIRM_SECONDS: u32 = 15;
 const CANVAS_H: f32 = 220.0;
 const CANVAS_PAD: f32 = 28.0;
-const SCALES: [f64; 9] = [1.0, 1.25, 1.3333333, 1.5, 1.6, 1.75, 2.0, 2.5, 3.0];
+const FALLBACK_SCALES: [f64; 4] = [1.0, 1.25, 1.5, 2.0];
 const TRANSFORMS: [&str; 4] = ["Normal", "90°", "180°", "270°"];
 /// Config.barScreens: where the top bar goes when no main display is lit.
 const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
@@ -79,6 +79,7 @@ pub struct Page {
     resolutions: Vec<String>,
     rate_modes: Vec<String>,
     rate_labels: Vec<String>,
+    scales: Vec<f64>,
     scale_labels: Vec<String>,
     transform_labels: Vec<String>,
 
@@ -144,15 +145,49 @@ fn display_name(m: &Monitor) -> &str {
     [&m.label, &m.description, &m.name].into_iter().find(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or("")
 }
 
-/// "1×", "1.25×", "1.33×" (as `Math.round(s * 100) / 100 + "×"`).
-fn scale_label(s: f64) -> String {
-    format!("{}×", (s * 100.0).round() / 100.0)
+/// Exact fractional scales on Hyprland's 1/120 grid (`1.0×`..=`3.0×`) that divide
+/// `(width, height)` cleanly into integer logical dimensions (no Hyprland invalid-scale warning).
+fn valid_scales(width: u32, height: u32) -> Vec<f64> {
+    if width == 0 || height == 0 {
+        return FALLBACK_SCALES.to_vec();
+    }
+    let w = u64::from(width) * 120;
+    let h = u64::from(height) * 120;
+    let mut out = Vec::new();
+    for k in 120u64..=360 {
+        if w % k == 0 && h % k == 0 {
+            out.push(k as f64 / 120.0);
+        }
+    }
+    if out.is_empty() {
+        out.push(1.0);
+    }
+    out
 }
 
-fn nearest_scale(v: f64) -> usize {
+/// "1×", "1.25×", "1.33×", "1.875×" (keeps exact 1/8th fractions like 1.875).
+fn scale_label(s: f64) -> String {
+    let thousandths = (s * 1000.0).round() as i64;
+    if thousandths % 10 != 0 && (s * 8.0 - (s * 8.0).round()).abs() < 1e-4 {
+        format!("{}×", thousandths as f64 / 1000.0)
+    } else {
+        format!("{}×", (s * 100.0).round() / 100.0)
+    }
+}
+
+fn scale_label_for(s: f64, width: u32, height: u32) -> String {
+    if width == 0 || height == 0 {
+        return scale_label(s);
+    }
+    let lw = (f64::from(width) / s).round() as u32;
+    let lh = (f64::from(height) / s).round() as u32;
+    format!("{} ({lw}×{lh})", scale_label(s))
+}
+
+fn nearest_scale(scales: &[f64], v: f64) -> usize {
     let mut best = 0;
-    for (i, s) in SCALES.iter().enumerate() {
-        if (s - v).abs() < (SCALES[best] - v).abs() {
+    for (i, s) in scales.iter().enumerate() {
+        if (s - v).abs() < (scales[best] - v).abs() {
             best = i;
         }
     }
@@ -183,7 +218,8 @@ impl Page {
             resolutions: Vec::new(),
             rate_modes: Vec::new(),
             rate_labels: Vec::new(),
-            scale_labels: SCALES.iter().map(|s| scale_label(*s)).collect(),
+            scales: FALLBACK_SCALES.to_vec(),
+            scale_labels: FALLBACK_SCALES.iter().map(|s| scale_label(*s)).collect(),
             transform_labels: TRANSFORMS.iter().map(|s| s.to_string()).collect(),
             night: false,
             intensity: 0.6,
@@ -310,6 +346,13 @@ impl Page {
         self.resolutions = monitors::resolutions(&sel.modes);
         self.rate_modes = monitors::modes_at(&sel.modes, &self.cur_res());
         self.rate_labels = self.rate_modes.iter().map(|m| monitors::rate_label(m)).collect();
+        // Filter valid Hyprland scales for this monitor's physical resolution (or its mirror source's).
+        let (sw, sh) = match &sel.mirror {
+            Some(src) => self.index_of(src).map(|t| (self.pending[t].width, self.pending[t].height)).unwrap_or((sel.width, sel.height)),
+            None => (sel.width, sel.height),
+        };
+        self.scales = valid_scales(sw, sh);
+        self.scale_labels = self.scales.iter().map(|&s| scale_label_for(s, sw, sh)).collect();
     }
 
     /// Canvas geometry for a canvas `width` px wide.
@@ -420,7 +463,14 @@ impl Page {
                 let Some(res) = self.resolutions.get(i).cloned() else { return Task::none() };
                 let modes = self.sel().map(|m| monitors::modes_at(&m.modes, &res)).unwrap_or_default();
                 if let Some(mode) = modes.first().cloned() {
-                    self.patch(|m| *m = monitors::with_mode(m, &mode));
+                    self.patch(|m| {
+                        *m = monitors::with_mode(m, &mode);
+                        let allowed = valid_scales(m.width, m.height);
+                        let nearest = allowed[nearest_scale(&allowed, m.scale)];
+                        if (nearest - m.scale).abs() > 1e-4 {
+                            m.scale = nearest;
+                        }
+                    });
                 }
             }
             Msg::Rate(i) => {
@@ -434,8 +484,8 @@ impl Page {
                     Some(src) => self.index_of(&src),
                     None => Some(self.selected),
                 };
-                if let (Some(t), Some(s)) = (target, SCALES.get(i)) {
-                    self.pending[t].scale = *s;
+                if let (Some(t), Some(s)) = (target, self.scales.get(i).copied()) {
+                    self.pending[t].scale = s;
                     self.sync_options();
                 }
             }
@@ -510,9 +560,6 @@ impl Page {
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
-        if self.confirming {
-            return self.confirm_view(look);
-        }
         let mut blocks: Vec<Element<'a, Msg>> = vec![self.arrangement(ctx)];
         if self.dirty() {
             blocks.push(self.apply_bar(look));
@@ -623,23 +670,186 @@ impl Page {
         .into()
     }
 
-    fn confirm_view<'a>(&'a self, look: &'a Look) -> Element<'a, Msg> {
-        let body = widget::column::with_children(vec![
-            text::<Msg>("Keep these display settings?", 15.0, look.fg, Weight::Semibold).into(),
-            label(format!("Reverting in {} s", self.confirm_left), 12.0, look.fg_subtle),
-            widget::row::with_children(vec![
-                widgets::small_button("Revert", Some(Msg::Revert), look),
-                widgets::accent_button("Keep", Some(Msg::Keep), look),
-            ])
+    pub fn confirming(&self) -> bool {
+        self.confirming
+    }
+
+    pub fn confirm_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
+        if !self.confirming {
+            return None;
+        }
+        let dark = look.dark;
+        let accent = look.accent;
+
+        // Authentic macOS Displays squircle app badge (52×52, blue gradient + soft drop shadow)
+        let icon: Element<'a, Msg> = widget::icon::icon(crate::icons::whitesur(
+            "apps/symbolic/org.gnome.Settings-display-symbolic.svg",
+        ))
+        .size(26)
+        .class(cosmic::theme::Svg::custom(|_| cosmic::iced::widget::svg::Style {
+            color: Some(Color::WHITE),
+        }))
+        .into();
+        let top_blue = crate::look::mix(Color::WHITE, accent, 0.28);
+        let bot_blue = crate::look::mix(Color::BLACK, accent, 0.14);
+        let badge_grad = cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI))
+            .add_stop(0.0, top_blue)
+            .add_stop(1.0, bot_blue);
+        let badge_rim = Color::from_rgba(1.0, 1.0, 1.0, 0.28);
+        let badge_shadow = Color { a: if dark { 0.36 } else { 0.28 }, ..accent };
+        let badge = widget::container(icon)
+            .center(52)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                background: Some(Background::Gradient(badge_grad.into())),
+                border: Border {
+                    radius: 13.0.into(),
+                    width: 1.0,
+                    color: badge_rim,
+                },
+                shadow: Shadow {
+                    color: badge_shadow,
+                    offset: Vector::new(0.0, 6.0),
+                    blur_radius: 14.0,
+                },
+                ..Default::default()
+            })));
+
+        // Delicate macOS 3 px rounded countdown track
+        let frac = (self.confirm_left as f32 / CONFIRM_SECONDS as f32).clamp(0.0, 1.0);
+        let bar_w = 240.0;
+        let fill_w = (bar_w * frac).max(0.0);
+        let track_bg = if dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.09)
+        };
+        let progress = widget::container(
+            plain(widget::Space::new(), accent, Border { radius: 1.5.into(), ..Default::default() })
+                .width(fill_w)
+                .height(3),
+        )
+        .width(bar_w)
+        .height(3)
+        .clip(true)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(track_bg)),
+            border: Border { radius: 1.5.into(), ..Default::default() },
+            ..Default::default()
+        })));
+
+        // Tactile macOS Tahoe pill alert buttons (50/50)
+        let sec_bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.11) } else { Color::WHITE };
+        let sec_hover = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.16) } else { Color::from_rgb8(0xF8, 0xFA, 0xFC) };
+        let sec_press = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.08) } else { Color::from_rgb8(0xEE, 0xF1, 0xF5) };
+        let sec_border = if dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.13)
+        };
+        let sec_fg = look.fg;
+        let sec_style = move |bg: Color| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(bg));
+            s.border_radius = 999.0.into();
+            s.border_width = 1.0;
+            s.border_color = sec_border;
+            s.text_color = Some(sec_fg);
+            s
+        };
+        let revert_btn = widget::button::custom(
+            widget::container(text::<Msg>("Revert", 13.0, look.fg, Weight::Medium))
+                .center_x(Length::Fill)
+                .center_y(30),
+        )
+        .width(Length::Fill)
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| sec_style(sec_bg)),
+            disabled: Box::new(move |_| sec_style(sec_bg)),
+            hovered: Box::new(move |_, _| sec_style(sec_hover)),
+            pressed: Box::new(move |_, _| sec_style(sec_press)),
+        })
+        .on_press(Msg::Revert);
+
+        let hover_acc = crate::look::mix(Color::WHITE, accent, 0.10);
+        let press_acc = crate::look::mix(Color::BLACK, accent, 0.12);
+        let acc_rim = Color::from_rgba(1.0, 1.0, 1.0, 0.18);
+        let acc_style = move |bg: Color| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(bg));
+            s.border_radius = 999.0.into();
+            s.border_width = 0.5;
+            s.border_color = acc_rim;
+            s.text_color = Some(Color::WHITE);
+            s
+        };
+        let keep_btn = widget::button::custom(
+            widget::container(text::<Msg>("Keep Changes", 13.0, Color::WHITE, Weight::Semibold))
+                .center_x(Length::Fill)
+                .center_y(30),
+        )
+        .width(Length::Fill)
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| acc_style(accent)),
+            disabled: Box::new(move |_| acc_style(accent)),
+            hovered: Box::new(move |_, _| acc_style(hover_acc)),
+            pressed: Box::new(move |_, _| acc_style(press_acc)),
+        })
+        .on_press(Msg::Keep);
+
+        let buttons = widget::row::with_children(vec![revert_btn.into(), keep_btn.into()])
             .spacing(8)
-            .padding([8, 0, 0, 0])
-            .into(),
+            .width(Length::Fill);
+
+        let secs_lbl = if self.confirm_left == 1 {
+            "Reverting automatically in 1 second.".to_string()
+        } else {
+            format!("Reverting automatically in {} seconds.", self.confirm_left)
+        };
+        let body = widget::column::with_children(vec![
+            badge.into(),
+            widget::Space::new().height(6).into(),
+            text::<Msg>("Keep these display settings?", 14.5, look.fg, Weight::Bold).into(),
+            label(secs_lbl, 12.0, look.fg_subtle),
+            widget::container(progress).padding([8, 0, 10, 0]).into(),
+            buttons.into(),
         ])
-        .spacing(6);
-        let dialog = plain(body, look.card_bg, Border { radius: 18.0.into(), width: 1.0, color: look.card_edge })
-            .padding(18)
-            .width(360);
-        widget::container(dialog).center_x(Length::Fill).padding([40, 0]).into()
+        .spacing(4)
+        .align_x(Alignment::Center)
+        .width(Length::Fill);
+
+        // Compact macOS NSAlert sheet geometry (280 px, subtle cool-neutral tint + deep floating shadow)
+        let card_bg = if dark { Color::from_rgb8(0x22, 0x26, 0x30) } else { Color::from_rgb8(0xF6, 0xF7, 0xFA) };
+        let card_edge = if dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.12)
+        };
+        let card_shadow = Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.54 } else { 0.22 });
+        let dialog = widget::container(body)
+            .width(280)
+            .padding(Padding { top: 22.0, right: 20.0, bottom: 18.0, left: 20.0 })
+            .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border { radius: 22.0.into(), width: 1.0, color: card_edge },
+                shadow: Shadow { color: card_shadow, offset: Vector::new(0.0, 16.0), blur_radius: 42.0 },
+                ..Default::default()
+            })));
+
+        let scrim_bg = if dark {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.46)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.22)
+        };
+        let backdrop = widget::container(dialog)
+            .center(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(scrim_bg)),
+                ..Default::default()
+            })));
+        // Absorb stray clicks/scrolls behind the modal so the page underneath stays intact.
+        Some(mouse_area(backdrop).on_press(Msg::Release).into())
     }
 
     fn monitor_header<'a>(&'a self, sel: &'a Monitor, look: &'a Look) -> Element<'a, Msg> {
@@ -772,7 +982,7 @@ impl Page {
         rows.push(Self::row_c(
             "Scale",
             scale_sub,
-            Self::select(&self.scale_labels, Some(scale_of.map(nearest_scale).unwrap_or(0)), Msg::Scale, look),
+            Self::select(&self.scale_labels, Some(scale_of.map(|v| nearest_scale(&self.scales, v)).unwrap_or(0)), Msg::Scale, look),
             look,
         ));
 
@@ -838,10 +1048,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scale_labels_match_qml() {
-        let l: Vec<String> = SCALES.iter().map(|s| scale_label(*s)).collect();
-        assert_eq!(l, ["1×", "1.25×", "1.33×", "1.5×", "1.6×", "1.75×", "2×", "2.5×", "3×"]);
-        assert_eq!(nearest_scale(1.333333), 2);
-        assert_eq!(nearest_scale(1.2), 1);
+    fn valid_scales_filter_exact_hyprland_divisors() {
+        let fhd = valid_scales(1920, 1080);
+        let fhd_labels: Vec<String> = fhd.iter().map(|&s| scale_label(s)).collect();
+        assert_eq!(fhd_labels, ["1×", "1.2×", "1.25×", "1.33×", "1.5×", "1.6×", "1.67×", "1.875×", "2×", "2.4×", "2.5×", "2.67×", "3×"]);
+        // 1.75 is NOT a valid scale on 1920x1080 or 3840x2160
+        assert!(!fhd.iter().any(|&s| (s - 1.75).abs() < 1e-3));
+        assert_eq!(nearest_scale(&fhd, 1.333333), 3);
+        assert_eq!(nearest_scale(&fhd, 1.2), 1);
+
+        // 1920x1200 includes 1.07× (128/120 -> 1800x1125)
+        let wuxga = valid_scales(1920, 1200);
+        assert!(wuxga.iter().any(|&s| (s - 128.0 / 120.0).abs() < 1e-6));
+        assert_eq!(scale_label_for(128.0 / 120.0, 1920, 1200), "1.07× (1800×1125)");
     }
 }

@@ -5,8 +5,11 @@
 use std::rc::Rc;
 
 use cosmic::Element;
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Shadow, Vector};
-use cosmic::widget::{self, container, mouse_area, svg, text};
+use cosmic::iced::core::event::Event;
+use cosmic::iced::core::widget::{Operation, Tree, tree};
+use cosmic::iced::core::{Clipboard, Layout, Rectangle, Shell, Size, Widget, layout, mouse, overlay, renderer};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
+use cosmic::widget::{self, container, svg, text};
 use lume_ui::shell::slider as shell_slider;
 use lume_ui::tokens::menu as tm;
 
@@ -144,24 +147,140 @@ pub fn plated<'a, M: Clone + 'a>(
     on_leave: M,
 ) -> Element<'a, M> {
     let height = spans.last().map_or(0.0, |&(top, h, _)| top + h);
-    let off = on_leave.clone();
-    let lit = move |p: Point| {
-        match spans.iter().find(|&&(top, h, _)| p.y >= top && p.y < top + h) {
-            Some(&(top, _, Some(i))) => on_hover(i, top),
-            _ => off.clone(),
-        }
-    };
-    // One sensor on top reads the pointer for every row: the rows' own
-    // mouse_areas cannot, since a mouse_area hears only the events its
-    // content did not capture, and the rows' buttons capture the moves (and
-    // a wrapper around them never saw itself entered, so never left).
-    cosmic::iced::widget::stack![
+    let content: Element<'a, M> = cosmic::iced::widget::stack![
         widget::Space::new().width(width).height(height),
         plate.view(now, inset, width - 2.0 * inset, tm::HIGHLIGHT_RADIUS, look.accent),
         widget::column::with_children(rows).width(width),
-        mouse_area(widget::Space::new().width(width).height(height)).on_move(lit).on_exit(on_leave),
     ]
-    .into()
+    .into();
+    // Observe pointer motion without capturing clicks: a stacked `mouse_area`
+    // in libcosmic's iced unconditionally captures `ButtonPressed`/`ButtonReleased`
+    // even when `on_press`/`on_release` are unset, swallowing every row click.
+    Element::new(PlateHover { content, spans, on_hover: Box::new(on_hover), on_leave })
+}
+
+struct PlateHover<'a, M> {
+    content: Element<'a, M>,
+    spans: Spans,
+    on_hover: Box<dyn Fn(usize, f32) -> M + 'a>,
+    on_leave: M,
+}
+
+#[derive(Default)]
+struct PlateHoverState {
+    hovered: Option<usize>,
+    inside: bool,
+}
+
+impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PlateHover<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<PlateHoverState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(PlateHoverState::default())
+    }
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content
+            .as_widget_mut()
+            .update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+
+        let state = tree.state.downcast_mut::<PlateHoverState>();
+        match event {
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.inside || state.hovered.is_some() {
+                    state.inside = false;
+                    state.hovered = None;
+                    shell.publish(self.on_leave.clone());
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let bounds = layout.bounds();
+                if bounds.contains(*position) {
+                    state.inside = true;
+                    let y = position.y - bounds.y;
+                    let hit = self.spans.iter().find(|&&(top, h, _)| y >= top && y < top + h);
+                    match hit {
+                        Some(&(top, _, Some(i))) => {
+                            if state.hovered != Some(i) {
+                                state.hovered = Some(i);
+                                shell.publish((self.on_hover)(i, top));
+                            }
+                        }
+                        _ => {
+                            if state.hovered.take().is_some() {
+                                shell.publish(self.on_leave.clone());
+                            }
+                        }
+                    }
+                } else if state.inside || state.hovered.is_some() {
+                    state.inside = false;
+                    state.hovered = None;
+                    shell.publish(self.on_leave.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -465,6 +584,53 @@ pub fn track<M: Clone + 'static>(
         .step(0.01_f32)
         .on_release(on_release)
         .into()
+}
+
+/// Obsidian Island palette for all bar popups/menus: 100% opaque `#050609`
+/// capsule matching the Dynamic Island, with hairline border and dark internal
+/// cards/controls. `content_alpha` (`0..=1`) smoothly crossfades all interior
+/// text, plates, sliders, and dividers during emerge/absorption animations.
+pub fn obsidian_popup_look(base: &Look, content_alpha: f32) -> Look {
+    let a = content_alpha.clamp(0.0, 1.0);
+    let fade = |c: Color| Color { a: c.a * a, ..c };
+    let mut p = Look::new_with_blur(true, base.accent, 1.0, false);
+    p.dark = true;
+    p.shell = 1.0;
+    p.surface = 1.0;
+    p.card.bg = Color::from_rgb(0.020, 0.024, 0.035);
+    p.card.edge = Color::from_rgba(1.0, 1.0, 1.0, 0.045);
+    p.card.shadow = Color::from_rgba(0.0, 0.0, 0.0, 0.50);
+    p.card.divider = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.08));
+    p.card.track = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.12));
+    p.card.row_hover = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.075));
+    p.card.row_pressed = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.12));
+    p.fg = fade(Color::WHITE);
+    p.fg_subtle = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.62));
+    p.fg_on_accent = fade(Color::WHITE);
+    p.accent = fade(base.accent);
+    p.accent_soft = fade(p.accent_soft);
+    p.accent_soft_hover = fade(p.accent_soft_hover);
+    p.accent_outline = fade(p.accent_outline);
+    p.track_filled = fade(base.accent);
+    p.plate = fade(Color::from_rgb(0.078, 0.082, 0.098));
+    p.plate_hover = fade(Color::from_rgb(0.118, 0.124, 0.145));
+    p.plate_pressed = fade(Color::from_rgb(0.155, 0.162, 0.188));
+    p.button = fade(Color::from_rgb(0.118, 0.124, 0.145));
+    p.button_hover = fade(Color::from_rgb(0.178, 0.186, 0.212));
+    p.button_pressed = fade(Color::from_rgb(0.220, 0.230, 0.260));
+    p.chevron = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.11));
+    p.chevron_pressed = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.18));
+    p.notif_peek = fade(Color::from_rgb(0.065, 0.070, 0.088));
+    p.divider = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.08));
+    p.separator = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.08));
+    p.selection = fade(p.selection);
+    p.glyph_bg = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.10));
+    p.row_veil = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.075));
+    p.row_veil_pressed = fade(Color::from_rgba(1.0, 1.0, 1.0, 0.12));
+    p.success = fade(Color::from_rgb8(0x30, 0xD1, 0x58));
+    p.danger = fade(Color::from_rgb8(0xFF, 0x45, 0x3A));
+    p.link = fade(p.link);
+    p
 }
 
 /// The card around a popover's content, with its shadow and hairline.

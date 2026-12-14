@@ -283,7 +283,9 @@ async fn capture(run: &Run, serial: u64) {
             .await;
         }
         Act::Color => {
-            let out = match outcome(detached::run("hyprpicker", &["-f", "hex", "-b", "-q"], b"").await, run.ended.load(Ordering::SeqCst)) {
+            // Do not pass `-q`: in hyprpicker 0.4.8, Debug::log(NONE, ...) returns
+            // early when `quiet` is set, silencing the hex colour itself.
+            let out = match outcome(detached::run("hyprpicker", &["-f", "hex", "-b"], b"").await, run.ended.load(Ordering::SeqCst)) {
                 Outcome::Done(out) => out,
                 // Its code for Esc is not a documented one: said, not shown.
                 other => {
@@ -291,12 +293,11 @@ async fn capture(run: &Run, serial: u64) {
                     return;
                 }
             };
-            let hex = out.trim().to_ascii_uppercase();
             // Validated before it goes anywhere (ColorPicker.qml).
-            if hex.len() != 7 || !hex.starts_with('#') || !hex[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
-                eprintln!("shot: {act:?}: hyprpicker gave {hex:?}, not a colour");
+            let Some(hex) = parse_hex(&out) else {
+                eprintln!("shot: {act:?}: hyprpicker gave {out:?}, not a colour");
                 return;
-            }
+            };
             let body = if copy_text(&hex).await { "Copied" } else { "Not copied" };
             let hint = format!("string:x-lume-color:{hex}");
             notify(&["-a", "Color Picker", "-e", "-t", "5000", "-h", &hint, "--", &hex, body]).await;
@@ -365,6 +366,15 @@ async fn notify(args: &[&str]) {
     }
 }
 
+/// Extracts the `#RRGGBB` colour from `hyprpicker` stdout, ignoring any
+/// `[WARN]`/`[ERR]` log lines hyprpicker also writes to stdout when not `-q`.
+fn parse_hex(out: &str) -> Option<String> {
+    out.lines().rev().find_map(|line| {
+        let hex = line.trim().to_ascii_uppercase();
+        (hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+    })
+}
+
 /// The server takes markup in the body and notify-send reads backslash
 /// escapes in it (Shot.qml `report()`).
 fn escape(s: &str) -> String {
@@ -397,5 +407,13 @@ mod tests {
     fn a_failure_keeps_its_code_and_stderr() {
         let Outcome::Failed(why) = after(1 << 8, WRAPPED, false) else { panic!() };
         assert!(why.contains("exit status: 1") && why.contains("freeze callback"), "{why}");
+    }
+
+    #[test]
+    fn parse_hex_extracts_colour_even_with_logs() {
+        assert_eq!(parse_hex("#1a2b3c\n").as_deref(), Some("#1A2B3C"));
+        assert_eq!(parse_hex("[WARN] something\n#ff00aa\n").as_deref(), Some("#FF00AA"));
+        assert_eq!(parse_hex(""), None);
+        assert_eq!(parse_hex("[ERR] failed\n"), None);
     }
 }

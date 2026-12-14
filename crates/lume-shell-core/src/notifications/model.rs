@@ -35,6 +35,8 @@ pub enum Effect {
     Closed { id: u32, reason: u32 },
     /// Emit ActionInvoked(id, action).
     ActionInvoked { id: u32, action: String },
+    /// Emit NotificationReplied(id, text).
+    NotificationReplied { id: u32, text: String },
     /// Focus and raise the app's window a beat later (the app switches its
     /// tab first), or launch the app.
     Focus(activate::Target),
@@ -159,6 +161,7 @@ impl Model {
             }
             Command::Activate(id) => self.activate(id, &mut fx),
             Command::InvokeAction(id, action) => self.invoke(id, &action, &mut fx),
+            Command::Reply(id, text) => self.reply(id, &text, &mut fx),
             Command::SetDnd(on) => self.dnd = on,
             Command::DismissPopup(key) => self.remove_popup(&key, &mut fx),
             Command::DropPopupMember(key, id) => {
@@ -371,6 +374,21 @@ impl Model {
             return;
         }
         fx.push(Effect::ActionInvoked { id: id as u32, action: action.to_string() });
+        if !n.resident {
+            self.closed(id as u32, DISMISSED, fx);
+        }
+    }
+
+    /// Inline reply: only a live notification that advertised `inline-reply`.
+    fn reply(&mut self, id: Id, text: &str, fx: &mut Vec<Effect>) {
+        if id <= 0 || !self.live.contains_key(&(id as u32)) {
+            return;
+        }
+        let Some(n) = self.store.get(&id).cloned() else { return };
+        if !n.has_inline_reply() {
+            return;
+        }
+        fx.push(Effect::NotificationReplied { id: id as u32, text: text.to_string() });
         if !n.resident {
             self.closed(id as u32, DISMISSED, fx);
         }

@@ -28,7 +28,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::{mouse_area, pin, stack};
-use cosmic::iced::{Alignment, Border, Color, Event, Length, Padding, Point, Subscription, event, window};
+use cosmic::iced::{Alignment, Border, Color, Event, Length, Padding, Point, Shadow, Subscription, Vector, event, window};
 use cosmic::widget::{self, container, text};
 use lume_shell_core::winmenu::{self, Action, Side, Target};
 use lume_ui::anim::{self, ease};
@@ -270,6 +270,7 @@ impl Surface for WindowMenu {
     const PLACEMENT: Placement = Placement::TopRight;
     const KEYBOARD: bool = true;
     const MENU: bool = true;
+    const FRAMELESS: bool = true;
     const RADIUS: f32 = CARD_RADIUS;
     /// The probe first (the window and the pointer), then the card.
     const SHORTCUT_IPC: Option<(&'static str, &'static str, &'static str, &'static str)> = Some((
@@ -410,7 +411,7 @@ impl Surface for WindowMenu {
 
         // The title: the hovered tile's name, else the section's.
         let (tip, tip_alpha) = self.title.at(now);
-        let tip_ink = palette::over(look.plate, look.fg_subtle, tip_alpha);
+        let tip_ink = Color { a: look.fg_subtle.a * tip_alpha, ..look.fg_subtle };
         col.push(
             container(text(tip).size(11).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(tip_ink)))
                 .height(TIP_H)
@@ -433,6 +434,23 @@ impl Surface for WindowMenu {
         );
 
         // The rows over the one plate that slides between them.
+        // Glass hover for normal rows; coral-rose danger soft hover for Close.
+        let hovered_close = self
+            .plate
+            .row()
+            .and_then(|idx| self.rows.get(idx))
+            .is_some_and(|r| matches!(r, Row::Item { action: Action::Close, .. }));
+        let plate_color = if hovered_close {
+            if look.dark {
+                Color::from_rgba(0.957, 0.447, 0.416, 0.18)
+            } else {
+                Color::from_rgba(0.882, 0.114, 0.282, 0.12)
+            }
+        } else if look.dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.07)
+        };
         let rows: Vec<Element<'a, Msg>> = self
             .rows
             .iter()
@@ -450,21 +468,26 @@ impl Surface for WindowMenu {
         col.push(
             mouse_area(stack![
                 widget::Space::new().width(rows_w).height(rows_h),
-                self.plate.view(now, 0.0, rows_w, ROW_RADIUS, look.accent),
+                self.plate.view(now, 0.0, rows_w, ROW_RADIUS, plate_color),
                 widget::column::with_children(rows).width(rows_w),
             ])
             .on_exit(Msg::LeaveRows)
             .into(),
         );
 
-        // The card is the QML's groupSolid (ccCardBg) over the host's frame.
-        let plate = look.plate;
+        // Follow unified Palette surface opacity: 100% opaque when blur is disabled
+        // (zero background text bleed), frosted glass when blur is enabled.
+        let bg = look.card.bg;
+        let edge = look.card.edge;
+        let shadow = look.card.shadow;
         container(widget::column::with_children(col).padding(INSET))
             .width(CARD_W)
             .height(self.card_h())
+            .clip(true)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(plate.into()),
-                border: Border { radius: CARD_RADIUS.into(), ..Default::default() },
+                background: Some(bg.into()),
+                border: Border { radius: CARD_RADIUS.into(), width: 1.0, color: edge },
+                shadow: Shadow { color: shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
                 ..Default::default()
             })))
             .into()
@@ -506,10 +529,19 @@ fn tile<'a>(look: &Look, i: usize, side: Option<Side>, w: f32, lit: f32) -> Elem
         Some(Side::Fill) => (0.0, 0.0, iw, ih),
         None => (iw / 4.0, ih / 4.0, iw / 2.0, ih / 2.0),
     };
-    let accent = look.accent;
-    let frame = palette::over(palette::over(look.plate, look.fg, 0.35), accent, lit);
-    let fill = palette::over(palette::over(look.plate, look.fg, 0.55), look.fg_on_accent, lit);
-    let ground = Color { a: accent.a * lit, ..accent };
+    let (frame, fill, ground) = if look.dark {
+        (
+            Color::from_rgba(1.0, 1.0, 1.0, 0.22 + 0.16 * lit),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.45 + 0.50 * lit),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.04 + 0.10 * lit),
+        )
+    } else {
+        (
+            Color::from_rgba(0.059, 0.090, 0.165, 0.18 + 0.12 * lit),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.36 + 0.48 * lit),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.03 + 0.06 * lit),
+        )
+    };
     let part = container(widget::Space::new()).width(pw).height(ph).class(cosmic::style::Container::Custom(Box::new(
         move |_| container::Style {
             background: Some(fill.into()),
@@ -520,8 +552,8 @@ fn tile<'a>(look: &Look, i: usize, side: Option<Side>, w: f32, lit: f32) -> Elem
     let inner = stack![widget::Space::new().width(iw).height(ih), pin(part).x(x).y(y)];
     let body = container(inner).padding(3).width(w).height(TILE_H).class(cosmic::style::Container::Custom(Box::new(
         move |_| container::Style {
-            background: (lit > 0.0).then(|| ground.into()),
-            border: Border { radius: 5.0.into(), width: 1.0, color: frame },
+            background: Some(ground.into()),
+            border: Border { radius: 6.0.into(), width: 1.0, color: frame },
             ..Default::default()
         },
     )));
@@ -537,8 +569,11 @@ fn tile<'a>(look: &Look, i: usize, side: Option<Side>, w: f32, lit: f32) -> Elem
 }
 
 fn separator<'a>(look: &Look) -> Element<'a, Msg> {
-    // Theme.outline: the text colour at 14 % (dark) or black at 10.5 % (light).
-    let line = if look.dark { palette::over(look.plate, Color::WHITE, 0.14) } else { palette::over(look.plate, Color::BLACK, 0.105) };
+    let line = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.10)
+    };
     container(
         container(widget::Space::new()).width(Length::Fill).height(1).class(cosmic::style::Container::Custom(Box::new(
             move |_| container::Style { background: Some(line.into()), ..Default::default() },
@@ -550,8 +585,8 @@ fn separator<'a>(look: &Look) -> Element<'a, Msg> {
     .into()
 }
 
-/// A MenuRow { compact; mac }: its ink turns to the plate's as the plate
-/// comes (`lit`, 0 to 1), a check for an active toggle, faded when disabled.
+/// A MenuRow { compact; mac }: glass hover for normal rows, coral danger ink
+/// for Close when hovered, a check for an active toggle, faded when disabled.
 #[allow(clippy::too_many_arguments)]
 fn menu_row<'a>(
     look: &Look,
@@ -563,8 +598,19 @@ fn menu_row<'a>(
     enabled: bool,
     lit: f32,
 ) -> Element<'a, Msg> {
-    let fade = |c: Color| if enabled { c } else { palette::over(look.plate, c, 0.4) };
-    let ink = fade(palette::over(look.fg, look.fg_on_accent, lit));
+    let fade = |c: Color| if enabled { c } else { Color { a: c.a * 0.40, ..c } };
+    let target_ink = if matches!(action, Action::Close) {
+        if look.dark {
+            Color::from_rgb8(0xF4, 0x72, 0x6A)
+        } else {
+            Color::from_rgb8(0xDC, 0x26, 0x26)
+        }
+    } else if look.dark {
+        Color::WHITE
+    } else {
+        Color::from_rgb8(0x11, 0x13, 0x19)
+    };
+    let ink = fade(palette::over(look.fg, target_ink, lit));
     // The mac glyphs (Framework7) draw at 0.9 of the Material size.
     let (glyph, size) = if active { ("checkmark_alt", 14.4) } else if icon == "xmark" { ("xmark", 14.4) } else { (icon, 16.0) };
     let row = widget::row::with_children(vec![

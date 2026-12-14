@@ -7,39 +7,45 @@
 //! The history itself lives in the core service (`notifications`); this
 //! surface only keeps which groups and bodies are expanded.
 
+mod deck;
 pub mod pill;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use chrono::{Datelike, Local, NaiveDate};
 use cosmic::Element;
 use cosmic::app::Task;
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Subscription, Vector};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::notifications::{self, Command, Group, Id, Notification, apps};
 use lume_ui::shell::fast_wheel::fast_wheel;
+use lume_ui::text::{self as ui_text, Style as TextStyle};
 
-use self::pill::{Msgs, Opts, Tokens};
+use self::deck::{GroupSpring, NotificationDeck};
+use self::pill::{CLOSE_OVERHANG, Msgs, Opts, Tokens};
 use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface};
 
-const PAD: f32 = 8.0;
-const PAD_H: f32 = 22.0;
-const HEADER_H: f32 = 34.0;
-const GROUP_HEADER_H: f32 = 34.0;
-const ROW_SPACING: f32 = 10.0;
+const PAD_H: f32 = 16.0;
+const HEADER_H: f32 = 30.0;
+const GROUP_HEADER_H: f32 = 28.0;
+const ROW_SPACING: f32 = 6.0;
 const WIDTH: f32 = 384.0;
-/// The body's width in a card, with the chevron's room taken.
-const BODY_W: f32 = WIDTH - 2.0 * PAD_H - 62.0 - 12.0 - 40.0 - 34.0;
+/// The body's width in a card.
+const BODY_W: f32 = WIDTH - 2.0 * PAD_H - CLOSE_OVERHANG - 38.0 - 11.0 - 28.0;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Activate(Id),
+    InvokeAction(Id, String),
     Dismiss(Id),
     DismissGroup(String),
     ToggleGroup(String),
     ToggleBody(Id),
     ClearAll,
+    Close,
+    AnimTick,
     Hover(Option<Id>),
     /// Do not disturb: on, off, or flipped (None).
     Dnd(Option<bool>),
@@ -56,6 +62,10 @@ pub enum Msg {
 #[derive(Default)]
 pub struct NotificationCenter {
     expanded_groups: HashSet<String>,
+    /// Per-group multi-channel damped spring state (header, lead card, older cards, hover breath).
+    group_springs: HashMap<String, GroupSpring>,
+    /// Timestamp of the last VSync spring step (used for exact dt and multi-surface deduplication).
+    last_tick: Option<Instant>,
     expanded_ids: HashSet<Id>,
     hovered: Option<Id>,
     /// Last colour format copied on a colour-picker card.
@@ -108,6 +118,18 @@ impl Surface for NotificationCenter {
         let groups: HashSet<&str> = shared.notifications.list.iter().map(|n| n.app.key.as_str()).collect();
         let ids: HashSet<Id> = shared.notifications.list.iter().map(|n| n.id).collect();
         self.expanded_groups.retain(|k| groups.contains(k.as_str()));
+        self.group_springs.clear();
+        for k in &self.expanded_groups {
+            let older_count = shared
+                .notifications
+                .list
+                .iter()
+                .filter(|n| n.app.key == *k)
+                .count()
+                .saturating_sub(1);
+            self.group_springs.insert(k.clone(), GroupSpring::still(true, older_count));
+        }
+        self.last_tick = None;
         self.expanded_ids.retain(|id| ids.contains(id));
         if self.color_copied.is_some_and(|(id, _)| !ids.contains(&id)) {
             self.color_copied = None;
@@ -122,6 +144,10 @@ impl Surface for NotificationCenter {
                 notifications::send(Command::Activate(id));
                 cx.close();
             }
+            Msg::InvokeAction(id, action) => {
+                notifications::send(Command::InvokeAction(id, action));
+                cx.close();
+            }
             Msg::Dismiss(id) => {
                 if self.color_copied.is_some_and(|(cid, _)| cid == id) {
                     self.color_copied = None;
@@ -130,12 +156,34 @@ impl Surface for NotificationCenter {
             }
             Msg::DismissGroup(key) => {
                 self.expanded_groups.remove(&key);
+                self.group_springs.remove(&key);
                 notifications::send(Command::DismissGroup(key));
             }
             Msg::ToggleGroup(key) => {
-                if !self.expanded_groups.remove(&key) {
-                    self.expanded_groups.insert(key);
+                let want = if self.expanded_groups.remove(&key) {
+                    false
+                } else {
+                    self.expanded_groups.insert(key.clone());
+                    true
+                };
+                let older_count = cx
+                    .shared
+                    .sv
+                    .notifications
+                    .list
+                    .iter()
+                    .filter(|n| n.app.key == key)
+                    .count()
+                    .saturating_sub(1);
+                let g = self
+                    .group_springs
+                    .entry(key)
+                    .or_insert_with(|| GroupSpring::still(!want, older_count));
+                g.set_expanded(want, older_count, cx.shared.animations);
+                if g.running() {
+                    self.last_tick = Some(Instant::now());
                 }
+                return Task::none();
             }
             Msg::ToggleBody(id) => {
                 if !self.expanded_ids.remove(&id) {
@@ -144,12 +192,73 @@ impl Surface for NotificationCenter {
             }
             Msg::ClearAll => {
                 self.expanded_groups.clear();
+                self.group_springs.clear();
+                self.last_tick = None;
                 self.expanded_ids.clear();
                 self.color_copied = None;
                 notifications::send(Command::ClearAll);
             }
+            Msg::Close => {
+                cx.close();
+                return Task::none();
+            }
+            Msg::AnimTick => {
+                let now = Instant::now();
+                let dt = match self.last_tick {
+                    Some(prev) => {
+                        let raw = now.saturating_duration_since(prev).as_secs_f32();
+                        // Deduplicate multi-surface `window::frames()` callbacks within
+                        // the same VSync interval so springs step cleanly once per refresh.
+                        if raw < 0.003 {
+                            return Task::none();
+                        }
+                        raw.min(0.032)
+                    }
+                    None => 1.0 / 60.0,
+                };
+                let mut any_running = false;
+                for g in self.group_springs.values_mut() {
+                    any_running |= g.step(dt);
+                }
+                self.group_springs.retain(|k, g| {
+                    g.running()
+                        || !g.is_settled_collapsed()
+                        || g.hover_lift.pos > 0.001
+                        || self.expanded_groups.contains(k)
+                });
+                self.last_tick = if any_running { Some(now) } else { None };
+                return Task::none();
+            }
             Msg::Hover(h) => {
                 self.hovered = h;
+                // Subtle macOS Tahoe hover-breath on collapsed multi-card stacks.
+                let hovered_collapsed_key: Option<(String, usize)> = h.and_then(|hid| {
+                    cx.shared.sv.notifications.groups().into_iter().find_map(|g| {
+                        let first_id = g.members.first().map(|m| m.id);
+                        (g.members.len() > 1
+                            && first_id == Some(hid)
+                            && !self.expanded_groups.contains(&g.key))
+                        .then(|| (g.key, g.members.len().saturating_sub(1)))
+                    })
+                });
+                let animate = cx.shared.animations;
+                if let Some((ref key, older_count)) = hovered_collapsed_key {
+                    self.group_springs
+                        .entry(key.clone())
+                        .or_insert_with(|| GroupSpring::still(false, older_count))
+                        .set_hover_lift(true, animate);
+                }
+                let hovered_key_str = hovered_collapsed_key.as_ref().map(|(k, _)| k.as_str());
+                let mut any_running = false;
+                for (k, g) in &mut self.group_springs {
+                    if Some(k.as_str()) != hovered_key_str {
+                        g.set_hover_lift(false, animate);
+                    }
+                    any_running |= g.running();
+                }
+                if any_running && self.last_tick.is_none() {
+                    self.last_tick = Some(Instant::now());
+                }
                 return Task::none();
             }
             Msg::Dnd(on) => {
@@ -231,36 +340,80 @@ impl Surface for NotificationCenter {
         let state = &shared.sv.notifications;
 
         let card_shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 6.0), blur_radius: 16.0 };
-        let pill_bg = look.card.bg;
-        let pill_edge = look.card.edge;
-        let title_pill = container(
-            text("Notification Center")
-                .size(13.5)
-                .font(cosmic::font::semibold())
-                .class(cosmic::style::Text::Color(look.fg)),
-        )
-        .padding([6.0, 16.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(pill_bg.into()),
-            border: Border { radius: 16.0.into(), width: 1.0, color: pill_edge },
-            shadow: card_shadow,
-            ..Default::default()
-        })));
-        let clear_slot: Element<'a, Msg> = if !state.list.is_empty() {
-            container(pill::round_button("xmark", 12.0, look.fg, &t, Msg::ClearAll))
-                .width(28)
-                .align_x(Alignment::End)
-                .into()
+
+        // Clean macOS Tahoe Notification Center header: title left, Focus + Clear-all controls right.
+        let ctrl_bg = if look.dark {
+            Color::from_rgba(0.20, 0.22, 0.27, 0.84)
         } else {
-            widget::Space::new().width(28).into()
+            Color::from_rgba(1.0, 1.0, 1.0, 0.74)
         };
-        let header = widget::row::with_children(vec![
-            widget::Space::new().width(28).into(),
-            container(title_pill).width(Length::Fill).align_x(Alignment::Center).into(),
-            clear_slot,
-        ])
-        .height(HEADER_H)
-        .align_y(Alignment::Center);
+        let ctrl_hover = if look.dark {
+            Color::from_rgba(0.28, 0.30, 0.36, 0.94)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.92)
+        };
+        let ctrl_fg = if look.dark { Color::from_rgb8(0xEC, 0xEF, 0xF5) } else { Color::from_rgb8(0x2B, 0x30, 0x38) };
+        let focus_active_bg = Color::from_rgb8(0x5E, 0x5C, 0xE6);
+        let focus_bg = if state.dnd { focus_active_bg } else { ctrl_bg };
+        let focus_hov = if state.dnd { Color::from_rgb8(0x6D, 0x6B, 0xF0) } else { ctrl_hover };
+        let focus_fg = if state.dnd { Color::WHITE } else { ctrl_fg };
+        let focus_label = if state.dnd { "Foco ativo" } else { "Foco" };
+        let focus_btn = widget::button::custom(
+            container(
+                widget::row::with_children(vec![
+                    pill::glyph("moon_fill", 11.0, focus_fg),
+                    ui_text::emphasized(focus_label, TextStyle::Subheadline)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        .class(cosmic::style::Text::Color(focus_fg))
+                        .into(),
+                ])
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .height(24.0)
+            .padding([0.0, 10.0])
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .height(24.0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| nc_ctrl_style(focus_bg, focus_fg)),
+            disabled: Box::new(move |_| nc_ctrl_style(focus_bg, focus_fg)),
+            hovered: Box::new(move |_, _| nc_ctrl_style(focus_hov, focus_fg)),
+            pressed: Box::new(move |_, _| nc_ctrl_style(focus_hov, focus_fg)),
+        })
+        .on_press(Msg::Dnd(None));
+
+        let mut right_ctrls: Vec<Element<'a, Msg>> = vec![focus_btn.into()];
+        if !state.list.is_empty() {
+            let clear_btn = widget::button::custom(container(pill::glyph("xmark", 10.5, ctrl_fg)).center(24))
+                .padding(0)
+                .width(24)
+                .height(24)
+                .class(cosmic::style::Button::Custom {
+                    active: Box::new(move |_, _| nc_ctrl_style(ctrl_bg, ctrl_fg)),
+                    disabled: Box::new(move |_| nc_ctrl_style(ctrl_bg, ctrl_fg)),
+                    hovered: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
+                    pressed: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
+                })
+                .on_press(Msg::ClearAll);
+            right_ctrls.push(clear_btn.into());
+        }
+
+        let header = container(
+            widget::row::with_children(vec![
+                ui_text::emphasized("Notification Center", TextStyle::Title2)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(Color::WHITE))
+                    .width(Length::Fill)
+                    .into(),
+                widget::row::with_children(right_ctrls).spacing(6).align_y(Alignment::Center).into(),
+            ])
+            .height(HEADER_H)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding { left: CLOSE_OVERHANG, ..Padding::ZERO })
+        .width(Length::Fill);
 
         let mut sections: Vec<Element<'a, Msg>> = vec![header.into()];
         if state.list.is_empty() {
@@ -268,20 +421,23 @@ impl Surface for NotificationCenter {
             let empty_edge = look.card.edge;
             sections.push(
                 container(
-                    text("No pending notifications")
-                        .size(12.5)
-                        .class(cosmic::style::Text::Color(look.fg_subtle)),
+                    container(
+                        ui_text::body("Nenhuma notificação pendente")
+                            .class(cosmic::style::Text::Color(look.fg_subtle)),
+                    )
+                    .width(Length::Fill)
+                    .height(52)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                        background: Some(empty_bg.into()),
+                        border: Border { radius: pill::RADIUS.into(), width: 1.0, color: empty_edge },
+                        shadow: card_shadow,
+                        ..Default::default()
+                    }))),
                 )
+                .padding(Padding { left: CLOSE_OVERHANG, ..Padding::ZERO })
                 .width(Length::Fill)
-                .height(48)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(empty_bg.into()),
-                    border: Border { radius: 16.0.into(), width: 1.0, color: empty_edge },
-                    shadow: card_shadow,
-                    ..Default::default()
-                })))
                 .into(),
             );
         } else {
@@ -292,11 +448,21 @@ impl Surface for NotificationCenter {
             sections.push(widget::column::with_children(rows).spacing(ROW_SPACING).width(Length::Fill).into());
         }
 
-        // LumeOS Live Glance Widget Card (floating deep-blue glass card).
-        sections.push(live_glance_widget(shared));
+        // LumeOS Live Glance Widget Card (aligned flush with notification cards).
+        sections.push(
+            container(live_glance_widget(shared))
+                .padding(Padding { top: 4.0, left: CLOSE_OVERHANG, ..Padding::ZERO })
+                .width(Length::Fill)
+                .into(),
+        );
 
-        // LumeOS Interactive Monthly Calendar Widget Card (floating frosted glass card).
-        sections.push(self.calendar_widget(look));
+        // LumeOS Interactive Monthly Calendar Widget Card (aligned flush with notification cards).
+        sections.push(
+            container(self.calendar_widget(look))
+                .padding(Padding { left: CLOSE_OVERHANG, ..Padding::ZERO })
+                .width(Length::Fill)
+                .into(),
+        );
 
         let list = container(widget::column::with_children(sections).spacing(10).width(Length::Fill))
             .padding(Padding { top: 8.0, right: PAD_H, bottom: 24.0, left: PAD_H })
@@ -304,9 +470,23 @@ impl Surface for NotificationCenter {
         let max_h = self.card_h.max(360.0);
         let scroll_content = fast_wheel(list).height(Length::Shrink).animations(shared.animations);
 
-        container(scroll_content)
-            .max_height(max_h)
+        // Fixed full-column height eliminates Wayland surface resizes (zero flicker/clipping)
+        // during smooth group expand/collapse; clicking empty wallpaper below closes the panel.
+        let backdrop = mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fixed(max_h)))
+            .on_press(Msg::Close);
+        let fg = container(scroll_content).width(Length::Fill).max_height(max_h);
+        cosmic::iced::widget::Stack::with_children(vec![backdrop.into(), fg.into()])
+            .width(Length::Fill)
+            .height(Length::Fixed(max_h))
             .into()
+    }
+
+    fn subscription(&self, open: bool) -> Subscription<Msg> {
+        if open && self.group_springs.values().any(GroupSpring::running) {
+            cosmic::iced::window::frames().map(|_| Msg::AnimTick)
+        } else {
+            Subscription::none()
+        }
     }
 }
 
@@ -320,22 +500,63 @@ impl NotificationCenter {
             .filter_map(|m| shared.sv.notifications.list.iter().find(|n| n.id == m.id).map(|a| a.as_ref()))
             .collect();
         let Some(first) = members.first().copied() else { return };
-        if members.len() > 1 && self.expanded_groups.contains(&g.key) {
-            rows.push(self.group_header(&g, members.len(), shared, t));
-            for n in members {
-                rows.push(self.card(n, 1, look, t));
-            }
+        if members.len() <= 1 {
+            rows.push(self.card(first, 1, None, true, look, t));
             return;
         }
-        let card = self.card(first, members.len(), look, t);
-        if members.len() > 1 {
-            rows.push(pill::with_peek(card, t, look, pill::PEEK_H));
-        } else {
-            rows.push(card);
+
+        let want = self.expanded_groups.contains(&g.key);
+        let older_total = members.len().saturating_sub(1);
+        let fallback;
+        let spring = match self.group_springs.get(&g.key) {
+            Some(s) => s,
+            None => {
+                fallback = GroupSpring::still(want, older_total);
+                &fallback
+            }
+        };
+
+        let hdr = self.group_header(&g, members.len(), shared, t);
+
+        // Smoothly fade and release the "+N notificações" footnote height over
+        // the opening ~100 ms so title + body glide into center without snapping.
+        let hint_factor = (1.0 - spring.lead.pos * 2.2).clamp(0.0, 1.0);
+        let lead_count = if want { 1 } else { members.len() };
+        let lead_card = self.card(first, lead_count, Some((members.len(), hint_factor)), true, look, t);
+
+        // When settled collapsed, only build the 2 visible peek cards behind the
+        // lead card; when expanding/expanded/collapsing, include all members.
+        let older_limit = if !want && spring.is_settled_collapsed() { 2 } else { older_total };
+        let mut cards: Vec<Element<'a, Msg>> = Vec::with_capacity(1 + older_limit);
+        cards.push(lead_card);
+        for n in members.iter().skip(1).take(older_limit) {
+            cards.push(self.card(n, 1, None, want, look, t));
         }
+
+        rows.push(
+            NotificationDeck::new(
+                hdr,
+                cards,
+                want,
+                spring,
+                ROW_SPACING,
+                look.dark,
+                look.card.bg.a,
+                Some(Msg::ToggleGroup(g.key.clone())),
+            )
+            .into(),
+        );
     }
 
-    fn card<'a>(&'a self, n: &'a Notification, count: usize, look: &crate::Look, t: &Tokens) -> Element<'a, Msg> {
+    fn card<'a>(
+        &'a self,
+        n: &'a Notification,
+        count: usize,
+        stack_hint: Option<(usize, f32)>,
+        allow_hover: bool,
+        look: &crate::Look,
+        t: &Tokens,
+    ) -> Element<'a, Msg> {
         let variant = n.color().is_some() || !n.shot_path().is_empty();
         let expanded = count == 1 && !variant && self.expanded_ids.contains(&n.id);
         let can_expand = count == 1 && !variant && needs_more_lines(&apps::plain_body(n));
@@ -358,9 +579,10 @@ impl NotificationCenter {
                 expanded,
                 can_expand,
                 bg: t.toast_bg,
-                hovered: self.hovered == Some(id),
+                hovered: allow_hover && self.hovered == Some(id),
                 hover_veil: true,
                 color_copied,
+                stack_hint,
             },
             Msgs {
                 activate: Msg::Activate(id),
@@ -368,47 +590,83 @@ impl NotificationCenter {
                 slot,
                 enter: Msg::Hover(Some(id)),
                 exit: Msg::Hover(None),
+                invoke: Some(Box::new(move |act| Msg::InvokeAction(id, act))),
                 copy: Some(Box::new(move |fmt, text| Msg::CopyColor(id, fmt, text))),
                 shot: Some(Box::new(move |action| Msg::ShotAction(id, action))),
             },
         )
     }
 
-    fn group_header<'a>(&'a self, g: &Group, count: usize, shared: &Shared<'a>, t: &Tokens) -> Element<'a, Msg> {
+    fn group_header<'a>(&'a self, g: &Group, _count: usize, shared: &Shared<'a>, _t: &Tokens) -> Element<'a, Msg> {
         let look = &shared.look;
-        let name = text(g.name.clone())
-            .size(12)
-            .font(cosmic::font::semibold())
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .class(cosmic::style::Text::Color(look.fg));
-        let count = text(format!("·  {count}")).size(12).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle));
-        let buttons = widget::row::with_children(vec![
-            pill::round_button("chevron_up", 16.0, look.fg_subtle, t, Msg::ToggleGroup(g.key.clone())),
-            pill::round_button("xmark", 16.0, look.fg_subtle, t, Msg::DismissGroup(g.key.clone())),
-        ])
-        .spacing(4);
-        let row = widget::row::with_children(vec![
-            container(pill::app_icon(&g.icon, 18.0, look.fg)).padding([0, 0, 0, 10]).into(),
-            name.into(),
-            count.into(),
-            widget::Space::new().width(Length::Fill).into(),
-            container(buttons).padding([0, 6, 0, 0]).into(),
-        ])
-        .spacing(8)
-        .height(GROUP_HEADER_H)
-        .align_y(Alignment::Center);
-        let bg = look.card.bg;
-        let edge = look.card.edge;
-        let shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 6.0), blur_radius: 16.0 };
-        container(row)
-            .width(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bg.into()),
-                border: Border { radius: 14.0.into(), width: 1.0, color: edge },
-                shadow,
-                ..Default::default()
-            })))
-            .into()
+        let ctrl_bg = if look.dark {
+            Color::from_rgba(0.20, 0.22, 0.27, 0.84)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.74)
+        };
+        let ctrl_hover = if look.dark {
+            Color::from_rgba(0.28, 0.30, 0.36, 0.94)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.92)
+        };
+        let ctrl_fg = if look.dark { Color::from_rgb8(0xEC, 0xEF, 0xF5) } else { Color::from_rgb8(0x2B, 0x30, 0x38) };
+
+        let less_btn = widget::button::custom(
+            container(
+                widget::row::with_children(vec![
+                    pill::glyph("chevron_up", 11.0, ctrl_fg),
+                    ui_text::emphasized("Mostrar menos", TextStyle::Subheadline)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        .class(cosmic::style::Text::Color(ctrl_fg))
+                        .into(),
+                ])
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .height(24.0)
+            .padding([0.0, 10.0])
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .height(24.0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| nc_ctrl_style(ctrl_bg, ctrl_fg)),
+            disabled: Box::new(move |_| nc_ctrl_style(ctrl_bg, ctrl_fg)),
+            hovered: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
+            pressed: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
+        })
+        .on_press(Msg::ToggleGroup(g.key.clone()));
+
+        let clear_btn = widget::button::custom(container(pill::glyph("xmark", 10.5, ctrl_fg)).center(24))
+            .padding(0)
+            .width(24)
+            .height(24)
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| nc_ctrl_style(ctrl_bg, ctrl_fg)),
+                disabled: Box::new(move |_| nc_ctrl_style(ctrl_bg, ctrl_fg)),
+                hovered: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
+                pressed: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
+            })
+            .on_press(Msg::DismissGroup(g.key.clone()));
+
+        container(
+            widget::row::with_children(vec![
+                ui_text::emphasized(g.name.clone(), TextStyle::Title3)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(Color::WHITE))
+                    .width(Length::Fill)
+                    .into(),
+                widget::row::with_children(vec![less_btn.into(), clear_btn.into()])
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into(),
+            ])
+            .height(GROUP_HEADER_H)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding { top: 4.0, left: CLOSE_OVERHANG, ..Padding::ZERO })
+        .width(Length::Fill)
+        .into()
     }
 
     /// LumeOS interactive monthly calendar widget card (`htmlTahoeNotificationCenter` `.nc-surface-clean`).
@@ -581,7 +839,7 @@ impl NotificationCenter {
             .padding([14, 15])
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(card_bg.into()),
-                border: Border { radius: 16.0.into(), width: 1.0, color: edge },
+                border: Border { radius: 22.0.into(), width: 1.0, color: edge },
                 shadow: card_shadow,
                 ..Default::default()
             })))
@@ -686,18 +944,33 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
     .padding(Padding { top: 14.0, right: 16.0, bottom: 13.0, left: 16.0 })
     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
         background: Some(bg.into()),
-        border: Border { radius: 16.0.into(), width: 1.0, color: edge },
+        border: Border { radius: 22.0.into(), width: 1.0, color: edge },
         shadow,
         ..Default::default()
     })))
     .into()
 }
 
-/// Whether a body wraps past two lines at the card's width (12 px text,
+fn nc_ctrl_style(bg: Color, fg: Color) -> widget::button::Style {
+    widget::button::Style {
+        background: Some(Background::Color(bg)),
+        border_radius: 999.0.into(),
+        text_color: Some(fg),
+        icon_color: Some(fg),
+        ..Default::default()
+    }
+}
+
+/// Whether a body wraps past two lines at the card's width (13 px text,
 /// ~6.3 px a character): the QML measured a hidden twin; iced lays out in
 /// the view, so the estimate decides only whether the chevron shows.
 fn needs_more_lines(body: &str) -> bool {
-    let per_line = (BODY_W / 6.3).floor().max(1.0) as usize;
-    let lines: usize = body.lines().map(|l| l.chars().count().div_ceil(per_line).max(1)).sum();
+    let non_empty_lines: Vec<&str> = body.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    if non_empty_lines.len() >= 2 {
+        // Any multi-paragraph body benefits from "Ver mais" to reveal full formatted lines.
+        return true;
+    }
+    let per_line = (BODY_W / 6.8).floor().max(1.0) as usize;
+    let lines: usize = non_empty_lines.iter().map(|l| l.chars().count().div_ceil(per_line).max(1)).sum();
     lines > 2
 }

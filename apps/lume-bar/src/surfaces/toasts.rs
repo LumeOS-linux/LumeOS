@@ -21,23 +21,28 @@ use std::time::{Duration, Instant};
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::Anchor;
-use cosmic::iced::{Alignment, Border, Length, Padding, Point, Rectangle, Shadow, Size, Subscription, Vector};
+use cosmic::iced::{Alignment, Border, Length, Padding, Point, Rectangle, Size, Subscription, Vector};
 use cosmic::widget::{self, container, mouse_area};
 use lume_shell_core::notifications::{self, Command, Id, Notification, State};
 use lume_ui::anim::{self, ease};
+use lume_ui::text::{self as ui_text, Style as TextStyle};
 
-use super::notifications::pill::{self, Msgs, Opts, PEEK_H, PILL_H, Tokens};
+use super::notifications::pill::{self, CLOSE_OVERHANG, Msgs, Opts, PILL_H, Tokens};
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
 
-const WIDTH: f32 = 360.0;
-const SIDE: f32 = 8.0;
+const WIDTH: f32 = 344.0 + CLOSE_OVERHANG;
+const SIDE: f32 = 10.0;
 const BLEED: f32 = 32.0;
-const BAR_H: f32 = 32.0;
 /// Between two groups; inside each box, so it collapses with the toast.
-const GAP: f32 = 8.0;
+const GAP: f32 = 4.0;
 /// Between the cards of an expanded group.
-const OLDER_GAP: f32 = 6.0;
+const OLDER_GAP: f32 = 4.0;
 const DEFAULT_LIFE: Duration = Duration::from_millis(5000);
+/// Dedicated macOS toast motion timings (smooth horizontal slide from right edge).
+const TOAST_IN_MS: u64 = 290;
+const TOAST_OUT_MS: u64 = 200;
+const TOAST_EXPAND_MS: u64 = 240;
+const TOAST_SLIDE_X: f32 = 48.0;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -52,10 +57,14 @@ pub enum Msg {
     /// An expanded group's card X: that one leaves its group only.
     DropMember { key: String, id: Id },
     ToggleExpand { key: String, output: String },
+    /// Expand or collapse the stacked deck when multiple notification groups are visible.
+    ToggleDeck,
     /// A colour picker card's hex or chip: copy that format.
     CopyColor { key: String, id: Id, fmt: &'static str, text: String },
     /// A screenshot card's button.
     ShotAction { key: String, id: Id, action: &'static str },
+    /// A freedesktop action button (`Show`, `Keep...`, `Turn Off`, …).
+    InvokeAction { key: String, id: Id, action: String },
     Nothing,
 }
 
@@ -93,6 +102,11 @@ pub struct Toasts {
     monitors: Vec<String>,
     focused: String,
     animations: bool,
+    /// False (default) = actionable notifications route to `island_toasts`;
+    /// true = show all notifications in top-right `toasts`.
+    show_all: bool,
+    /// False (default) = multiple active toast groups collapse into a macOS stacked deck.
+    deck_expanded: bool,
     /// Whether the bar is on an output, learnt from `geometry` (the top
     /// margin there is under the bar).
     bar_on: RefCell<BTreeMap<String, bool>>,
@@ -117,7 +131,7 @@ impl Overlay for Toasts {
     /// resized every frame stutters and blinks.
     fn geometry(&self, screen: &Screen) -> Geometry {
         self.bar_on.borrow_mut().insert(screen.name.clone(), screen.bar);
-        let top_margin = if screen.bar { BAR_H as i32 } else { 0 };
+        let top_margin = if screen.bar { crate::BAR_H as i32 } else { 0 };
         Geometry {
             anchor: Anchor::TOP | Anchor::RIGHT,
             margin: (top_margin, 0, 0, 0),
@@ -127,9 +141,28 @@ impl Overlay for Toasts {
 
     fn input(&self, output: &str) -> Vec<Rectangle> {
         let now = Instant::now();
+        let keys = self.keys_on(output);
         let mut y = self.top(output);
         let mut out = Vec::new();
-        for key in self.keys_on(output) {
+        if keys.len() > 1 && !self.deck_expanded {
+            if let Some(key) = keys.first()
+                && let Some((t, latest)) = self.toast_of(key)
+            {
+                let reveal = self.reveal(t, now);
+                let total = self.total_count(&keys);
+                let body = pill::card_height(latest) + pill::deck_peek_height(total);
+                if reveal > 0.01 {
+                    out.push(Rectangle::new(Point::new(BLEED, y), Size::new(WIDTH, body * reveal)));
+                }
+            }
+            return out;
+        }
+        if keys.len() > 1 && self.deck_expanded {
+            // "Show less" pill header above expanded stack.
+            out.push(Rectangle::new(Point::new(BLEED, y), Size::new(WIDTH, 26.0)));
+            y += 26.0 + 6.0;
+        }
+        for key in keys {
             let Some((t, _)) = self.toast_of(&key) else { continue };
             let reveal = self.reveal(t, now);
             let body = self.body_h(&key, t, now);
@@ -141,9 +174,22 @@ impl Overlay for Toasts {
         out
     }
 
+    fn blur_region(&self, output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
+        Some(self.input(output))
+    }
+
+    fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
+        if changed == "settings" {
+            self.show_all = !cx.shared.config.island_actionable_toasts;
+            self.sync(Instant::now());
+        }
+        Task::none()
+    }
+
     fn update(&mut self, msg: Msg, cx: &mut OverlayCx) -> Task<Msg> {
         let now = Instant::now();
         self.animations = cx.shared.animations;
+        self.show_all = !cx.shared.config.island_actionable_toasts;
         match msg {
             Msg::State(state) => {
                 self.monitors = cx.shared.sv.hypr.monitors.iter().map(|m| m.name.clone()).collect();
@@ -180,6 +226,9 @@ impl Overlay for Toasts {
                 }
                 self.send_holds(&key);
             }
+            Msg::ToggleDeck => {
+                self.deck_expanded = !self.deck_expanded;
+            }
             Msg::CopyColor { key, id, fmt, text } => {
                 pill::copy_text(&text);
                 if let Some(t) = self.toasts.get_mut(&key) {
@@ -187,6 +236,10 @@ impl Overlay for Toasts {
                 }
             }
             Msg::ShotAction { key, id, action } => self.shot_action(&key, id, action, now),
+            Msg::InvokeAction { key, id, action } => {
+                notifications::send(Command::InvokeAction(id, action));
+                self.start_exit(&key, now);
+            }
             Msg::Nothing => {}
         }
         self.reap(now);
@@ -197,37 +250,128 @@ impl Overlay for Toasts {
         let now = Instant::now();
         let look = &shared.look;
         let t = Tokens::new(look);
+        let keys = self.keys_on(output);
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
-        for key in self.keys_on(output) {
+
+        // macOS Sequoia/Tahoe stacked deck when multiple notification groups are active.
+        if keys.len() > 1 && !self.deck_expanded {
+            if let Some(key) = keys.first()
+                && let Some((toast, latest)) = self.toast_of(key)
+            {
+                let reveal = self.reveal(toast, now);
+                let total = self.total_count(&keys);
+                let front = pill::pill(
+                    latest,
+                    look,
+                    &t,
+                    Opts {
+                        count: total,
+                        expanded: false,
+                        can_expand: false,
+                        bg: t.toast_bg,
+                        hovered: !toast.hovered.is_empty(),
+                        hover_veil: false,
+                        color_copied: copied(toast, latest.id),
+                        stack_hint: None,
+                    },
+                    Msgs {
+                        activate: Msg::ToggleDeck,
+                        dismiss: Msg::Dismiss(key.clone()),
+                        slot: Some(Msg::ToggleDeck),
+                        enter: Msg::Nothing,
+                        exit: Msg::Nothing,
+                        invoke: Some(invoke_msg(key, latest.id)),
+                        copy: Some(copy_msg(key, latest.id)),
+                        shot: Some(shot_msg(key, latest.id)),
+                    },
+                );
+                let deck = pill::with_deck(front, pill::card_inner_height(latest), &t, look, total, 1.0);
+                let body = pill::card_height(latest) + pill::deck_peek_height(total);
+                let group = mouse_area(container(deck).height(body))
+                    .on_enter(Msg::Hover { key: key.clone(), output: output.to_string(), on: true })
+                    .on_exit(Msg::Hover { key: key.clone(), output: output.to_string(), on: false });
+                let group = widget::motion(group)
+                    .opacity(reveal.powf(0.85))
+                    .offset(Vector::new((1.0 - reveal) * TOAST_SLIDE_X, 0.0));
+                col.push(
+                    container(group)
+                        .padding(Padding { top: 1.0, ..Padding::ZERO })
+                        .height((body + 2.0 + GAP) * reveal)
+                        .clip(reveal < 0.999)
+                        .into(),
+                );
+            }
+            return container(widget::column::with_children(col).width(WIDTH))
+                .padding(Padding { top: self.top(output), right: SIDE, left: BLEED, bottom: 0.0 })
+                .width(Length::Fill)
+                .align_x(Alignment::End)
+                .into();
+        }
+
+        if keys.len() > 1 && self.deck_expanded {
+            let pill_bg = look.card.bg;
+            let pill_edge = look.card.edge;
+            let collapse_btn = mouse_area(
+                container(
+                    ui_text::emphasized("Show less", TextStyle::Footnote)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        .class(cosmic::style::Text::Color(look.fg_subtle)),
+                )
+                .padding([4, 10])
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(pill_bg.into()),
+                    border: Border { radius: 11.0.into(), width: 1.0, color: pill_edge },
+                    ..Default::default()
+                }))),
+            )
+            .interaction(cosmic::iced::mouse::Interaction::Pointer)
+            .on_press(Msg::ToggleDeck);
+            col.push(
+                container(collapse_btn)
+                    .width(Length::Fill)
+                    .height(26)
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
+            col.push(widget::Space::new().height(6).into());
+        }
+
+        for key in keys {
             let Some((toast, latest)) = self.toast_of(&key) else { continue };
             let Some(popup) = self.state.popups.iter().find(|p| p.key == key) else { continue };
             let reveal = self.reveal(toast, now);
             let expand = self.expand_t(toast, now);
-            let peek = self.peek_h(toast, now) * (1.0 - expand);
+            let peek_f = self.peek_t(toast, now) * (1.0 - expand);
             let count = (popup.count as usize).max(popup.members.len());
 
             let front = pill::pill(
                 latest,
                 look,
                 &t,
-                Opts { count, expanded: false, can_expand: false, bg: t.toast_bg, hovered: false, hover_veil: false, color_copied: copied(toast, latest.id) },
+                Opts {
+                    count,
+                    expanded: false,
+                    can_expand: false,
+                    bg: t.toast_bg,
+                    hovered: !toast.hovered.is_empty(),
+                    hover_veil: false,
+                    color_copied: copied(toast, latest.id),
+                    stack_hint: None,
+                },
                 Msgs {
                     activate: Msg::Activate { key: key.clone(), id: latest.id },
                     dismiss: Msg::Dismiss(key.clone()),
                     slot: (count > 1).then(|| Msg::ToggleExpand { key: key.clone(), output: output.to_string() }),
                     enter: Msg::Nothing,
                     exit: Msg::Nothing,
+                    invoke: Some(invoke_msg(&key, latest.id)),
                     copy: Some(copy_msg(&key, latest.id)),
                     shot: Some(shot_msg(&key, latest.id)),
                 },
             );
-            let shadow = look.card.shadow;
-            let front = container(front).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                border: Border { radius: pill::RADIUS.into(), ..Default::default() },
-                shadow: Shadow { color: shadow, offset: Vector::new(0.0, 3.0), blur_radius: 12.0 },
-                ..Default::default()
-            })));
-            let mut stack: Vec<Element<'a, Msg>> = vec![pill::with_peek(front.into(), &t, look, peek)];
+            let mut stack: Vec<Element<'a, Msg>> =
+                vec![pill::with_deck(front, pill::card_inner_height(latest), &t, look, count, peek_f)];
             if expand > 0.0 {
                 for older in popup.members.iter().skip(1).take(2) {
                     let card = pill::pill(
@@ -239,9 +383,10 @@ impl Overlay for Toasts {
                             expanded: false,
                             can_expand: false,
                             bg: t.toast_bg,
-                            hovered: false,
+                            hovered: !toast.hovered.is_empty(),
                             hover_veil: false,
                             color_copied: copied(toast, older.id),
+                            stack_hint: None,
                         },
                         Msgs {
                             activate: Msg::Activate { key: key.clone(), id: older.id },
@@ -249,6 +394,7 @@ impl Overlay for Toasts {
                             slot: None,
                             enter: Msg::Nothing,
                             exit: Msg::Nothing,
+                            invoke: Some(invoke_msg(&key, older.id)),
                             copy: Some(copy_msg(&key, older.id)),
                             shot: Some(shot_msg(&key, older.id)),
                         },
@@ -256,7 +402,7 @@ impl Overlay for Toasts {
                     stack.push(widget::Space::new().height(OLDER_GAP * expand).into());
                     stack.push(
                         container(widget::motion(card).opacity(expand))
-                            .height(PILL_H * expand)
+                            .height(pill::card_height(older) * expand)
                             .clip(true)
                             .into(),
                     );
@@ -269,7 +415,9 @@ impl Overlay for Toasts {
             let group = mouse_area(container(group).height(body))
                 .on_enter(Msg::Hover { key: key.clone(), output: output.to_string(), on: true })
                 .on_exit(Msg::Hover { key: key.clone(), output: output.to_string(), on: false });
-            let group = widget::motion(group).opacity(reveal).offset(Vector::new(0.0, -(1.0 - reveal) * 4.0));
+            let group = widget::motion(group)
+                .opacity(reveal.powf(0.85))
+                .offset(Vector::new((1.0 - reveal) * TOAST_SLIDE_X, 0.0));
             col.push(
                 container(group)
                     .padding(Padding { top: 1.0, ..Padding::ZERO })
@@ -290,7 +438,7 @@ impl Overlay for Toasts {
     fn subscription(&self) -> Subscription<Msg> {
         let state = Subscription::run(state_stream);
         let tick = if self.toasts.values().any(|t| t.exit_at.is_some()) || self.animating() {
-            cosmic::iced::time::every(Duration::from_millis(30)).map(|_| Msg::Tick)
+            cosmic::iced::time::every(Duration::from_millis(12)).map(|_| Msg::Tick)
         } else if !self.toasts.is_empty() {
             cosmic::iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick)
         } else {
@@ -301,12 +449,13 @@ impl Overlay for Toasts {
 
     fn animating(&self) -> bool {
         let now = Instant::now();
-        let base = Duration::from_millis(anim::BASE);
+        let enter_dur = Duration::from_millis(TOAST_IN_MS + 20);
+        let expand_dur = Duration::from_millis(TOAST_EXPAND_MS + 20);
         self.toasts.values().any(|t| {
-            now.duration_since(t.born) < base
+            now.duration_since(t.born) < enter_dur
                 || t.exit_at.is_some()
-                || now.duration_since(t.expand_at) < base
-                || t.peek_at.is_some_and(|p| now.duration_since(p) < Duration::from_millis(anim::QUICK))
+                || now.duration_since(t.expand_at) < expand_dur
+                || t.peek_at.is_some_and(|p| now.duration_since(p) < Duration::from_millis(200))
         })
     }
 }
@@ -329,6 +478,13 @@ impl Toasts {
             .collect()
     }
 
+    fn total_count(&self, keys: &[String]) -> usize {
+        keys.iter()
+            .filter_map(|k| self.state.popups.iter().find(|p| &p.key == k))
+            .map(|p| (p.count as usize).max(p.members.len()).max(1))
+            .sum()
+    }
+
     fn toast_of(&self, key: &str) -> Option<(&Toast, &Notification)> {
         let t = self.toasts.get(key)?;
         let p = self.state.popups.iter().find(|p| p.key == key)?;
@@ -341,12 +497,14 @@ impl Toasts {
 
     fn reveal(&self, t: &Toast, now: Instant) -> f32 {
         if let Some(at) = t.exit_at {
-            let p = now.duration_since(at).as_secs_f32() * 1000.0 / anim::EXIT as f32;
-            return 1.0 - ease::in_quad(p.clamp(0.0, 1.0));
+            let ms = if self.animations { TOAST_OUT_MS as f32 } else { 1.0 };
+            let p = now.saturating_duration_since(at).as_secs_f32() * 1000.0 / ms;
+            let u = p.clamp(0.0, 1.0);
+            return 1.0 - u * u * u;
         }
-        let ms = anim::open_ms(anim::BASE, self.animations) as f32;
-        let p = now.duration_since(t.born).as_secs_f32() * 1000.0 / ms.max(1.0);
-        ease::out_quint(p.clamp(0.0, 1.0))
+        let ms = if self.animations { TOAST_IN_MS as f32 } else { 1.0 };
+        let p = now.saturating_duration_since(t.born).as_secs_f32() * 1000.0 / ms;
+        ease::out_cubic(p.clamp(0.0, 1.0))
     }
 
     fn expand_t(&self, t: &Toast, now: Instant) -> f32 {
@@ -354,35 +512,52 @@ impl Toasts {
         if !self.animations {
             return target;
         }
-        let p = (now.duration_since(t.expand_at).as_secs_f32() * 1000.0 / anim::BASE as f32).clamp(0.0, 1.0);
-        t.expand_from + (target - t.expand_from) * ease::out_quint(p)
+        let p = (now.saturating_duration_since(t.expand_at).as_secs_f32() * 1000.0 / TOAST_EXPAND_MS as f32).clamp(0.0, 1.0);
+        t.expand_from + (target - t.expand_from) * ease::out_cubic(p)
     }
 
-    fn peek_h(&self, t: &Toast, now: Instant) -> f32 {
+    fn peek_t(&self, t: &Toast, now: Instant) -> f32 {
         let Some(at) = t.peek_at else { return 0.0 };
         if !self.animations {
-            return PEEK_H;
+            return 1.0;
         }
         let p = (now.duration_since(at).as_secs_f32() * 1000.0 / anim::QUICK as f32).clamp(0.0, 1.0);
-        PEEK_H * ease::out_cubic(p)
+        ease::out_cubic(p)
     }
 
     /// The group's height without its gap: the front card, the older ones
-    /// sliding out while expanded, the peek.
+    /// sliding out while expanded, the stacked deck blades.
     fn body_h(&self, key: &str, t: &Toast, now: Instant) -> f32 {
         let popup = self.state.popups.iter().find(|p| p.key == key);
-        let older = popup.map_or(0, |p| p.members.len().min(3).saturating_sub(1)) as f32;
+        let count = popup.map_or(1, |p| (p.count as usize).max(p.members.len()));
+        let front_h = popup
+            .and_then(|p| p.members.first())
+            .map_or(PILL_H + CLOSE_OVERHANG, |n| pill::card_height(n));
+        let older_h: f32 = popup.map_or(0.0, |p| {
+            p.members
+                .iter()
+                .skip(1)
+                .take(2)
+                .map(|n| pill::card_height(n) + OLDER_GAP)
+                .sum()
+        });
         let expand = self.expand_t(t, now);
-        PILL_H + older * (PILL_H + OLDER_GAP) * expand + self.peek_h(t, now) * (1.0 - expand)
+        front_h + older_h * expand + pill::deck_peek_height(count) * self.peek_t(t, now) * (1.0 - expand)
     }
 
-    /// Brings the toasts in line with the service's groups.
+    /// Brings the toasts in line with the service's groups (skipping actionable
+    /// notifications when `island_actionable_toasts` is enabled).
     fn sync(&mut self, now: Instant) {
-        let keys: HashSet<&str> = self.state.popups.iter().map(|p| p.key.as_str()).collect();
-        // Gone from the service (closed by the app, cleared): instantly, as
-        // every removal that does not come from a toast.
+        let show_all = self.show_all;
+        let regular = |p: &&notifications::Popup| show_all || !p.members.first().is_some_and(|n| n.is_island_actionable());
+        let keys: HashSet<&str> = self.state.popups.iter().filter(regular).map(|p| p.key.as_str()).collect();
+        // Gone from the service (closed by the app, cleared) or promoted to the
+        // Dynamic Island banner: removed at once.
         self.toasts.retain(|k, _| keys.contains(k.as_str()));
-        for p in &self.state.popups {
+        if self.toasts.len() <= 1 {
+            self.deck_expanded = false;
+        }
+        for p in self.state.popups.iter().filter(regular) {
             let life = p
                 .members
                 .first()
@@ -459,7 +634,7 @@ impl Toasts {
         for k in expired {
             self.start_exit(&k, now);
         }
-        let done = Duration::from_millis(anim::EXIT + 20);
+        let done = Duration::from_millis(TOAST_OUT_MS + 20);
         let finished: Vec<String> =
             self.toasts.iter().filter(|(_, t)| t.exit_at.is_some_and(|at| now.duration_since(at) >= done)).map(|(k, _)| k.clone()).collect();
         for k in finished {
@@ -546,6 +721,11 @@ fn shot_msg(key: &str, id: Id) -> Box<dyn Fn(&'static str) -> Msg> {
     Box::new(move |action| Msg::ShotAction { key: key.clone(), id, action })
 }
 
+fn invoke_msg(key: &str, id: Id) -> Box<dyn Fn(String) -> Msg> {
+    let key = key.to_string();
+    Box::new(move |action| Msg::InvokeAction { key: key.clone(), id, action })
+}
+
 /// The service's state as messages. The service starts with the bar's
 /// subscriptions; give it a few seconds, then stop asking (without the
 /// service — the QML still owns notifications — nothing ever comes).
@@ -608,7 +788,7 @@ mod tests {
         assert!(t.toasts["a"].exit_at.is_none());
         t.reap(now + Duration::from_millis(5000));
         assert!(t.toasts["a"].exit_at.is_some());
-        t.reap(now + Duration::from_millis(5000 + anim::EXIT + 25));
+        t.reap(now + Duration::from_millis(5000 + TOAST_OUT_MS + 25));
         assert!(t.toasts.is_empty());
     }
 

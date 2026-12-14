@@ -1,0 +1,376 @@
+//! LumeOS top-left System Menu (the macOS Apple menu equivalent, anchored under
+//! the monochrome LumeOS star emblem): About This System, System Settings, Task
+//! Manager, Sleep, Hibernate, Restart, Shut Down, Lock Screen, and Log Out.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use cosmic::Element;
+use cosmic::app::Task;
+use cosmic::iced::keyboard::{self, Key, key::Named};
+use cosmic::iced::widget::mouse_area;
+use cosmic::iced::{Alignment, Color, Event, Length, Padding, Subscription, event, window};
+use cosmic::widget::{self, container, svg, text};
+use lume_shell_core::hypr;
+use lume_shell_core::power::{self, PowerAction};
+use lume_shell_core::shell;
+use lume_ui::palette;
+use lume_ui::shell::menu_plate::MenuPlate;
+use lume_ui::tokens::menu as tm;
+
+use super::kit;
+use super::{Cx, Placement, Screen, Shared, Surface, run};
+use crate::Look;
+
+const CARD_W: f32 = 236.0;
+const CARD_RADIUS: f32 = 12.0;
+const ROW_H: f32 = tm::ROW_H;
+const PAD: f32 = tm::CARD_PAD;
+const AFTER_CLOSE: Duration = Duration::from_millis(40);
+/// Wait past the menu exit fade before sleep/hibernate so the layer is gone
+/// before the machine suspends.
+const AFTER_FADE: Duration = Duration::from_millis(240);
+
+static INFO_CIRCLE_SVG: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
+    svg::Handle::from_memory(
+        &br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><line x1="8" y1="7.2" x2="8" y2="11.2"/><circle cx="8" cy="4.9" r="0.7" fill="currentColor" stroke="none"/></svg>"##[..],
+    )
+});
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    CanHibernate(bool),
+    Run(SysAction),
+    HoverRow(usize, f32),
+    LeaveRows,
+    Frame,
+    Key(KeyCmd),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum KeyCmd {
+    Up,
+    Down,
+    Enter,
+    Escape,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SysAction {
+    About,
+    Settings,
+    TaskManager,
+    Power(PowerAction),
+    LockScreen,
+    LogOut,
+}
+
+#[derive(Debug, Clone)]
+enum Row {
+    Sep,
+    Item {
+        icon: IconKind,
+        title: &'static str,
+        kbd: Option<&'static str>,
+        action: SysAction,
+        enabled: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IconKind {
+    InfoCircle,
+    Symbol(&'static str),
+}
+
+#[derive(Default)]
+pub struct SystemMenu {
+    can_hibernate: bool,
+    hibernate_probed: bool,
+    rows: Vec<Row>,
+    plate: MenuPlate,
+    open: bool,
+}
+
+fn build_rows(can_hibernate: bool) -> Vec<Row> {
+    let item = |icon, title, kbd, action, enabled| Row::Item { icon, title, kbd, action, enabled };
+    let mut rows = vec![
+        item(IconKind::InfoCircle, "About This System", None, SysAction::About, true),
+        Row::Sep,
+        item(IconKind::Symbol("gear_alt_fill"), "System Settings…", None, SysAction::Settings, true),
+        item(IconKind::Symbol("speedometer"), "Task Manager…", Some("⌃ ⇧ ⎋"), SysAction::TaskManager, true),
+        Row::Sep,
+        item(IconKind::Symbol("moon_zzz_fill"), "Sleep", None, SysAction::Power(PowerAction::Suspend), true),
+    ];
+    if can_hibernate {
+        rows.push(item(
+            IconKind::Symbol("ac_unit"),
+            "Hibernate",
+            None,
+            SysAction::Power(PowerAction::Hibernate),
+            true,
+        ));
+    }
+    rows.extend([
+        item(
+            IconKind::Symbol("arrow_counterclockwise"),
+            "Restart…",
+            None,
+            SysAction::Power(PowerAction::Reboot),
+            true,
+        ),
+        item(IconKind::Symbol("power"), "Shut Down…", None, SysAction::Power(PowerAction::PowerOff), true),
+        Row::Sep,
+        item(IconKind::Symbol("lock_fill"), "Lock Screen", Some("⌘ ⇧ N"), SysAction::LockScreen, true),
+        item(IconKind::Symbol("login"), "Log Out", None, SysAction::LogOut, true),
+    ]);
+    rows
+}
+
+fn lock_script() -> String {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join(".config/hypr/scripts/lock.sh")
+        .to_string_lossy()
+        .into_owned()
+}
+
+impl SystemMenu {
+    fn usable(&self, i: usize) -> bool {
+        matches!(self.rows.get(i), Some(Row::Item { enabled: true, .. }))
+    }
+
+    fn row_y(&self, i: usize) -> f32 {
+        self.rows[..i].iter().map(|r| if matches!(r, Row::Sep) { kit::MENU_SEP_H } else { ROW_H }).sum()
+    }
+
+    fn card_h(&self) -> f32 {
+        let body: f32 = self.rows.iter().map(|r| if matches!(r, Row::Sep) { kit::MENU_SEP_H } else { ROW_H }).sum();
+        PAD * 2.0 + body
+    }
+
+    fn light(&mut self, i: Option<usize>, animations: bool) {
+        let to = i.filter(|&i| self.usable(i)).map(|i| (i, self.row_y(i), ROW_H));
+        self.plate.set(to, animations, Instant::now());
+    }
+
+    fn execute(&mut self, action: SysAction, cx: &mut Cx<'_, '_>) -> Task<Msg> {
+        if matches!(action, SysAction::TaskManager) {
+            cx.open_other("procs");
+            return Task::none();
+        }
+        cx.close();
+        let animations = cx.shared.animations;
+        run(async move {
+            let delay = match action {
+                SysAction::Power(_) | SysAction::LockScreen if animations => AFTER_FADE,
+                _ => AFTER_CLOSE,
+            };
+            tokio::time::sleep(delay).await;
+            match action {
+                SysAction::About => shell::open_settings("about"),
+                SysAction::Settings => shell::open_settings(""),
+                SysAction::TaskManager => {}
+                SysAction::Power(act) => power::act(act).await,
+                SysAction::LockScreen => {
+                    let script = lock_script().replace('\\', "\\\\").replace('\'', "\\'");
+                    hypr::dispatch(&format!("hl.dsp.exec_cmd('{script}')")).await;
+                }
+                SysAction::LogOut => {
+                    hypr::dispatch("hl.dsp.exit()").await;
+                }
+            }
+        })
+    }
+}
+
+impl Surface for SystemMenu {
+    type Msg = Msg;
+    const NAMESPACE: &'static str = "lume_system_menu";
+    const WIDTH: f32 = CARD_W;
+    const PLACEMENT: Placement = Placement::TopLeft;
+    const KEYBOARD: bool = true;
+    const MENU: bool = true;
+    const RADIUS: f32 = CARD_RADIUS;
+
+    fn max_height(&self, _screen: &Screen) -> f32 {
+        let h = if self.rows.is_empty() {
+            PAD * 2.0 + 9.0 * ROW_H + 3.0 * kit::MENU_SEP_H
+        } else {
+            self.card_h()
+        };
+        h.ceil()
+    }
+
+    fn on_warm(&mut self, _shared: &Shared) -> Task<Msg> {
+        cosmic::task::future(async { Msg::CanHibernate(power::can_hibernate().await) })
+    }
+
+    fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
+        self.open = true;
+        self.plate.reset();
+        self.rows = build_rows(self.can_hibernate);
+        if self.hibernate_probed {
+            Task::none()
+        } else {
+            cosmic::task::future(async { Msg::CanHibernate(power::can_hibernate().await) })
+        }
+    }
+
+    fn on_close(&mut self) {
+        self.open = false;
+        self.plate.reset();
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
+        match msg {
+            Msg::CanHibernate(can) => {
+                self.can_hibernate = can;
+                self.hibernate_probed = true;
+                self.rows = build_rows(self.can_hibernate);
+            }
+            Msg::Run(action) => return self.execute(action, cx),
+            Msg::HoverRow(i, _y) => self.light(Some(i), cx.shared.animations),
+            Msg::LeaveRows => self.light(None, cx.shared.animations),
+            Msg::Frame => {}
+            Msg::Key(cmd) => match cmd {
+                KeyCmd::Escape => cx.close(),
+                KeyCmd::Up | KeyCmd::Down => {
+                    let step = if matches!(cmd, KeyCmd::Down) { 1isize } else { -1 };
+                    let n = self.rows.len();
+                    if n == 0 {
+                        return Task::none();
+                    }
+                    let start = match self.plate.row() {
+                        Some(i) => (i as isize + step).rem_euclid(n as isize) as usize,
+                        None if step > 0 => 0,
+                        None => n - 1,
+                    };
+                    for k in 0..n {
+                        let i = (start as isize + step * k as isize).rem_euclid(n as isize) as usize;
+                        if self.usable(i) {
+                            self.light(Some(i), cx.shared.animations);
+                            break;
+                        }
+                    }
+                }
+                KeyCmd::Enter => {
+                    if let Some(Row::Item { action, enabled: true, .. }) = self.plate.row().and_then(|i| self.rows.get(i)) {
+                        let action = *action;
+                        return self.execute(action, cx);
+                    }
+                }
+            },
+        }
+        Task::none()
+    }
+
+    fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
+        let look = &shared.look;
+        let now = Instant::now();
+        let mut rows: Vec<Element<'a, Msg>> = Vec::with_capacity(self.rows.len());
+        let mut spans = kit::Spans::new();
+        let mut y = 0.0_f32;
+        for (i, row) in self.rows.iter().enumerate() {
+            match row {
+                Row::Sep => {
+                    rows.push(kit::menu_sep(look));
+                    y += kit::MENU_SEP_H;
+                }
+                Row::Item { icon, title, kbd, action, enabled } => {
+                    let lit = self.plate.glow.level(i, now);
+                    rows.push(menu_row(look, *icon, title, *kbd, *action, *enabled, lit));
+                    spans.push((y, ROW_H, enabled.then_some(i)));
+                    y += ROW_H;
+                }
+            }
+        }
+        let list = kit::plated(look, &self.plate, now, CARD_W, PAD, rows, spans, Msg::HoverRow, Msg::LeaveRows);
+        container(list).padding([PAD, 0.0]).width(Length::Fill).into()
+    }
+
+    fn subscription(&self, open: bool) -> Subscription<Msg> {
+        if !open {
+            return Subscription::none();
+        }
+        let keys = event::listen_with(key);
+        if self.plate.running(Instant::now()) {
+            Subscription::batch([keys, window::frames().map(|_| Msg::Frame)])
+        } else {
+            keys
+        }
+    }
+}
+
+fn key(event: Event, _status: event::Status, _id: window::Id) -> Option<Msg> {
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event else { return None };
+    Some(Msg::Key(match key.as_ref() {
+        Key::Named(Named::Escape) => KeyCmd::Escape,
+        Key::Named(Named::ArrowUp) => KeyCmd::Up,
+        Key::Named(Named::ArrowDown) => KeyCmd::Down,
+        Key::Named(Named::Enter) | Key::Character(" ") => KeyCmd::Enter,
+        _ => return None,
+    }))
+}
+
+fn menu_row<'a>(
+    look: &Look,
+    icon: IconKind,
+    title: &str,
+    kbd: Option<&'static str>,
+    action: SysAction,
+    enabled: bool,
+    lit: f32,
+) -> Element<'a, Msg> {
+    let fade = |c: Color| if enabled { c } else { palette::over(look.plate, c, 0.40) };
+    let ink = fade(palette::over(look.fg, look.fg_on_accent, lit));
+    let ic_ink = fade(palette::over(look.fg_subtle, look.fg_on_accent, lit));
+    let kbd_ink = fade(palette::over(Color { a: 0.46, ..look.fg }, Color { a: 0.78, ..look.fg_on_accent }, lit));
+
+    let glyph: Element<'a, Msg> = match icon {
+        IconKind::InfoCircle => svg(INFO_CIRCLE_SVG.clone())
+            .width(14)
+            .height(14)
+            .class(cosmic::style::Svg::Custom(std::rc::Rc::new(move |_| svg::Style { color: Some(ic_ink) })))
+            .into(),
+        IconKind::Symbol(name) => kit::icon(name, 14.0, ic_ink),
+    };
+
+    let mut parts: Vec<Element<'a, Msg>> = vec![
+        container(glyph).width(tm::ICON_COL).align_x(Alignment::Center).into(),
+        container(
+            text(title.to_string())
+                .size(tm::FONT)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::style::Text::Color(ink)),
+        )
+        .width(Length::Fill)
+        .clip(true)
+        .into(),
+    ];
+    if let Some(k) = kbd {
+        parts.push(
+            text(k)
+                .size(11.5)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::style::Text::Color(kbd_ink))
+                .into(),
+        );
+    }
+
+    let body = container(widget::row::with_children(parts).spacing(tm::ICON_GAP).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .height(ROW_H)
+        .align_y(Alignment::Center)
+        .padding(Padding { left: tm::TEXT_PAD_L, right: tm::TEXT_PAD_R, top: 0.0, bottom: 0.0 });
+
+    if enabled {
+        mouse_area(body)
+            .interaction(cosmic::iced::mouse::Interaction::Pointer)
+            .on_release(Msg::Run(action))
+            .into()
+    } else {
+        body.into()
+    }
+}

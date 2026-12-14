@@ -116,7 +116,17 @@ impl Preview {
     }
 
     fn ctx(&self) -> crate::topbar::Ctx<'_> {
-        crate::topbar::Ctx { sv: &self.sv, media: &self.media, look: self.look, now: chrono::Local::now() }
+        crate::topbar::Ctx {
+            sv: &self.sv,
+            media: &self.media,
+            island: self.surfaces.island.surface.pill_state(),
+            island_open: false,
+            island_orb_alpha: 1.0,
+            look: self.look,
+            base_look: self.look,
+            config: crate::topbar::TopbarConfig::default(),
+            now: chrono::Local::now(),
+        }
     }
 
     /// The topbar's drawn glyphs follow the services and the look.
@@ -128,7 +138,13 @@ impl Preview {
     }
 
     fn shared(&self) -> Shared<'_> {
-        Shared { look: self.look, animations: self.animations, sv: &self.sv, media: &self.media }
+        Shared {
+            look: self.look,
+            animations: self.animations,
+            config: crate::topbar::TopbarConfig::default(),
+            sv: &self.sv,
+            media: &self.media,
+        }
     }
 }
 
@@ -201,7 +217,13 @@ impl Application for Preview {
         }
         let screen = preview.flags.screen.clone();
         let name = preview.flags.name.clone();
-        let shared = Shared { look: preview.look, animations: preview.animations, sv: &preview.sv, media: &preview.media };
+        let shared = Shared {
+            look: preview.look,
+            animations: preview.animations,
+            config: crate::topbar::TopbarConfig::default(),
+            sv: &preview.sv,
+            media: &preview.media,
+        };
         if crate::profile::demo() {
             return (preview, later(1500, Message::Demo(0)));
         }
@@ -221,12 +243,24 @@ impl Application for Preview {
                 let changed = update.name();
                 self.sv.apply(update);
                 self.rebuild_bar();
-                let shared = Shared { look: self.look, animations: self.animations, sv: &self.sv, media: &self.media };
+                let shared = Shared {
+                    look: self.look,
+                    animations: self.animations,
+                    config: crate::topbar::TopbarConfig::default(),
+                    sv: &self.sv,
+                    media: &self.media,
+                };
                 return self.surfaces.preview_event(surfaces::Event::Services(changed), &shared);
             }
             Message::Media(state) => {
                 self.media = state;
-                let shared = Shared { look: self.look, animations: self.animations, sv: &self.sv, media: &self.media };
+                let shared = Shared {
+                    look: self.look,
+                    animations: self.animations,
+                    config: crate::topbar::TopbarConfig::default(),
+                    sv: &self.sv,
+                    media: &self.media,
+                };
                 return self.surfaces.preview_event(surfaces::Event::Services("media"), &shared);
             }
             Message::MediaCmd(c) => {
@@ -255,7 +289,13 @@ impl Application for Preview {
                     std::process::exit(0);
                 }
                 let open = step % 2 == 0;
-                let shared = Shared { look: self.look, animations: self.animations, sv: &self.sv, media: &self.media };
+                let shared = Shared {
+                    look: self.look,
+                    animations: self.animations,
+                    config: crate::topbar::TopbarConfig::default(),
+                    sv: &self.sv,
+                    media: &self.media,
+                };
                 let screen = self.flags.screen.clone();
                 let name = self.flags.name.clone();
                 let task = self.surfaces.preview_cycle(&name, open, &shared, &screen);
@@ -270,7 +310,13 @@ impl Application for Preview {
                 std::process::exit(0);
             }
             Message::Surfaces(event) => {
-                let shared = Shared { look: self.look, animations: self.animations, sv: &self.sv, media: &self.media };
+                let shared = Shared {
+                    look: self.look,
+                    animations: self.animations,
+                    config: crate::topbar::TopbarConfig::default(),
+                    sv: &self.sv,
+                    media: &self.media,
+                };
                 return self.surfaces.preview_event(event, &shared);
             }
             _ => {}

@@ -22,9 +22,10 @@ use super::{Command, Hint, Image, Notification, State, Urgency, activate, apps};
 const PATH: &str = "/org/freedesktop/Notifications";
 
 /// Capabilities advertised to senders. Chromium requires `body` and `actions`
-/// to use D-Bus notifications at all, and `x-kde-origin-name` makes it attach
-/// the site's host as a hint.
-const CAPABILITIES: &[&str] = &["body", "body-markup", "actions", "icon-static", "x-kde-origin-name"];
+/// to use D-Bus notifications at all, `x-kde-origin-name` makes it attach the
+/// site's host as a hint, and `inline-reply` enables direct quick replies from
+/// the Dynamic Island banner.
+const CAPABILITIES: &[&str] = &["body", "body-markup", "actions", "inline-reply", "icon-static", "x-kde-origin-name"];
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -303,6 +304,21 @@ async fn command_loop(
     }
 }
 
+async fn emit_replied(conn: &zbus::Connection, id: u32, text: &str) {
+    if let Err(err) = conn
+        .emit_signal(
+            Option::<&str>::None,
+            PATH,
+            "org.freedesktop.Notifications",
+            "NotificationReplied",
+            &(id, text),
+        )
+        .await
+    {
+        log::warn!("notifications NotificationReplied({id}): {err}");
+    }
+}
+
 async fn run_effects(
     conn: Option<&zbus::Connection>,
     shot_tx: &mpsc::UnboundedSender<String>,
@@ -330,6 +346,11 @@ async fn run_effects(
                     && let Err(err) = NotificationServer::action_invoked(em, id, &action).await
                 {
                     log::warn!("notifications ActionInvoked({id}, {action}): {err}");
+                }
+            }
+            Effect::NotificationReplied { id, text } => {
+                if let Some(c) = conn {
+                    emit_replied(c, id, &text).await;
                 }
             }
             Effect::Focus(target) => {

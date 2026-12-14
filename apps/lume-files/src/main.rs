@@ -28,6 +28,7 @@ mod gsettings;
 mod gtk_icons;
 mod icons;
 mod layout;
+mod marquee;
 mod motion;
 mod menu;
 mod menu_ui;
@@ -471,6 +472,11 @@ pub enum Message {
     MenuAction(Box<Message>),
     MenuClose,
     EmptyClick,
+    MarqueeStart(iced::Rectangle),
+    MarqueeMove(iced::Rectangle),
+    MarqueeAutoScroll(f32, iced::Rectangle),
+    MarqueeEnd,
+    MarqueeCancel,
     Op(ops::Event),
     Watch(watch::Event),
     Drag,
@@ -562,6 +568,8 @@ pub struct App {
     starred: starred::Starred,
     /// Active when running as an XDG FileChooser dialog (`--chooser`).
     chooser: Option<chooser::ChooserState>,
+    /// Selection snapshot taken when a rubber-band (marquee) drag begins.
+    marquee_base: Option<std::collections::BTreeSet<usize>>,
 }
 
 impl App {
@@ -1935,6 +1943,7 @@ impl App {
             Message::EmptyClick => {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
+                self.marquee_base = None;
                 let commit = if self.tab().rename.is_some() {
                     self.update(Message::RenameSubmit)
                 } else {
@@ -1942,6 +1951,45 @@ impl App {
                 };
                 self.tab_mut().clear_selection();
                 return commit;
+            }
+            Message::MarqueeStart(rect) => {
+                self.menu = None;
+                self.bookmark_menu = None;
+                self.bookmark_rename = None;
+                self.last_click = None;
+                if let Some(ch) = &mut self.chooser {
+                    ch.filter_menu_open = false;
+                }
+                let base = self.tab().selected.clone();
+                self.marquee_base = Some(base);
+                self.apply_marquee_rect(rect);
+            }
+            Message::MarqueeMove(rect) => {
+                self.apply_marquee_rect(rect);
+            }
+            Message::MarqueeAutoScroll(delta, rect) => {
+                let eff = self.effective_layout();
+                let content_w = self.content_w();
+                let header_h = self.header_h();
+                let tab = self.tab_mut();
+                let list_extra = if tab.view == View::List { 24.0 } else { 0.0 };
+                let total_h = view::rows(tab, &eff, content_w).height() + header_h + list_extra;
+                let max_y = (total_h - tab.viewport_h).max(0.0);
+                let new_y = (tab.scroll_y + delta).clamp(0.0, max_y);
+                let moved = (new_y - tab.scroll_y).abs() >= 0.25;
+                tab.scroll_y = new_y;
+                self.apply_marquee_rect(rect);
+                if moved {
+                    return view::scroll_task(self.tab(), new_y);
+                }
+            }
+            Message::MarqueeEnd => {
+                self.marquee_base = None;
+            }
+            Message::MarqueeCancel => {
+                if let Some(base) = self.marquee_base.take() {
+                    self.tab_mut().selected = base;
+                }
             }
             Message::Op(event) => {
                 let op_failed = matches!(event, ops::Event::Error(..));
@@ -3119,6 +3167,25 @@ impl App {
         (self.window_w - self.content_x()).max(1.0)
     }
 
+    fn header_h(&self) -> f32 {
+        let mut h = lume_ui::unified::STRIP_H;
+        if self.tabs.len() > 1 {
+            h += lume_ui::tokens::TAB_H + 4.0;
+        }
+        h
+    }
+
+    fn apply_marquee_rect(&mut self, rect: iced::Rectangle) {
+        let eff = self.effective_layout();
+        let content_w = self.content_w();
+        let header_h = self.header_h();
+        let ctrl = self.modifiers.control();
+        let shift = self.modifiers.shift();
+        let base = self.marquee_base.clone().unwrap_or_default();
+        let hit = view::items_in_rect(self.tab(), &eff, content_w, header_h, rect);
+        self.tab_mut().apply_marquee(&base, &hit, ctrl, shift);
+    }
+
     fn columns(&self) -> usize {
         let eff = self.effective_layout();
         match self.tab().view {
@@ -3787,6 +3854,7 @@ impl Application for App {
             watcher: watch::Watcher::new(),
             starred: starred::Starred::new(),
             chooser,
+            marquee_base: None,
         };
         app.refresh_places();
         let mut tasks = vec![app.starred.load()];
@@ -3953,6 +4021,7 @@ impl Application for App {
         let eff = self.effective_layout();
         // A tab switch brings the new folder in from the side it was
         // reached by (only the drawing moves).
+        let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
         let items = lume_ui::tab_entrance(
             view::items(
                 tab,
@@ -3965,6 +4034,7 @@ impl Application for App {
                 self.modifiers.control(),
                 header_h,
                 popup_open,
+                allow_multi,
             ),
             self.tab_motion.content(now),
             view::content_bg,

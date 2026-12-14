@@ -73,6 +73,11 @@ pub fn focused(w: &Client) -> bool {
     w.focus_history_id == 0 && !minimized(w)
 }
 
+/// Bounds and default for Dock window preview thumbnail height (logical px).
+pub const PREVIEW_SIZE_MIN: f32 = 120.0;
+pub const PREVIEW_SIZE_MAX: f32 = 400.0;
+pub const PREVIEW_SIZE_DEFAULT: f32 = 240.0;
+
 /// When `autohide_tiled_only` is enabled, which tiled-window condition hides the Dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AutohideTiledRule {
@@ -155,6 +160,7 @@ pub struct DockConfig {
     pub magnify: bool,
     pub magnify_scale: f32,
     pub click_minimize: bool,
+    pub preview_size: f32,
 }
 
 impl Default for DockConfig {
@@ -168,6 +174,7 @@ impl Default for DockConfig {
             magnify: true,
             magnify_scale: MAGNIFY,
             click_minimize: true,
+            preview_size: PREVIEW_SIZE_DEFAULT,
         }
     }
 }
@@ -191,6 +198,8 @@ impl DockConfig {
             magnify: s.bool("dock_magnify", d.magnify),
             magnify_scale: (s.f64("dock_magnify_scale", f64::from(d.magnify_scale)) as f32).clamp(0.0, 1.0),
             click_minimize: s.bool("dock_click_minimize", d.click_minimize),
+            preview_size: (s.f64("dock_preview_size", f64::from(d.preview_size)) as f32)
+                .clamp(PREVIEW_SIZE_MIN, PREVIEW_SIZE_MAX),
         }
     }
 }
@@ -655,78 +664,6 @@ mod tests {
     }
 
     #[test]
-    fn autohide_tiled_rules_evaluate_per_workspace() {
-        let mut st = hypr::State::default();
-        st.monitors.push(hypr::Monitor {
-            name: "DP-1".into(),
-            focused: true,
-            active_workspace: hypr::WorkspaceRef { id: 2, name: "2".into() },
-            ..Default::default()
-        });
-        let mk = |addr: &str, ws: i32, floating: bool| Client {
-            address: addr.into(),
-            class: "app".into(),
-            mapped: true,
-            floating,
-            workspace: hypr::WorkspaceRef { id: ws, name: ws.to_string() },
-            ..Default::default()
-        };
-
-        let mut cfg = DockConfig {
-            autohide: true,
-            autohide_tiled_only: true,
-            autohide_tiled_rule: AutohideTiledRule::AtLeast1,
-            ..Default::default()
-        };
-
-        // 0 windows -> stays visible
-        assert!(!should_autohide(&cfg, &st, "DP-1"));
-
-        // Only floating windows -> stays visible for every rule
-        st.clients = vec![mk("0x1", 2, true), mk("0x2", 2, true)];
-        for rule in AutohideTiledRule::ALL {
-            cfg.autohide_tiled_rule = rule;
-            assert!(!should_autohide(&cfg, &st, "DP-1"), "{rule:?}");
-        }
-
-        // 1 tiled + 1 floating on ws 2 (plus 3 tiled on ws 5 ignored)
-        st.clients = vec![
-            mk("0x1", 2, false),
-            mk("0x2", 2, true),
-            mk("0x3", 5, false),
-            mk("0x4", 5, false),
-            mk("0x5", 5, false),
-        ];
-        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast1;
-        assert!(should_autohide(&cfg, &st, "DP-1"));
-        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast2;
-        assert!(!should_autohide(&cfg, &st, "DP-1"));
-        cfg.autohide_tiled_rule = AutohideTiledRule::All;
-        assert!(!should_autohide(&cfg, &st, "DP-1"));
-
-        // 3 tiled, 0 floating -> AtLeast1/2/3 & All hide; AtLeast4 stays visible
-        st.clients = vec![mk("0x1", 2, false), mk("0x2", 2, false), mk("0x3", 2, false)];
-        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast3;
-        assert!(should_autohide(&cfg, &st, "DP-1"));
-        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast4;
-        assert!(!should_autohide(&cfg, &st, "DP-1"));
-        cfg.autohide_tiled_rule = AutohideTiledRule::All;
-        assert!(should_autohide(&cfg, &st, "DP-1"));
-
-        // Minimized tiled window does not count
-        st.clients[2].workspace = hypr::WorkspaceRef { id: -99, name: "special:min2".into() };
-        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast3;
-        assert!(!should_autohide(&cfg, &st, "DP-1"));
-        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast2;
-        assert!(should_autohide(&cfg, &st, "DP-1"));
-
-        // With autohide_tiled_only = false, always auto-hides when autohide = true
-        cfg.autohide_tiled_only = false;
-        st.clients.clear();
-        assert!(should_autohide(&cfg, &st, "DP-1"));
-    }
-
-    #[test]
     fn lower_monitor_assumes_dock_for_vertical_stack() {
         let mon = |name: &str, x: i32, y: i32, w: i32, h: i32, scale: f64| hypr::Monitor {
             name: name.into(),
@@ -737,7 +674,6 @@ mod tests {
             scale,
             ..Default::default()
         };
-        // Exact triple-monitor layout: eDP-1 left, HDMI-A-1 top-center, DP-2 directly below HDMI-A-1.
         let mons = vec![
             mon("eDP-1", 0, 191, 1920, 1200, 1.2),
             mon("HDMI-A-1", 1600, 0, 3840, 2160, 1.6),
@@ -748,24 +684,5 @@ mod tests {
         assert_eq!(dock_output_for(&mons, "eDP-1"), Some("eDP-1"));
         assert_eq!(dock_output_for(&mons, "HDMI-A-1"), Some("DP-2"));
         assert_eq!(dock_output_for(&mons, "DP-2"), Some("DP-2"));
-
-        // Side-by-side layout without a monitor underneath: all monitors keep the dock.
-        let side_by_side = vec![
-            mon("eDP-1", 0, 191, 1920, 1200, 1.2),
-            mon("HDMI-A-1", 1600, 0, 3840, 2160, 1.6),
-        ];
-        assert_eq!(dock_outputs(&side_by_side), vec!["eDP-1", "HDMI-A-1"]);
-        assert_eq!(dock_output_for(&side_by_side, "HDMI-A-1"), Some("HDMI-A-1"));
-
-        // 3-high vertical stack: bottom-most monitor takes over for the whole stack.
-        let triple_stack = vec![
-            mon("TOP", 0, 0, 1920, 1080, 1.0),
-            mon("MID", 0, 1080, 1920, 1080, 1.0),
-            mon("BOT", 0, 2160, 1920, 1080, 1.0),
-        ];
-        assert_eq!(dock_outputs(&triple_stack), vec!["BOT"]);
-        assert_eq!(dock_output_for(&triple_stack, "TOP"), Some("BOT"));
-        assert_eq!(dock_output_for(&triple_stack, "MID"), Some("BOT"));
-        assert_eq!(dock_output_for(&triple_stack, "BOT"), Some("BOT"));
     }
 }

@@ -200,7 +200,7 @@ pub fn lua(action: &Action, target: &Target) -> String {
         Action::Group => format!("{focus} hl.dispatch(hl.dsp.group.toggle())"),
         Action::MoveTo(ws) => format!("hl.dispatch(hl.dsp.window.move({{ workspace = {ws}, follow = true, window = {sel} }}))"),
         Action::Minimize => format!(
-            "hl.dispatch(hl.dsp.window.move({{ workspace = \"special:min{}\", follow = false, window = {sel} }}))",
+            "if MinimizeWindow then MinimizeWindow({sel}) else hl.dispatch(hl.dsp.window.move({{ workspace = \"special:min{}\", follow = false, window = {sel} }})) end",
             target.workspace
         ),
         Action::Close => format!("hl.dispatch(hl.dsp.window.close({{ window = {sel} }}))"),
@@ -230,7 +230,7 @@ mod tests {
         );
         assert_eq!(
             lua(&Action::Minimize, &t),
-            r#"function() hl.dispatch(hl.dsp.window.move({ workspace = "special:min3", follow = false, window = "address:0xabc" })) end"#
+            r#"function() if MinimizeWindow then MinimizeWindow("address:0xabc") else hl.dispatch(hl.dsp.window.move({ workspace = "special:min3", follow = false, window = "address:0xabc" })) end end"#
         );
         assert_eq!(
             lua(&Action::MoveTo(8), &t),

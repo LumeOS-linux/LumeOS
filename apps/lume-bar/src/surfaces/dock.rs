@@ -27,9 +27,13 @@ use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::advanced::layout::{self, Layout as WidgetLayout};
+use cosmic::iced::advanced::renderer;
+use cosmic::iced::advanced::widget::{Tree, Widget};
+use cosmic::iced::advanced::{Clipboard, Shell, mouse};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, Layer};
 use cosmic::iced::widget::{image, pin, stack, svg};
-use cosmic::iced::{Border, Color, ContentFit, Length, Point, Rectangle, Shadow, Size, Vector};
+use cosmic::iced::{Border, Color, ContentFit, Event, Length, Point, Rectangle, Shadow, Size, Vector, touch};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::capture::{Capturer, Frame};
 use lume_shell_core::dock::{self as core, App, Click, Layout};
@@ -43,16 +47,19 @@ use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit, run};
 use crate::Look;
 use crate::symbols;
 
-/// The strip that wakes the dock, on the screen's very edge.
-const STRIP: f32 = 2.0;
-/// The layer while the dock is up: the plate, and above it the room for a
-/// grown icon, its name and the menu.
-const LAYER_H: f32 = 460.0;
+/// The strip that wakes the dock, on the screen's very edge (4 logical px so
+/// fractional scaling like 1.6x never rounds it away or misses a bottom-edge hit).
+const STRIP: f32 = 4.0;
+/// Minimum layer height while the dock is up: grows dynamically when larger
+/// window previews need extra headroom above the plate.
+const MIN_LAYER_H: f32 = 460.0;
 
 const PAD_TOP: f32 = 8.0;
 /// Under the icons: the running dot's room.
 const DOT_ROOM: f32 = 10.0;
 const DOT: f32 = 4.0;
+const DOT_GAP: f32 = 3.0;
+const MAX_DOTS: usize = 4;
 const PLATE_RADIUS: f32 = 20.0;
 /// The plate floats this far off the edge.
 const BOTTOM: f32 = 8.0;
@@ -62,37 +69,45 @@ const MENU_ROW_H: f32 = lume_ui::tokens::menu::ROW_H;
 /// More windows than this and the menu lists only the first ones.
 const MENU_WINDOWS: usize = 8;
 
-/// The windows' card (DockPreview.qml): thumbnails of one height, as wide as
-/// their window's shape asks within bounds, a title under each.
-const THUMB_H: f32 = 124.0;
-const THUMB_MIN: f32 = 120.0;
-const THUMB_MAX: f32 = 248.0;
-const THUMB_GAP: f32 = 10.0;
+/// The windows' card ("Cards Táteis" Tahoe redesign): each open window sits inside
+/// its own elevated sub-card with a recessed contrast-bordered thumbnail well,
+/// status badges (Ativa / Minimizada), quick hover actions (− / ×), and a clean
+/// 2-line title + workspace pill footer.
+const THUMB_MIN_FLOOR: f32 = 128.0;
+const TILE_GAP: f32 = 10.0;
+const TILE_PAD: f32 = 7.0;
+const TILE_THUMB_FOOT_GAP: f32 = 7.0;
+const TILE_FOOT: f32 = 40.0;
+const TILE_RADIUS: f32 = 13.0;
 const PEEK_PAD: f32 = 12.0;
-const PEEK_HEAD: f32 = 24.0;
-const PEEK_FOOT: f32 = 22.0;
-const PEEK_H: f32 = PEEK_PAD * 2.0 + PEEK_HEAD + THUMB_H + PEEK_FOOT;
+const PEEK_HEAD: f32 = 32.0;
+const PEEK_RADIUS: f32 = 18.0;
+const THUMB_RADIUS: f32 = 8.5;
 /// From the card to the plate: over it, an icon at its largest.
 const PEEK_AIR: f32 = 24.0;
-/// The longest side of a capture, in pixels: crisp for 124px-tall thumbnails
-/// without over-capturing 4K windows.
-const CAPTURE_MAX: u32 = 360;
-/// The pointer rests this long on an icon before its windows show.
-const REST: Duration = Duration::from_millis(460);
-/// Dwell when gliding from one app icon to another while peeking, so moving
-/// across the dock does not flicker or capture every intermediate app.
-const PEEK_SWITCH_DWELL: Duration = Duration::from_millis(150);
-/// Smooth entrance and horizontal glide for the peek card.
-const PEEK_SHOW_MS: u64 = 260;
-const PEEK_GLIDE_MS: u64 = 280;
+/// Minimum / maximum capture longest side in physical pixels (crisp for preview
+/// tiles without over-capturing 4K windows).
+const CAPTURE_MIN: u32 = 320;
+const CAPTURE_LIMIT: u32 = 560;
 /// Reuse cached dock thumbnails across hides for this long before recapturing.
 const THUMB_TTL: Duration = Duration::from_secs(15);
+/// The pointer rests this long on an icon before its windows show.
+const REST: Duration = Duration::from_millis(450);
+/// Brief grace delay when switching from one open window card to another icon.
+const PEEK_SWITCH: Duration = Duration::from_millis(170);
+/// Delay before dismissing the open window card once the pointer leaves the Dock/card.
+const PEEK_LINGER: Duration = Duration::from_millis(320);
+/// Smooth transition timings for the window picker card.
+const PEEK_IN_MS: u64 = 300;
+const PEEK_OUT_MS: u64 = 220;
+const PEEK_SLIDE_MS: u64 = 320;
+const PEEK_SWAP_MS: u64 = 280;
 
 /// The pointer rests this long on the edge before the dock comes up: going
 /// by it, to another screen or a scroll bar, does not call it.
-const DWELL: Duration = Duration::from_millis(120);
+const DWELL: Duration = Duration::from_millis(65);
 /// And is gone this long before it hides; longer from an open menu.
-const LINGER: Duration = Duration::from_millis(320);
+const LINGER: Duration = Duration::from_millis(380);
 const MENU_LINGER: Duration = Duration::from_millis(900);
 /// With no pointer event for this long, a dock on screen asks where the
 /// pointer is.
@@ -110,7 +125,8 @@ const INDEX_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    /// The pointer on an output's layer.
+    /// The pointer entered or moved on an output's layer.
+    Enter(String),
     Move(String, Point),
     Leave(String),
     Press,
@@ -147,6 +163,14 @@ pub enum Msg {
     /// ones back.
     Minimize(String),
     Restore(String),
+    /// Per-window quick actions on the tactile preview card.
+    ToggleWinMin(String, String, i32),
+    CloseWin(String),
+    PeekHover(Option<String>),
+    /// Delayed dismissal of the preview card (300 ms after pointer leaves).
+    PeekLinger(u64),
+    /// End of the preview card's exit animation.
+    PeekClosed(u64),
     /// Hyprland's windows as the menu opens: the bar's are not read again
     /// when only the focus moves.
     Fresh(Vec<hypr::Client>),
@@ -218,12 +242,18 @@ struct Up {
     menu: Option<(String, f32)>,
     /// The menu's one highlight, sliding between its rows.
     plate: MenuPlate,
-    /// The app whose windows show, and the card's target centre.
+    /// The app whose windows show, and their card's centre.
     peek: Option<(String, f32)>,
-    /// Smooth fade/lift for the peek card (0 -> 1).
-    peek_alpha: Glide,
-    /// Smooth horizontal glide for the peek card's left edge.
-    peek_x: Option<Glide>,
+    /// Smooth 0..1 entrance/exit/swap progress of the tactile preview card.
+    peek_anim: Glide,
+    /// Smooth horizontal glide of the preview card when switching between apps.
+    peek_x: Glide,
+    /// Pending 300 ms leave grace timer for the open preview card.
+    peek_linger: Option<u64>,
+    /// Pending exit-animation cleanup token for the closing preview card.
+    peek_closing: Option<u64>,
+    /// The window address currently hovered inside the tactile preview card.
+    peek_hover: Option<String>,
     /// The app under the pointer.
     over: Option<String>,
 }
@@ -244,8 +274,11 @@ impl Up {
             drag: None,
             menu: None,
             peek: None,
-            peek_alpha: Glide::still(0.0),
-            peek_x: None,
+            peek_anim: Glide::still(0.0),
+            peek_x: Glide::still(0.0),
+            peek_linger: None,
+            peek_closing: None,
+            peek_hover: None,
             over: None,
             plate: MenuPlate::default(),
         }
@@ -324,8 +357,8 @@ impl Dock {
         if let Some(up) = self.up.as_mut() {
             if !focus_hide && !self.focused.is_empty() {
                 up.linger = None;
-                let need_show =
-                    up.hiding || (up.output != self.focused && up.pointer.is_none() && up.menu.is_none() && up.press.is_none());
+                let need_show = up.hiding
+                    || (up.output != self.focused && up.pointer.is_none() && up.menu.is_none() && up.press.is_none());
                 self.auto_hiding = false;
                 if need_show {
                     return self.show(self.focused.clone(), false, cx);
@@ -354,6 +387,32 @@ impl Dock {
 
     fn plate_h(&self) -> f32 {
         PAD_TOP + self.icon_size() + DOT_ROOM
+    }
+
+    fn thumb_h(&self) -> f32 {
+        self.cfg.preview_size.clamp(core::PREVIEW_SIZE_MIN, core::PREVIEW_SIZE_MAX)
+    }
+
+    fn thumb_min(&self) -> f32 {
+        (self.thumb_h() * 0.9).round().max(THUMB_MIN_FLOOR)
+    }
+
+    fn thumb_max(&self) -> f32 {
+        (self.thumb_h() * 1.9).round()
+    }
+
+    fn peek_h_for(thumb_h: f32) -> f32 {
+        PEEK_PAD * 2.0 + PEEK_HEAD + (TILE_PAD * 2.0 + thumb_h + TILE_THUMB_FOOT_GAP + TILE_FOOT)
+    }
+
+    fn layer_h(&self) -> f32 {
+        let needed = BOTTOM + self.plate_h() + PEEK_AIR + Self::peek_h_for(self.thumb_h()) + 28.0;
+        MIN_LAYER_H.max(needed.ceil())
+    }
+
+    fn capture_max(&self) -> u32 {
+        let px = (self.thumb_max() * self.scale.max(1.0) * 1.5).ceil() as u32;
+        px.clamp(CAPTURE_MIN, CAPTURE_LIMIT)
     }
 
     fn travel(&self) -> f32 {
@@ -405,14 +464,14 @@ impl Dock {
     /// The icon under the pointer. With a menu open the whole layer takes the
     /// pointer, so its height counts too.
     fn under(&self, up: &Up) -> Option<usize> {
-        let top = LAYER_H - BOTTOM - self.plate_h() - self.icon_size() * self.magnify_scale();
+        let top = self.layer_h() - BOTTOM - self.plate_h() - self.icon_size() * self.magnify_scale();
         up.pointer.filter(|p| p.y >= top).and_then(|p| self.layout_now(up).at(p.x))
     }
 
     /// The apps as Hyprland is now; the task draws the icons not had yet.
     fn rebuild(&mut self, st: &hypr::State) -> Task<Msg> {
         self.apps = core::apps(&st.clients, &self.favorites, &mut self.order, &self.index);
-        self.thumbs.retain(|addr, _| st.clients.iter().any(|c| c.address == *addr));
+        self.publish_dock_targets(st);
         let scale = st.monitors.iter().map(|m| m.scale as f32).fold(1.0, f32::max);
         let px = (self.icon_size() * (1.0 + self.magnify_scale()) * scale).ceil().max(48.0) as u32;
         if scale != self.scale || px != self.icon_px {
@@ -439,6 +498,48 @@ impl Dock {
         })
     }
 
+    /// Publishes each app's exact Dock icon `(x, y)` in monitor-local logical coords
+    /// to `$XDG_RUNTIME_DIR/lume-dock-targets.tsv` so `lume-winanim`'s Genie minimize
+    /// funnels each window directly into its own icon on the Dock.
+    fn publish_dock_targets(&self, st: &hypr::State) {
+        let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return };
+        let pinned = self.apps.iter().filter(|a| a.pinned).count();
+        let icon_y_from_bottom = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
+        let mut buf = String::new();
+        for m in &st.monitors {
+            let (mw, mh) = m.logical_size();
+            let layout = core::layout_with(
+                pinned,
+                self.apps.len().saturating_sub(pinned),
+                mw,
+                self.icon_size(),
+                self.magnify_scale(),
+                None,
+            );
+            let cy = (mh - icon_y_from_bottom).max(16.0);
+            for (app, slot) in self.apps.iter().zip(layout.slots.iter()) {
+                let cx = slot.x + slot.size * 0.5;
+                let mut seen: Vec<String> = Vec::new();
+                let mut push_cls = |raw: &str| {
+                    let cls = raw.trim().to_ascii_lowercase();
+                    if !cls.is_empty() && !seen.contains(&cls) {
+                        seen.push(cls.clone());
+                        buf.push_str(&format!("{}\t{cls}\t{cx:.1}\t{cy:.1}\n", m.name));
+                    }
+                };
+                push_cls(&app.class);
+                for w in &app.windows {
+                    push_cls(&w.class);
+                }
+            }
+        }
+        let path = format!("{runtime}/lume-dock-targets.tsv");
+        let tmp = format!("{path}.tmp");
+        if std::fs::write(&tmp, buf).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
     fn wait(&mut self) -> u64 {
         self.waits += 1;
         self.waits
@@ -448,10 +549,11 @@ impl Dock {
     /// it up.
     fn holds(&self, up: &Up, p: Point) -> bool {
         let grown = self.icon_size() * self.magnify_scale();
+        let layer_h = self.layer_h();
         match &up.menu {
             // Its height is the menu's own business: its column, whole.
             Some((_, x)) => {
-                (p.x - x).abs() <= MENU_W / 2.0 + 16.0 || p.y >= LAYER_H - BOTTOM - self.plate_h() - grown
+                (p.x - x).abs() <= MENU_W / 2.0 + 16.0 || p.y >= layer_h - BOTTOM - self.plate_h() - grown
             }
             None => self.zones(up).iter().any(|z| z.contains(p)),
         }
@@ -475,6 +577,11 @@ impl Dock {
         if let Some(up) = self.up.as_mut().filter(|u| u.output == output) {
             up.seen = Some(Instant::now());
             up.linger = None;
+            up.peek_linger = None;
+            if up.peek_closing.take().is_some() && up.peek.is_some() {
+                let ms = if self.still { 0 } else { PEEK_IN_MS };
+                up.peek_anim.go(1.0, ms, ease::out_quint);
+            }
             return up.hiding.then(|| self.show(output, true, cx));
         }
         if self.dwell.as_ref().is_some_and(|(o, _)| *o == output) {
@@ -520,6 +627,10 @@ impl Dock {
         up.linger = None;
         up.menu = None;
         up.peek = None;
+        up.peek_linger = None;
+        up.peek_closing = None;
+        up.peek_anim = Glide::still(0.0);
+        up.peek_hover = None;
         up.over = None;
         up.press = None;
         up.drag = None;
@@ -528,27 +639,63 @@ impl Dock {
         after(Duration::from_millis(ms + 30), Msg::Hidden(self.epoch))
     }
 
-    /// The windows' card for the app peeked at: the app, the windows shown
-    /// with their thumbnails' widths, and where the card is.
-    fn peek(&self, up: &Up) -> Option<(&App, Vec<f32>, Rectangle)> {
+    /// The windows' card for the app peeked at: the app, each shown window's
+    /// thumbnail width, the effective thumbnail height, and the card rect.
+    fn peek(&self, up: &Up) -> Option<(&App, Vec<f32>, f32, Rectangle)> {
         let (key, centre) = up.peek.as_ref()?;
         let app = self.app(key).filter(|a| a.running())?;
         let screen = self.width(&up.output);
-        let mut widths: Vec<f32> = Vec::new();
-        let mut inner = -THUMB_GAP;
-        for w in &app.windows {
-            let [ww, wh] = w.size;
-            let width = (THUMB_H * ww as f32 / wh.max(1) as f32).round().clamp(THUMB_MIN, THUMB_MAX);
-            if inner + THUMB_GAP + width > screen - 2.0 * (PEEK_PAD + 8.0) {
-                break;
+        let avail = (screen - 2.0 * (PEEK_PAD + 8.0)).max(THUMB_MIN_FLOOR);
+        let base_h = self.thumb_h();
+        let min_w = self.thumb_min();
+        let max_w = self.thumb_max();
+
+        let raw: Vec<f32> = app
+            .windows
+            .iter()
+            .map(|w| {
+                let [ww, wh] = w.size;
+                (base_h * ww as f32 / wh.max(1) as f32).round().clamp(min_w, max_w)
+            })
+            .collect();
+        let tile_chrome = TILE_PAD * 2.0;
+        let overhead = tile_chrome * raw.len() as f32 + TILE_GAP * raw.len().saturating_sub(1) as f32;
+        let raw_sum: f32 = raw.iter().sum();
+
+        let (widths, thumb_h) = if raw_sum + overhead <= avail {
+            (raw, base_h)
+        } else {
+            // Fit every window proportionally down to a readable minimum height;
+            // only truncate when even at minimum height they exceed the screen.
+            let scale = ((avail - overhead).max(THUMB_MIN_FLOOR) / raw_sum.max(1.0)).min(1.0);
+            let min_scale = (THUMB_MIN_FLOOR / base_h).min(1.0);
+            if scale >= min_scale {
+                let eff_h = (base_h * scale).floor().max(THUMB_MIN_FLOOR);
+                let scaled: Vec<f32> = raw.iter().map(|&w| (w * scale).floor().max(THUMB_MIN_FLOOR)).collect();
+                (scaled, eff_h)
+            } else {
+                let eff_h = THUMB_MIN_FLOOR;
+                let mut fitted = Vec::new();
+                let mut inner = -TILE_GAP;
+                for &rw in &raw {
+                    let w = (rw * min_scale).floor().max(THUMB_MIN_FLOOR);
+                    if !fitted.is_empty() && inner + TILE_GAP + tile_chrome + w > avail {
+                        break;
+                    }
+                    inner += TILE_GAP + tile_chrome + w;
+                    fitted.push(w);
+                }
+                (fitted, eff_h)
             }
-            inner += THUMB_GAP + width;
-            widths.push(width);
-        }
-        let width = inner + 2.0 * PEEK_PAD;
+        };
+
+        let inner: f32 = widths.iter().map(|&w| w + tile_chrome).sum::<f32>()
+            + TILE_GAP * widths.len().saturating_sub(1) as f32;
+        let width = (inner + 2.0 * PEEK_PAD).max(248.0);
+        let peek_h = Self::peek_h_for(thumb_h);
         let x = (centre - width / 2.0).clamp(8.0, (screen - width - 8.0).max(8.0)).round();
-        let y = LAYER_H - BOTTOM - self.plate_h() - PEEK_AIR - PEEK_H;
-        Some((app, widths, Rectangle::new(Point::new(x, y), Size::new(width, PEEK_H))))
+        let y = self.layer_h() - BOTTOM - self.plate_h() - PEEK_AIR - peek_h;
+        Some((app, widths, thumb_h, Rectangle::new(Point::new(x, y), Size::new(width, peek_h))))
     }
 
     /// Captures stale/missing windows of `key` over the persistent capturer,
@@ -584,12 +731,13 @@ impl Dock {
             self.thumbs.entry(addr.clone()).and_modify(|(at, _)| *at = now).or_insert((now, None));
         }
         let up = self.ups;
+        let capture_max = self.capture_max();
         let tasks: Vec<Task<Msg>> = wanted
             .into_iter()
             .map(|address| {
                 let c = capturer.clone();
                 cosmic::task::future(async move {
-                    let frame = c.grab(&address, CAPTURE_MAX).await;
+                    let frame = c.grab(&address, capture_max).await;
                     Msg::CapturedOne(up, address, frame)
                 })
             })
@@ -597,33 +745,57 @@ impl Dock {
         Task::batch(tasks)
     }
 
-    /// Shows `key`'s windows over its icon with smooth entrance / glide.
+    /// Shows `key`'s windows over its icon, gliding smoothly from the previous
+    /// card's position when switching apps or floating in softly on fresh open.
     fn show_peek(&mut self, key: String) -> Task<Msg> {
         let Some(at) = self.apps.iter().position(|a| a.key == key) else { return Task::none() };
         let running = self.apps[at].running();
+        let old_state = self.up.as_ref().and_then(|up| {
+            let (old_key, _) = up.peek.as_ref()?;
+            let (_, _, _, old_card) = self.peek(up)?;
+            let cur_x = if up.peek_x.running() { up.peek_x.value() } else { old_card.x };
+            Some((old_key.clone(), cur_x))
+        });
         let centre = self.up.as_ref().and_then(|up| self.layout_now(up).slots.get(at).map(|s| s.x + s.size / 2.0));
-        let prev_x = self.up.as_ref().and_then(|u| self.peek(u).map(|(_, _, card)| card.x));
-        let was_peeking = self.up.as_ref().is_some_and(|u| u.peek.is_some());
         if let Some(up) = self.up.as_mut() {
             up.peek = centre.filter(|_| running).map(|x| (key.clone(), x));
+            up.peek_linger = None;
+            up.peek_closing = None;
+            up.peek_hover = None;
         }
-        let new_x = self.up.as_ref().and_then(|u| self.peek(u).map(|(_, _, card)| card.x));
-        let still = self.still;
-        if let Some(up) = self.up.as_mut() {
-            if running {
-                if !was_peeking {
-                    up.peek_alpha = Glide::still(0.0);
-                    up.peek_alpha.go(1.0, if still { 0 } else { PEEK_SHOW_MS }, ease::out_quint);
-                    up.peek_x = new_x.map(Glide::still);
-                } else if let Some(target_x) = new_x {
-                    let start_x = up.peek_x.map(|g| g.value()).or(prev_x).unwrap_or(target_x);
-                    let mut gx = Glide::still(start_x);
-                    gx.go(target_x, if still { 0 } else { PEEK_GLIDE_MS }, ease::out_quint);
-                    up.peek_x = Some(gx);
-                    up.peek_alpha.go(1.0, if still { 0 } else { PEEK_SHOW_MS }, ease::out_quint);
+        let new_x = self.up.as_ref().and_then(|up| self.peek(up).map(|(_, _, _, card)| card.x));
+        if let (Some(up), Some(target_x)) = (self.up.as_mut(), new_x) {
+            if self.still {
+                up.peek_x = Glide::still(target_x);
+                up.peek_anim = Glide::still(1.0);
+            } else if let Some((old_key, old_x)) = old_state {
+                if old_key != key {
+                    up.peek_x = Glide {
+                        from: old_x,
+                        to: target_x,
+                        start: Instant::now(),
+                        ms: PEEK_SLIDE_MS,
+                        curve: ease::out_quint,
+                    };
+                    up.peek_anim = Glide {
+                        from: 0.25,
+                        to: 1.0,
+                        start: Instant::now(),
+                        ms: PEEK_SWAP_MS,
+                        curve: ease::out_quint,
+                    };
+                } else {
+                    up.peek_anim.go(1.0, PEEK_IN_MS, ease::out_quint);
                 }
             } else {
-                up.peek_x = None;
+                up.peek_x = Glide::still(target_x);
+                up.peek_anim = Glide {
+                    from: 0.0,
+                    to: 1.0,
+                    start: Instant::now(),
+                    ms: PEEK_IN_MS,
+                    curve: ease::out_quint,
+                };
             }
         }
         if running { self.capture(&key) } else { Task::none() }
@@ -663,7 +835,7 @@ impl Dock {
             up.over = over.clone();
         }
         match over {
-            Some(key) if peeking => after(PEEK_SWITCH_DWELL, Msg::Rest(self.rest, key)),
+            Some(key) if peeking => after(PEEK_SWITCH, Msg::Rest(self.rest, key)),
             Some(key) => after(REST, Msg::Rest(self.rest, key)),
             // Between icons, or on the card: what shows stays.
             None => Task::none(),
@@ -715,7 +887,7 @@ impl Overlay for Dock {
         Geometry {
             anchor: Anchor::BOTTOM,
             margin: (0, 0, 0, 0),
-            size: (screen.width as u32, if up { LAYER_H } else { STRIP } as u32),
+            size: (screen.width as u32, if up { self.layer_h() } else { STRIP } as u32),
         }
     }
 
@@ -727,12 +899,20 @@ impl Overlay for Dock {
         self.zones(up)
     }
 
+    fn blur_region(&self, output: &str, geometry: Geometry) -> Option<Vec<Rectangle>> {
+        if !self.up.as_ref().is_some_and(|u| u.output == output) {
+            return Some(Vec::new());
+        }
+        Some(vec![Rectangle::new(Point::ORIGIN, Size::new(geometry.size.0 as f32, geometry.size.1 as f32))])
+    }
+
     fn animating(&self) -> bool {
         self.up.as_ref().is_some_and(|u| {
             u.slide.running()
-                || (u.peek.is_some() && (u.peek_alpha.running() || u.peek_x.is_some_and(|g| g.running())))
                 || self.glass_moving(u)
                 || u.plate.running(Instant::now())
+                || u.peek_anim.running()
+                || u.peek_x.running()
         })
     }
 
@@ -778,13 +958,24 @@ impl Overlay for Dock {
             self.dwell = None;
         }
         let vis_task = self.sync_autohide(cx);
-        // Followed while on screen; once at the start, to have the icons.
+        // Keep `lume-dock-targets.tsv` fresh even while auto-hidden so Genie minimize
+        // always aims at each running app's exact Dock icon X/Y.
         let dragging = self.up.as_ref().is_some_and(|u| u.press.is_some());
-        let icons_task = if (self.up.is_some() && !dragging) || self.apps.is_empty() {
+        let icons_task = if !dragging {
+            let st = &cx.shared.sv.hypr;
+            self.thumbs.retain(|addr, _| st.clients.iter().any(|c| c.address == *addr));
             if self.up.is_none() {
                 self.favorites = core::favorites();
+                self.apps = core::apps(&st.clients, &self.favorites, &mut self.order, &self.index);
+                self.publish_dock_targets(st);
+                if self.icons.is_empty() && !self.apps.is_empty() {
+                    self.rebuild(st)
+                } else {
+                    Task::none()
+                }
+            } else {
+                self.rebuild(st)
             }
-            self.rebuild(&cx.shared.sv.hypr)
         } else {
             Task::none()
         };
@@ -813,13 +1004,18 @@ impl Overlay for Dock {
                     return self.show(output, true, cx);
                 }
             }
+            Msg::Enter(output) => {
+                if let Some(task) = self.touched(output, cx) {
+                    return task;
+                }
+            }
             Msg::Move(output, p) => {
                 if let Some(task) = self.touched(output.clone(), cx) {
                     return task;
                 }
                 let magnify_enabled = self.cfg.magnify;
                 let magnify_threshold =
-                    LAYER_H - BOTTOM - self.plate_h() - self.icon_size() * self.magnify_scale();
+                    self.layer_h() - BOTTOM - self.plate_h() - self.icon_size() * self.magnify_scale();
                 let Some(up) = self.up.as_mut() else { return Task::none() };
                 up.pointer = Some(p);
                 if up.menu.is_none() && up.drag.is_none() {
@@ -849,19 +1045,55 @@ impl Overlay for Dock {
                     self.dwell = None;
                 }
                 let wait = self.wait();
+                let pwait = self.wait();
+                let mut tasks: Vec<Task<Msg>> = Vec::new();
                 if let Some(up) = self.up.as_mut().filter(|u| u.output == output && !u.hiding) {
                     // A press that leaves is no click and no drop.
                     up.press = None;
                     up.drag = None;
                     up.magnify = false;
                     up.pointer = None;
-                    up.peek = None;
+                    up.peek_hover = None;
                     up.over = None;
+                    // Cancel any pending switch onto another icon.
+                    self.rest += 1;
+                    // Keep the open preview card visible for 300 ms before smoothly fading it out.
+                    if up.peek.is_some() {
+                        up.peek_linger = Some(pwait);
+                        tasks.push(after(PEEK_LINGER, Msg::PeekLinger(pwait)));
+                    }
                     if core::should_autohide(&self.cfg, &cx.shared.sv.hypr, &output) {
                         up.linger = Some(wait);
                         let linger = if up.menu.is_some() { MENU_LINGER } else { LINGER };
-                        return after(linger, Msg::Linger(wait));
+                        tasks.push(after(linger, Msg::Linger(wait)));
                     }
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
+                }
+            }
+            Msg::PeekLinger(pwait) => {
+                let close_tok = self.wait();
+                if let Some(up) = self.up.as_mut().filter(|u| u.peek_linger == Some(pwait) && u.peek.is_some()) {
+                    up.peek_linger = None;
+                    if self.still {
+                        up.peek = None;
+                        up.peek_hover = None;
+                        up.peek_closing = None;
+                        up.peek_anim = Glide::still(0.0);
+                    } else {
+                        up.peek_closing = Some(close_tok);
+                        up.peek_anim.go(0.0, PEEK_OUT_MS, ease::in_out_cubic);
+                        return after(Duration::from_millis(PEEK_OUT_MS + 20), Msg::PeekClosed(close_tok));
+                    }
+                }
+            }
+            Msg::PeekClosed(tok) => {
+                if let Some(up) = self.up.as_mut().filter(|u| u.peek_closing == Some(tok)) {
+                    up.peek = None;
+                    up.peek_hover = None;
+                    up.peek_closing = None;
+                    up.peek_anim = Glide::still(0.0);
                 }
             }
             Msg::Linger(wait) => {
@@ -892,7 +1124,7 @@ impl Overlay for Dock {
                 let quiet = up.seen.is_some_and(|t| t.elapsed() >= CHECK);
                 let monitor = cx.shared.sv.hypr.monitors.iter().find(|m| m.name == up.output);
                 if let (true, Some((x, y)), Some(m)) = (quiet, at, monitor) {
-                    let top = m.y as f32 + m.logical_size().1 - LAYER_H;
+                    let top = m.y as f32 + m.logical_size().1 - self.layer_h();
                     if self.should_autohide(&cx.shared.sv.hypr, &up.output)
                         && !self.holds(up, Point::new(x as f32 - m.x as f32, y as f32 - top))
                     {
@@ -929,6 +1161,7 @@ impl Overlay for Dock {
                 if let Some(up) = self.up.as_mut() {
                     up.menu = None;
                     up.peek = None;
+                    up.peek_hover = None;
                     self.rest += 1;
                     // The press that closes a menu does only that.
                     up.press = press.filter(|_| !menu);
@@ -967,6 +1200,7 @@ impl Overlay for Dock {
                     up.menu = menu;
                     up.plate.reset();
                     up.peek = None;
+                    up.peek_hover = None;
                     up.press = None;
                     self.rest += 1;
                 }
@@ -1041,8 +1275,34 @@ impl Overlay for Dock {
                 self.close_menu();
                 if let Some(up) = self.up.as_mut() {
                     up.peek = None;
+                    up.peek_hover = None;
                 }
                 return run(async move { hypr::raise_window_in_place(&address, &ws).await });
+            }
+            Msg::ToggleWinMin(address, ws_name, ws_id) => {
+                if let Some(up) = self.up.as_mut() {
+                    up.peek_hover = None;
+                }
+                return run(async move {
+                    if ws_name.starts_with("special:min") {
+                        hypr::raise_window_in_place(&address, &ws_name).await;
+                    } else if ws_id > 0 {
+                        desks::minimize(&address, ws_id).await;
+                    }
+                });
+            }
+            Msg::CloseWin(address) => {
+                if let Some(up) = self.up.as_mut() {
+                    up.peek_hover = None;
+                }
+                return run(async move {
+                    overview::close_window(&address).await;
+                });
+            }
+            Msg::PeekHover(addr) => {
+                if let Some(up) = self.up.as_mut() {
+                    up.peek_hover = addr;
+                }
             }
             Msg::New(key) => {
                 self.close_menu();
@@ -1079,6 +1339,9 @@ impl Overlay for Dock {
                     self.auto_hiding = false;
                     return Task::none();
                 }
+                if (cfg.preview_size - prev.preview_size).abs() > 0.5 {
+                    self.thumbs.clear();
+                }
                 let vis_task = self.sync_autohide(cx);
                 let icons_task = if (cfg.icon_size - prev.icon_size).abs() > 0.1
                     || cfg.magnify != prev.magnify
@@ -1102,21 +1365,36 @@ impl Overlay for Dock {
             let mut up = Up::new(output.to_string(), Glide::still(1.0));
             up.magnify = true;
             let flat = self.layout(output, None);
-            up.pointer = flat.slots.get(flat.slots.len() / 2).map(|s| Point::new(s.x + s.size / 2.0, LAYER_H - 40.0));
+            let layer_h = self.layer_h();
+            up.pointer = flat.slots.get(flat.slots.len() / 2).map(|s| Point::new(s.x + s.size / 2.0, layer_h - 40.0));
             up.glass = self.glass_to(&up);
             demo = up;
             Some(&demo)
         } else {
             self.up.as_ref().filter(|u| u.output == output)
         };
-        let content: Element<'a, Msg> = match up {
-            Some(up) => self.view_up(up, shared),
-            None => widget::Space::new().width(Length::Fill).height(Length::Fill).into(),
+        let Some(up) = up else {
+            // Auto-hide bottom edge wake strip: render a 1/255-alpha surface so wgpu/Wayland
+            // always commits a real buffer and catch BOTH CursorEntered and CursorMoved without
+            // boundary off-by-one rejection on fractional scales (e.g. 1.6x).
+            let strip_bg = Color::from_rgba(0.0, 0.0, 0.0, 0.004);
+            let strip = container(widget::Space::new().width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(strip_bg.into()),
+                    ..Default::default()
+                })));
+            return Element::new(DockEdgeWake {
+                content: strip.into(),
+                output: output.to_string(),
+            });
         };
+        let content: Element<'a, Msg> = self.view_up(up, shared);
         let at = output.to_string();
+        let at_enter = output.to_string();
         mouse_area(content)
-            // No on_enter: it would take the place of the first move, the
-            // only one when the pointer lands here and stops.
+            .on_enter(Msg::Enter(at_enter))
             .on_exit(Msg::Leave(output.to_string()))
             .on_move(move |p| Msg::Move(at.clone(), p))
             .on_press(Msg::Press)
@@ -1130,22 +1408,23 @@ impl Dock {
     /// The parts of the layer that take the pointer with the dock up.
     fn zones(&self, up: &Up) -> Vec<Rectangle> {
         let (output, w) = (up.output.as_str(), self.width(&up.output));
-        let edge = Rectangle::new(Point::new(0.0, LAYER_H - STRIP), Size::new(w, STRIP));
+        let layer_h = self.layer_h();
+        let edge = Rectangle::new(Point::new(0.0, layer_h - STRIP), Size::new(w, STRIP));
         if up.hiding {
             return vec![edge];
         }
         if up.menu.is_some() {
             // A press beside the menu closes it.
-            return vec![Rectangle::new(Point::ORIGIN, Size::new(w, LAYER_H))];
+            return vec![Rectangle::new(Point::ORIGIN, Size::new(w, layer_h))];
         }
         // The plate down to the edge, with the room its icons grow into:
         // fixed, so a moving pointer never changes it.
         let l = self.layout(output, None);
         let room = self.icon_size() * self.magnify_scale();
-        let top = LAYER_H - BOTTOM - self.plate_h() - room;
+        let top = layer_h - BOTTOM - self.plate_h() - room;
         let mut zones =
-            vec![Rectangle::new(Point::new(l.x - 2.0 * room, top), Size::new(l.width + 4.0 * room, LAYER_H - top)), edge];
-        if let Some((_, _, card)) = self.peek(up) {
+            vec![Rectangle::new(Point::new(l.x - 2.0 * room, top), Size::new(l.width + 4.0 * room, layer_h - top)), edge];
+        if let Some((_, _, _, card)) = self.peek(up) {
             // Down to the plate: the pointer goes from the icon to the card
             // without leaving the dock.
             zones.push(Rectangle { height: top - card.y, ..card });
@@ -1156,8 +1435,9 @@ impl Dock {
     fn view_up<'a>(&'a self, up: &Up, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
         let l = self.layout_now(up);
+        let layer_h = self.layer_h();
         let plate_h = self.plate_h();
-        let plate_top = LAYER_H - BOTTOM - plate_h;
+        let plate_top = layer_h - BOTTOM - plate_h;
         let mut layers: Vec<Element<'a, Msg>> = Vec::new();
 
         let (bg, edge, shadow) = (look.panel, look.card.edge, look.card.shadow);
@@ -1191,7 +1471,7 @@ impl Dock {
             let (app, slot) = (&self.apps[i], l.slots[place]);
             let dragged = up.drag.as_ref().is_some_and(|d| d.from == i);
             let pressed = up.press.is_some_and(|(p, _)| p == i) && up.drag.is_none();
-            let y = LAYER_H - BOTTOM - DOT_ROOM - slot.size;
+            let y = layer_h - BOTTOM - DOT_ROOM - slot.size;
             let x = match up.pointer {
                 Some(p) if dragged => p.x - slot.size / 2.0,
                 _ => slot.x,
@@ -1204,15 +1484,21 @@ impl Dock {
             }
             layers.push(icon);
             if app.running() {
-                let ink = if app.focused() { look.accent } else { look.fg_subtle };
-                let dot_y = LAYER_H - BOTTOM - (DOT_ROOM + DOT) / 2.0;
-                let dot_x = slot.x + (slot.size - DOT) / 2.0;
-                // Hollow: all its windows are minimized.
-                layers.push(if app.hidden() {
-                    ring(dot_x, dot_y, DOT, ink)
-                } else {
-                    fill(dot_x, dot_y, DOT, DOT, DOT / 2.0, ink)
-                });
+                // One indicator dot per open window (capped at MAX_DOTS):
+                // focused = accent solid, visible = subtle solid, minimized = hollow ring.
+                let count = app.windows.len().min(MAX_DOTS);
+                let total_w = count as f32 * DOT + count.saturating_sub(1) as f32 * DOT_GAP;
+                let start_x = slot.x + (slot.size - total_w) / 2.0;
+                let dot_y = layer_h - BOTTOM - (DOT_ROOM + DOT) / 2.0;
+                for (di, w) in app.windows.iter().take(MAX_DOTS).enumerate() {
+                    let dot_x = start_x + di as f32 * (DOT + DOT_GAP);
+                    if core::minimized(w) {
+                        layers.push(ring(dot_x, dot_y, DOT, look.fg_subtle));
+                    } else {
+                        let ink = if core::focused(w) { look.accent } else { look.fg_subtle };
+                        layers.push(fill(dot_x, dot_y, DOT, DOT, DOT / 2.0, ink));
+                    }
+                }
             }
         }
         layers.extend(held);
@@ -1225,19 +1511,24 @@ impl Dock {
         };
         if let Some((app, x)) = up.menu.as_ref().and_then(|(key, x)| Some((self.app(key)?, *x))) {
             layers.push(over(menu(app, look, &up.plate), x, MENU_W, 14.0));
-        } else if let Some((app, widths, card)) = self.peek(up) {
-            let alpha = up.peek_alpha.value().clamp(0.0, 1.0);
-            let draw_x = up.peek_x.map(|g| g.value()).unwrap_or(card.x);
-            let lift = (1.0 - alpha) * 10.0;
-            let el = widget::motion(self.windows_card(app, &widths, card.width, look))
-                .opacity(alpha)
-                .offset(Vector::new(0.0, lift));
-            layers.push(pin(el).x(draw_x).y(card.y).into());
+        } else if let Some((app, widths, thumb_h, card)) = self.peek(up) {
+            let t = up.peek_anim.value().clamp(0.0, 1.0);
+            let draw_x = if up.peek_x.running() { up.peek_x.value() } else { card.x };
+            let y_off = (1.0 - t) * 10.0;
+            let scale = 0.965 + 0.035 * t;
+            // Geometric hit-test from `up.pointer` avoids mouse_area on_enter/on_exit races
+            // and never loses hover across tile borders, badges, or quick action buttons.
+            let hovered_addr = peek_hovered_addr(up, app, &widths, thumb_h, draw_x, card.y);
+            let card_el = self.windows_card(app, &widths, thumb_h, card.width, hovered_addr, look, &shared.sv.hypr);
+            // Always keep `widget::motion` in the tree so finishing the animation never tears down
+            // child widget state or drops hover/press tracking.
+            let animated: Element<'a, Msg> =
+                widget::motion(card_el).opacity(t).offset(Vector::new(0.0, y_off)).scale(scale).into();
+            layers.push(pin(animated).x(draw_x).y(card.y).into());
         } else if let Some(i) = hovered.filter(|_| up.drag.is_none() && !up.hiding) {
             let (bg, edge) = (Color { a: 1.0, ..look.card.bg }, look.card.edge);
             let name = container(
-                text(self.apps[i].name.clone())
-                    .size(12)
+                lume_ui::text::callout(self.apps[i].name.clone())
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg)),
             )
@@ -1252,76 +1543,330 @@ impl Dock {
         }
 
         let down = (1.0 - up.slide.value()) * self.travel();
-        widget::motion(container(stack(layers).width(Length::Fill).height(Length::Fill)).width(Length::Fill).height(LAYER_H))
+        widget::motion(container(stack(layers).width(Length::Fill).height(Length::Fill)).width(Length::Fill).height(layer_h))
             .offset(Vector::new(0.0, down))
             .into()
     }
 
-    /// An app's windows: a capture of each (its icon until there is one).
-    fn windows_card<'a>(&'a self, app: &'a App, widths: &[f32], width: f32, look: &Look) -> Element<'a, Msg> {
-        let line = |s: &'a str, size: u16, ink: Color, w: f32| {
-            container(
-                text(s)
-                    .size(size)
+    /// An app's windows ("Cards Táteis" Tahoe redesign):
+    /// header with icon + app name + count badge + "+ Nova" button, and each
+    /// window framed inside its own tactile card with a recessed contrast-bordered
+    /// thumbnail well, status pills, hover quick actions (− / ×), and 2-line footer.
+    fn windows_card<'a>(
+        &'a self,
+        app: &'a App,
+        widths: &[f32],
+        thumb_h: f32,
+        width: f32,
+        hovered_addr: Option<&str>,
+        look: &Look,
+        hypr: &hypr::State,
+    ) -> Element<'a, Msg> {
+        use cosmic::iced::Alignment;
+        use lume_ui::text::{self as ui_text, Style as TextStyle};
+
+        let dark = look.dark;
+        let accent = look.accent;
+        let peek_h = Self::peek_h_for(thumb_h);
+        let tile_bg = if dark { Color::from_rgb8(0x25, 0x28, 0x31) } else { Color::WHITE };
+        let tile_hover_bg = if dark { Color::from_rgb8(0x2B, 0x2F, 0x3A) } else { Color::WHITE };
+        let tile_edge = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.09) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.10) };
+        let tile_focused_edge = Color { a: 0.48, ..accent };
+        let tile_shadow = if dark { Color::from_rgba(0.0, 0.0, 0.0, 0.30) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.06) };
+        let tile_hover_shadow = if dark { Color::from_rgba(0.0, 0.0, 0.0, 0.48) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.14) };
+
+        let stage_bg = if dark { Color::from_rgb8(0x14, 0x16, 0x1B) } else { Color::from_rgb8(0xE8, 0xEC, 0xF2) };
+        let thumb_edge = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.11) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.13) };
+
+        let chip_bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.08) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.065) };
+        let chip_hover = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.15) } else { Color::from_rgba(0.059, 0.090, 0.165, 0.12) };
+        let hint_ink = Color { a: (look.fg_subtle.a * 0.78).max(0.45), ..look.fg_subtle };
+
+        let thumbs = app.windows.iter().zip(widths).map(|(w, &tw)| {
+            let is_min = core::minimized(w);
+            let is_focused = !is_min && core::focused(w);
+            let is_hovered = hovered_addr.is_some_and(|a| a == w.address);
+            let tile_w = tw + TILE_PAD * 2.0;
+
+            let alpha = if is_min {
+                if is_hovered { 0.90 } else { 0.60 }
+            } else {
+                1.0
+            };
+
+            let shot: Element<'a, Msg> = match self.thumbs.get(&w.address).and_then(|(_, h)| h.as_ref()) {
+                Some(h) => image(h.clone())
+                    .width(tw)
+                    .height(thumb_h)
+                    .content_fit(ContentFit::Cover)
+                    .border_radius([THUMB_RADIUS; 4])
+                    .opacity(alpha)
+                    .into(),
+                None => container(self.icon(app, (thumb_h * 0.34).clamp(40.0, 72.0), alpha, look))
+                    .center_x(tw)
+                    .center_y(thumb_h)
+                    .into(),
+            };
+
+            // Recessed contrast-bordered thumbnail well: white browser windows never bleed into light cards.
+            // Put the Raise click area on the base thumbnail layer so sibling hover action buttons above
+            // in the stack capture presses cleanly without bubbling into Raise.
+            let mut thumb_layers: Vec<Element<'a, Msg>> = vec![
+                mouse_area(
+                    container(shot)
+                        .width(tw)
+                        .height(thumb_h)
+                        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                            background: Some(stage_bg.into()),
+                            border: Border { radius: THUMB_RADIUS.into(), width: 1.0, color: thumb_edge },
+                            ..Default::default()
+                        }))),
+                )
+                .on_press(Msg::Raise(w.address.clone(), w.workspace.name.clone()))
+                .into(),
+            ];
+
+            // Top-left status pill inside thumbnail (Ativa / Minimizada)
+            if is_focused || is_min {
+                let (pill_bg, pill_fg, pill_edge, label) = if is_focused {
+                    (accent, Color::WHITE, Color::TRANSPARENT, "Ativa")
+                } else {
+                    (
+                        Color::from_rgba(0.09, 0.10, 0.13, 0.86),
+                        Color::from_rgb8(0xF4, 0xF6, 0xFA),
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.15),
+                        "Minimizada",
+                    )
+                };
+                let badge = container(
+                    ui_text::emphasized(label, TextStyle::Footnote)
+                        .class(cosmic::style::Text::Color(pill_fg)),
+                )
+                .padding([2.5, 7.0])
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(pill_bg.into()),
+                    border: Border { radius: 999.0.into(), width: if pill_edge.a > 0.0 { 1.0 } else { 0.0 }, color: pill_edge },
+                    shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.20), offset: Vector::new(0.0, 1.5), blur_radius: 5.0 },
+                    ..Default::default()
+                })));
+                thumb_layers.push(pin(badge).x(7.0).y(7.0).into());
+            }
+
+            // Top-right quick hover actions (Minimize/Restore & Close)
+            if is_hovered {
+                let act_bg = Color::from_rgba(0.09, 0.10, 0.13, 0.84);
+                let act_hover = Color::from_rgba(0.04, 0.05, 0.07, 0.96);
+                let act_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.18);
+                let danger = Color::from_rgb8(0xFF, 0x3B, 0x30);
+
+                let act_style = move |bg: Color, border_col: Color| {
+                    let mut s = widget::button::Style::new();
+                    s.background = Some(bg.into());
+                    s.text_color = Some(Color::WHITE);
+                    s.border_radius = 999.0.into();
+                    s.border_width = 1.0;
+                    s.border_color = border_col;
+                    s
+                };
+
+                let min_glyph = if is_min { "↗" } else { "−" };
+                let min_btn = widget::button::custom(
+                    container(text(min_glyph).size(11).class(cosmic::style::Text::Color(Color::WHITE)))
+                        .center_x(22.0)
+                        .center_y(22.0),
+                )
+                .padding(0)
+                .width(22.0)
+                .height(22.0)
+                .class(cosmic::style::Button::Custom {
+                    active: Box::new(move |_, _| act_style(act_bg, act_edge)),
+                    disabled: Box::new(move |_| act_style(act_bg, act_edge)),
+                    hovered: Box::new(move |_, _| act_style(act_hover, act_edge)),
+                    pressed: Box::new(move |_, _| act_style(act_hover, act_edge)),
+                })
+                .on_press(Msg::ToggleWinMin(w.address.clone(), w.workspace.name.clone(), w.workspace.id));
+
+                let close_btn = widget::button::custom(
+                    container(text("×").size(13).class(cosmic::style::Text::Color(Color::WHITE)))
+                        .center_x(22.0)
+                        .center_y(22.0),
+                )
+                .padding(0)
+                .width(22.0)
+                .height(22.0)
+                .class(cosmic::style::Button::Custom {
+                    active: Box::new(move |_, _| act_style(act_bg, act_edge)),
+                    disabled: Box::new(move |_| act_style(act_bg, act_edge)),
+                    hovered: Box::new(move |_, _| act_style(danger, danger)),
+                    pressed: Box::new(move |_, _| act_style(danger, danger)),
+                })
+                .on_press(Msg::CloseWin(w.address.clone()));
+
+                let actions = widget::row::with_children(vec![min_btn.into(), close_btn.into()]).spacing(5.0);
+                thumb_layers.push(pin(actions).x((tw - 56.0).max(7.0)).y(7.0).into());
+            }
+
+            let thumb_well = container(stack(thumb_layers).width(tw).height(thumb_h))
+                .width(tw)
+                .height(thumb_h);
+
+            // Clean 2-line footer: title on line 1, monitor/WS chip + status hint on line 2
+            let raw_title = w.title.trim();
+            let title_str = if raw_title.is_empty() { app.name.as_str() } else { raw_title };
+            let title_el = container(
+                ui_text::emphasized(title_str, TextStyle::Callout)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
                         cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(1),
                     ))
-                    .class(cosmic::style::Text::Color(ink)),
+                    .class(cosmic::style::Text::Color(look.fg)),
             )
-            .max_width(w)
-        };
-        let (fill, veil, radius) = (look.button, look.card.row_hover, 10.0);
-        let thumbs = app.windows.iter().zip(widths).map(|(w, &tw)| {
-            // A minimized window faded, as on the bar's pills.
-            let alpha = if core::minimized(w) { 0.4 } else { 1.0 };
-            let shot: Element<'a, Msg> = match self.thumbs.get(&w.address).and_then(|(_, h)| h.as_ref()) {
-                Some(h) => image(h.clone())
-                    .width(tw)
-                    .height(THUMB_H)
-                    .content_fit(ContentFit::Cover)
-                    .border_radius([radius; 4])
-                    .opacity(alpha)
+            .width(Length::Fill);
+
+            let loc = window_location(w, hypr);
+            let mut meta_children: Vec<Element<'a, Msg>> = Vec::new();
+            if !loc.is_empty() {
+                let loc_pill = container(
+                    ui_text::subheadline(loc)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        .class(cosmic::style::Text::Color(look.fg_subtle)),
+                )
+                .padding([2.0, 6.5])
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(chip_bg.into()),
+                    border: Border { radius: 6.0.into(), ..Default::default() },
+                    ..Default::default()
+                })));
+                meta_children.push(loc_pill.into());
+            }
+            meta_children.push(widget::Space::new().width(Length::Fill).into());
+            let hint_label = if is_min {
+                "Restaurar"
+            } else if is_focused {
+                "Em foco"
+            } else {
+                "Alternar"
+            };
+            meta_children.push(
+                ui_text::subheadline(hint_label)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(if is_focused { accent } else { hint_ink }))
                     .into(),
-                None => container(self.icon(app, 40.0, alpha, look)).center_x(tw).center_y(THUMB_H).into(),
-            };
-            let plate = move |bg: Color| {
-                let mut s = widget::button::Style::new();
-                s.background = Some(bg.into());
-                s.border_radius = radius.into();
-                s
-            };
-            let button = widget::button::custom(shot)
-                .padding(0)
+            );
+
+            let meta_row = widget::row::with_children(meta_children)
+                .spacing(6.0)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+
+            let foot = mouse_area(
+                container(
+                    widget::column::with_children(vec![title_el.into(), meta_row.into()])
+                        .spacing(4.0)
+                        .width(Length::Fill),
+                )
+                .padding([0.0, 3.0])
                 .width(tw)
-                .height(THUMB_H)
-                .class(cosmic::style::Button::Custom {
-                    active: Box::new(move |_, _| plate(fill)),
-                    disabled: Box::new(move |_| plate(fill)),
-                    hovered: Box::new(move |_, _| plate(veil)),
-                    pressed: Box::new(move |_, _| plate(veil)),
-                })
-                .on_press(Msg::Raise(w.address.clone(), w.workspace.name.clone()));
-            let title = if w.title.trim().is_empty() { &app.name } else { &w.title };
-            let ink = if w.focus_history_id == 0 { look.fg } else { look.fg_subtle };
-            let foot = container(line(title, 11, ink, tw)).center_x(tw).height(PEEK_FOOT).align_bottom(PEEK_FOOT);
-            widget::column::with_children(vec![button.into(), foot.into()]).into()
+                .height(TILE_FOOT)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Msg::Raise(w.address.clone(), w.workspace.name.clone()));
+
+            let tile_col = widget::column::with_children(vec![thumb_well.into(), foot.into()])
+                .spacing(TILE_THUMB_FOOT_GAP);
+
+            let (bg, border_col, border_w, sh_col, sh_y, sh_blur) = if is_hovered {
+                (tile_hover_bg, accent, 1.5, tile_hover_shadow, 6.0, 18.0)
+            } else if is_focused {
+                (tile_bg, tile_focused_edge, 1.25, tile_shadow, 2.0, 7.0)
+            } else {
+                (tile_bg, tile_edge, 1.0, tile_shadow, 2.0, 6.0)
+            };
+
+            let tile_card = container(tile_col)
+                .width(tile_w)
+                .padding(TILE_PAD)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(bg.into()),
+                    border: Border { radius: TILE_RADIUS.into(), width: border_w, color: border_col },
+                    shadow: Shadow { color: sh_col, offset: Vector::new(0.0, sh_y), blur_radius: sh_blur },
+                    ..Default::default()
+                })));
+
+            // Hover is tracked geometrically from `up.pointer` in `view_up`, eliminating
+            // cross-tile on_enter/on_exit races on the active tile.
+            tile_card.into()
         });
-        let row = widget::row::with_children(thumbs.collect::<Vec<Element<'a, Msg>>>()).spacing(THUMB_GAP);
-        let head = container(
-            text(&app.name)
-                .size(13)
-                .font(cosmic::font::semibold())
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
-                    cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(1),
-                ))
-                .class(cosmic::style::Text::Color(look.fg)),
+
+        let row = widget::row::with_children(thumbs.collect::<Vec<Element<'a, Msg>>>()).spacing(TILE_GAP);
+
+        // Header bar: 20px app icon + emphasized name + window count pill + "+ Nova" action button
+        let count_text = if app.windows.len() == 1 {
+            "1 janela".to_string()
+        } else {
+            format!("{} janelas", app.windows.len())
+        };
+        let count_pill = container(
+            ui_text::emphasized(count_text, TextStyle::Subheadline)
+                .class(cosmic::style::Text::Color(look.fg_subtle)),
         )
-        .max_width(width - 2.0 * PEEK_PAD)
-        .height(PEEK_HEAD);
+        .padding([2.5, 8.0])
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(chip_bg.into()),
+            border: Border { radius: 999.0.into(), ..Default::default() },
+            ..Default::default()
+        })));
+
+        let new_btn_style = move |bg: Color, fg: Color| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(bg.into());
+            s.text_color = Some(fg);
+            s.border_radius = 7.0.into();
+            s
+        };
+        let (fg_subtle, fg) = (look.fg_subtle, look.fg);
+        let new_win_btn = widget::button::custom(
+            container(
+                ui_text::callout("+ Nova")
+                    .font(TextStyle::Caption.font_emphasized()),
+            )
+            .padding([3.0, 9.0])
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| new_btn_style(chip_bg, fg_subtle)),
+            disabled: Box::new(move |_| new_btn_style(chip_bg, fg_subtle)),
+            hovered: Box::new(move |_, _| new_btn_style(chip_hover, fg)),
+            pressed: Box::new(move |_, _| new_btn_style(chip_hover, fg)),
+        })
+        .on_press(Msg::New(app.key.clone()));
+
+        let head = container(
+            widget::row::with_children(vec![
+                self.icon(app, 20.0, 1.0, look),
+                ui_text::emphasized(&app.name, TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
+                        cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(1),
+                    ))
+                    .class(cosmic::style::Text::Color(look.fg))
+                    .into(),
+                count_pill.into(),
+                widget::Space::new().width(Length::Fill).into(),
+                new_win_btn.into(),
+            ])
+            .spacing(8.0)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding([0.0, 2.0])
+        .width(width - 2.0 * PEEK_PAD)
+        .height(PEEK_HEAD)
+        .align_y(Alignment::Start);
+
         let content = widget::column::with_children(vec![head.into(), row.into()]);
-        kit::card_frame(width, 16.0, look, container(content).padding(PEEK_PAD).height(PEEK_H).into())
+        kit::card_frame(width, PEEK_RADIUS, look, container(content).padding(PEEK_PAD).height(peek_h).into())
     }
 
     fn icon<'a>(&self, app: &App, size: f32, opacity: f32, look: &Look) -> Element<'a, Msg> {
@@ -1359,6 +1904,33 @@ impl Dock {
             None => widget::Space::new().width(size).height(size).into(),
         }
     }
+}
+
+/// Pure geometric hit-test for which window tile in the Dock peek card is under `up.pointer`.
+/// Immune to `mouse_area` enter/exit ordering races and widget-tree churn.
+fn peek_hovered_addr<'a>(
+    up: &Up,
+    app: &'a App,
+    widths: &[f32],
+    thumb_h: f32,
+    draw_x: f32,
+    card_y: f32,
+) -> Option<&'a str> {
+    let p = up.pointer?;
+    let tiles_top = card_y + PEEK_PAD + PEEK_HEAD;
+    let tile_h = TILE_PAD * 2.0 + thumb_h + TILE_THUMB_FOOT_GAP + TILE_FOOT;
+    if p.y < tiles_top || p.y > tiles_top + tile_h {
+        return None;
+    }
+    let mut x = draw_x + PEEK_PAD;
+    for (w, &tw) in app.windows.iter().zip(widths) {
+        let tile_w = tw + TILE_PAD * 2.0;
+        if p.x >= x && p.x <= x + tile_w {
+            return Some(w.address.as_str());
+        }
+        x += tile_w + TILE_GAP;
+    }
+    None
 }
 
 fn draw_svg_bytes(bytes: &[u8], px: u32, squircle: bool) -> Option<image::Handle> {
@@ -1509,6 +2081,46 @@ fn fill<'a>(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) -> Elemen
     .into()
 }
 
+/// Discreet monitor + workspace label for a hovered Dock window card, e.g.
+/// `HDMI-1 · WS 2`, `eDP-1 · WS 7`, or `eDP-1 · Minimized`.
+fn window_location(w: &hypr::Client, hypr: &hypr::State) -> String {
+    let short_mon = |name: &str| -> String {
+        if let Some(rest) = name.strip_prefix("HDMI-A-") {
+            format!("HDMI-{rest}")
+        } else {
+            name.to_string()
+        }
+    };
+
+    let min_ws = w.workspace.name.strip_prefix("special:min").and_then(|n| n.parse::<i32>().ok());
+    let mon = hypr
+        .monitors
+        .iter()
+        .find(|m| m.id == w.monitor)
+        .map(|m| m.name.as_str())
+        .or_else(|| min_ws.and_then(|id| hypr.monitor_of(id)))
+        .or_else(|| (w.workspace.id > 0).then(|| hypr.monitor_of(w.workspace.id)).flatten())
+        .filter(|s| !s.is_empty())
+        .map(short_mon);
+
+    let ws = if core::minimized(w) {
+        Some("Minimized".to_string())
+    } else if w.workspace.id > 0 {
+        Some(format!("WS {}", w.workspace.id))
+    } else if !w.workspace.name.trim().is_empty() {
+        Some(w.workspace.name.trim().trim_start_matches("special:").to_string())
+    } else {
+        None
+    };
+
+    match (mon, ws) {
+        (Some(m), Some(ws)) => format!("{m} · {ws}"),
+        (Some(m), None) => m,
+        (None, Some(ws)) => ws,
+        (None, None) => String::new(),
+    }
+}
+
 /// Watches `settings.json` so Dock setting changes from `lume-settings` apply live.
 fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     cosmic::iced::stream::channel(4, async |mut out| {
@@ -1535,4 +2147,75 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
             }
         }
     })
+}
+
+/// Bottom-edge auto-hide sensor widget: catches `CursorEntered`, `CursorMoved`,
+/// and touch press directly on the `lume_dock` strip without `mouse_area`'s
+/// strict `is_over(bounds)` edge-pixel check (which drops hits on `y == STRIP`
+/// under fractional scaling like 1.6x).
+struct DockEdgeWake<'a> {
+    content: Element<'a, Msg>,
+    output: String,
+}
+
+impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &cosmic::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(limits.max(), vec![node])
+    }
+
+    fn update(
+        &mut self,
+        _tree: &mut Tree,
+        event: &Event,
+        _layout: WidgetLayout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &cosmic::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Msg>,
+        _viewport: &Rectangle,
+    ) {
+        match event {
+            Event::Mouse(mouse::Event::CursorEntered | mouse::Event::CursorMoved { .. })
+            | Event::Touch(touch::Event::FingerPressed { .. } | touch::Event::FingerMoved { .. }) => {
+                shell.publish(Msg::Enter(self.output.clone()));
+            }
+            Event::Mouse(mouse::Event::CursorLeft) | Event::Touch(touch::Event::FingerLost { .. }) => {
+                shell.publish(Msg::Leave(self.output.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if let Some(child) = layout.children().next() {
+            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child, cursor, viewport);
+        }
+    }
 }

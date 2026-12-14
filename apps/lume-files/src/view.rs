@@ -1220,9 +1220,71 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
         .into()
 }
 
+/// Returns the visible positions whose row/cell bounds intersect `rect`
+/// (in scrolled content-local coordinates, matching `marquee::Marquee`).
+pub fn items_in_rect(
+    tab: &Tab,
+    layout: &Layout,
+    content_w: f32,
+    top_inset: f32,
+    rect: cosmic::iced::Rectangle,
+) -> Vec<usize> {
+    if tab.visible.is_empty() {
+        return Vec::new();
+    }
+    let rx0 = rect.x;
+    let ry0 = rect.y;
+    let rx1 = rect.x + rect.width.max(1.0);
+    let ry1 = rect.y + rect.height.max(1.0);
+    let mut hit = Vec::new();
+    match tab.view {
+        View::List => {
+            let list_inset = top_inset + HEADER_ROW_H;
+            let row_h = list_row_h(tab, layout);
+            let half_gap = layout.row_gap / 2.0;
+            let x0 = LIST_PAD_X;
+            let x1 = (content_w - LIST_PAD_X).max(x0 + 1.0);
+            if rx1 <= x0 || rx0 >= x1 {
+                return hit;
+            }
+            let at = rows(tab, layout, content_w);
+            for pos in 0..tab.visible.len() {
+                let y0 = list_inset + at.top(pos) + half_gap;
+                let y1 = list_inset + at.top(pos) + row_h - half_gap;
+                if y1 > ry0 && y0 < ry1 {
+                    hit.push(pos);
+                }
+            }
+        }
+        View::Grid => {
+            let (columns, column_w) = grid_metrics(layout, content_w);
+            let cell_w = layout.grid_cell_w();
+            let beside = ((column_w - cell_w) / 2.0).floor().max(0.0);
+            let at = rows(tab, layout, content_w);
+            let starts = tab.grid_row_starts(columns);
+            for (r, pair) in starts.windows(2).enumerate() {
+                let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
+                let y0 = top_inset + at.top(r);
+                let y1 = top_inset + at.top(r + 1) - gap;
+                if y1 <= ry0 || y0 >= ry1 {
+                    continue;
+                }
+                for c in 0..(pair[1] - pair[0]) {
+                    let x0 = GRID_PAD + c as f32 * (column_w + GRID_GAP) + beside;
+                    let x1 = x0 + cell_w;
+                    if x1 > rx0 && x0 < rx1 {
+                        hit.push(pair[0] + c);
+                    }
+                }
+            }
+        }
+    }
+    hit
+}
+
 /// The items of `tab`, scrolling; list or grid. A press on the empty space
-/// clears the selection, a right press there opens the folder's menu, and
-/// Ctrl+wheel zooms in/out without scrolling.
+/// clears the selection, dragging draws a rubber-band selection box, a right
+/// press opens the folder's menu, and Ctrl+wheel zooms in/out without scrolling.
 #[allow(clippy::too_many_arguments)]
 pub fn items<'a>(
     tab: &'a Tab,
@@ -1235,6 +1297,7 @@ pub fn items<'a>(
     ctrl: bool,
     top_inset: f32,
     locked: bool,
+    allow_multi: bool,
 ) -> Element<'a, Message> {
     if tab.is_other_locations() && !tab.showing_search() {
         return widget::container(other_locations(other))
@@ -1289,9 +1352,26 @@ pub fn items<'a>(
         .on_scroll(move |v: lume_ui::shell::fast_wheel::Viewport| Message::Scrolled(tab_id, v.absolute_offset().y, v.bounds().height))
         .width(Length::Fill)
         .height(Length::Fill);
-    let area = cosmic_files::mouse_area::MouseArea::new(scroll)
+    let sticky_top = match tab.view {
+        View::List => list_inset,
+        View::Grid => top_inset,
+    };
+    let marquee_enabled = !locked && allow_multi && tab.rename.is_none();
+    let wrapped = crate::marquee::marquee(
+        scroll,
+        marquee_enabled,
+        !locked,
+        tab.scroll_y,
+        sticky_top,
+        Message::MarqueeStart,
+        Message::MarqueeMove,
+        Message::MarqueeAutoScroll,
+        || Message::MarqueeEnd,
+        || Message::MarqueeCancel,
+        || Message::EmptyClick,
+    );
+    let area = cosmic_files::mouse_area::MouseArea::new(wrapped)
         .on_scroll(on_wheel)
-        .on_press(|_| Message::EmptyClick)
         .on_right_press(Message::ContextEmpty)
         .on_right_press_window_position();
     let shown: Element<'a, Message> = match tab.view {

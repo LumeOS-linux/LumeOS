@@ -21,7 +21,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::Anchor;
-use cosmic::iced::{Alignment, Border, Color, Length, Padding, Rectangle, Subscription, Vector};
+use cosmic::iced::{Alignment, Border, Color, Length, Padding, Rectangle, Shadow, Subscription, Vector};
 use cosmic::widget::{self, container, image, text};
 use lume_shell_core::clip_events::{self, Event};
 use lume_shell_core::clipsync::size_text;
@@ -34,15 +34,15 @@ use super::volume_osd::focused;
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit};
 use crate::Look;
 
-/// Minimalist LumeOS feedback pill geometry: sleek, compact, discreet.
-const MAX_W: f32 = 256.0;
-const MIN_W: f32 = 132.0;
+/// Minimalist LumeOS feedback pill geometry: sleek, compact, centered under the Dynamic Island.
+const MAX_W: f32 = 286.0;
+const MIN_W: f32 = 148.0;
 const CARD_H: f32 = 36.0;
-const BOTTOM: f32 = 42.0;
-const TRAVEL: f32 = 8.0;
-/// Room for the shadow beside, above and under the card.
+const TOP_GAP: f32 = 6.0;
+const TRAVEL: f32 = 6.0;
+/// Room for the shadow beside and below the card.
 const BLEED: f32 = 32.0;
-const BLEED_BELOW: f32 = 43.0;
+const BLEED_BELOW: f32 = 36.0;
 const PAD_LEFT: f32 = 9.0;
 const PAD_RIGHT: f32 = 13.0;
 const ICON: f32 = 20.0;
@@ -234,9 +234,24 @@ impl Motion {
         if self.opening { self.from + (1.0 - self.from) * ease::out_quint(t) } else { self.from * (1.0 - ease::in_quad(t)) }
     }
 
-    /// How far under its place it is, px.
+    /// Vertical offset: drops down from behind the Dynamic Island on open,
+    /// and pulls straight UP into the Dynamic Island when absorbed on close!
     fn drop(&self) -> f32 {
-        if self.rises { TRAVEL * (1.0 - ease::out_quint(self.progress())) } else { 0.0 }
+        let t = self.progress();
+        if self.opening {
+            if self.rises { -18.0 * (1.0 - ease::out_quint(t)) } else { 0.0 }
+        } else {
+            -36.0 * ease::in_quad(t)
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        let t = self.progress();
+        if self.opening {
+            if self.rises { 0.80 + 0.20 * ease::out_quint(t) } else { 1.0 }
+        } else {
+            1.0 - 0.46 * ease::in_quad(t)
+        }
     }
 
     fn running(&self) -> bool {
@@ -283,6 +298,8 @@ pub struct ClipToast {
     own: u64,
     spin: u8,
     animations: bool,
+    bottom_hud: bool,
+    absorb_pending: bool,
     /// The buds' last count of modes picked on them.
     picks: Option<u32>,
     players: HashMap<String, Watched>,
@@ -310,6 +327,7 @@ impl ClipToast {
     /// Puts `content` on the card and restarts its time.
     fn present(&mut self, key: Key, content: Content, shared: &Shared) -> Task<Msg> {
         self.animations = shared.animations;
+        self.bottom_hud = !shared.config.island_huds;
         if self.shown.as_ref().is_none_or(|(k, _)| *k != key) {
             // News goes to the monitor with the focus; an update stays put.
             let screen = focused(shared);
@@ -479,26 +497,38 @@ impl Overlay for ClipToast {
         self.warm.clone()
     }
 
-    /// Bottom centre; the widest card and its shadow while shown, parked
-    /// 1 × 1 otherwise.
+    /// Top centre directly under the Dynamic Island; the widest card and its shadow
+    /// while shown, parked 1 × 1 otherwise. Layer starts strictly at `BAR_H` so it
+    /// never overlaps `lume_bar` or triggers Hyprland blur flicker.
     fn geometry(&self, screen: &Screen) -> Geometry {
-        let anchor = Anchor::BOTTOM | Anchor::LEFT;
-        if !self.shown_on(&screen.name) {
-            return Geometry { anchor, margin: (0, 0, 0, 0), size: (1, 1) };
-        }
+        let top = if screen.bar { crate::BAR_H as i32 } else { 0 };
         let w = MAX_W + 2.0 * BLEED;
-        let h = BLEED + CARD_H + TRAVEL + BLEED_BELOW;
-        let left = ((screen.width - w) / 2.0).round().max(0.0) as i32;
-        let bottom = (BOTTOM - BLEED_BELOW - TRAVEL) as i32;
-        Geometry { anchor, margin: (0, 0, bottom, left), size: (w as u32, h as u32) }
+        let h = TOP_GAP + CARD_H + TRAVEL + BLEED_BELOW;
+        if !self.shown_on(&screen.name) {
+            return Geometry { anchor: Anchor::TOP | Anchor::LEFT, margin: (top, 0, 0, 0), size: (1, 1) };
+        }
+        if !self.bottom_hud {
+            // Anchor::TOP centers dead-center under the Dynamic Island at any scale!
+            Geometry { anchor: Anchor::TOP, margin: (top, 0, 0, 0), size: (w as u32, h as u32) }
+        } else {
+            Geometry { anchor: Anchor::BOTTOM, margin: (0, 0, 14, 0), size: (w as u32, h as u32) }
+        }
     }
 
     fn input(&self, _: &str) -> Vec<Rectangle> {
         Vec::new()
     }
 
+    fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
+        None
+    }
+
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
         match changed {
+            "settings" => {
+                self.bottom_hud = !cx.shared.config.island_huds;
+                Task::none()
+            }
             "media" => self.on_media(&cx.shared.media.players),
             "buds" => {
                 let buds = &cx.shared.sv.buds;
@@ -534,8 +564,11 @@ impl Overlay for ClipToast {
                 }
             }
             Msg::Hide(epoch) if epoch == self.epoch => {
-                let ms = anim::exit_ms(anim::EXIT, self.animations);
+                let ms = anim::exit_ms(220, self.animations);
                 self.motion = Some(Motion { start: Instant::now(), from: self.opacity(), opening: false, rises: false, ms });
+                if !self.bottom_hud && self.animations {
+                    self.absorb_pending = true;
+                }
                 return cosmic::task::future(async move {
                     tokio::time::sleep(anim::ms(ms + 20)).await;
                     Msg::Settle(epoch)
@@ -554,14 +587,27 @@ impl Overlay for ClipToast {
         let (Some((_, content)), Some(motion), true) = (&self.shown, self.motion, self.shown_on(output)) else {
             return widget::Space::new().into();
         };
-        let card = pill(&shared.look, content.card(), self.thumb.as_ref().map(|(_, h)| h), self.spin);
-        let card = widget::motion(card).opacity(motion.opacity()).offset(Vector::new(0.0, motion.drop()));
+        let dark_look = kit::obsidian_popup_look(&shared.look, 1.0);
+        let card = pill(&dark_look, content.card(), self.thumb.as_ref().map(|(_, h)| h), self.spin);
+        let card = widget::motion(card)
+            .opacity(motion.opacity())
+            .scale(motion.scale())
+            .offset(Vector::new(0.0, motion.drop()));
         container(card)
-            .padding(Padding { top: BLEED, ..Padding::ZERO })
+            .padding(Padding { top: TOP_GAP, ..Padding::ZERO })
             .width(MAX_W + 2.0 * BLEED)
-            .height(BLEED + CARD_H + TRAVEL + BLEED_BELOW)
+            .height(TOP_GAP + CARD_H + TRAVEL + BLEED_BELOW)
             .align_x(Alignment::Center)
             .into()
+    }
+
+    fn take_absorbed(&mut self) -> bool {
+        if self.absorb_pending && self.motion.is_some_and(|m| !m.opening && m.progress() >= 0.45) {
+            self.absorb_pending = false;
+            true
+        } else {
+            false
+        }
     }
 
     fn subscription(&self) -> Subscription<Msg> {
@@ -653,7 +699,17 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
         strip(),
     ])
     .height(CARD_H);
-    kit::card_frame(Length::Shrink, 12.0, look, body.into())
+    let shell_bg = Color::from_rgb(0.020, 0.024, 0.035);
+    let shell_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.045);
+    let shell_shadow = Color::from_rgba(0.0, 0.0, 0.0, 0.46);
+    container(body)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(shell_bg.into()),
+            border: Border { radius: 18.0.into(), width: 0.5, color: shell_edge },
+            shadow: Shadow { color: shell_shadow, offset: Vector::new(0.0, 8.0), blur_radius: 20.0 },
+            ..Default::default()
+        })))
+        .into()
 }
 
 #[cfg(test)]

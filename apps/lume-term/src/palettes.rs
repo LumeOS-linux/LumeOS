@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Palettes: lume's (GNOME's Adwaita), COSMIC Terminal's own, the 244 Ptyxis ships (from the Gogh
-//! collection, MIT; bundled in palettes/gogh-ptyxis.palette, Ptyxis'
-//! key-file format), and the ones made in the preferences, kept in
-//! com.system76.CosmicTerm (color_schemes_dark / color_schemes_light) so
-//! COSMIC Terminal sees them too.
+//! Palettes: LumeOS curated palettes (Lume Graphite, Lume Paper, Charcoal,
+//! Tokyo Night, Catppuccin Mocha, Monochrome Ink), lume's Adwaita palettes,
+//! COSMIC Terminal's own, the 244 Ptyxis ships (from the Gogh collection, MIT;
+//! bundled in palettes/gogh-ptyxis.palette, Ptyxis' key-file format), and the
+//! ones made in the preferences, kept in com.system76.CosmicTerm
+//! (color_schemes_dark / color_schemes_light) so COSMIC Terminal sees them too.
 
 use std::collections::HashMap;
 
@@ -17,8 +18,10 @@ const BUNDLED: &str = include_str!("../palettes/gogh-ptyxis.palette");
 /// Where a palette comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
+    /// Curated sober LumeOS palettes listed first in Preferences.
+    Lume,
     Cosmic,
-    /// Ptyxis' main ones (Primary=true), listed first.
+    /// Ptyxis' main ones (Primary=true), listed after LumeOS & COSMIC.
     Primary,
     Bundled,
     Custom(ColorSchemeId),
@@ -32,58 +35,139 @@ pub struct Palette {
     pub scheme: ColorScheme,
 }
 
-/// lume's palettes, the default ones: GNOME's Adwaita, as in the kitty
-/// themes toggle-theme switches (~/.config/kitty/themes/adwaita-*.conf).
-pub const LUME_DARK: &str = "lume Dark";
-pub const LUME_LIGHT: &str = "lume Light";
+/// Curated LumeOS default palettes matching `docs/term-lume.html`.
+pub const LUME_DARK: &str = "Lume Graphite";
+pub const LUME_LIGHT: &str = "Lume Paper";
 
-fn lume() -> [Palette; 2] {
-    let hex = |s: &str| HexColor::parse(s).ok();
-    // Adwaita's ANSI colors, the same in both.
-    let normal = ColorSchemeAnsi {
-        black: hex("#241F31"),
-        red: hex("#C01C28"),
-        green: hex("#2EC27E"),
-        yellow: hex("#F5C211"),
-        blue: hex("#1E78E4"),
-        magenta: hex("#9841BB"),
-        cyan: hex("#0AB9DC"),
-        white: hex("#C0BFBC"),
-    };
-    let bright = ColorSchemeAnsi {
-        black: hex("#5E5C64"),
-        red: hex("#ED333B"),
-        green: hex("#57E389"),
-        yellow: hex("#F8E45C"),
-        blue: hex("#51A1FF"),
-        magenta: hex("#C061CB"),
-        cyan: hex("#4FD2FD"),
-        white: hex("#F6F5F4"),
-    };
-    let palette = |name: &str, kind, background, foreground| Palette {
+/// Legacy Adwaita palettes (preserved for users who already selected them).
+pub const ADWAITA_DARK: &str = "Lume Dark";
+pub const ADWAITA_LIGHT: &str = "Lume Light";
+
+fn hex(s: &str) -> Option<HexColor> {
+    HexColor::parse(s).ok()
+}
+
+fn ansi(colors: [&str; 8]) -> ColorSchemeAnsi {
+    ColorSchemeAnsi {
+        black: hex(colors[0]),
+        red: hex(colors[1]),
+        green: hex(colors[2]),
+        yellow: hex(colors[3]),
+        blue: hex(colors[4]),
+        magenta: hex(colors[5]),
+        cyan: hex(colors[6]),
+        white: hex(colors[7]),
+    }
+}
+
+fn make_palette(
+    name: &str,
+    kind: ColorSchemeKind,
+    origin: Origin,
+    background: &str,
+    foreground: &str,
+    cursor: &str,
+    normal: [&str; 8],
+    bright: [&str; 8],
+) -> Palette {
+    Palette {
         name: name.to_string(),
         kind,
-        origin: Origin::Primary,
+        origin,
         scheme: ColorScheme {
             name: name.to_string(),
             foreground: hex(foreground),
             background: hex(background),
-            cursor: hex(foreground),
-            normal: normal.clone(),
-            bright: bright.clone(),
+            cursor: hex(cursor),
+            normal: ansi(normal),
+            bright: ansi(bright),
             ..Default::default()
         },
-    };
+    }
+}
+
+/// Six curated LumeOS palettes from `docs/term-lume.html` (sober, comfortable
+/// contrast, harmonious ANSI without harsh neon).
+fn lume() -> [Palette; 6] {
     [
-        palette(LUME_LIGHT, ColorSchemeKind::Light, "#FFFFFF", "#000000"),
-        palette(LUME_DARK, ColorSchemeKind::Dark, "#1D1D20", "#FFFFFF"),
+        make_palette(
+            LUME_DARK,
+            ColorSchemeKind::Dark,
+            Origin::Lume,
+            "#14161D",
+            "#ECEFF6",
+            "#0A84FF",
+            ["#1E212B", "#F2726F", "#5FD48B", "#EBC36B", "#64A8FF", "#B595F5", "#5CCEE0", "#CBD2DF"],
+            ["#5C6577", "#F78C8A", "#7CE0A1", "#F2D28B", "#85BCFF", "#C8AFF8", "#7EDCEB", "#ECEFF6"],
+        ),
+        make_palette(
+            LUME_LIGHT,
+            ColorSchemeKind::Light,
+            Origin::Lume,
+            "#F7F9FD",
+            "#181C24",
+            "#007AFF",
+            ["#181C24", "#CF222E", "#1A7F37", "#9A6700", "#0969DA", "#8250DF", "#0E7490", "#5B6373"],
+            ["#7C8596", "#E5484D", "#2DA44E", "#BF8700", "#218BFF", "#A475F9", "#1B9AAA", "#F7F9FD"],
+        ),
+        make_palette(
+            "Charcoal",
+            ColorSchemeKind::Dark,
+            Origin::Lume,
+            "#101114",
+            "#E6E8EE",
+            "#7AA2F7",
+            ["#1A1C22", "#F7768E", "#73DACA", "#E0AF68", "#7AA2F7", "#BB9AF7", "#7DCFFF", "#C8CDD8"],
+            ["#585F70", "#FF8FA4", "#8FE6D9", "#EBC285", "#96B8FF", "#CEB5FA", "#9ADBFF", "#E6E8EE"],
+        ),
+        make_palette(
+            "Tokyo Night",
+            ColorSchemeKind::Dark,
+            Origin::Lume,
+            "#1A1B26",
+            "#C0CAF5",
+            "#7AA2F7",
+            ["#15161E", "#F7768E", "#9ECE6A", "#E0AF68", "#7AA2F7", "#BB9AF7", "#7DCFFF", "#A9B1D6"],
+            ["#414868", "#F7768E", "#9ECE6A", "#E0AF68", "#7AA2F7", "#BB9AF7", "#7DCFFF", "#C0CAF5"],
+        ),
+        make_palette(
+            "Catppuccin Mocha",
+            ColorSchemeKind::Dark,
+            Origin::Lume,
+            "#1E1E2E",
+            "#CDD6F4",
+            "#89B4FA",
+            ["#45475A", "#F38BA8", "#A6E3A1", "#F9E2AF", "#89B4FA", "#CBA6F7", "#94E2D5", "#BAC2DE"],
+            ["#585B70", "#F38BA8", "#A6E3A1", "#F9E2AF", "#89B4FA", "#CBA6F7", "#94E2D5", "#A6ADC8"],
+        ),
+        make_palette(
+            "Monochrome Ink",
+            ColorSchemeKind::Dark,
+            Origin::Lume,
+            "#121316",
+            "#E8EAEE",
+            "#CBD2DF",
+            ["#1E2026", "#E58A8A", "#A7B3C7", "#D8DCE5", "#CBD2DF", "#B5BFCE", "#BCC6D6", "#D0D5DF"],
+            ["#636978", "#F0A3A3", "#BAC5D6", "#E5E8EF", "#DBE1EC", "#C7D0DC", "#CED7E4", "#F4F6FA"],
+        ),
     ]
 }
 
-/// Every palette, both kinds: lume's, COSMIC's, then Ptyxis', then the
-/// custom ones (a custom one replaces a bundled one of the same name).
+fn adwaita() -> [Palette; 2] {
+    let normal = ["#241F31", "#C01C28", "#2EC27E", "#F5C211", "#1E78E4", "#9841BB", "#0AB9DC", "#C0BFBC"];
+    let bright = ["#5E5C64", "#ED333B", "#57E389", "#F8E45C", "#51A1FF", "#C061CB", "#4FD2FD", "#F6F5F4"];
+    [
+        make_palette(ADWAITA_LIGHT, ColorSchemeKind::Light, Origin::Primary, "#FFFFFF", "#000000", "#000000", normal, bright),
+        make_palette(ADWAITA_DARK, ColorSchemeKind::Dark, Origin::Primary, "#1D1D20", "#FFFFFF", "#FFFFFF", normal, bright),
+    ]
+}
+
+/// Every palette, both kinds: LumeOS curated, Adwaita, COSMIC's, then
+/// Ptyxis', then the custom ones (a custom one replaces a built-in one of the
+/// same name; LumeOS palettes take precedence over bundled duplicates).
 pub fn all(config: &Config) -> Vec<Palette> {
     let mut out = Vec::from(lume());
+    out.extend(adwaita());
     for ((name, kind), colors) in terminal_theme::terminal_themes() {
         out.push(Palette {
             scheme: ColorScheme::from((name.as_str(), &colors)),
@@ -93,7 +177,11 @@ pub fn all(config: &Config) -> Vec<Palette> {
         });
     }
     static BUNDLED_PARSED: std::sync::OnceLock<Vec<Palette>> = std::sync::OnceLock::new();
-    out.extend(BUNDLED_PARSED.get_or_init(|| parse(BUNDLED)).iter().cloned());
+    for p in BUNDLED_PARSED.get_or_init(|| parse(BUNDLED)) {
+        if !out.iter().any(|existing| existing.kind == p.kind && existing.name == p.name) {
+            out.push(p.clone());
+        }
+    }
     for kind in [ColorSchemeKind::Dark, ColorSchemeKind::Light] {
         for (id, scheme) in config.color_schemes(kind) {
             out.retain(|p| !(p.kind == kind && p.name == scheme.name));
@@ -287,5 +375,24 @@ mod tests {
         assert!(gnome.iter().all(|p| p.origin == Origin::Primary));
         let s = &all[0].scheme;
         assert_eq!(from_hex(&s.name, &to_hex(s)).as_ref(), Some(s));
+    }
+
+    #[test]
+    fn lume_palettes_present_and_prioritized() {
+        let cfg = Config::default();
+        let list = all(&cfg);
+        let lume_names: Vec<&str> = list.iter().filter(|p| p.origin == Origin::Lume).map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            lume_names,
+            ["Lume Graphite", "Lume Paper", "Charcoal", "Tokyo Night", "Catppuccin Mocha", "Monochrome Ink"]
+        );
+        // Every curated Lume palette has valid bg, fg, cursor, and 16 ANSI colors.
+        for p in list.iter().filter(|p| p.origin == Origin::Lume) {
+            assert!(p.scheme.background.is_some());
+            assert!(p.scheme.foreground.is_some());
+            assert!(p.scheme.cursor.is_some());
+            assert!(p.scheme.normal.blue.is_some());
+            assert!(p.scheme.bright.white.is_some());
+        }
     }
 }

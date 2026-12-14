@@ -14,6 +14,7 @@
 //!   lume-settings --close     close a running one
 //!   lume-settings --status    "shown <section>" of a running one
 
+mod color_picker;
 mod icons;
 mod instance;
 mod look;
@@ -47,7 +48,7 @@ const SIDEBAR_INSET: f32 = 0.0;
 const SIDEBAR_W: f32 = 248.0;
 const SEARCH_H: f32 = 31.0;
 const ITEM_H: f32 = 32.0;
-const NAV_PAD_X: f32 = 10.0;
+const NAV_PAD_X: f32 = 8.0;
 const STRIP_H: f32 = 54.0;
 const PAGE_TOP: f32 = 0.0;
 
@@ -128,10 +129,14 @@ enum Message {
     Palette(lume_ui::palette::Palette),
     /// Window traffic lights (LumeOS Coral / Blue / Teal).
     Lights(lume_ui::lights::Event),
+    /// Window menu chevron (`⌄`, same options as hyprbars).
+    WindowMenu,
     SelectOpen(select::OpenRequest),
     SelectHover(Option<usize>),
+    SidebarScroll(lume_ui::shell::fast_wheel::Viewport),
     SelectPick(usize),
     SelectClose,
+    Resized(window::Id, Size),
     Scale(f32),
     Frame,
     Demo(Demo),
@@ -142,8 +147,16 @@ struct App {
     core: Core,
     /// The window, while it is up.
     win: Option<window::Id>,
+    /// Current logical window size, used to clip `ext-background-effect` blur
+    /// strictly to the sidebar column.
+    win_size: Size,
+    /// Last `(blur_enabled, height_px)` sent via `ext-background-effect`.
+    applied_blur: Option<(bool, u32)>,
     /// Currently open Wayland `xdg_popup` for a LumeSelect dropdown.
     select_popup: Option<select::PopupState>,
+    /// Drives 3 `RedrawRequested` frames after `SelectPick` so `LumeSelect::update`
+    /// flushes `take_result` immediately even if the user doesn't move the pointer.
+    select_flush: u8,
     ctx: Ctx,
     pages: Pages,
     section: Section,
@@ -154,6 +167,8 @@ struct App {
     /// The account row: the user's name (passwd) and initials.
     account: (String, String),
     lights: lume_ui::lights::State,
+    /// Sidebar scroll viewport for top/bottom edge fade below the profile card.
+    sidebar_vp: Option<lume_ui::shell::fast_wheel::Viewport>,
 }
 
 static PAGE_SCROLL: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(|| widget::Id::new("settings-page"));
@@ -286,7 +301,7 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        self.demo_scroll.is_some()
+        self.demo_scroll.is_some() || self.select_flush > 0
     }
 
     fn refresh_look(&mut self) {
@@ -297,6 +312,14 @@ impl App {
     fn set_status(&self) {
         let state = if self.win.is_some() { "shown" } else { "hidden" };
         *instance::STATUS.lock().unwrap() = format!("{state} {}", self.section.info().id);
+    }
+
+    /// Clips compositor blur (`ext-background-effect`) strictly to the sidebar
+    /// column when `blur_enabled` is on. Temporarily a no-op while blur &
+    /// transparency are locked OFF (window is opaque, `transparent: false`).
+    fn sync_sidebar_blur(&mut self) -> Task<Message> {
+        self.applied_blur = None;
+        Task::none()
     }
 
     /// Maps the window over the warm process, on `section` when given. A
@@ -316,11 +339,16 @@ impl App {
         self.back = self.section.parent().into_iter().collect();
         self.forward.clear();
         self.query.clear();
+        self.lights = lume_ui::lights::State::default();
         let (id, opened) = window::open(window::Settings {
             size: WINDOW_SIZE,
             min_size: Some(WINDOW_MIN),
             // No frame of our own: Hyprland's title bar (hyprbars) is the window's.
             decorations: false,
+            // Keep `transparent: false` while blur & transparency are locked OFF so
+            // winit sets a full-window wl_surface opaque_region and Hyprland can
+            // occlusion-cull windows behind Settings.
+            transparent: false,
             exit_on_close_request: false,
             platform_specific: window::settings::PlatformSpecific {
                 application_id: APP_ID.to_string(),
@@ -329,9 +357,13 @@ impl App {
             ..Default::default()
         });
         self.win = Some(id);
+        self.win_size = WINDOW_SIZE;
+        self.applied_blur = None;
         self.set_status();
+        let blur_task = self.sync_sidebar_blur();
         Task::batch([
             opened.map(|_| cosmic::Action::App(Message::Nop)),
+            blur_task,
             window::scale_factor(id).map(|s| cosmic::Action::App(Message::Scale(s))),
             self.set_window_title("Settings".into(), id),
             self.show_page(),
@@ -353,8 +385,10 @@ impl App {
         let Some(id) = self.win.take() else {
             return popup_close;
         };
+        self.applied_blur = None;
         self.pages.left(self.section);
         self.pages.before_exit();
+        self.lights = lume_ui::lights::State::default();
         self.set_status();
         profile::flush();
         Task::batch([popup_close, window::close(id)])
@@ -468,7 +502,17 @@ impl App {
         let inner = widget::row::with_children(vec![avatar.into(), names.into(), chev.into()])
             .spacing(10)
             .align_y(Alignment::Center);
-        let (bg, edge) = (look.card_bg, look.card_edge);
+        let blur_on = self.ctx.store.bool("blur_enabled", false);
+        let bg = if blur_on {
+            if look.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.58)
+            }
+        } else {
+            look.card_bg
+        };
+        let edge = look.card_edge;
         let card = widget::container(inner)
             .width(Length::Fill)
             .padding([8, 9])
@@ -482,7 +526,7 @@ impl App {
                 .interaction(iced::mouse::Interaction::Pointer)
                 .on_press(Message::Select(Section::About)),
         )
-        .padding([11.0, 12.0, 10.0, 12.0])
+        .padding([6.0, NAV_PAD_X, 6.0, NAV_PAD_X])
         .into()
     }
 
@@ -514,7 +558,17 @@ impl App {
                     .on_press(Message::Query(String::new())),
             );
         }
-        let (bg, edge) = (look.sidebar_search, look.card_edge);
+        let blur_on = self.ctx.store.bool("blur_enabled", false);
+        let bg = if blur_on {
+            if look.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.07)
+            }
+        } else {
+            look.sidebar_search
+        };
+        let edge = look.card_edge;
         let capsule = widget::container(row)
             .height(SEARCH_H)
             .width(Length::Fill)
@@ -525,22 +579,20 @@ impl App {
                 border: Border { radius: 11.0.into(), width: 1.0, color: edge },
                 ..Default::default()
             })));
-        widget::container(capsule).padding([0.0, 12.0]).into()
+        widget::container(capsule).padding([0.0, NAV_PAD_X]).into()
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
         let look = self.ctx.look;
-        // Top header band: LumeOS window controls + brand pill (matches `.win-lights`).
-        let brand = text::<Message>("LumeOS Settings", 10.5, Color { a: 0.42, ..look.fg }, Weight::Semibold);
+        // Top header band: LumeOS window controls (matches `.win-lights`).
         let top_bar = widget::row::with_children(vec![
             lume_ui::lights::view(self.lights, look.dark, Message::Lights),
             widget::Space::new().width(Length::Fill).into(),
-            brand.into(),
         ])
         .align_y(Alignment::Center)
         .width(Length::Fill);
         let top = widget::mouse_area(
-            widget::container(top_bar).padding([14.0, 14.0, 11.0, 14.0]).width(Length::Fill),
+            widget::container(top_bar).padding([8.0, NAV_PAD_X, 14.0, 9.0]).width(Length::Fill),
         )
         .on_press(Message::Drag);
 
@@ -574,28 +626,37 @@ impl App {
                 nav = nav.push(self.sidebar_item(item));
             }
         }
-        let list = lume_ui::shell::fast_wheel::fast_wheel(
-            widget::container(nav).padding([2.0, NAV_PAD_X, 14.0, NAV_PAD_X]).width(Length::Fill),
-        )
-        .locked(self.select_popup.is_some())
-        .height(Length::Fill);
-        col = col.push(list);
+        // Full-bleed straight Sequoia/LumeOS frosted glass sidebar with a crisp 1 px right divider.
+        let blur_on = self.ctx.store.bool("blur_enabled", false);
+        let sidebar_alpha = if blur_on {
+            // Subtle frost: noticeably more opaque than floating shell popups
+            // (0.86..=0.94) so the sidebar stays crisp and legible over any window.
+            let base = self.ctx.store.f64("shell_opacity", 0.93) as f32;
+            (0.86 + (base - 0.50).clamp(0.0, 0.50) * 0.16).clamp(0.86, 0.94)
+        } else {
+            1.0
+        };
+        let bg = Color { a: sidebar_alpha, ..look.sidebar_bg };
 
-        // Full-bleed straight Sequoia sidebar with a crisp 1 px right divider.
-        let bg = look.sidebar_bg;
-        let panel = widget::container(col.height(Length::Fill))
+        let list = lume_ui::shell::fast_wheel::fast_wheel(
+            widget::container(nav).padding([4.0, NAV_PAD_X, 12.0, NAV_PAD_X]).width(Length::Fill),
+        )
+        .locked(self.select_popup.is_some() || self.pages.has_modal(self.section))
+        .on_scroll(Message::SidebarScroll)
+        .height(Length::Fill);
+        let top_fade = self.sidebar_vp.map_or(0.0, |vp| vp.above(22.0));
+        let bottom_fade = self.sidebar_vp.map_or(0.0, |vp| vp.below(18.0));
+        let faded_list = lume_ui::shell::edge_fade::edge_fade_strength(list, bg, top_fade, bottom_fade, 20.0);
+        col = col.push(faded_list);
+
+        widget::container(col.height(Length::Fill))
             .width(SIDEBAR_W)
             .height(Length::Fill)
             .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
                 background: Some(Background::Color(bg)),
                 ..Default::default()
-            })));
-        widget::row::with_children(vec![
-            panel.into(),
-            widgets::fill(look.edge, 1, Length::Fill),
-        ])
-        .height(Length::Fill)
-        .into()
+            })))
+            .into()
     }
 
     fn content(&self) -> Element<'_, Message> {
@@ -666,19 +727,47 @@ impl App {
                 .into()
         };
 
+        let win_menu = widget::container(lume_ui::lights::window_menu_button(look.dark, Message::WindowMenu))
+            .height(Length::Fill)
+            .padding([5.0, 0.0, 0.0, 0.0])
+            .align_y(Alignment::Start);
         let strip = widget::row::with_children(vec![
             nav.into(),
             title,
             widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).on_press(Message::Drag).into(),
+            win_menu.into(),
         ])
         .spacing(12)
         .height(STRIP_H)
         .align_y(Alignment::Center)
-        .padding([0.0, 24.0, 0.0, 24.0 - SIDEBAR_INSET]);
-        let header = widget::column::with_children(vec![
-            widget::mouse_area(strip).on_press(Message::Drag).into(),
-            widgets::fill(look.row_divider, Length::Fill, 1),
-        ]);
+        .padding([0.0, 10.0, 0.0, 24.0 - SIDEBAR_INSET]);
+        let header: Element<'_, Message> = widget::mouse_area(strip).on_press(Message::Drag).into();
+
+        // Tahoe 84 px smooth cubic top fade (no divider line, no solid bar):
+        // scrolled cards pass underneath the floating header and melt seamlessly into `content_bg`.
+        const TOP_FADE_H: f32 = 84.0;
+        let top_fade = widget::container(widget::Space::new())
+            .width(Length::Fill)
+            .height(TOP_FADE_H)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                let bg = look.content_bg;
+                let at = |a: f32| Color { a: bg.a * a, ..bg };
+                let grad = iced::Gradient::Linear(
+                    iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
+                        .add_stop(0.00, at(1.00))
+                        .add_stop(0.42, at(0.96))
+                        .add_stop(0.52, at(0.93))
+                        .add_stop(0.61, at(0.74))
+                        .add_stop(0.71, at(0.50))
+                        .add_stop(0.81, at(0.26))
+                        .add_stop(0.90, at(0.07))
+                        .add_stop(1.00, at(0.00)),
+                );
+                iced::widget::container::Style {
+                    background: Some(Background::Gradient(grad)),
+                    ..Default::default()
+                }
+            })));
 
         let page: Element<'_, Message> = match self.pages.view(self.section, &self.ctx) {
             Some(v) => v.map(Message::Page),
@@ -687,14 +776,32 @@ impl App {
         let page = widget::container(page).max_width(widgets::PAGE_MAX_W).width(Length::Fill);
         let page = widget::container(page).center_x(Length::Fill);
         let body = lume_ui::shell::fast_wheel::fast_wheel(
-            widget::container(page).padding([PAGE_TOP + 2.0, 26.0, 32.0, 26.0 - SIDEBAR_INSET]).width(Length::Fill),
+            widget::container(page)
+                .padding([STRIP_H + PAGE_TOP + 10.0, 26.0, 32.0, 26.0 - SIDEBAR_INSET])
+                .width(Length::Fill),
         )
         .id(PAGE_SCROLL.clone())
-        .locked(self.select_popup.is_some())
+        .locked(self.select_popup.is_some() || self.pages.has_modal(self.section))
         .width(Length::Fill)
         .height(Length::Fill);
 
-        widget::column::with_children(vec![header.into(), body.into()]).width(Length::Fill).height(Length::Fill).into()
+        let content_stack = Stack::new()
+            .push(body)
+            .push(top_fade)
+            .push(header)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true);
+
+        widget::container(content_stack)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(look.content_bg)),
+                text_color: Some(look.fg),
+                ..Default::default()
+            })))
+            .into()
     }
 }
 
@@ -722,7 +829,10 @@ impl Application for App {
         let mut app = App {
             core,
             win: None,
+            win_size: WINDOW_SIZE,
+            applied_blur: None,
             select_popup: None,
+            select_flush: 0,
             ctx: Ctx { store, look, goto: None },
             pages: Pages::default(),
             section,
@@ -734,6 +844,7 @@ impl Application for App {
             demo_scroll: None,
             account: account(),
             lights: lume_ui::lights::State::default(),
+            sidebar_vp: None,
         };
         app.set_status();
         icons::warm_named();
@@ -903,9 +1014,10 @@ impl Application for App {
             }
             Message::Page(m) => {
                 let task = self.pages.update(m, &mut self.ctx).map(|m| cosmic::Action::App(Message::Page(m)));
+                let blur_task = self.sync_sidebar_blur();
                 return match self.ctx.goto.take() {
-                    Some(s) => Task::batch([task, self.go(s, true)]),
-                    None => task,
+                    Some(s) => Task::batch([task, blur_task, self.go(s, true)]),
+                    None => Task::batch([task, blur_task]),
                 };
             }
             Message::Instance(req) => match req {
@@ -926,13 +1038,18 @@ impl Application for App {
                     log::warn!("{e}");
                 }
                 self.refresh_look();
+                return self.sync_sidebar_blur();
             }
             Message::Lights(e) => match self.lights.update(e) {
                 Some(lume_ui::lights::Light::Close) => return self.hide(),
-                Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
+                Some(lume_ui::lights::Light::Minimize) => {
+                    self.lights.hovered = false;
+                    lume_ui::lights::minimize();
+                }
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
+            Message::WindowMenu => lume_ui::lights::window_menu(),
             Message::SelectOpen(req) => {
                 let Some(parent) = self.win else {
                     return Task::none();
@@ -966,6 +1083,7 @@ impl Application for App {
                 select::set_active_select(None);
                 if let Some(pop) = self.select_popup.take() {
                     select::put_result(pop.select_id, idx);
+                    self.select_flush = 3;
                     let close = cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(pop.id);
                     if let Some(parent) = self.win {
                         return Task::batch([close, window::gain_focus(parent)]);
@@ -976,10 +1094,19 @@ impl Application for App {
             Message::SelectClose => {
                 return self.close_select_popup();
             }
+            Message::Resized(id, size) => {
+                if self.win == Some(id) {
+                    self.win_size = size;
+                    return self.sync_sidebar_blur();
+                }
+            }
             Message::Scale(scale) => {
                 lume_ui::scroll::set_display_scale(scale);
             }
             Message::Frame => {
+                if self.select_flush > 0 {
+                    self.select_flush -= 1;
+                }
                 if let Some(i) = self.demo_scroll {
                     return self.update(Message::Demo(Demo::Scroll(i)));
                 }
@@ -1013,6 +1140,9 @@ impl Application for App {
                     return iced::exit();
                 }
             },
+            Message::SidebarScroll(vp) => {
+                self.sidebar_vp = Some(vp);
+            }
             Message::Nop => {}
         }
         Task::none()
@@ -1042,7 +1172,7 @@ impl Application for App {
         .width(Length::Fill)
         .height(Length::Fill)
         .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
-            background: Some(Background::Color(look.content_bg)),
+            background: None,
             text_color: Some(look.fg),
             ..Default::default()
         })))
@@ -1052,20 +1182,23 @@ impl Application for App {
             Some(at) => widgets::demo_pointer(main, at),
             None => main,
         };
-        let main: Element<'_, Message> = if self.select_popup.is_some() {
-            Stack::new()
-                .push(main)
-                .push(
-                    widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
-                        .on_press(Message::SelectClose)
-                        .on_right_press(Message::SelectClose)
-                        .on_middle_press(Message::SelectClose)
-                        .on_scroll(|_| Message::Nop),
-                )
-                .into()
-        } else {
-            main
-        };
+        // Always keep `main` at child index 0 of an invariant root `Stack` so
+        // opening a modal or `LumeSelect` popup never changes the root widget
+        // type (which would drop the widget tree, reset `FastWheel` scroll to
+        // 0, and regenerate every `LumeSelect`'s `State::id`).
+        let mut stack = Stack::new().push(main).width(Length::Fill).height(Length::Fill);
+        if let Some(modal) = self.pages.modal(self.section, &self.ctx) {
+            stack = stack.push(modal.map(Message::Page));
+        } else if self.select_popup.is_some() {
+            stack = stack.push(
+                widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
+                    .on_press(Message::SelectClose)
+                    .on_right_press(Message::SelectClose)
+                    .on_middle_press(Message::SelectClose)
+                    .on_scroll(|_| Message::Nop),
+            );
+        }
+        let main: Element<'_, Message> = stack.into();
         // Draw marks around the whole window: under it and over it.
         let main: Element<'_, Message> = if profile::on() {
             Stack::new()
@@ -1109,6 +1242,7 @@ impl Application for App {
             // only the surface's end, never this request.
             event::listen_with(|event, _, id| match event {
                 Event::Window(window::Event::CloseRequested | window::Event::Closed) => Some(Message::CloseRequested(id)),
+                Event::Window(window::Event::Resized(size)) => Some(Message::Resized(id, size)),
                 Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
                 _ => None,
             }),

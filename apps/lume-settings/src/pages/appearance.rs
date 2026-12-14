@@ -13,6 +13,7 @@ use cosmic::widget;
 use serde_json::json;
 
 use super::Ctx;
+use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::{Look, parse_hex};
 use crate::widgets::{card, page, row, slider, switch_row};
 
@@ -20,6 +21,9 @@ use crate::widgets::{card, page, row, slider, switch_row};
 const SWATCHES: [&str; 9] =
     ["#0088FF", "#3E86BE", "#009688", "#4CAF50", "#FF7043", "#E53935", "#E91E63", "#7E57C2", "#607D8B"];
 const CURSOR_SIZES: [u32; 4] = [24, 32, 48, 64];
+/// Temporarily locks shell transparency and blur controls OFF while blur &
+/// transparency are being reworked.
+const BLUR_TRANSPARENCY_LOCKED: bool = true;
 
 /// What is read from the system once per visit.
 #[derive(Debug, Clone, Default)]
@@ -43,6 +47,7 @@ pub struct Page {
     transparency: Option<f32>,
     blur_level: Option<f32>,
     cursor_sizes: Vec<String>,
+    picker: Option<PickerState>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +57,8 @@ pub enum Msg {
     Accent(&'static str),
     HexInput(String),
     HexSubmit,
+    OpenPicker,
+    Picker(PickerMsg),
     Transparency(f32),
     TransparencyDone,
     Blur(bool),
@@ -168,13 +175,23 @@ impl Page {
             transparency: None,
             blur_level: None,
             cursor_sizes: CURSOR_SIZES.iter().map(u32::to_string).collect(),
+            picker: None,
         };
         (page, read())
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.hex = ctx.store.str("accent", "").to_string();
+        self.picker = None;
         read()
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    pub fn picker_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
+        self.picker.as_ref().map(|p| p.view(look, Msg::Picker))
     }
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
@@ -196,9 +213,28 @@ impl Page {
                     self.hex = ctx.store.str("accent", "").to_string();
                 }
             }
-            Msg::Transparency(v) => self.transparency = Some(v),
+            Msg::OpenPicker => {
+                self.picker = Some(PickerState::from_hex("Accent color", &self.hex, ctx.look.accent));
+            }
+            Msg::Picker(pm) => {
+                if let Some(p) = self.picker.as_mut()
+                    && let Some(done) = p.update(pm)
+                {
+                    self.picker = None;
+                    if let Some(hex) = done {
+                        self.set_accent(&hex, ctx);
+                    }
+                }
+            }
+            Msg::Transparency(v) => {
+                if !BLUR_TRANSPARENCY_LOCKED {
+                    self.transparency = Some(v);
+                }
+            }
             Msg::TransparencyDone => {
-                if let Some(v) = self.transparency.take() {
+                if !BLUR_TRANSPARENCY_LOCKED
+                    && let Some(v) = self.transparency.take()
+                {
                     let opacity = ((1.0 - v as f64 / 100.0).clamp(0.5, 1.0) * 100.0).round() / 100.0;
                     // Only a real change is written, as the QML does: each
                     // write rewrites settings.json, which the shell reloads.
@@ -207,11 +243,25 @@ impl Page {
                     }
                 }
             }
-            Msg::Blur(on) => ctx.set("blur_enabled", json!(on)),
-            Msg::BlurWindows(on) => ctx.set("blur_windows", json!(on)),
-            Msg::BlurLevel(v) => self.blur_level = Some(v),
+            Msg::Blur(on) => {
+                if !BLUR_TRANSPARENCY_LOCKED {
+                    ctx.set("blur_enabled", json!(on));
+                }
+            }
+            Msg::BlurWindows(on) => {
+                if !BLUR_TRANSPARENCY_LOCKED {
+                    ctx.set("blur_windows", json!(on));
+                }
+            }
+            Msg::BlurLevel(v) => {
+                if !BLUR_TRANSPARENCY_LOCKED {
+                    self.blur_level = Some(v);
+                }
+            }
             Msg::BlurLevelDone => {
-                if let Some(v) = self.blur_level.take() {
+                if !BLUR_TRANSPARENCY_LOCKED
+                    && let Some(v) = self.blur_level.take()
+                {
                     let level = v.round().clamp(1.0, 10.0) as i64;
                     if level != ctx.store.i64("blur_intensity", 5) {
                         ctx.set("blur_intensity", json!(level));
@@ -293,7 +343,14 @@ impl Page {
             .iter()
             .map(|&hex| swatch(hex, accent.eq_ignore_ascii_case(hex), look))
             .collect();
-        let hex_field = crate::widgets::color_field(look.accent, self.hex.as_str(), Msg::HexInput, Msg::HexSubmit, look);
+        let hex_field = crate::widgets::color_field(
+            look.accent,
+            self.hex.as_str(),
+            Msg::HexInput,
+            Msg::HexSubmit,
+            Msg::OpenPicker,
+            look,
+        );
         let accent_controls = widget::row::with_children(vec![
             widget::row::with_children(swatches).spacing(7).align_y(Alignment::Center).into(),
             hex_field,
@@ -308,55 +365,80 @@ impl Page {
         );
         let color = card(vec![theme_block.into(), accent_row], look);
 
-        // Transparency and blur: side-by-side compact sliders when blur is on
-        // (matching LumeOS compact paired-slider design, never full-row width).
-        let opacity = store.f64("shell_opacity", 1.0).clamp(0.5, 1.0) as f32;
-        let transparency = self.transparency.unwrap_or(((1.0 - opacity) * 100.0).round());
-        let blur = store.bool("blur_enabled", false);
-        let level = self.blur_level.unwrap_or(store.i64("blur_intensity", 5).clamp(1, 10) as f32);
+        // Transparency and blur: temporarily locked OFF / Opaque while blur &
+        // transparency are being reworked.
         let mut rows: Vec<Element<'a, Msg>> = Vec::with_capacity(4);
-        if blur {
-            let left_col = crate::widgets::slider_column(
+        if BLUR_TRANSPARENCY_LOCKED {
+            rows.push(crate::widgets::slider_row_disabled(
                 "Shell transparency",
-                format!("{}%", transparency.round()),
-                slider(0.0..=50.0, transparency, 1.0, Msg::Transparency, Some(Msg::TransparencyDone), look),
-                "Opaque",
-                "50%",
-                look,
-            );
-            let right_col = crate::widgets::slider_column(
-                "Blur intensity",
-                format!("{}%", level.round() * 10.0),
-                slider(1.0..=10.0, level, 1.0, Msg::BlurLevel, Some(Msg::BlurLevelDone), look),
-                "Soft",
-                "Strong",
-                look,
-            );
-            rows.push(crate::widgets::slider_pair_row(left_col, right_col));
-        } else {
-            rows.push(slider_row(
-                "Shell transparency",
-                Some("Topbar, pills, popups, control center, launcher and dock"),
-                format!("{}%", transparency.round()),
-                slider(0.0..=50.0, transparency, 1.0, Msg::Transparency, Some(Msg::TransparencyDone), look),
+                Some("Temporarily disabled while blur & transparency are being reworked".into()),
+                "0%".to_string(),
+                crate::widgets::slider_disabled(0.0..=50.0, 0.0, look),
+                0.0,
                 look,
             ));
-        }
-        rows.push(switch_row(
-            "Blur",
-            Some("Frosts the desktop behind the shell; shows through the transparency above".into()),
-            blur,
-            Msg::Blur,
-            look,
-        ));
-        if blur {
-            rows.push(switch_row(
+            rows.push(crate::widgets::switch_row_disabled(
+                "Blur",
+                Some("Temporarily disabled while blur & transparency are being reworked".into()),
+                false,
+                Msg::Blur(false),
+                look,
+            ));
+            rows.push(crate::widgets::switch_row_disabled(
                 "Blur behind windows",
-                Some("Translucent windows frost what is behind them; same intensity, more GPU".into()),
-                store.bool("blur_windows", false),
-                Msg::BlurWindows,
+                Some("Temporarily disabled while blur & transparency are being reworked".into()),
+                false,
+                Msg::BlurWindows(false),
                 look,
             ));
+        } else {
+            let opacity = store.f64("shell_opacity", 1.0).clamp(0.5, 1.0) as f32;
+            let transparency = self.transparency.unwrap_or(((1.0 - opacity) * 100.0).round());
+            let blur = store.bool("blur_enabled", false);
+            let level = self.blur_level.unwrap_or(store.i64("blur_intensity", 5).clamp(1, 10) as f32);
+            if blur {
+                let left_col = crate::widgets::slider_column(
+                    "Shell transparency",
+                    format!("{}%", transparency.round()),
+                    slider(0.0..=50.0, transparency, 1.0, Msg::Transparency, Some(Msg::TransparencyDone), look),
+                    "Opaque",
+                    "50%",
+                    look,
+                );
+                let right_col = crate::widgets::slider_column(
+                    "Blur intensity",
+                    format!("{}%", level.round() * 10.0),
+                    slider(1.0..=10.0, level, 1.0, Msg::BlurLevel, Some(Msg::BlurLevelDone), look),
+                    "Soft",
+                    "Strong",
+                    look,
+                );
+                rows.push(crate::widgets::slider_pair_row(left_col, right_col));
+            } else {
+                rows.push(slider_row(
+                    "Shell transparency",
+                    Some("Topbar, pills, popups, control center, launcher and dock"),
+                    format!("{}%", transparency.round()),
+                    slider(0.0..=50.0, transparency, 1.0, Msg::Transparency, Some(Msg::TransparencyDone), look),
+                    look,
+                ));
+            }
+            rows.push(switch_row(
+                "Blur",
+                Some("Frosts shell surfaces, menus, titlebars and the Settings sidebar".into()),
+                blur,
+                Msg::Blur,
+                look,
+            ));
+            if blur {
+                rows.push(switch_row(
+                    "Blur behind windows",
+                    Some("Translucent windows frost what is behind them; same intensity, more GPU".into()),
+                    store.bool("blur_windows", false),
+                    Msg::BlurWindows,
+                    look,
+                ));
+            }
         }
         let transparency_card = card(rows, look);
 

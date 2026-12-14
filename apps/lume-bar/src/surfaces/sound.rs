@@ -82,10 +82,23 @@ struct Group {
     muted: bool,
 }
 
+/// Ephemeral CLI audio preview players (e.g. `pw-play` triggered by dragging the
+/// Notifications slider) should not appear as user apps in the mixer.
+fn is_ephemeral_chime(s: &audio::Stream) -> bool {
+    let check = |name: &str| {
+        let base = name.rsplit('/').next().unwrap_or(name);
+        matches!(base, "pw-play" | "pw-cat" | "paplay" | "canberra-gtk-play")
+    };
+    s.binary.as_deref().is_some_and(check) || check(s.app.trim())
+}
+
 /// The playing apps, by name.
 fn groups(streams: &[audio::Stream]) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
     for s in streams {
+        if is_ephemeral_chime(s) {
+            continue;
+        }
         let key = if !s.app.is_empty() {
             s.app.clone()
         } else if let Some(bin) = &s.binary {
@@ -134,11 +147,23 @@ impl Surface for Sound {
     type Msg = Msg;
     const WIDTH: f32 = 290.0;
 
+    fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
+        cosmic::task::future(async {
+            let n = tokio::task::spawn_blocking(notif_audio::read_notification).await.unwrap_or_default();
+            Msg::Notif(n)
+        })
+    }
+
     fn on_open(&mut self, shared: &Shared, _: &Screen) -> Task<Msg> {
-        let notif_gen = self.notif_gen;
-        *self = Sound { notif_gen, ..Sound::default() };
+        // Keep the cached notification audio level warm across opens so the
+        // slider never jumps on first frame, while refreshing silently.
+        self.volume_drag = None;
+        self.group_drag = None;
+        self.notif_preview = false;
+        self.notif_touched = false;
+        self.watching.set(None);
         self.watch_buds(buds_out(shared));
-        // The level lives in WirePlumber's metadata: read again on each opening.
+        // The level lives in WirePlumber's metadata: refresh silently on each opening.
         cosmic::task::future(async {
             let n = tokio::task::spawn_blocking(notif_audio::read_notification).await.unwrap_or_default();
             Msg::Notif(n)

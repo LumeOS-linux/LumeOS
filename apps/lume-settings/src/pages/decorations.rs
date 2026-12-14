@@ -15,12 +15,15 @@ use cosmic::widget;
 use serde_json::{Map, Value, json};
 
 use super::Ctx;
+use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::Look;
 use crate::widgets::{self, card, card_raw, group, label, page, row, small_button, stepper, switch_row, text};
 use lume_settings_core::decorations::{self as deco, Current, Exception};
 use lume_shell_core::hypr;
 
 const ROWS: [(&str, &[&str]); 2] = [("Focused window", &["active1", "active2"]), ("Unfocused window", &["inactive"])];
+/// Temporarily locks window opacity at 100% while blur & transparency are being reworked.
+const OPACITY_LOCKED: bool = true;
 
 pub struct Page {
     current: Current,
@@ -38,6 +41,7 @@ pub struct Page {
     border_gen: u64,
     /// Hex being typed per border row.
     border_edit: [Option<String>; 2],
+    picker: Option<(usize, PickerState)>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +59,8 @@ pub enum Msg {
     FlushLua(u64),
     BorderEdit(usize, String),
     BorderSubmit(usize),
+    BorderPick(usize),
+    Picker(PickerMsg),
     ApplyBorders(u64),
     Reset,
     Done,
@@ -99,6 +105,7 @@ impl Page {
             lua_gen: 0,
             border_gen: 0,
             border_edit: [None, None],
+            picker: None,
         };
         let task = page.shown(ctx);
         (page, task)
@@ -106,6 +113,7 @@ impl Page {
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.border_edit = [None, None];
+        self.picker = None;
         let merged = self.merged(ctx);
         Task::future(async move {
             let current = read_options(merged).await;
@@ -113,6 +121,23 @@ impl Page {
             let opaque = tokio::task::spawn_blocking(deco::opaque_mode_active).await.unwrap_or(false);
             Msg::Read(Box::new(current), classes, opaque)
         })
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    pub fn picker_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
+        self.picker.as_ref().map(|(_, p)| p.view(look, Msg::Picker))
+    }
+
+    fn commit_border(&mut self, i: usize, hex: &str, ctx: &mut Ctx) -> Task<Msg> {
+        let mode = if ctx.look.dark { "dark" } else { "light" };
+        let colors = deco::border_colors(ctx.store.get("border_colors"));
+        ctx.set("border_colors", deco::with_border(&colors, mode, ROWS[i].1, hex));
+        self.border_gen += 1;
+        // One reload for a burst; also lets settings.json land first.
+        later(200, Msg::ApplyBorders(self.border_gen))
     }
 
     fn overrides(ctx: &Ctx) -> Map<String, Value> {
@@ -146,6 +171,9 @@ impl Page {
     }
 
     fn set(&mut self, key: &'static str, value: Value) -> Task<Msg> {
+        if OPACITY_LOCKED && matches!(key, "activeOpacity" | "inactiveOpacity") {
+            return Task::none();
+        }
         let v = deco::normalize(key, value);
         if key == "activeOpacity" {
             // Moving it here cancels Super+W (the shell sees the stored change).
@@ -238,12 +266,26 @@ impl Page {
                 let Some(hex) = self.border_edit[i].take().as_deref().and_then(deco::parse_hex) else {
                     return Task::none();
                 };
+                return self.commit_border(i, &hex, ctx);
+            }
+            Msg::BorderPick(i) => {
                 let mode = if ctx.look.dark { "dark" } else { "light" };
                 let colors = deco::border_colors(ctx.store.get("border_colors"));
-                ctx.set("border_colors", deco::with_border(&colors, mode, ROWS[i].1, &hex));
-                self.border_gen += 1;
-                // One reload for a burst; also lets settings.json land first.
-                return later(200, Msg::ApplyBorders(self.border_gen));
+                let stored = deco::border_hex(&colors, mode, ROWS[i].1[0]);
+                let current = self.border_edit[i].as_deref().unwrap_or(&stored);
+                self.picker = Some((i, PickerState::from_hex(ROWS[i].0, current, ctx.look.accent)));
+            }
+            Msg::Picker(pm) => {
+                if let Some((idx, p)) = self.picker.as_mut() {
+                    let row_idx = *idx;
+                    if let Some(done) = p.update(pm) {
+                        self.picker = None;
+                        if let Some(hex) = done {
+                            self.border_edit[row_idx] = None;
+                            return self.commit_border(row_idx, &hex.to_lowercase(), ctx);
+                        }
+                    }
+                }
             }
             Msg::ApplyBorders(generation) => {
                 if generation == self.border_gen {
@@ -331,10 +373,25 @@ impl Page {
             group(
                 "OPACITY",
                 card(
-                    vec![
-                        row("Active window", None, pct("activeOpacity", c.active_opacity), look),
-                        row("Inactive window", None, pct("inactiveOpacity", c.inactive_opacity), look),
-                    ],
+                    if OPACITY_LOCKED {
+                        let locked = |key: &'static str| -> Element<'a, Msg> {
+                            stepper(100.0, 50.0..=100.0, 1.0, move |x| Msg::Set(key, json!((x / 100.0) as f64)), look)
+                                .suffix("%")
+                                .enabled(false)
+                                .view()
+                        };
+                        let sub: Option<std::borrow::Cow<'a, str>> =
+                            Some("Temporarily disabled while blur & transparency are being reworked".into());
+                        vec![
+                            row("Active window", sub.clone(), locked("activeOpacity"), look),
+                            row("Inactive window", sub, locked("inactiveOpacity"), look),
+                        ]
+                    } else {
+                        vec![
+                            row("Active window", None, pct("activeOpacity", c.active_opacity), look),
+                            row("Inactive window", None, pct("inactiveOpacity", c.inactive_opacity), look),
+                        ]
+                    },
                     look,
                 ),
                 look,
@@ -349,14 +406,18 @@ impl Page {
             let stored = deco::border_hex(&colors, mode, roles[0]);
             let swatch_color = crate::look::parse_hex(&stored).unwrap_or(look.fg_subtle);
             let edge = look.card_edge;
-            let swatch = widget::container(widget::Space::new())
-                .width(24)
-                .height(24)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(swatch_color)),
-                    border: Border { radius: 7.0.into(), width: 1.0, color: edge },
-                    ..Default::default()
-                })));
+            let swatch = widget::mouse_area(
+                widget::container(widget::Space::new())
+                    .width(24)
+                    .height(24)
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(swatch_color)),
+                        border: Border { radius: 7.0.into(), width: 1.0, color: edge },
+                        ..Default::default()
+                    }))),
+            )
+            .interaction(cosmic::iced::mouse::Interaction::Pointer)
+            .on_press(Msg::BorderPick(i));
             let value = self.border_edit[i].clone().unwrap_or(stored);
             let input = widget::text_input("#rrggbb", value)
                 .on_input(move |s| Msg::BorderEdit(i, s))

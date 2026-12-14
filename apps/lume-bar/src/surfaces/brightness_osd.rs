@@ -48,7 +48,15 @@ impl Overlay for BrightnessOsd {
         Vec::new()
     }
 
+    fn blur_region(&self, output: &str, geometry: Geometry) -> Option<Vec<Rectangle>> {
+        self.osd.blur_region(output, geometry)
+    }
+
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
+        if changed == "settings" {
+            self.osd.set_island_hud(cx.shared.config.island_huds);
+            return Task::none();
+        }
         if changed != "backlight" {
             return Task::none();
         }
@@ -81,11 +89,15 @@ impl Overlay for BrightnessOsd {
     fn view<'a>(&'a self, output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
         let Some(opacity) = self.osd.opacity(output) else { return widget::Space::new().into() };
         let level = shared.sv.backlight.level;
-        self.osd.watch(card(&self.osd, opacity, symbol::SUN_MAX_FILL, level))
+        self.osd.watch(card(&self.osd, &shared.look, opacity, symbol::SUN_MAX_FILL, level, false))
     }
 
     fn frame(&mut self) {
         self.osd.frame();
+    }
+
+    fn take_absorbed(&mut self) -> bool {
+        self.osd.take_absorbed()
     }
 
     fn animating(&self) -> bool {

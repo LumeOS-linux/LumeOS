@@ -404,6 +404,22 @@ impl Surface for Bluetooth {
     const NAMESPACE: &'static str = "lume_bluetooth_island";
     const WIDTH: f32 = 300.0;
 
+    fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
+        // One-shot initial snapshot of paired/known BlueZ devices; stream drops immediately (0% idle CPU).
+        cosmic::iced::Task::future(async {
+            use cosmic::iced::futures::StreamExt;
+            let mut s = std::pin::pin!(bluetooth::watch_devices());
+            tokio::time::timeout(std::time::Duration::from_secs(5), s.next())
+                .await
+                .ok()
+                .flatten()
+        })
+        .then(|opt| match opt {
+            Some(list) => Task::done(cosmic::Action::App(Msg::Devices(list))),
+            None => Task::none(),
+        })
+    }
+
     fn on_open(&mut self, shared: &Shared, _: &Screen) -> Task<Msg> {
         self.hovered = None;
         self.forget_target = None;

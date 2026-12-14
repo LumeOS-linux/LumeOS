@@ -1954,6 +1954,40 @@ impl Tab {
         self.selected.clear();
     }
 
+    /// Updates selection from a rubber-band (marquee) drag over `hit` positions.
+    /// Plain drag replaces selection, Shift adds to `base`, Ctrl toggles against `base`.
+    pub fn apply_marquee(&mut self, base: &BTreeSet<usize>, hit: &[usize], ctrl: bool, shift: bool) {
+        self.select_after_scan.clear();
+        if ctrl {
+            self.selected = base.clone();
+            for &pos in hit {
+                if pos < self.visible.len() && !self.selected.remove(&pos) {
+                    self.selected.insert(pos);
+                }
+            }
+        } else if shift {
+            self.selected = base.clone();
+            for &pos in hit {
+                if pos < self.visible.len() {
+                    self.selected.insert(pos);
+                }
+            }
+        } else {
+            self.selected.clear();
+            for &pos in hit {
+                if pos < self.visible.len() {
+                    self.selected.insert(pos);
+                }
+            }
+        }
+        if let Some(&last) = hit.last().filter(|&&p| p < self.visible.len()) {
+            self.cursor = Some(last);
+            if !shift && !ctrl {
+                self.anchor = hit.first().copied();
+            }
+        }
+    }
+
     /// The scroll offset that brings row `row` of height `h` (the rows
     /// starting `pad` px down) into view, if it is not.
     pub fn scroll_for_row(&self, row: usize, rows: &crate::rows::Rows) -> Option<f32> {

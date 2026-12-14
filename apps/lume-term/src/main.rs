@@ -1,49 +1,58 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! lume-term: the lume terminal.
+//! lume-term: LumeOS Terminal.
 //!
-//! The backend is COSMIC Terminal's, used as a library (fork
-//! third_party/cosmic-term, branch lume-lib): terminal emulation
-//! (alacritty_terminal), the renderer widget (`terminal_box`), color schemes,
-//! shortcuts and the config the COSMIC Terminal settings write
-//! (com.system76.CosmicTerm), so font and colors chosen there apply here too.
-//! Everything on screen around the terminal is ours: a header bar with the
-//! new-tab button, the title (one tab) or Ghostty-style tabs (several), and
-//! the close button; Ghostty-style find floating over the terminal
-//! (Ctrl+Shift+F), searching as you type, with a match counter; Ptyxis-style
-//! preferences (Ctrl+, or the menu button), see `prefs`.
+//! Built on the COSMIC Terminal library backend (`alacritty_terminal`,
+//! `terminal_box`, `TerminalPaneGrid`, `CursorAnimation`, `com.system76.CosmicTerm`),
+//! paired with a cohesive LumeOS chrome:
+//! - 3 chrome modes (`Tabs` 38 px, `Minimal` 34 px, `Sidebar` 220 px floating)
+//! - Curated sober LumeOS palettes + live `lume_ui::theme::subscription()`
+//! - Split panes with crisp 1 px dividers, live padding (8..=24 px) & opacity (65..=100 %)
+//! - Optional 24 px bottom status bar
+//! - Ghostty-style floating find overlay (`Ctrl+Shift+F`)
+//! - LumeOS Preferences sheet (`Ctrl+,`) persisted atomically to `~/.config/lumeos/term.json`
 //!
 //!   lume-term [-w DIR] [-e COMMAND ARGS...]
 
+mod lume;
 mod menu;
 mod palettes;
 mod prefs;
+mod tab_dnd;
 
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::{event::Event as TermEvent, term, tty};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::cosmic_config::{self, ConfigGet, ConfigSet, CosmicConfigEntry};
 use cosmic::iced::advanced::graphics::text::font_system;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Physical};
-use cosmic::iced::{self, Event, Length, Limits, Subscription, clipboard, event, futures::SinkExt, stream};
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::{
+    self, Alignment, Background, Border, Color, Event, Length, Limits, Shadow, Subscription, Vector, clipboard, event,
+    futures::SinkExt, stream,
+};
 use cosmic::widget::menu::key_bind::KeyBind;
-use cosmic::widget::{self, pane_grid, segmented_button};
+use cosmic::widget::{self, PaneGrid, pane_grid, segmented_button};
 use cosmic::{Application, ApplicationExt, Element, action, executor};
-use cosmic_term::config::{self as tconfig, ColorSchemeKind, Config};
+use cosmic_term::config::{self as tconfig, AppTheme, ColorSchemeKind, Config};
 use cosmic_term::menu::MenuState;
 use cosmic_term::terminal_box::cursor_anim::CursorAnimation;
 use cosmic_term::{Action, Terminal, TerminalPaneGrid, shortcuts, terminal_box::terminal_box};
 use tokio::sync::mpsc;
 
+use lume::{ChromeMode, TermChrome, TermPrefs};
+
 /// The COSMIC Terminal config this frontend reads (font, colors, shortcuts).
 const COSMIC_TERM_ID: &str = "com.system76.CosmicTerm";
 const NEW_TAB_TITLE: &str = "Terminal";
-/// The selection: white on GNOME's blue (Adwaita's, as in the kitty themes),
-/// in both modes, instead of the cells' colors swapped.
+/// Selection highlight: white on LumeOS blue.
 const SELECTION_FG: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
-const SELECTION_BG: (u8, u8, u8) = (0x35, 0x84, 0xE4);
+const SELECTION_BG: (u8, u8, u8) = (0x0A, 0x84, 0xFF);
 
 type TermTx = mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, TermEvent)>;
 
@@ -69,16 +78,25 @@ fn main() -> cosmic::iced::Result {
         }
     };
 
+    let lume_prefs = TermPrefs::load();
     let settings = Settings::default()
         .theme(config.app_theme.theme())
-        .size_limits(Limits::NONE.min_width(360.0).min_height(180.0));
+        // Keep opaque while blur & transparency are locked OFF so winit emits a
+        // full-window wl_surface opaque_region and Hyprland can occlusion-cull.
+        .transparent(false)
+        .size_limits(Limits::NONE.min_width(420.0).min_height(220.0));
     // Text the size of GNOME's, interface at its own size.
     let settings = lume_ui::settings(settings);
     let flags = Flags {
         config,
         config_handler,
         startup_options: Some(startup_options),
-        term_config: term::Config { scrolling_history: 100_000, ..Default::default() },
+        term_config: term::Config {
+            scrolling_history: 100_000,
+            default_cursor_style: lume_prefs.cursor_style.to_alacritty(),
+            ..Default::default()
+        },
+        lume_prefs,
     };
     cosmic::app::run::<App>(settings, flags)
 }
@@ -131,6 +149,13 @@ fn handled(action: &Action) -> bool {
             | Action::TabActivate6
             | Action::TabActivate7
             | Action::TabActivate8
+            | Action::PaneSplitVertical
+            | Action::PaneSplitHorizontal
+            | Action::PaneFocusLeft
+            | Action::PaneFocusRight
+            | Action::PaneFocusUp
+            | Action::PaneFocusDown
+            | Action::PaneToggleMaximized
             | Action::ZoomIn
             | Action::ZoomOut
             | Action::ZoomReset
@@ -186,6 +211,7 @@ pub struct Flags {
     config_handler: Option<cosmic_config::Config>,
     startup_options: Option<tty::Options>,
     term_config: term::Config,
+    lume_prefs: TermPrefs,
 }
 
 #[derive(Clone, Debug)]
@@ -194,11 +220,31 @@ pub enum Message {
     TermEvent(pane_grid::Pane, segmented_button::Entity, TermEvent),
     Key(Modifiers, Physical, Key),
     Config(Box<Config>),
+    /// Live LumeOS theme/accent/mode update from `lume_ui::theme::subscription()`.
+    Look(lume_ui::palette::Palette),
     /// The system theme (or its mode) changed.
     SystemTheme,
     TabNew,
     TabActivate(segmented_button::Entity),
     TabClose(Option<segmented_button::Entity>),
+    TabDragStart(pane_grid::Pane, segmented_button::Entity),
+    TabDragCancel,
+    TabDragFinish(pane_grid::Pane, segmented_button::Entity),
+    TabDrop(tab_dnd::DropTarget, Option<tab_dnd::TabTransfer>, iced::clipboard::dnd::DndAction),
+    TabDropHover(Option<tab_dnd::DropTarget>),
+    PaneSplit(pane_grid::Axis),
+    PaneSplitTarget(pane_grid::Pane, pane_grid::Axis),
+    PaneFind(pane_grid::Pane),
+    PaneMaximizeTarget(pane_grid::Pane),
+    PaneCloseTarget(pane_grid::Pane),
+    PaneClicked(pane_grid::Pane),
+    PaneResized(pane_grid::ResizeEvent),
+    PaneDragged(pane_grid::DragEvent),
+    PaneFocusAdjacent(pane_grid::Direction),
+    PaneToggleMaximized,
+    MenuToggle,
+    MenuClose,
+    FromMenu(Box<Message>),
     Copy,
     CopyOrSigint,
     Paste,
@@ -213,7 +259,10 @@ pub enum Message {
     WindowFocused,
     /// The window lost the keyboard: a focus-out report for the terminals.
     WindowUnfocused,
+    WindowResized(iced::Size),
     Drag,
+    Lights(lume_ui::lights::Event),
+    WindowMenu,
     WindowClose,
     Find(bool),
     FindValue(String),
@@ -225,19 +274,22 @@ pub enum Message {
     Prefs(prefs::PrefsMsg),
     /// An animation frame.
     Frame,
-    MenuToggle,
-    MenuClose,
-    /// A menu item: closes the menu, then does its message.
-    FromMenu(Box<Message>),
 }
 
 pub struct App {
     core: Core,
     config: Config,
+    /// Live LumeOS shell palette (accent + mode).
+    look: lume_ui::palette::Palette,
+    /// Extra LumeOS terminal preferences (`~/.config/lumeos/term.json`).
+    lume: TermPrefs,
     pane_model: TerminalPaneGrid,
+    terminal_ids: HashMap<pane_grid::Pane, widget::Id>,
+    /// Cached working directories per tab (refreshed on title/tab events, never in `view()`).
+    tab_cwds: HashMap<segmented_button::Entity, PathBuf>,
     term_tx: Option<TermTx>,
     themes: HashMap<(String, ColorSchemeKind), alacritty_terminal::term::color::Colors>,
-    /// Every palette (COSMIC's, Ptyxis', the custom ones).
+    /// Every palette (LumeOS, lume, COSMIC's, Ptyxis', custom).
     palettes: Vec<palettes::Palette>,
     show_all_palettes: bool,
     /// The palette being made or edited in the preferences.
@@ -245,30 +297,44 @@ pub struct App {
     key_binds: HashMap<KeyBind, Action>,
     startup_options: Option<tty::Options>,
     term_config: term::Config,
-    terminal_id: widget::Id,
     cursor_animation: CursorAnimation,
     /// Whether the window has the keyboard: the terminals heard a focus-out
     /// (DECSET 1004) when it left, and hear a focus-in with the focus back.
     window_focused: bool,
+    /// Native LumeOS traffic lights state (hyprbars disabled for `org.lumeos.Term`).
+    lights: lume_ui::lights::State,
     title: String,
     modifiers: Modifiers,
     find: bool,
+    find_pane: Option<pane_grid::Pane>,
     find_value: String,
     find_id: widget::Id,
     /// (current, total) for the find counter; total stops at FIND_COUNT_MAX.
     find_count: Option<(usize, usize)>,
+    /// Unified header `⋯` action menu state and open/close animation.
+    menu: bool,
+    menu_anim: Option<lume_ui::Anim>,
     config_handler: Option<cosmic_config::Config>,
     /// The preferences dialog, when open, and its page.
     prefs: Option<prefs::Page>,
     prefs_anim: Option<lume_ui::Anim>,
+    prefs_close_hover: bool,
     /// The terminal font, for previews (palette cards).
     term_font: iced::Font,
-    menu: bool,
-    menu_anim: Option<lume_ui::Anim>,
     find_anim: Option<lume_ui::Anim>,
-    /// A tab switch's motion: the pill, the names, the terminal's entrance.
+    /// A tab switch's motion: the terminal's entrance.
     tab_motion: lume_ui::TabMotion,
     font_names: Vec<String>,
+    /// Last known logical window size for `ext-background-effect` blur clipping.
+    win_size: iced::Size,
+    /// Last applied compositor blur rectangles (logical px), to avoid redundant commits.
+    applied_blur: Option<Vec<(i32, i32, i32, i32)>>,
+    /// Active outgoing tab drag `(pane, entity)` started from this window.
+    tab_dragging: Option<(pane_grid::Pane, segmented_button::Entity)>,
+    /// True when the current drag landed inside this same process (so `TabDragFinish` must not close it).
+    tab_dnd_local_drop: bool,
+    /// Current DND drop target hovered by an incoming tab drag.
+    tab_drop_hover: Option<tab_dnd::DropTarget>,
 }
 
 /// Counting stops here ("1000+"): the scrollback holds up to 100 000 lines.
@@ -277,7 +343,6 @@ const FIND_COUNT_MAX: usize = 1000;
 /// Matches of `value` in the whole scrollback, and which one the selection
 /// (the current match) is, 1-based.
 fn count_matches(terminal: &Terminal, value: &str) -> Option<(usize, usize)> {
-    use alacritty_terminal::grid::Dimensions;
     use alacritty_terminal::index::{Column, Direction, Line, Point};
     use alacritty_terminal::term::search::{RegexIter, RegexSearch};
     let mut regex = RegexSearch::new(value).ok()?;
@@ -301,7 +366,17 @@ fn count_matches(terminal: &Terminal, value: &str) -> Option<(usize, usize)> {
 
 impl App {
     fn color_scheme_kind(&self) -> ColorSchemeKind {
-        self.config.color_scheme_kind(self.core.system_theme())
+        match self.config.app_theme {
+            AppTheme::Dark => ColorSchemeKind::Dark,
+            AppTheme::Light => ColorSchemeKind::Light,
+            AppTheme::System => {
+                if self.look.dark {
+                    ColorSchemeKind::Dark
+                } else {
+                    ColorSchemeKind::Light
+                }
+            }
+        }
     }
 
     fn active_terminal(&self) -> Option<&Mutex<Terminal>> {
@@ -309,10 +384,36 @@ impl App {
         tabs.data::<Mutex<Terminal>>(tabs.active())
     }
 
-    /// Keyboard to the find field while it is open, else to the terminal.
-    /// The active terminal is told it has the focus (a focus-in report, once,
-    /// for a program that asked for them), as COSMIC Terminal does. Call it
-    /// with no terminal locked.
+    fn focused_terminal_id(&self) -> widget::Id {
+        self.terminal_ids.get(&self.pane_model.focused()).cloned().unwrap_or_else(widget::Id::unique)
+    }
+
+    /// Derives cohesive LumeOS chrome tokens from the active terminal's palette
+    /// background/foreground + live opacity and LumeOS accent.
+    pub(crate) fn chrome(&self) -> TermChrome {
+        let fallback_bg: Color = self.core.system_theme().cosmic().bg_color().into();
+        let fallback_fg: Color = self.core.system_theme().cosmic().on_bg_color().into();
+        let (bg, fg) = self
+            .active_terminal()
+            .map(|t| {
+                let t = t.lock().unwrap();
+                let [br, bg_c, bb, _] = t.metadata_set[t.default_attrs().metadata].bg.as_rgba();
+                let fg_c = t
+                    .default_attrs()
+                    .color_opt
+                    .map(|c| {
+                        let [fr, fg_v, fb, _] = c.as_rgba();
+                        Color::from_rgb8(fr, fg_v, fb)
+                    })
+                    .unwrap_or(fallback_fg);
+                (Color::from_rgb8(br, bg_c, bb), fg_c)
+            })
+            .unwrap_or((fallback_bg, fallback_fg));
+        TermChrome::from_surface(bg, fg, self.lume.opacity_ratio(), self.look.accent)
+    }
+
+    /// Keyboard to the find field while it is open, else to the focused terminal.
+    /// Call with no terminal locked.
     fn focus_terminal(&self) -> Task<Message> {
         if self.window_focused {
             self.pane_model.update_terminal_focus();
@@ -320,32 +421,37 @@ impl App {
         if self.find {
             widget::text_input::focus(self.find_id.clone())
         } else {
-            widget::text_input::focus(self.terminal_id.clone())
+            widget::text_input::focus(self.focused_terminal_id())
         }
     }
 
-    /// Once (marked in org.lumeos.Term): lume's palettes replace COSMIC
-    /// Terminal's default ones (or none) as the palette of each mode. A
-    /// palette chosen later in the preferences stays.
+    /// Once (marked in org.lumeos.Term `lume_palettes`): LumeOS' curated sober
+    /// palettes (`Lume Graphite` / `Lume Paper`) replace COSMIC Terminal's or
+    /// legacy default palettes. Any user-chosen palette stays untouched.
     fn adopt_lume_palettes(&mut self) {
         let Ok(own) = cosmic_config::Config::new(Self::APP_ID, 1) else { return };
         if own.get::<bool>("lume_palettes").unwrap_or(false) {
             return;
         }
         let Some(handler) = self.config_handler.clone() else { return };
-        let default = |name: &str, cosmic: &str| name.is_empty() || name == cosmic;
-        if default(&self.config.syntax_theme_dark, tconfig::COSMIC_THEME_DARK)
+        let is_default_dark = |name: &str| {
+            name.is_empty() || name == tconfig::COSMIC_THEME_DARK || name == palettes::ADWAITA_DARK
+        };
+        let is_default_light = |name: &str| {
+            name.is_empty() || name == tconfig::COSMIC_THEME_LIGHT || name == palettes::ADWAITA_LIGHT
+        };
+        if is_default_dark(&self.config.syntax_theme_dark)
             && let Err(err) = self.config.set_syntax_theme_dark(&handler, palettes::LUME_DARK.to_string())
         {
-            log::warn!("failed to save the dark palette: {err}");
+            log::warn!("failed to save the Lume dark palette: {err}");
         }
-        if default(&self.config.syntax_theme_light, tconfig::COSMIC_THEME_LIGHT)
+        if is_default_light(&self.config.syntax_theme_light)
             && let Err(err) = self.config.set_syntax_theme_light(&handler, palettes::LUME_LIGHT.to_string())
         {
-            log::warn!("failed to save the light palette: {err}");
+            log::warn!("failed to save the Lume light palette: {err}");
         }
         if let Err(err) = own.set("lume_palettes", true) {
-            log::warn!("failed to mark the palettes adopted: {err}");
+            log::warn!("failed to mark the Lume palettes adopted: {err}");
         }
     }
 
@@ -384,12 +490,26 @@ impl App {
     }
 
     fn new_tab(&mut self) -> Task<Message> {
+        let inherited = if self.config.tab_new_inherit_working_directory {
+            self.active_terminal().and_then(|t| t.lock().unwrap().working_directory())
+        } else {
+            None
+        };
+        let pane = self.pane_model.focused();
+        self.new_tab_in(pane, inherited)
+    }
+
+    fn new_tab_in(&mut self, pane: pane_grid::Pane, inherited_dir: Option<PathBuf>) -> Task<Message> {
         let Some(tx) = self.term_tx.clone() else {
             log::warn!("new tab before the terminal event channel");
             return Task::none();
         };
         let kind = self.color_scheme_kind();
         let fallback = match kind {
+            ColorSchemeKind::Dark => palettes::LUME_DARK,
+            ColorSchemeKind::Light => palettes::LUME_LIGHT,
+        };
+        let cosmic_fallback = match kind {
             ColorSchemeKind::Dark => tconfig::COSMIC_THEME_DARK,
             ColorSchemeKind::Light => tconfig::COSMIC_THEME_LIGHT,
         };
@@ -397,18 +517,17 @@ impl App {
             .themes
             .get(&self.config.syntax_theme(kind, None))
             .or_else(|| self.themes.get(&(fallback.to_string(), kind)))
+            .or_else(|| self.themes.get(&(cosmic_fallback.to_string(), kind)))
             .copied()
         else {
             log::error!("no terminal color scheme found");
             return Task::none();
         };
         let mut options = self.startup_options.take().unwrap_or_default();
-        if options.working_directory.is_none() && self.config.tab_new_inherit_working_directory {
-            options.working_directory =
-                self.active_terminal().and_then(|t| t.lock().unwrap().working_directory());
+        if options.working_directory.is_none() {
+            options.working_directory = inherited_dir;
         }
-        let pane = self.pane_model.focused();
-        let Some(tabs) = self.pane_model.active_mut() else { return Task::none() };
+        let Some(tabs) = self.pane_model.panes.get_mut(pane) else { return Task::none() };
         let entity = tabs.insert().text(NEW_TAB_TITLE).closable().activate().id();
         match Terminal::new(pane, entity, tx, self.term_config.clone(), options, &self.config, colors, None, None) {
             Ok(mut terminal) => {
@@ -416,7 +535,11 @@ impl App {
                 let rgb = |(r, g, b): (u8, u8, u8)| TextColor::rgb(r, g, b);
                 terminal.selection_colors = Some((rgb(SELECTION_FG), rgb(SELECTION_BG)));
                 terminal.set_config(&self.config, kind, &self.themes);
+                let initial_cwd = terminal.working_directory();
                 tabs.data_set::<Mutex<Terminal>>(entity, Mutex::new(terminal));
+                if let Some(dir) = initial_cwd {
+                    self.tab_cwds.insert(entity, dir);
+                }
             }
             Err(err) => {
                 log::error!("failed to open terminal: {err}");
@@ -426,23 +549,113 @@ impl App {
         Task::batch([self.update_title(), self.focus_terminal()])
     }
 
-    fn close_tab(&mut self, entity: Option<segmented_button::Entity>) -> Task<Message> {
-        let Some(tabs) = self.pane_model.active_mut() else { return Task::none() };
-        let entity = entity.unwrap_or_else(|| tabs.active());
-        if entity == tabs.active()
-            && let Some(position) = tabs.position(entity)
-        {
-            if position > 0 {
-                tabs.activate_position(position - 1);
-            } else {
-                tabs.activate_position(position + 1);
+    fn open_tab_at(
+        &mut self,
+        pane: pane_grid::Pane,
+        cwd: Option<PathBuf>,
+        title: String,
+        insert_pos: Option<usize>,
+    ) -> Task<Message> {
+        self.pane_model.set_focus(pane);
+        let task = self.new_tab_in(pane, cwd);
+        if let Some(tabs) = self.pane_model.panes.get_mut(pane) {
+            let entity = tabs.active();
+            if !title.is_empty() && title != NEW_TAB_TITLE {
+                tabs.text_set(entity, title);
+            }
+            if let Some(pos) = insert_pos {
+                let len = tabs.iter().count();
+                let clamped = pos.min(len.saturating_sub(1));
+                let _ = tabs.position_set(entity, clamped as u16);
+                tabs.activate(entity);
             }
         }
-        tabs.remove(entity);
-        if tabs.iter().next().is_none() {
-            return self.close_window();
+        Task::batch([task, self.update_title(), self.focus_terminal()])
+    }
+
+    fn close_tab_in(&mut self, pane: pane_grid::Pane, entity: Option<segmented_button::Entity>) -> Task<Message> {
+        let empty = {
+            let Some(tabs) = self.pane_model.panes.get_mut(pane) else { return Task::none() };
+            let entity = entity.unwrap_or_else(|| tabs.active());
+            if entity == tabs.active()
+                && let Some(position) = tabs.position(entity)
+            {
+                if position > 0 {
+                    tabs.activate_position(position - 1);
+                } else {
+                    tabs.activate_position(position + 1);
+                }
+            }
+            tabs.remove(entity);
+            self.tab_cwds.remove(&entity);
+            tabs.iter().next().is_none()
+        };
+        if empty {
+            if let Some((_state, sibling)) = self.pane_model.panes.close(pane) {
+                self.terminal_ids.remove(&pane);
+                if self.find_pane == Some(pane) {
+                    self.find = false;
+                    self.find_pane = None;
+                    self.find_count = None;
+                }
+                if self.pane_model.focused() == pane {
+                    self.pane_model.set_focus(sibling);
+                }
+            } else {
+                return self.close_window();
+            }
         }
         Task::batch([self.update_title(), self.focus_terminal()])
+    }
+
+    fn close_tab(&mut self, entity: Option<segmented_button::Entity>) -> Task<Message> {
+        let pane = self.pane_model.focused();
+        self.close_tab_in(pane, entity)
+    }
+
+    fn split_pane_target(&mut self, target: pane_grid::Pane, axis: pane_grid::Axis) -> Task<Message> {
+        self.pane_model.set_focus(target);
+        let inherited = if self.config.tab_new_inherit_working_directory {
+            self.active_terminal().and_then(|t| t.lock().unwrap().working_directory())
+        } else {
+            None
+        };
+        let result = self.pane_model.panes.split(
+            axis,
+            target,
+            segmented_button::ModelBuilder::default().build(),
+        );
+        if let Some((pane, _)) = result {
+            self.terminal_ids.insert(pane, widget::Id::unique());
+            self.pane_model.panes_created += 1;
+            self.pane_model.set_focus(pane);
+            return self.new_tab_in(pane, inherited);
+        }
+        Task::none()
+    }
+
+    fn split_pane(&mut self, axis: pane_grid::Axis) -> Task<Message> {
+        let target = self.pane_model.focused();
+        self.split_pane_target(target, axis)
+    }
+
+    fn refresh_active_cwd(&mut self) {
+        let Some(tabs) = self.pane_model.active() else { return };
+        let entity = tabs.active();
+        if let Some(t) = tabs.data::<Mutex<Terminal>>(entity)
+            && let Some(dir) = t.lock().unwrap().working_directory()
+        {
+            self.tab_cwds.insert(entity, dir);
+        }
+    }
+
+    fn refresh_cwd(&mut self, pane: pane_grid::Pane, entity: segmented_button::Entity) {
+        if let Some(tabs) = self.pane_model.panes.get(pane)
+            && let Some(t) = tabs.data::<Mutex<Terminal>>(entity)
+            && let Some(dir) = t.lock().unwrap().working_directory()
+        {
+            self.tab_cwds.insert(entity, dir);
+        }
     }
 
     fn activate_nth(&mut self, n: usize) -> Task<Message> {
@@ -452,12 +665,16 @@ impl App {
                 tabs.activate(entity);
             }
         }
+        self.refresh_active_cwd();
         Task::batch([self.update_title(), self.focus_terminal()])
     }
 
     fn step_tab(&mut self, forward: bool) -> Task<Message> {
         let Some(tabs) = self.pane_model.active() else { return Task::none() };
         let len = tabs.iter().count();
+        if len == 0 {
+            return Task::none();
+        }
         let pos: usize = tabs.position(tabs.active()).map(Into::into).unwrap_or(0);
         let next = if forward { (pos + 1) % len } else { (pos + len - 1) % len };
         self.activate_nth(next)
@@ -482,6 +699,13 @@ impl App {
             Action::TabActivate6 => self.activate_nth(6),
             Action::TabActivate7 => self.activate_nth(7),
             Action::TabActivate8 => self.activate_nth(8),
+            Action::PaneSplitVertical => self.update(Message::PaneSplit(pane_grid::Axis::Vertical)),
+            Action::PaneSplitHorizontal => self.update(Message::PaneSplit(pane_grid::Axis::Horizontal)),
+            Action::PaneFocusLeft => self.update(Message::PaneFocusAdjacent(pane_grid::Direction::Left)),
+            Action::PaneFocusRight => self.update(Message::PaneFocusAdjacent(pane_grid::Direction::Right)),
+            Action::PaneFocusUp => self.update(Message::PaneFocusAdjacent(pane_grid::Direction::Up)),
+            Action::PaneFocusDown => self.update(Message::PaneFocusAdjacent(pane_grid::Direction::Down)),
+            Action::PaneToggleMaximized => self.update(Message::PaneToggleMaximized),
             Action::ZoomIn => self.update(Message::Zoom(1)),
             Action::ZoomOut => self.update(Message::Zoom(-1)),
             Action::ZoomReset => self.update(Message::Zoom(0)),
@@ -492,63 +716,613 @@ impl App {
         }
     }
 
-    /// Find, Ghostty style: a card floating at the terminal's top right.
-    /// Enter searches up the scrollback, Shift+Enter down. Only the card
-    /// takes the mouse; the rest of the layer lets it through to the terminal.
-    fn find_bar(&self) -> Element<'_, Message> {
+    /// Cached shortened working directory for the active tab (zero I/O in `view()`).
+    fn active_location(&self) -> (String, String) {
+        let dir = self.pane_model.active().and_then(|tabs| self.tab_cwds.get(&tabs.active()));
+        let full = dir.map(|p| lume::shorten_home(p)).unwrap_or_else(|| self.title.clone());
+        let short = dir.map(|p| lume::dir_basename(p)).unwrap_or_else(|| self.title.clone());
+        (full, short)
+    }
+
+    /// Single unified 46 px LumeOS header (approved `term-unified-header.html` spec):
+    /// - Left: macOS traffic lights (`58 px` slot)
+    /// - Center: Segmented Pill Track (`Trilho Segmentado`, `1 Tab: Pill`)
+    /// - Right: `⋯` action menu button + `⌄` Window Menu chevron (`58 px` slot)
+    /// - Subtle `1 px` bottom divider separating header from terminal canvas.
+    fn header_view<'a>(
+        &'a self,
+        tabs: &'a segmented_button::Model<segmented_button::SingleSelect>,
+        chrome: TermChrome,
+        now: std::time::Instant,
+    ) -> Element<'a, Message> {
+        const SIDE_SLOT_W: f32 = 58.0;
+        const MAX_TAB_W: f32 = 200.0;
+
+        let active = tabs.active();
+        let tab_count = tabs.iter().count();
+        let mode = self.lume.chrome_mode;
+        let bar_bg = lume::glass_bar_bg(chrome.is_dark);
+
+        let lights = widget::container(lume_ui::lights::view(self.lights, chrome.is_dark, Message::Lights))
+            .width(SIDE_SLOT_W)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::Center);
+
+        let focused_pane = self.pane_model.focused();
+        let tab_entities: Vec<(segmented_button::Entity, String, Option<PathBuf>)> = tabs
+            .iter()
+            .map(|entity| {
+                let lbl = tabs.text(entity).unwrap_or(NEW_TAB_TITLE).to_string();
+                let cwd = self.tab_cwds.get(&entity).cloned();
+                (entity, lbl, cwd)
+            })
+            .collect();
+
+        let center: Element<'a, Message> = if mode == ChromeMode::Tabs || (mode == ChromeMode::Minimal && tab_count > 1) {
+            let edges = if mode == ChromeMode::Tabs && self.pane_model.panes.panes.len() == 1 {
+                self.tab_motion.edges(now)
+            } else {
+                let idx = tabs.iter().position(|e| e == active).unwrap_or(0) as f32;
+                (idx, idx + 1.0)
+            };
+            let tab_meta = tab_entities.clone();
+            lume_ui::header_tabs_translucent_wrapped(
+                tabs.iter()
+                    .enumerate()
+                    .map(|(i, entity)| lume_ui::HeaderTab {
+                        label: tabs.text(entity).unwrap_or(NEW_TAB_TITLE),
+                        active: entity == active,
+                        glow: if mode == ChromeMode::Tabs && self.pane_model.panes.panes.len() == 1 {
+                            self.tab_motion.name(i, now)
+                        } else if entity == active {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        on_select: Message::TabActivate(entity),
+                        on_close: Message::TabClose(Some(entity)),
+                    })
+                    .collect(),
+                edges,
+                MAX_TAB_W,
+                chrome.is_dark,
+                move |i, tab_el| {
+                    let Some((entity, title, cwd)) = tab_meta.get(i).cloned() else {
+                        return tab_el;
+                    };
+                    let src = tab_dnd::drag_source(tab_el, focused_pane, entity, i, title, cwd, chrome.is_dark);
+                    tab_dnd::drop_zone(src, 1000 + i as u64, tab_dnd::DropTarget::TabSlot(i))
+                },
+            )
+        } else {
+            let (full_loc, _) = self.active_location();
+            let title_fg = lume::title_bar_fg(chrome.is_dark);
+            let label = if self.title.is_empty() { full_loc } else { self.title.clone() };
+            widget::container(
+                lume_ui::text::emphasized(label, lume_ui::text::Style::Subheadline)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .class(cosmic::style::Text::Color(title_fg)),
+            )
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .clip(true)
+            .into()
+        };
+
+        let more_btn = header_icon_btn(lume::icons::more(), self.menu, chrome, Message::MenuToggle);
+        let win_menu = lume_ui::lights::window_menu_button(chrome.is_dark, Message::WindowMenu);
+        let right = widget::container(
+            widget::row::with_children(vec![more_btn, win_menu])
+                .spacing(4)
+                .align_y(Alignment::Center),
+        )
+        .width(SIDE_SLOT_W)
+        .align_x(Alignment::End)
+        .align_y(Alignment::Center);
+
+        let bar_row = widget::container(
+            widget::row::with_children(vec![lights.into(), center, right.into()])
+                .spacing(12)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+        )
+        .padding([0.0, 12.0])
+        .width(Length::Fill)
+        .height(lume::HEADER_UNIFIED_H - 1.0);
+
+        let header_drop_lit = matches!(
+            self.tab_drop_hover,
+            Some(tab_dnd::DropTarget::Header | tab_dnd::DropTarget::TabSlot(_))
+        );
+        let div_color = if header_drop_lit { chrome.accent } else { chrome.div };
+        let bar = widget::column::with_children(vec![
+            widget::mouse_area(bar_row).on_press(Message::Drag).into(),
+            hairline_h(div_color),
+        ]);
+
+        let header_box: Element<'a, Message> = widget::container(bar)
+            .width(Length::Fill)
+            .height(lume::HEADER_UNIFIED_H)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(bar_bg)),
+                text_color: Some(chrome.fg),
+                icon_color: Some(chrome.fg_sec),
+                border: if header_drop_lit {
+                    Border { width: 1.5, color: Color { a: 0.72, ..chrome.accent }, radius: 0.0.into() }
+                } else {
+                    Border::default()
+                },
+                ..Default::default()
+            })))
+            .into();
+        tab_dnd::drop_zone(header_box, 2000, tab_dnd::DropTarget::Header)
+    }
+
+    /// Floating LumeOS vertical sessions sidebar (`220 px`, `radius 12 px`,
+    /// `1 px` hairline border, matching `docs/term-lume.html` `.vert-sidebar`).
+    fn sidebar_view<'a>(
+        &'a self,
+        tabs: &'a segmented_button::Model<segmented_button::SingleSelect>,
+        chrome: TermChrome,
+    ) -> Element<'a, Message> {
+        let active = tabs.active();
+        let count = tabs.iter().count();
+        let closable = count > 1 || self.pane_model.panes.panes.len() > 1;
+
+        let header = widget::container(
+            widget::row::with_children(vec![
+                lume_ui::text::emphasized("SESSIONS", lume_ui::text::Style::Footnote)
+                    .class(cosmic::style::Text::Color(chrome.fg_ter))
+                    .width(Length::Fill)
+                    .into(),
+                lume_ui::text::mono(format!("{count}"), lume_ui::text::Style::Footnote)
+                    .class(cosmic::style::Text::Color(chrome.fg_ter))
+                    .into(),
+            ])
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 8, 4, 8]);
+
+        let focused_pane = self.pane_model.focused();
+        let items: Vec<Element<'a, Message>> = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, entity)| {
+                let is_active = entity == active;
+                let title = tabs.text(entity).unwrap_or(NEW_TAB_TITLE);
+                let cwd_opt = self.tab_cwds.get(&entity).cloned();
+                let cwd = cwd_opt
+                    .as_deref()
+                    .map(lume::shorten_home)
+                    .unwrap_or_else(|| "~".to_string());
+                let dot_color = if is_active { chrome.status_green } else { chrome.status_blue };
+
+                let labels = widget::column::with_children(vec![
+                    lume_ui::text::emphasized(title, lume_ui::text::Style::Callout)
+                        .wrapping(Wrapping::None)
+                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                        .class(cosmic::style::Text::Color(if is_active { chrome.fg } else { chrome.fg_sec }))
+                        .into(),
+                    lume_ui::text::mono(cwd, lume_ui::text::Style::Footnote)
+                        .wrapping(Wrapping::None)
+                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                        .class(cosmic::style::Text::Color(chrome.fg_ter))
+                        .into(),
+                ])
+                .spacing(2)
+                .width(Length::Fill);
+
+                let mut row_items: Vec<Element<'a, Message>> = vec![status_dot(dot_color), labels.into()];
+                if closable {
+                    row_items.push(widget::Space::new().width(18.0).into());
+                }
+                let btn = widget::button::custom(
+                    widget::row::with_children(row_items)
+                        .spacing(8)
+                        .padding([7, 9])
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(0)
+                .class(sidebar_item_class(is_active, chrome))
+                .on_press(Message::TabActivate(entity));
+
+                let row_el: Element<'a, Message> = if closable {
+                    let close_btn = widget::button::custom(widget::icon::icon(lume::icons::close()).size(10))
+                        .width(18.0)
+                        .height(18.0)
+                        .padding(4.0)
+                        .class(small_icon_class(chrome, 5.0))
+                        .on_press(Message::TabClose(Some(entity)));
+                    let overlay = widget::container(close_btn)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding([0, 7])
+                        .align_x(Alignment::End)
+                        .align_y(Alignment::Center);
+                    iced::widget::hover(btn, overlay)
+                } else {
+                    btn.into()
+                };
+                let src = tab_dnd::drag_source(
+                    row_el,
+                    focused_pane,
+                    entity,
+                    i,
+                    title.to_string(),
+                    cwd_opt,
+                    chrome.is_dark,
+                );
+                tab_dnd::drop_zone(src, 1500 + i as u64, tab_dnd::DropTarget::TabSlot(i))
+            })
+            .collect();
+
+        let list = widget::scrollable(widget::column::with_children(items).spacing(4).width(Length::Fill))
+            .direction(lume_ui::thin_scrollbar())
+            .class(cosmic::style::iced::Scrollable::Minimal)
+            .height(Length::Fill);
+
+        let new_btn = widget::button::custom(
+            widget::row::with_children(vec![
+                widget::icon::icon(lume::icons::add()).size(13).into(),
+                lume_ui::text::emphasized("New Session", lume_ui::text::Style::Callout).into(),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(28.0)
+        .padding([0, 10])
+        .class(sidebar_new_class(chrome))
+        .on_press(Message::TabNew);
+
+        let footer = widget::column::with_children(vec![
+            hairline_h(chrome.div),
+            widget::container(new_btn).padding([8, 0, 0, 0]).width(Length::Fill).into(),
+        ]);
+
+        let panel = widget::container(
+            widget::column::with_children(vec![header.into(), list.into(), footer.into()])
+                .spacing(4)
+                .height(Length::Fill),
+        )
+        .width(Length::Fixed(lume::SIDEBAR_W))
+        .height(Length::Fill)
+        .padding([10, 8])
+        .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(chrome.sidebar_bg)),
+            text_color: Some(chrome.fg),
+            icon_color: Some(chrome.fg_sec),
+            border: Border { radius: 12.0.into(), width: 1.0, color: chrome.div },
+            ..Default::default()
+        })));
+
+        widget::container(panel).padding([8, 4, 8, 8]).height(Length::Fill).into()
+    }
+
+    /// Subtle 24 px bottom status bar matching `term-unified-header.html`:
+    /// left: green dot + shell · full cwd; right: tab/pane counts + font & grid.
+    fn status_bar_view(&self, chrome: TermChrome) -> Element<'_, Message> {
+        let (full_dir, _) = self.active_location();
+        let pane_count = self.pane_model.panes.panes.len();
+        let tab_count = self.pane_model.active().map(|t| t.iter().count()).unwrap_or(1);
+        let (cols, rows, effective_pt) = self
+            .active_terminal()
+            .map(|t| {
+                let t = t.lock().unwrap();
+                let sz = t.size();
+                let base = f32::from(self.config.font_size.max(1));
+                let step = f32::from(self.config.font_size_zoom_step_mul_100) / 100.0;
+                let pt = (base + f32::from(t.zoom_adj()) * step).max(6.0).round() as u16;
+                (sz.columns(), sz.screen_lines(), pt)
+            })
+            .unwrap_or((80, 24, self.config.font_size));
+
+        let shell_name = std::env::var("SHELL")
+            .ok()
+            .and_then(|s| s.rsplit('/').next().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "sh".to_string());
+
+        let tabs_lbl = if tab_count == 1 { "1 aba".to_string() } else { format!("{tab_count} abas") };
+        let panes_lbl = if pane_count == 1 { "1 painel".to_string() } else { format!("{pane_count} painéis") };
+
+        let left = widget::row::with_children(vec![
+            status_dot(chrome.status_green),
+            lume_ui::text::mono(format!("{shell_name} · {full_dir}"), lume_ui::text::Style::Subheadline)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .class(cosmic::style::Text::Color(chrome.fg_sec))
+                .into(),
+        ])
+        .spacing(7)
+        .align_y(Alignment::Center);
+
+        let right: Vec<Element<'_, Message>> = vec![
+            lume_ui::text::mono(format!("{tabs_lbl} · {panes_lbl}"), lume_ui::text::Style::Subheadline)
+                .class(cosmic::style::Text::Color(chrome.fg_sec))
+                .into(),
+            lume_ui::text::mono(format!("{} {}pt", self.config.font_name, effective_pt), lume_ui::text::Style::Subheadline)
+                .class(cosmic::style::Text::Color(chrome.fg_ter))
+                .into(),
+            lume_ui::text::mono(format!("{cols} × {rows}"), lume_ui::text::Style::Subheadline)
+                .class(cosmic::style::Text::Color(chrome.fg_ter))
+                .into(),
+        ];
+
+        let bar_bg = lume::glass_bar_bg(chrome.is_dark);
+        let inner = widget::container(
+            widget::row::with_children(vec![
+                widget::container(left).width(Length::Fill).clip(true).into(),
+                widget::row::with_children(right).spacing(12).align_y(Alignment::Center).into(),
+            ])
+            .spacing(12)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+        )
+        .padding([0, 13])
+        .width(Length::Fill)
+        .height(lume::STATUS_BAR_H - 1.0);
+
+        widget::container(widget::column::with_children(vec![hairline_h(chrome.div), inner.into()]))
+            .width(Length::Fill)
+            .height(lume::STATUS_BAR_H)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(bar_bg)),
+                text_color: Some(chrome.fg_sec),
+                ..Default::default()
+            })))
+            .into()
+    }
+
+    /// Floating Ghostty-style Find bar (`Ctrl+Shift+F`, `docs/term-lume.html` `.find-pop`):
+    /// top-right card, 12 px radius, 1 px hairline edge, clean shadow, match counter,
+    /// `↑` / `↓` / `×`.
+    fn find_bar(&self, chrome: TermChrome) -> Element<'_, Message> {
         let shift = self.modifiers.contains(Modifiers::SHIFT);
-        let input = widget::text_input::search_input("Find…", &self.find_value)
+        let input = widget::text_input::text_input("Find in scrollback…", &self.find_value)
             .id(self.find_id.clone())
             .on_input(Message::FindValue)
             .on_submit(move |_| if shift { Message::FindNext } else { Message::FindPrevious })
-            .width(Length::Fixed(300.0));
+            .width(Length::Fill);
+
         let count = match self.find_count {
             Some((i, n)) if n >= FIND_COUNT_MAX => format!("{i}/{n}+"),
             Some((i, n)) => format!("{i}/{n}"),
             None => "0/0".to_string(),
         };
+
         let row = widget::row::with_children(vec![
-            input.into(),
-            widget::container(lume_ui::text::body(count))
-                .padding([0, 8])
-                .class(cosmic::style::Container::Custom(Box::new(|theme| {
-                    let mut c: iced::Color = theme.cosmic().on_bg_color().into();
-                    c.a *= 0.6;
-                    cosmic::iced::widget::container::Style { text_color: Some(c), ..Default::default() }
+            widget::container(widget::icon::icon(lume::icons::find()).size(13))
+                .padding([0, 2, 0, 4])
+                .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                    icon_color: Some(chrome.fg_sec),
+                    ..Default::default()
                 })))
                 .into(),
-            lume_ui::header_icon("go-up-symbolic", Some(Message::FindPrevious)),
-            lume_ui::header_icon("go-down-symbolic", Some(Message::FindNext)),
-            lume_ui::header_icon("window-close-symbolic", Some(Message::Find(false))),
+            input.into(),
+            widget::container(
+                lume_ui::text::mono(count, lume_ui::text::Style::Subheadline)
+                    .class(cosmic::style::Text::Color(chrome.fg_sec)),
+            )
+            .padding([0, 4])
+            .into(),
+            find_nav_btn(lume::icons::arrow_up(), chrome, Message::FindPrevious),
+            find_nav_btn(lume::icons::arrow_down(), chrome, Message::FindNext),
+            find_nav_btn(lume::icons::close(), chrome, Message::Find(false)),
         ])
-        .spacing(2)
-        .align_y(iced::Alignment::Center);
+        .spacing(4)
+        .align_y(Alignment::Center);
+
         let card = widget::container(row)
-            .padding(8)
-            .class(cosmic::style::Container::Custom(Box::new(|theme| {
-                let cosmic = theme.cosmic();
-                let mut edge: iced::Color = cosmic.on_bg_color().into();
-                edge.a = 0.14;
-                cosmic::iced::widget::container::Style {
-                    background: Some(iced::Background::Color(cosmic.primary(theme.transparent).base.into())),
-                    text_color: Some(cosmic.on_bg_color().into()),
-                    icon_color: Some(cosmic.on_bg_color().into()),
-                    border: iced::Border { radius: lume_ui::tokens::RADIUS_GROUP.into(), width: 1.0, color: edge },
-                    shadow: iced::Shadow {
-                        color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                        offset: iced::Vector::new(0.0, 4.0),
-                        blur_radius: 16.0,
-                    },
-                    ..Default::default()
-                }
+            .width(Length::Fixed(348.0))
+            .padding([6, 8])
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(chrome.popover_bg)),
+                text_color: Some(chrome.fg),
+                icon_color: Some(chrome.fg_sec),
+                border: Border { radius: 12.0.into(), width: 1.0, color: chrome.edge },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if chrome.is_dark { 0.42 } else { 0.18 }),
+                    offset: Vector::new(0.0, 12.0),
+                    blur_radius: 32.0,
+                },
+                ..Default::default()
             })));
         let card = widget::mouse_area(card).interaction(iced::mouse::Interaction::Idle).on_press(Message::FindFocus);
         let p = self.find_anim.map(|a| a.value()).unwrap_or(1.0);
         widget::container(lume_ui::appear(card, p, -6.0, 0.97))
-            .padding([10, 14])
+            .padding([10, 12])
             .width(Length::Fill)
-            .align_x(iced::Alignment::End)
+            .align_x(Alignment::End)
             .into()
+    }
+
+    fn panes_view(&self, chrome: TermChrome, now: std::time::Instant) -> Element<'_, Message> {
+        let pane_count = self.pane_model.panes.panes.len();
+        let focused_pane = self.pane_model.focused();
+        let pad = f32::from(self.lume.padding);
+        // When opaque (100%), let terminal_box paint opaque directly (fast path);
+        // when translucent (< 100%), root container paints `chrome.bg` at the
+        // target alpha and terminal_box keeps its default quad at 0.0 to avoid
+        // double-alpha stacking while preserving cell backgrounds & borders.
+        let box_opacity = if self.lume.opacity >= lume::MAX_OPACITY { 1.0 } else { 0.0 };
+
+        let stage: Element<'_, Message> = if pane_count == 1 {
+            let body: Element<'_, Message> = if let Some(tabs) = self.pane_model.active()
+                && let Some(terminal) = tabs.data::<Mutex<Terminal>>(tabs.active())
+            {
+                let terminal_id = self.focused_terminal_id();
+                let tb: Element<'_, Message> = terminal_box(terminal, &self.key_binds)
+                    .id(terminal_id)
+                    .disabled(self.prefs.is_some() || self.menu)
+                    .on_context_menu(move |menu| Message::ContextMenu(focused_pane, menu))
+                    .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
+                    .on_window_focused(|| Message::WindowFocused)
+                    .on_window_unfocused(|| Message::WindowUnfocused)
+                    .cursor_animation(self.cursor_animation)
+                    .opacity(box_opacity)
+                    .padding(pad)
+                    .sharp_corners(true)
+                    .show_headerbar(true)
+                    .into();
+                if self.lume.chrome_mode == ChromeMode::Tabs {
+                    lume_ui::tab_entrance(tb, self.tab_motion.content(now), move |_| chrome.bg)
+                } else {
+                    tb
+                }
+            } else {
+                widget::Space::new().width(Length::Fill).height(Length::Fill).into()
+            };
+            let pane_body: Element<'_, Message> = if self.find {
+                iced::widget::Stack::with_children(vec![body, self.find_bar(chrome)])
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                body
+            };
+            let drop_lit = self.tab_drop_hover == Some(tab_dnd::DropTarget::Pane(focused_pane));
+            let wrapped: Element<'_, Message> = if drop_lit {
+                widget::container(pane_body)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                        border: Border { width: 2.0, color: chrome.accent, radius: 0.0.into() },
+                        ..Default::default()
+                    })))
+                    .into()
+            } else {
+                pane_body
+            };
+            tab_dnd::drop_zone(wrapped, 3000, tab_dnd::DropTarget::Pane(focused_pane))
+        } else {
+            let pane_order: Vec<pane_grid::Pane> = self.pane_model.panes.panes.keys().copied().collect();
+            let grid = PaneGrid::new(&self.pane_model.panes, |pane, tab_model, is_maximized| {
+                let pane_slot = pane_order.iter().position(|p| *p == pane).unwrap_or(0);
+                let entity = tab_model.active();
+                let terminal_id = self.terminal_ids.get(&pane).cloned().unwrap_or_else(widget::Id::unique);
+                let is_focused = pane == focused_pane;
+                let pane_title = tab_model.text(entity).unwrap_or(NEW_TAB_TITLE);
+                let pane_cwd = self
+                    .tab_cwds
+                    .get(&entity)
+                    .map(|p| lume::dir_basename(p))
+                    .unwrap_or_else(|| pane_title.to_string());
+                let header_label = if pane_title.is_empty() || pane_title == NEW_TAB_TITLE {
+                    pane_cwd
+                } else {
+                    pane_title.to_string()
+                };
+
+                let dot_color = if is_focused { chrome.status_green } else { chrome.fg_ter };
+                let title_el = widget::row::with_children(vec![
+                    status_dot(dot_color),
+                    lume_ui::text::mono(header_label, lume_ui::text::Style::Footnote)
+                        .wrapping(Wrapping::None)
+                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                        .class(cosmic::style::Text::Color(if is_focused { chrome.fg } else { chrome.fg_sec }))
+                        .into(),
+                ])
+                .spacing(6)
+                .align_y(Alignment::Center);
+
+                let find_active = self.find && self.find_pane == Some(pane);
+                let controls = widget::row::with_children(vec![
+                    pane_mini_btn(lume::icons::find(), find_active, chrome, Message::PaneFind(pane)),
+                    pane_mini_btn(lume::icons::split(), false, chrome, Message::PaneSplitTarget(pane, pane_grid::Axis::Vertical)),
+                    pane_mini_btn(lume::icons::split_h(), false, chrome, Message::PaneSplitTarget(pane, pane_grid::Axis::Horizontal)),
+                    pane_mini_btn(
+                        if is_maximized { lume::icons::restore() } else { lume::icons::maximize() },
+                        is_maximized,
+                        chrome,
+                        Message::PaneMaximizeTarget(pane),
+                    ),
+                    pane_mini_btn(lume::icons::close(), false, chrome, Message::PaneCloseTarget(pane)),
+                ])
+                .spacing(2)
+                .align_y(Alignment::Center);
+
+                let bar_bg = if is_focused {
+                    lume::glass_bar_bg(chrome.is_dark)
+                } else {
+                    chrome.chrome_bg
+                };
+                let bar_border = chrome.div;
+                let title_bar = pane_grid::TitleBar::new(
+                    widget::container(title_el)
+                        .height(lume::PANE_HEADER_H)
+                        .align_y(Alignment::Center)
+                        .clip(true),
+                )
+                .controls(pane_grid::Controls::new(
+                    widget::container(controls)
+                        .height(lume::PANE_HEADER_H)
+                        .align_y(Alignment::Center),
+                ))
+                .always_show_controls()
+                .padding([0.0, 8.0])
+                .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                    background: Some(Background::Color(bar_bg)),
+                    border: Border { width: 1.0, color: bar_border, radius: 0.0.into() },
+                    ..Default::default()
+                })));
+
+                let raw_term: Element<'_, Message> = if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
+                    let drop_lit = self.tab_drop_hover == Some(tab_dnd::DropTarget::Pane(pane));
+                    let pane_border = Border {
+                        width: if drop_lit { 2.0 } else { 1.0 },
+                        color: if drop_lit {
+                            chrome.accent
+                        } else if is_focused {
+                            Color { a: 0.42, ..chrome.accent }
+                        } else {
+                            chrome.div
+                        },
+                        radius: 0.0.into(),
+                    };
+                    terminal_box(terminal, &self.key_binds)
+                        .id(terminal_id)
+                        .disabled(self.prefs.is_some() || self.menu)
+                        .on_context_menu(move |menu| Message::ContextMenu(pane, menu))
+                        .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
+                        .on_window_focused(|| Message::WindowFocused)
+                        .on_window_unfocused(|| Message::WindowUnfocused)
+                        .cursor_animation(self.cursor_animation)
+                        .opacity(box_opacity)
+                        .padding(pad)
+                        .sharp_corners(true)
+                        .show_headerbar(true)
+                        .border(pane_border)
+                        .into()
+                } else {
+                    widget::Space::new().width(Length::Fill).height(Length::Fill).into()
+                };
+
+                let content: Element<'_, Message> = if find_active {
+                    iced::widget::Stack::with_children(vec![raw_term, self.find_bar(chrome)])
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                } else {
+                    raw_term
+                };
+                let content = tab_dnd::drop_zone(content, 3000 + pane_slot as u64, tab_dnd::DropTarget::Pane(pane));
+
+                pane_grid::Content::new(content).title_bar(title_bar)
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .spacing(1.0)
+            .on_click(Message::PaneClicked)
+            .on_resize(6, Message::PaneResized)
+            .on_drag(Message::PaneDragged);
+            grid.into()
+        };
+
+        stage
     }
 
     fn with_terminal(&self, pane: pane_grid::Pane, entity: segmented_button::Entity, f: impl FnOnce(&mut Terminal)) {
@@ -586,16 +1360,18 @@ impl App {
                         tabs.text_set(entity, title);
                     }
                 }
+                self.refresh_cwd(pane, entity);
                 return self.update_title();
             }
             TermEvent::ResetTitle => {
                 if let Some(tabs) = self.pane_model.panes.get_mut(pane) {
                     tabs.text_set(entity, NEW_TAB_TITLE);
                 }
+                self.refresh_cwd(pane, entity);
                 return self.update_title();
             }
             TermEvent::MouseCursorDirty | TermEvent::Wakeup => self.with_terminal(pane, entity, |t| t.needs_update = true),
-            TermEvent::Exit => return self.close_tab(Some(entity)),
+            TermEvent::Exit => return self.close_tab_in(pane, Some(entity)),
             _ => {}
         }
         Task::none()
@@ -616,18 +1392,41 @@ impl Application for App {
         &mut self.core
     }
 
+    fn style(&self) -> Option<iced::theme::Style> {
+        let theme = self.core.system_theme();
+        let chrome = self.chrome();
+        let background_color = if self.lume.opacity >= lume::MAX_OPACITY || chrome.bg.a >= 0.999 {
+            chrome.bg
+        } else {
+            Color::TRANSPARENT
+        };
+        Some(iced::theme::Style {
+            background_color,
+            icon_color: theme.cosmic().on_bg_color().into(),
+            text_color: theme.cosmic().on_bg_color().into(),
+        })
+    }
+
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
         set_monospace_family(&flags.config.font_name);
         let all_palettes = palettes::all(&flags.config);
-        let app = App {
+        let pane_model = TerminalPaneGrid::new(segmented_button::ModelBuilder::default().build());
+        let mut terminal_ids = HashMap::new();
+        terminal_ids.insert(pane_model.focused(), widget::Id::unique());
+
+        let mut app = App {
             core,
             key_binds: key_binds(&flags.config),
             term_font: term_font(&flags.config.font_name),
             config: flags.config,
-            pane_model: TerminalPaneGrid::new(segmented_button::ModelBuilder::default().build()),
+            look: lume_ui::theme::current(),
+            lume: flags.lume_prefs,
+            pane_model,
+            terminal_ids,
+            tab_cwds: HashMap::new(),
             term_tx: None,
             themes: palettes::themes(&all_palettes),
             palettes: all_palettes,
@@ -635,33 +1434,36 @@ impl Application for App {
             draft: None,
             startup_options: flags.startup_options,
             term_config: flags.term_config,
-            terminal_id: widget::Id::unique(),
             cursor_animation: cursor_animation(),
             window_focused: true,
+            lights: lume_ui::lights::State::default(),
             title: NEW_TAB_TITLE.to_string(),
             modifiers: Modifiers::empty(),
             find: false,
+            find_pane: None,
             find_value: String::new(),
             find_id: widget::Id::unique(),
             find_count: None,
+            menu: false,
+            menu_anim: None,
             config_handler: flags.config_handler,
             prefs: None,
             font_names: prefs::monospace_families(),
             prefs_anim: None,
-            menu: false,
-            menu_anim: None,
+            prefs_close_hover: false,
             find_anim: None,
             tab_motion: lume_ui::TabMotion::new(0, 1, lume_ui::anim::shell_animations()),
+            win_size: iced::Size::new(960.0, 640.0),
+            applied_blur: None,
+            tab_dragging: None,
+            tab_dnd_local_drop: false,
+            tab_drop_hover: None,
         };
-        let mut app = app;
         app.adopt_lume_palettes();
-        (app, Task::none())
+        let blur_task = app.sync_blur_region();
+        (app, blur_task)
     }
 
-    // The mode (dark, light) changed: the open terminals take the other
-    // palette at once; the header, tabs and menus follow the theme by
-    // themselves. libcosmic calls these before it stores the new theme, so
-    // the palette is picked in a message that comes after.
     fn system_theme_update(&mut self, _keys: &[&'static str], _theme: &cosmic::cosmic_theme::Theme) -> Task<Message> {
         cosmic::task::message(Message::SystemTheme)
     }
@@ -680,7 +1482,8 @@ impl Application for App {
 
     fn on_escape(&mut self) -> Task<Message> {
         if self.menu {
-            return self.update(Message::MenuClose);
+            self.menu_set(false);
+            return self.focus_terminal();
         }
         if self.prefs.is_some() {
             return self.prefs_update(prefs::PrefsMsg::Close);
@@ -696,108 +1499,83 @@ impl Application for App {
         self.track_tab();
         task
     }
+
     fn view(&self) -> Element<'_, Message> {
-        let space_xxs = self.core.system_theme().cosmic().spacing.space_xxs;
-        let pane = self.pane_model.focused();
         let Some(tabs) = self.pane_model.active() else {
             return widget::Space::new().width(Length::Fill).height(Length::Fill).into();
         };
-
-        // The tabs' capsule across the header, a lone tab too, with the
-        // new-tab button beside it (macOS Tahoe's Finder); the header takes
-        // the terminal's own background, so they read as one surface.
-        let active = tabs.active();
         let now = std::time::Instant::now();
-        let center = lume_ui::header_tabs(
-            tabs.iter()
-                .enumerate()
-                .map(|(i, entity)| lume_ui::HeaderTab {
-                    label: tabs.text(entity).unwrap_or(NEW_TAB_TITLE),
-                    active: entity == active,
-                    glow: self.tab_motion.name(i, now),
-                    on_select: Message::TabActivate(entity),
-                    on_close: Message::TabClose(Some(entity)),
-                })
-                .collect(),
-            self.tab_motion.edges(now),
-        );
-        let background = tabs
-            .data::<Mutex<Terminal>>(active)
-            .map(|t| {
-                let t = t.lock().unwrap();
-                let [r, g, b, _] = t.metadata_set[t.default_attrs().metadata].bg.as_rgba();
-                iced::Color::from_rgb8(r, g, b)
-            })
-            .unwrap_or_else(|| self.core.system_theme().cosmic().bg_color().into());
-        // No close button: windows close with the Hyprland shortcut. No
-        // menu button either: the menu opens on a right click.
-        let row = widget::row::with_children(vec![
-            center,
-            lume_ui::header_round_button(lume_ui::icons::add(), false, Message::TabNew),
-        ])
-        .spacing(lume_ui::tokens::TAB_ADD_GAP)
-        .align_y(iced::Alignment::Center);
-        let header = lume_ui::header_bar_compact(row.into(), Message::Drag, background);
+        let chrome = self.chrome();
+        let header = self.header_view(tabs, chrome, now);
+        let panes = self.panes_view(chrome, now);
 
-        let mut column = widget::column::with_capacity(2).push(header);
-        if let Some(terminal) = tabs.data::<Mutex<Terminal>>(tabs.active()) {
-            let terminal: Element<'_, Message> = terminal_box(terminal, &self.key_binds)
-                .id(self.terminal_id.clone())
-                .on_context_menu(move |menu| Message::ContextMenu(pane, menu))
-                .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
-                .on_window_focused(|| Message::WindowFocused)
-                .on_window_unfocused(|| Message::WindowUnfocused)
-                .cursor_animation(self.cursor_animation)
-                // Opaque: no alpha of its own (COSMIC Terminal's opacity is
-                // not used), white in the light mode.
-                .opacity(1.0)
-                .padding(space_xxs)
-                .show_headerbar(true)
-                .into();
-            // A switch brings the new terminal in from the side it was
-            // reached by, on the terminal's own background (as the header).
-            let entrance = lume_ui::tab_entrance(terminal, self.tab_motion.content(now), move |_| background);
-            let terminal: Element<'_, Message> = widget::container(entrance)
+        let body: Element<'_, Message> = if self.lume.chrome_mode == ChromeMode::Sidebar {
+            widget::row::with_children(vec![self.sidebar_view(tabs, chrome), panes])
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| widget::container::Style {
-                    background: Some(iced::Background::Color(background)),
-                    ..Default::default()
-                })))
-                .into();
-            column = column.push(if self.find {
-                iced::widget::Stack::with_children(vec![terminal, self.find_bar()])
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            } else {
-                terminal
-            });
+                .into()
+        } else {
+            panes
+        };
+
+        let content_surface = widget::container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(chrome.bg)),
+                text_color: Some(chrome.fg),
+                icon_color: Some(chrome.fg_sec),
+                ..Default::default()
+            })));
+
+        // Root stays transparent so both the unified topbar and the bottom
+        // status bar show real compositor frosted glass with the exact same tint.
+        let mut column = widget::column::with_capacity(3).push(header).push(content_surface);
+        if self.lume.show_status_bar {
+            column = column.push(self.status_bar_view(chrome));
         }
+        let root: Element<'_, Message> = widget::container(column)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: None,
+                text_color: Some(chrome.fg),
+                icon_color: Some(chrome.fg_sec),
+                ..Default::default()
+            })))
+            .into();
+
         if self.menu {
-            return iced::widget::Stack::with_children(vec![column.into(), self.menu_view()])
+            iced::widget::Stack::with_children(vec![root, self.menu_view(chrome)])
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
+                .into()
+        } else {
+            root
         }
-        column.into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
         struct TermEvents;
         struct ConfigWatch;
         // Frames only while something animates.
+        let pill_motion = self.lume.chrome_mode == ChromeMode::Tabs
+            && self.pane_model.panes.panes.len() == 1
+            && self.tab_motion.running(std::time::Instant::now());
         let animating = self.prefs_anim.is_some()
-            || self.menu_anim.is_some()
             || self.find_anim.is_some()
-            || self.tab_motion.running(std::time::Instant::now());
+            || self.menu_anim.is_some()
+            || pill_motion;
         Subscription::batch([
             if animating { iced::window::frames().map(|_| Message::Frame) } else { Subscription::none() },
+            lume_ui::theme::subscription().map(Message::Look),
+            lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
             event::listen_with(|event, _status, _window| match event {
                 Event::Keyboard(KeyEvent::KeyPressed { key, physical_key, modifiers, .. }) => {
                     Some(Message::Key(modifiers, physical_key, key))
                 }
                 Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
+                Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
                 _ => None,
             }),
             Subscription::run_with(TypeId::of::<TermEvents>(), |_| {
@@ -817,6 +1595,13 @@ impl Application for App {
 }
 
 impl App {
+    /// Temporarily a no-op while blur & transparency are locked OFF (window is
+    /// opaque with `transparent(false)` and `no_blur = true`).
+    fn sync_blur_region(&mut self) -> Task<Message> {
+        self.applied_blur = None;
+        Task::none()
+    }
+
     fn update_body(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::TermEventTx(tx) => {
@@ -827,7 +1612,7 @@ impl App {
                 }
             }
             Message::TermEvent(pane, entity, event) => return self.on_term_event(pane, entity, event),
-            Message::Key(_, _, _) if self.prefs.is_some() || self.menu => {}
+            Message::Key(_, _, _) if self.prefs.is_some() => {}
             Message::Key(modifiers, physical, key) => {
                 let hit = self
                     .key_binds
@@ -851,15 +1636,150 @@ impl App {
                     return self.config_applied();
                 }
             }
+            Message::Look(palette) => {
+                let mode_changed = self.look.dark != palette.dark;
+                self.look = palette;
+                let blur_task = self.sync_blur_region();
+                if mode_changed && self.config.app_theme == AppTheme::System {
+                    return Task::batch([
+                        cosmic::command::set_theme(self.config.app_theme.theme()),
+                        self.config_applied(),
+                        blur_task,
+                    ]);
+                }
+                return blur_task;
+            }
             Message::SystemTheme => return self.config_applied(),
             Message::TabNew => return self.new_tab(),
             Message::TabActivate(entity) => {
                 if let Some(tabs) = self.pane_model.active_mut() {
                     tabs.activate(entity);
                 }
+                self.refresh_active_cwd();
                 return Task::batch([self.update_title(), self.focus_terminal()]);
             }
             Message::TabClose(entity) => return self.close_tab(entity),
+            Message::TabDragStart(pane, entity) => {
+                self.refresh_cwd(pane, entity);
+                self.tab_dragging = Some((pane, entity));
+                self.tab_dnd_local_drop = false;
+            }
+            Message::TabDragCancel => {
+                self.tab_dragging = None;
+                self.tab_dnd_local_drop = false;
+                self.tab_drop_hover = None;
+            }
+            Message::TabDragFinish(pane, entity) => {
+                self.tab_dragging = None;
+                self.tab_drop_hover = None;
+                if !std::mem::take(&mut self.tab_dnd_local_drop) {
+                    // Accepted by another lume-term window: close the moved tab here.
+                    return self.close_tab_in(pane, Some(entity));
+                }
+            }
+            Message::TabDropHover(target) => {
+                self.tab_drop_hover = target;
+            }
+            Message::TabDrop(target, data, _action) => {
+                self.tab_drop_hover = None;
+                let Some(transfer) = data else {
+                    return Task::none();
+                };
+                let (dst_pane, dst_slot) = match target {
+                    tab_dnd::DropTarget::TabSlot(slot) => (self.pane_model.focused(), Some(slot)),
+                    tab_dnd::DropTarget::Header => (self.pane_model.focused(), None),
+                    tab_dnd::DropTarget::Pane(p) => (p, None),
+                };
+                if transfer.source_pid == std::process::id() {
+                    self.tab_dnd_local_drop = true;
+                    let src = self.tab_dragging.or_else(|| {
+                        let p = self.pane_model.focused();
+                        let e = self.pane_model.panes.get(p)?.iter().nth(transfer.tab_idx)?;
+                        Some((p, e))
+                    });
+                    let Some((src_pane, src_entity)) = src else {
+                        return Task::none();
+                    };
+                    if dst_pane == src_pane {
+                        if let Some(slot) = dst_slot
+                            && let Some(tabs) = self.pane_model.panes.get_mut(src_pane)
+                        {
+                            let len = tabs.iter().count();
+                            let clamped = slot.min(len.saturating_sub(1));
+                            let _ = tabs.position_set(src_entity, clamped as u16);
+                            tabs.activate(src_entity);
+                        }
+                        return Task::batch([self.update_title(), self.focus_terminal()]);
+                    }
+                    let open_task = self.open_tab_at(dst_pane, transfer.cwd, transfer.title, dst_slot);
+                    let close_task = self.close_tab_in(src_pane, Some(src_entity));
+                    return Task::batch([open_task, close_task]);
+                }
+                return self.open_tab_at(dst_pane, transfer.cwd, transfer.title, dst_slot);
+            }
+            Message::PaneSplit(axis) => return self.split_pane(axis),
+            Message::PaneSplitTarget(pane, axis) => return self.split_pane_target(pane, axis),
+            Message::PaneFind(pane) => {
+                self.pane_model.set_focus(pane);
+                self.refresh_active_cwd();
+                let open = !(self.find && self.find_pane == Some(pane));
+                return self.update(Message::Find(open));
+            }
+            Message::PaneMaximizeTarget(pane) => {
+                self.pane_model.set_focus(pane);
+                if self.pane_model.panes.maximized() == Some(pane) {
+                    self.pane_model.panes.restore();
+                } else {
+                    self.pane_model.panes.maximize(pane);
+                }
+                return self.focus_terminal();
+            }
+            Message::PaneCloseTarget(pane) => {
+                return self.close_tab_in(pane, None);
+            }
+            Message::MenuToggle => {
+                let open = !self.menu;
+                self.menu_set(open);
+                if !open {
+                    return self.focus_terminal();
+                }
+            }
+            Message::MenuClose => {
+                self.menu_set(false);
+                return self.focus_terminal();
+            }
+            Message::FromMenu(inner) => {
+                self.menu = false;
+                self.menu_anim = None;
+                return self.update(*inner);
+            }
+            Message::PaneClicked(pane) => {
+                self.pane_model.set_focus(pane);
+                self.refresh_active_cwd();
+                return Task::batch([self.update_title(), self.focus_terminal()]);
+            }
+            Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
+                self.pane_model.panes.resize(split, ratio);
+            }
+            Message::PaneDragged(pane_grid::DragEvent::Dropped { pane, target }) => {
+                self.pane_model.panes.drop(pane, target);
+            }
+            Message::PaneDragged(_) => {}
+            Message::PaneFocusAdjacent(direction) => {
+                if let Some(adjacent) = self.pane_model.panes.adjacent(self.pane_model.focused(), direction) {
+                    self.pane_model.set_focus(adjacent);
+                    self.refresh_active_cwd();
+                    return Task::batch([self.update_title(), self.focus_terminal()]);
+                }
+            }
+            Message::PaneToggleMaximized => {
+                if self.pane_model.panes.maximized().is_some() {
+                    self.pane_model.panes.restore();
+                } else {
+                    self.pane_model.panes.maximize(self.pane_model.focused());
+                }
+                return self.focus_terminal();
+            }
             Message::Copy => {
                 let text = self.active_terminal().and_then(|t| t.lock().unwrap().term.lock().selection_to_string());
                 if let Some(text) = text {
@@ -915,43 +1835,47 @@ impl App {
                 }
             }
             Message::ContextMenu(pane, _menu) => {
-                // The main menu (the header has no button for it): forget
-                // what the right press recorded, the menu is ours.
+                self.pane_model.set_focus(pane);
                 if let Some(tabs) = self.pane_model.panes.get(pane)
                     && let Some(t) = tabs.data::<Mutex<Terminal>>(tabs.active())
                 {
                     t.lock().unwrap().context_menu = None;
                 }
-                self.menu_set(true);
             }
             Message::Modifiers(modifiers) => self.modifiers = modifiers,
-            // As COSMIC Terminal does. Without it the widget stays unfocused
-            // after any trip of the keyboard elsewhere (focus follows the
-            // mouse here), and a click cannot fix it while the program asked
-            // for mouse reports (Claude Code does): the widget passes such a
-            // click to the program and does not take the focus.
-            // The focus-in report goes with it (focus_terminal); with the menu
-            // or the preferences open it waits for them to close, as in
-            // COSMIC Terminal with its context drawer.
             Message::WindowFocused => {
                 self.window_focused = true;
-                if self.prefs.is_none() && !self.menu {
-                    return self.focus_terminal();
+                let blur_task = self.sync_blur_region();
+                if self.prefs.is_none() {
+                    return Task::batch([self.focus_terminal(), blur_task]);
                 }
+                return blur_task;
             }
             Message::WindowUnfocused => {
                 self.window_focused = false;
                 self.pane_model.unfocus_all_terminals();
+                return self.sync_blur_region();
+            }
+            Message::WindowResized(size) => {
+                self.win_size = size;
+                return self.sync_blur_region();
             }
             Message::Drag => return self.drag(),
+            Message::Lights(ev) => match self.lights.update(ev) {
+                Some(lume_ui::lights::Light::Close) => return self.close_window(),
+                Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
+                Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
+                None => {}
+            },
+            Message::WindowMenu => lume_ui::lights::window_menu(),
             Message::WindowClose => return self.close_window(),
             Message::Find(open) => {
                 if open && !self.find {
-                    self.find_anim = Some(lume_ui::Anim::open(200));
+                    self.find_anim = Some(lume_ui::Anim::open(160));
                 }
                 self.find = open;
+                self.find_pane = if open { Some(self.pane_model.focused()) } else { None };
                 if open {
-                    // A selection seeds the search, as in COSMIC Terminal.
                     let selection = self
                         .active_terminal()
                         .and_then(|t| t.lock().unwrap().term.lock().selection_to_string());
@@ -968,8 +1892,6 @@ impl App {
                 return self.focus_terminal();
             }
             Message::FindValue(value) => {
-                // Searching as you type: a new value starts again from the
-                // bottom, upwards (the terminal resets the match on change).
                 self.find_value = value;
                 if self.find_value.is_empty() {
                     self.find_count = None;
@@ -983,37 +1905,20 @@ impl App {
                 }
             }
             Message::FindNext => return self.find_step(true),
+            Message::FindPrevious => return self.find_step(false),
             Message::FindFocus => return self.focus_terminal(),
             Message::PrefsOpen => return self.prefs_open(prefs::Page::Appearance),
             Message::Frame => {
                 self.prefs_frame();
-                let menu = self.menu;
                 self.menu_frame();
                 if self.find_anim.is_some_and(|a| !a.running()) {
                     self.find_anim = None;
                 }
-                // The menu is gone only now: the view's root changed back
-                // from the stack, so the terminal widget is a new, unfocused
-                // one (the focus given when the close began went to the old).
-                if menu && !self.menu {
-                    return self.focus_terminal();
-                }
             }
-            Message::MenuToggle => self.menu_set(!self.menu),
-            Message::MenuClose => {
-                self.menu_set(false);
-                return self.focus_terminal();
+            Message::Prefs(msg) => {
+                let t = self.prefs_update(msg);
+                return Task::batch([t, self.sync_blur_region()]);
             }
-            Message::FromMenu(msg) => {
-                self.menu_set(false);
-                return match *msg {
-                    // "Keyboard Shortcuts": the dialog on that page.
-                    Message::Prefs(prefs::PrefsMsg::Page(page)) => self.prefs_open(page),
-                    msg => self.update(msg),
-                };
-            }
-            Message::Prefs(msg) => return self.prefs_update(msg),
-            Message::FindPrevious => return self.find_step(false),
             Message::LaunchUrl(url) => {
                 let _ = std::process::Command::new("xdg-open")
                     .arg(url)
@@ -1025,13 +1930,197 @@ impl App {
         Task::none()
     }
 
-
-    /// Tells the tab motion which tab is active now (a switch slides).
+    /// Tells the tab motion which tab is active now (only animates in Pill Tabs mode).
     fn track_tab(&mut self) {
+        if self.lume.chrome_mode != ChromeMode::Tabs || self.pane_model.panes.panes.len() > 1 {
+            return;
+        }
         let Some(tabs) = self.pane_model.active() else { return };
         let active = tabs.active();
         let index = tabs.iter().position(|e| e == active).unwrap_or(0);
         let count = tabs.iter().count();
         self.tab_motion.sync(index, count, std::time::Instant::now());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small LumeOS Chrome UI Builders
+
+fn status_dot<'a>(color: Color) -> Element<'a, Message> {
+    widget::container(widget::Space::new())
+        .width(6)
+        .height(6)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(color)),
+            border: Border { radius: 3.0.into(), ..Default::default() },
+            ..Default::default()
+        })))
+        .into()
+}
+
+fn hairline_h<'a>(color: Color) -> Element<'a, Message> {
+    widget::container(widget::Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(color)),
+            ..Default::default()
+        })))
+        .into()
+}
+
+fn header_icon_btn<'a>(
+    handle: widget::icon::Handle,
+    active: bool,
+    chrome: TermChrome,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let style = move |bg: Option<Color>, fg: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.icon_color = Some(fg);
+        s.text_color = Some(fg);
+        s.border_radius = 7.0.into();
+        s
+    };
+    widget::button::custom(widget::icon::icon(handle).size(14))
+        .width(26.0)
+        .height(26.0)
+        .padding(6.0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| {
+                if active {
+                    style(Some(chrome.accent_soft), chrome.accent)
+                } else {
+                    style(None, chrome.fg_sec)
+                }
+            }),
+            disabled: Box::new(move |_| style(None, chrome.fg_ter)),
+            hovered: Box::new(move |_, _| {
+                if active {
+                    style(Some(chrome.accent_soft), chrome.accent)
+                } else {
+                    style(Some(chrome.ctl), chrome.fg)
+                }
+            }),
+            pressed: Box::new(move |_, _| style(Some(chrome.ctl_hover), chrome.fg)),
+        })
+        .on_press(on_press)
+        .into()
+}
+
+fn pane_mini_btn<'a>(
+    handle: widget::icon::Handle,
+    active: bool,
+    chrome: TermChrome,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let style = move |bg: Option<Color>, fg: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.icon_color = Some(fg);
+        s.text_color = Some(fg);
+        s.border_radius = 5.0.into();
+        s
+    };
+    widget::button::custom(widget::icon::icon(handle).size(11))
+        .width(20.0)
+        .height(20.0)
+        .padding(4.5)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| {
+                if active {
+                    style(Some(chrome.accent_soft), chrome.accent)
+                } else {
+                    style(None, chrome.fg_sec)
+                }
+            }),
+            disabled: Box::new(move |_| style(None, chrome.fg_ter)),
+            hovered: Box::new(move |_, _| {
+                if active {
+                    style(Some(chrome.accent_soft), chrome.accent)
+                } else {
+                    style(Some(chrome.ctl_hover), chrome.fg)
+                }
+            }),
+            pressed: Box::new(move |_, _| style(Some(chrome.tab_on), chrome.fg)),
+        })
+        .on_press(on_press)
+        .into()
+}
+
+fn find_nav_btn<'a>(handle: widget::icon::Handle, chrome: TermChrome, on_press: Message) -> Element<'a, Message> {
+    widget::button::custom(widget::icon::icon(handle).size(13))
+        .width(24.0)
+        .height(24.0)
+        .padding(5.5)
+        .class(small_icon_class(chrome, 6.0))
+        .on_press(on_press)
+        .into()
+}
+
+fn small_icon_class(chrome: TermChrome, radius: f32) -> cosmic::style::Button {
+    let style = move |bg: Option<Color>, fg: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.icon_color = Some(fg);
+        s.border_radius = radius.into();
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| style(None, chrome.fg_sec)),
+        disabled: Box::new(move |_| style(None, chrome.fg_ter)),
+        hovered: Box::new(move |_, _| style(Some(chrome.ctl_hover), chrome.fg)),
+        pressed: Box::new(move |_, _| style(Some(chrome.tab_on), chrome.fg)),
+    }
+}
+
+fn sidebar_item_class(active: bool, chrome: TermChrome) -> cosmic::style::Button {
+    let mk = move |bg: Option<Color>, border_color: Color, border_width: f32| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.text_color = Some(chrome.fg);
+        s.icon_color = Some(chrome.fg_sec);
+        s.border_radius = 9.0.into();
+        s.border_width = border_width;
+        s.border_color = border_color;
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| {
+            if active {
+                mk(Some(chrome.tab_on), chrome.div, 1.0)
+            } else {
+                mk(None, Color::TRANSPARENT, 1.0)
+            }
+        }),
+        disabled: Box::new(move |_| mk(None, Color::TRANSPARENT, 0.0)),
+        hovered: Box::new(move |_, _| {
+            if active {
+                mk(Some(chrome.tab_on), chrome.div, 1.0)
+            } else {
+                mk(Some(chrome.ctl), Color::TRANSPARENT, 1.0)
+            }
+        }),
+        pressed: Box::new(move |_, _| mk(Some(chrome.ctl_hover), chrome.div, 1.0)),
+    }
+}
+
+fn sidebar_new_class(chrome: TermChrome) -> cosmic::style::Button {
+    let mk = move |bg: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(bg));
+        s.text_color = Some(chrome.fg);
+        s.icon_color = Some(chrome.fg);
+        s.border_radius = 8.0.into();
+        s.border_width = 1.0;
+        s.border_color = chrome.div;
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| mk(chrome.ctl)),
+        disabled: Box::new(move |_| mk(chrome.ctl)),
+        hovered: Box::new(move |_, _| mk(chrome.ctl_hover)),
+        pressed: Box::new(move |_, _| mk(chrome.tab_on)),
     }
 }

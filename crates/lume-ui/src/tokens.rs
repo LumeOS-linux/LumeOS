@@ -236,7 +236,7 @@ pub mod menu {
     /// The card's edge to the highlight, on all four sides.
     pub const CARD_PAD: f32 = 6.0;
     /// The card's corners (macOS Tahoe generous continuous radius).
-    pub const CARD_RADIUS: f32 = 16.0;
+    pub const CARD_RADIUS: f32 = 18.0;
     pub const HIGHLIGHT_RADIUS: f32 = 8.0;
     /// The highlight's edge to the text, in a row without an icon (the
     /// text 16 from the card's edge).

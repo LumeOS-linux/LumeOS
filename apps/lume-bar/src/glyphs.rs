@@ -52,16 +52,17 @@ pub fn speaker(level: f32, ink: Color) -> svg::Handle {
 }
 
 /// The macOS Tahoe battery: rounded outline, level fill bar, right terminal
-/// nub, and a charging bolt or AC plug cut out of the middle (25x12).
-pub fn battery(level: f64, charging: bool, plugged: bool, ink: Color, knockout: Color) -> svg::Handle {
+/// nub, and a charging bolt or AC plug cut out of the middle with a true SVG
+/// mask so transparent / adaptive-ink topbars show through cleanly (25x12).
+pub fn battery(level: f64, charging: bool, plugged: bool, ink: Color, _knockout: Color) -> svg::Handle {
     let level = level.clamp(0.0, 1.0) as f32;
-    let (w, h, r, t, inset) = (22.0f32, 12.0f32, 4.0f32, 1.1f32, 2.2f32);
+    let (w, h, r, t, inset) = (22.0f32, 12.0f32, 3.8f32, 1.1f32, 2.2f32);
     let c = hex(ink);
     let fill_w = (1.5f32).max((w - inset * 2.0) * level);
     let ir = (r - inset).max(0.5);
-    let mut body = format!(
-        r#"<path fill-rule="evenodd" fill="{c}" fill-opacity="{o}" d="{outer} {inner}"/>"#,
-        o = ink.a * 0.45,
+    let shell = format!(
+        r#"<path fill-rule="evenodd" fill="{c}" fill-opacity="{o:.3}" d="{outer} {inner}"/>"#,
+        o = ink.a * 0.48,
         outer = rrect(0.0, 0.0, w, h, r),
         inner = rrect(t, t, w - 2.0 * t, h - 2.0 * t, r - t),
     );
@@ -70,16 +71,16 @@ pub fn battery(level: f64, charging: bool, plugged: bool, ink: Color, knockout: 
     } else {
         c.clone()
     };
-    let bar_alpha = if !charging && !plugged && level <= 0.20 { 0.96 } else { ink.a * 0.9 };
-    body += &format!(
-        r#"<path fill="{bar_hex}" fill-opacity="{bar_alpha}" d="{}"/>"#,
+    let bar_alpha = if !charging && !plugged && level <= 0.20 { 0.96 } else { ink.a * 0.92 };
+    let bar = format!(
+        r#"<path fill="{bar_hex}" fill-opacity="{bar_alpha:.3}" d="{}"/>"#,
         rrect(inset, inset, fill_w, h - inset * 2.0, ir)
     );
     // Right terminal nub, rounded on the right.
-    let (nx, ny, nw, nh) = (w + 1.0, (h - 4.4) / 2.0, 1.8f32, 4.4f32);
-    body += &format!(
-        r#"<path fill="{c}" fill-opacity="{}" d="M{nx} {ny} H{} A{nw} {nw} 0 0 1 {} {} V{} A{nw} {nw} 0 0 1 {} {} H{nx} Z"/>"#,
-        ink.a * 0.45,
+    let (nx, ny, nw, nh) = (w + 1.0, (h - 4.2) / 2.0, 1.6f32, 4.2f32);
+    let nub = format!(
+        r#"<path fill="{c}" fill-opacity="{:.3}" d="M{nx} {ny} H{} A{nw} {nw} 0 0 1 {} {} V{} A{nw} {nw} 0 0 1 {} {} H{nx} Z"/>"#,
+        ink.a * 0.48,
         nx,
         nx + nw,
         ny + nw,
@@ -89,21 +90,26 @@ pub fn battery(level: f64, charging: bool, plugged: bool, ink: Color, knockout: 
     );
     // On AC: charging bolt while charging, plug when full/plugged.
     let state = if charging { Some(true) } else if plugged { Some(false) } else { None };
-    if let Some(bolt) = state {
-        let k = if bolt { 15.0 } else { 12.0 } / 24.0;
-        let d = if bolt {
-            "M13.6 1.2 L4.2 13.4 L11.1 13.4 L9.9 22.8 L19.8 10.2 L12.8 10.2 Z"
+    let body = if let Some(bolt) = state {
+        let (k, d, sw) = if bolt {
+            let k = 13.0 / 24.0;
+            (k, "M13.6 1.2 L4.2 13.4 L11.1 13.4 L9.9 22.8 L19.8 10.2 L12.8 10.2 Z", 2.1 / k)
         } else {
-            "M7.9 1.2 L10.7 1.2 L10.7 7 L7.9 7 Z M13.3 1.2 L16.1 1.2 L16.1 7 L13.3 7 Z M5.2 6.6 L18.8 6.6 L18.8 10.8 C18.8 14.3 16.4 16.8 13.4 17.2 L13.4 22.8 L10.6 22.8 L10.6 17.2 C7.6 16.8 5.2 14.3 5.2 10.8 Z"
+            let k = 10.6 / 24.0;
+            (
+                k,
+                "M8.0 1.4 L10.5 1.4 L10.5 7.2 L8.0 7.2 Z M13.5 1.4 L16.0 1.4 L16.0 7.2 L13.5 7.2 Z M5.4 6.8 L18.6 6.8 L18.6 10.8 C18.6 14.2 16.3 16.7 13.3 17.2 L13.3 22.6 L10.7 22.6 L10.7 17.2 C7.7 16.7 5.4 14.2 5.4 10.8 Z",
+                2.0 / k,
+            )
         };
         let (gx, gy) = ((w - 24.0 * k) / 2.0, (h - 24.0 * k) / 2.0);
-        let kc = hex(knockout);
-        let sw = if bolt { 2.6 } else { 1.3 } / k;
-        body += &format!(
-            r#"<g transform="translate({gx} {gy}) scale({k})"><path d="{d}" fill="{kc}" stroke="{kc}" stroke-width="{sw}" stroke-linejoin="round"/><path d="{d}" fill="{c}" fill-opacity="{}"/></g>"#,
+        format!(
+            r#"<defs><mask id="cut"><rect x="0" y="0" width="25" height="12" fill="white"/><g transform="translate({gx:.3} {gy:.3}) scale({k:.4})"><path d="{d}" fill="black" stroke="black" stroke-width="{sw:.3}" stroke-linejoin="round"/></g></mask></defs><g mask="url(#cut)">{shell}{bar}</g>{nub}<g transform="translate({gx:.3} {gy:.3}) scale({k:.4})"><path d="{d}" fill="{c}" fill-opacity="{:.3}"/></g>"#,
             ink.a
-        );
-    }
+        )
+    } else {
+        format!("{shell}{bar}{nub}")
+    };
     handle(body, 25.0, 12.0)
 }
 
@@ -147,6 +153,7 @@ pub fn control_center(height: f32, ink: Color) -> (svg::Handle, f32) {
 }
 
 /// LumeOS Dynamic Island 4-bar audio equalizer (14x12).
+#[allow(dead_code)]
 pub fn equalizer(phase: f32, playing: bool, color: Color) -> svg::Handle {
     let c = hex(color);
     let a = if playing { color.a } else { color.a * 0.48 };
@@ -196,6 +203,7 @@ pub fn lume_logo(ink: Color) -> svg::Handle {
 }
 
 /// LumeOS sparkles glyph for the calm Dynamic Island idle state (12x12).
+#[allow(dead_code)]
 pub fn sparkles(ink: Color) -> svg::Handle {
     let c = hex(ink);
     let a = ink.a;

@@ -22,32 +22,28 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::Anchor;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer;
 use cosmic::iced::advanced::widget::{Tree, Widget};
-use cosmic::iced::{Alignment, Color, Length, Padding, Rectangle, Size, mouse};
+use cosmic::iced::{Alignment, Border, Color, Length, Padding, Rectangle, Shadow, Size, Vector, mouse};
 use cosmic::widget::{self, container, text};
 use lume_ui::anim::{self, Reveal};
-
-use lume_ui::glass;
+use lume_ui::text::{self as ui_text, Style as TextStyle};
 
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
-use crate::BAR_H;
+use crate::{BAR_H, Look};
 
-/// The capsule.
-const CARD_W: f32 = 220.0;
-const CARD_H: f32 = 44.0;
-/// Inside it: room at each end, the symbol's slot (fixed, so a speaker with
-/// more waves does not push the bar), the gap, the bar's thickness.
-const CARD_PAD: f32 = 14.0;
-const SYMBOL_SLOT: f32 = 22.0;
-const SYMBOL_SIZE: f32 = 16.0;
-const SYMBOL_GAP: f32 = 10.0;
-const BAR_THICK: f32 = 6.0;
-/// Its gap from the screen's right end and under the bar (Theme.ccSideMargin,
-/// ccTopMargin): where the Control Center opens.
-const SIDE: f32 = 8.0;
-const GAP: f32 = 8.0;
-/// Room for the shadow: left of the card and under it.
-const BLEED_LEFT: f32 = 32.0;
-const BLEED_BELOW: f32 = 43.0;
+/// Tactile Cards Dynamic Island HUD morph capsule (matches `.di-pill.m-hud` in `docs/dynamic-island-lume.html`).
+const CARD_W: f32 = 292.0;
+const CARD_H: f32 = 42.0;
+const CARD_PAD_X: f32 = 12.0;
+const ICO_WELL: f32 = 26.0;
+const SYMBOL_SIZE: f32 = 13.5;
+const SYMBOL_GAP: f32 = 9.0;
+const BAR_THICK: f32 = 5.5;
+const VAL_W: f32 = 38.0;
+/// Gap below the 32 px topbar (aligns with Dynamic Island expanded `top: 38px`).
+const GAP: f32 = 6.0;
+/// Room for the shadow around and below the card.
+const BLEED: f32 = 32.0;
+const BLEED_BELOW: f32 = 36.0;
 /// How long it stays after the last change (800 since 2026-11-26).
 const HOLD: Duration = Duration::from_millis(800);
 /// A starting shell reads the first volume as a change from 0: nothing
@@ -77,9 +73,12 @@ pub(super) struct Osd {
     /// The card was drawn at its size since the last frame (see [`Drawn`]).
     drawn: Cell<bool>,
     animations: bool,
-    /// The capsule's look, read at the show (the material is read from
-    /// settings.json: never on a frame).
-    glass: Option<glass::Look>,
+    /// False = TopCenter under Dynamic Island (default); true = TopRight corner.
+    corner_hud: bool,
+    /// Fires the liquid swallow pulse on the Dynamic Island as the HUD pulls up into it.
+    absorb_pending: bool,
+    /// The card's look, read at the show.
+    look: Option<Look>,
     /// Bumped on every show: a hold timer only hides the card if no change
     /// came since it started.
     epoch: u64,
@@ -94,11 +93,12 @@ impl Osd {
         if !self.warm.contains(&screen) {
             self.warm.push(screen.clone());
         }
+        self.corner_hud = !shared.config.island_huds;
         // A card already in (or coming in) on that screen stays; one fading
         // out, or on another screen, comes in again.
         if moved || !self.reveal.is_some_and(|r| r.opening()) {
             self.animations = shared.animations;
-            self.glass = Some(glass::Look::new(shared.look.dark, glass::Material::current()));
+            self.look = Some(shared.look);
             self.reveal = Some(self.entrance());
             self.waiting = Some(Instant::now());
             self.drawn.set(false);
@@ -120,6 +120,9 @@ impl Osd {
         }
         let Some(r) = &mut self.reveal else { return Task::none() };
         r.close();
+        if !self.corner_hud && self.animations {
+            self.absorb_pending = true;
+        }
         let out = Duration::from_millis(anim::POPUP_OUT + 20);
         cosmic::iced::Task::future(tokio::time::sleep(out)).map(move |()| cosmic::Action::App(settle(epoch)))
     }
@@ -153,16 +156,49 @@ impl Osd {
         self.output.as_deref() == Some(output) && self.reveal.is_some_and(|r| !r.done_closing())
     }
 
-    /// Top-right, under the bar where there is one; the card and its shadow
-    /// while shown, parked 1 × 1 otherwise.
+    pub(super) fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
+        None
+    }
+
+    pub(super) fn take_absorbed(&mut self) -> bool {
+        if self.absorb_pending && self.reveal.is_some_and(|r| !r.opening() && r.value().0 <= 0.65) {
+            self.absorb_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn motion_offset_scale(&self, opacity: f32) -> (f32, f32) {
+        let opening = self.reveal.is_none_or(|r| r.opening());
+        let inv = (1.0 - opacity).clamp(0.0, 1.0);
+        if opening {
+            (-16.0 * inv, 0.82 + 0.18 * opacity)
+        } else {
+            (-36.0 * inv, 1.0 - 0.46 * inv)
+        }
+    }
+
+    pub(super) fn set_island_hud(&mut self, on: bool) {
+        self.corner_hud = !on;
+    }
+
+    /// Top-center directly under the Dynamic Island (or top-right corner when
+    /// `island_huds` is disabled); the card and its shadow while shown, parked
+    /// 1 × 1 otherwise.
     pub(super) fn geometry(&self, screen: &Screen) -> Geometry {
         let top = if screen.bar { BAR_H as i32 } else { 0 };
         if !self.shown_on(&screen.name) {
-            return Geometry { anchor: Anchor::TOP | Anchor::RIGHT, margin: (top, 0, 0, 0), size: (1, 1) };
+            return Geometry { anchor: Anchor::TOP | Anchor::LEFT, margin: (top, 0, 0, 0), size: (1, 1) };
         }
-        let w = (CARD_W + SIDE + BLEED_LEFT).ceil() as u32;
-        let h = (GAP + CARD_H + BLEED_BELOW).ceil() as u32;
-        Geometry { anchor: Anchor::TOP | Anchor::RIGHT, margin: (top, 0, 0, 0), size: (w, h) }
+        let w = (CARD_W + 2.0 * BLEED).ceil();
+        let h = (GAP + CARD_H + BLEED_BELOW).ceil();
+        if !self.corner_hud {
+            Geometry { anchor: Anchor::TOP, margin: (top, 0, 0, 0), size: (w as u32, h as u32) }
+        } else {
+            let right = 12;
+            Geometry { anchor: Anchor::TOP | Anchor::RIGHT, margin: (top, right, 0, 0), size: (w as u32, h as u32) }
+        }
     }
 
     /// Frames only while the card waits for its first drawing or fades,
@@ -253,30 +289,75 @@ fn speaker(volume: f32, muted: bool) -> char {
     }
 }
 
-/// The OSD's capsule: `symbol` in its slot, then the bar filled to `level`
-/// (0 to 1), faded to `opacity`.
-pub(super) fn card<'a, M: 'static>(osd: &Osd, opacity: f32, symbol: char, level: f32) -> Element<'a, M> {
-    let look = osd.glass.unwrap_or_else(|| glass::Look::new(true, glass::Material::Opaque));
+/// The OSD's sober LumeOS HUD pill: `symbol` in a rounded icon well, progress bar
+/// filled to `level` (0 to 1), and tabular percentage, faded to `opacity`.
+pub(super) fn card<'a, M: 'static>(
+    osd: &Osd,
+    fallback_look: &Look,
+    opacity: f32,
+    symbol: char,
+    level: f32,
+    muted: bool,
+) -> Element<'a, M> {
+    let look = super::kit::obsidian_popup_look(&osd.look.unwrap_or(*fallback_look), 1.0);
+    let shell_bg = Color::from_rgb(0.020, 0.024, 0.035);
+    let shell_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.045);
+    let shell_shadow = Color::from_rgba(0.0, 0.0, 0.0, 0.46);
+    let well_bg = Color::from_rgb(0.082, 0.088, 0.105);
+    let well_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.075);
+    let well_shadow = Shadow::default();
+    let track = Color::from_rgba(1.0, 1.0, 1.0, 0.12);
+    let fill = if muted { look.fg_subtle } else { look.accent };
     // The symbols live only in SF Pro: named, never the UI font's fallback.
     let font = cosmic::iced::Font { family: cosmic::iced::font::Family::Name("SF Pro Text"), ..Default::default() };
     let glyph = container(text(symbol.to_string()).size(SYMBOL_SIZE).font(font).class(cosmic::style::Text::Color(look.fg)))
-        .width(SYMBOL_SLOT)
-        .align_x(Alignment::Center);
-    let bar_w = CARD_W - 2.0 * CARD_PAD - SYMBOL_SLOT - SYMBOL_GAP;
-    let track = Color { a: if look.dark { 0.22 } else { 0.16 }, ..look.fg };
+        .width(ICO_WELL)
+        .height(ICO_WELL)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(well_bg.into()),
+            border: Border { radius: 8.0.into(), width: 1.0, color: well_edge },
+            shadow: well_shadow,
+            ..Default::default()
+        })));
+    let pct = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
+    let val_txt = if muted { "Mute".to_string() } else { format!("{pct}%") };
+    let val = container(
+        ui_text::mono(val_txt, TextStyle::Subheadline)
+            .class(cosmic::style::Text::Color(look.fg_subtle)),
+    )
+    .width(VAL_W)
+    .align_x(Alignment::End);
+    let bar_w = (CARD_W - 2.0 * CARD_PAD_X - ICO_WELL - VAL_W - 2.0 * SYMBOL_GAP).max(60.0);
     let row = widget::row::with_children(vec![
         glyph.into(),
-        widget::Space::new().width(SYMBOL_GAP).into(),
-        bar(bar_w, level.clamp(0.0, 1.0), track, look.fg),
+        bar(bar_w, level.clamp(0.0, 1.0), track, fill),
+        val.into(),
     ])
+    .spacing(SYMBOL_GAP)
     .align_y(Alignment::Center);
-    let capsule = glass::capsule(row, look).height(CARD_H).padding(CARD_PAD);
-    let capsule = widget::motion(capsule).opacity(opacity);
+    let capsule = container(row)
+        .width(CARD_W)
+        .height(CARD_H)
+        .padding(Padding { top: 0.0, bottom: 0.0, left: CARD_PAD_X, right: CARD_PAD_X })
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(shell_bg.into()),
+            border: Border { radius: 18.0.into(), width: 0.5, color: shell_edge },
+            shadow: Shadow { color: shell_shadow, offset: Vector::new(0.0, 8.0), blur_radius: 20.0 },
+            ..Default::default()
+        })));
+    let (dy, sc) = osd.motion_offset_scale(opacity);
+    let capsule = widget::motion(capsule)
+        .opacity(opacity)
+        .scale(sc)
+        .offset(Vector::new(0.0, dy));
     container(capsule)
-        .padding(Padding { top: GAP, right: SIDE, bottom: 0.0, left: 0.0 })
+        .padding(Padding { top: GAP, right: BLEED, bottom: 0.0, left: BLEED })
         .width(Length::Fill)
         .height(Length::Fill)
-        .align_x(Alignment::End)
+        .align_x(Alignment::Center)
         .into()
 }
 
@@ -336,7 +417,15 @@ impl Overlay for VolumeOsd {
         Vec::new()
     }
 
+    fn blur_region(&self, output: &str, geometry: Geometry) -> Option<Vec<Rectangle>> {
+        self.osd.blur_region(output, geometry)
+    }
+
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
+        if changed == "settings" {
+            self.osd.set_island_hud(cx.shared.config.island_huds);
+            return Task::none();
+        }
         if changed != "audio" {
             return Task::none();
         }
@@ -379,11 +468,15 @@ impl Overlay for VolumeOsd {
         let Some(opacity) = self.osd.opacity(output) else { return widget::Space::new().into() };
         let a = &shared.sv.audio;
         let level = if a.muted { 0.0 } else { a.volume };
-        self.osd.watch(card(&self.osd, opacity, speaker(a.volume, a.muted), level))
+        self.osd.watch(card(&self.osd, &shared.look, opacity, speaker(a.volume, a.muted), level, a.muted))
     }
 
     fn frame(&mut self) {
         self.osd.frame();
+    }
+
+    fn take_absorbed(&mut self) -> bool {
+        self.osd.take_absorbed()
     }
 
     fn animating(&self) -> bool {

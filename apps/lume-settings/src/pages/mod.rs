@@ -98,6 +98,42 @@ macro_rules! pages {
                 }
             }
 
+            pub fn has_modal(&self, section: Section) -> bool {
+                match section {
+                    Section::Wifi => self.wifi.as_ref().is_some_and(|p| p.modal_open()),
+                    Section::Displays => self.displays.as_ref().is_some_and(|p| p.confirming()),
+                    Section::Appearance => self.appearance.as_ref().is_some_and(|p| p.picker_open()),
+                    Section::Decorations => self.decorations.as_ref().is_some_and(|p| p.picker_open()),
+                    _ => false,
+                }
+            }
+
+            pub fn modal<'a>(&'a self, section: Section, ctx: &'a Ctx) -> Option<Element<'a, PageMsg>> {
+                match section {
+                    Section::Wifi => self
+                        .wifi
+                        .as_ref()
+                        .and_then(|p| p.modal_overlay(&ctx.look))
+                        .map(|el| el.map(PageMsg::Wifi)),
+                    Section::Displays => self
+                        .displays
+                        .as_ref()
+                        .and_then(|p| p.confirm_overlay(&ctx.look))
+                        .map(|el| el.map(PageMsg::Displays)),
+                    Section::Appearance => self
+                        .appearance
+                        .as_ref()
+                        .and_then(|p| p.picker_overlay(&ctx.look))
+                        .map(|el| el.map(PageMsg::Appearance)),
+                    Section::Decorations => self
+                        .decorations
+                        .as_ref()
+                        .and_then(|p| p.picker_overlay(&ctx.look))
+                        .map(|el| el.map(PageMsg::Decorations)),
+                    _ => None,
+                }
+            }
+
             /// `section` goes off screen (another page, or the window hidden):
             /// its subscription stops, so what lives on it ends here, and a
             /// dialog it had open (a password typed, one revealed) goes.
@@ -143,6 +179,7 @@ pages! {
     Decorations => decorations,
     Shortcuts => shortcuts,
     Multitasking => multitasking,
+    Island => island,
     Displays => displays,
     Audio => audio,
     Keyboard => keyboard,

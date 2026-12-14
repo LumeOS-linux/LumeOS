@@ -194,9 +194,51 @@ pub fn switch_row<'a, M: Clone + 'static>(
     widget::mouse_area(row(title, subtitle, switch(value, on_toggle, look), look)).on_press(flip).into()
 }
 
+/// A locked/disabled switch row: dimmed label and non-interactive switch.
+pub fn switch_row_disabled<'a, M: Clone + 'static>(
+    title: impl Into<Cow<'a, str>> + 'a,
+    subtitle: Option<Cow<'a, str>>,
+    value: bool,
+    noop: M,
+    look: &Look,
+) -> Element<'a, M> {
+    let fg = Color { a: look.fg.a * 0.45, ..look.fg };
+    let sub_c = Color { a: look.fg_subtle.a * 0.65, ..look.fg_subtle };
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, 13.5, fg, Weight::Medium));
+    if let Some(sub) = subtitle {
+        left = left.push(text::<M>(sub, 11.5, sub_c, Weight::Normal));
+    }
+    let sw: Element<'a, M> = lume_ui::shell::switch::switch(value, move |_| noop.clone(), look.palette)
+        .tahoe()
+        .disabled()
+        .into();
+    widget::row::with_children(vec![widget::container(left).width(Length::Fill).into(), sw])
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 /// The Settings switch: macOS Tahoe 26 / LumeOS elongated pill switch.
 pub fn switch<'a, M: Clone + 'static>(value: bool, on_toggle: impl Fn(bool) -> M + 'a, look: &Look) -> Element<'a, M> {
     lume_ui::shell::switch::switch(value, on_toggle, look.palette).tahoe().into()
+}
+
+/// A non-interactive, dimmed Settings slider at a fixed value.
+pub fn slider_disabled<'a, M: 'a>(
+    range: std::ops::RangeInclusive<f32>,
+    value: f32,
+    look: &Look,
+) -> Element<'a, M> {
+    let (lo, hi) = (*range.start(), *range.end());
+    let v = value.clamp(lo, hi);
+    let face = SliderFace {
+        t: if hi > lo { (v - lo) / (hi - lo) } else { 0.0 },
+        fill: Color { a: look.accent.a * 0.35, ..look.accent },
+        track: Color { a: look.palette.card.track.a * 0.55, ..look.palette.card.track },
+        dark: look.dark,
+        disabled: true,
+    };
+    widget::container(Element::new(face)).width(Length::Fill).height(18).into()
 }
 
 /// The Settings slider (SettingsSlider.qml): a 4 px track across the whole
@@ -220,6 +262,7 @@ pub fn slider<'a, M: Clone + 'static>(
         fill: look.accent,
         track: look.palette.card.track,
         dark: look.dark,
+        disabled: false,
     };
     let clear = Background::Color(Color::TRANSPARENT);
     let style = move |_: &cosmic::Theme| s::Style {
@@ -257,6 +300,7 @@ struct SliderFace {
     fill: Color,
     track: Color,
     dark: bool,
+    disabled: bool,
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderFace {
@@ -305,12 +349,13 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderFace {
         let x = b.x + (at - tw / 2.0).clamp(0.0, (b.width - tw).max(0.0));
         let y = b.y + (b.height - th) / 2.0;
         quad(Rectangle { x: x - 0.5, y: y + 1.5, width: tw + 1.0, height: th + 1.0 }, (th + 1.0) / 2.0, none, black(shadow).into());
-        let white = Color::WHITE;
-        let foot = Color::from_rgb8(0xF3, 0xF5, 0xF8);
+        let thumb_a = if self.disabled { 0.45 } else { 1.0 };
+        let white = Color { a: thumb_a, ..Color::WHITE };
+        let foot = Color { a: thumb_a, ..Color::from_rgb8(0xF3, 0xF5, 0xF8) };
         quad(
             Rectangle { x, y, width: tw, height: th },
             th / 2.0,
-            (0.75, black(0.16)),
+            (0.75, black(0.16 * thumb_a)),
             down([(0.0, white), (0.5, crate::look::mix(white, foot, 0.5)), (1.0, foot)]),
         );
     }
@@ -528,6 +573,37 @@ pub fn slider_row<'a, M: 'a>(
     .into()
 }
 
+/// A locked/disabled inline slider row: dimmed title, subtitle and readout.
+pub fn slider_row_disabled<'a, M: 'a>(
+    title: impl Into<Cow<'a, str>> + 'a,
+    subtitle: Option<Cow<'a, str>>,
+    value: String,
+    slider: impl Into<Element<'a, M>>,
+    bottom: f32,
+    look: &Look,
+) -> Element<'a, M> {
+    let fg = Color { a: look.fg.a * 0.45, ..look.fg };
+    let sub_c = Color { a: look.fg_subtle.a * 0.65, ..look.fg_subtle };
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, 13.5, fg, Weight::Medium));
+    if let Some(sub) = subtitle {
+        left = left.push(text::<M>(sub, 11.5, sub_c, Weight::Normal));
+    }
+    let ctl = widget::row::with_children(vec![
+        widget::container(slider).width(Length::Fixed(SLIDER_COMPACT_W)).into(),
+        widget::container(text::<M>(value, 12.0, sub_c, Weight::Normal)).align_right(Length::Fixed(46.0)).into(),
+    ])
+    .spacing(10)
+    .align_y(Alignment::Center);
+    widget::container(
+        widget::row::with_children(vec![widget::container(left).width(Length::Fill).into(), ctl.into()])
+            .spacing(14)
+            .align_y(Alignment::Center),
+    )
+    .padding(Padding { bottom, ..Padding::ZERO })
+    .width(Length::Fill)
+    .into()
+}
+
 /// One half of a 2-column paired slider row: label + value on top, compact
 /// slider in the middle, subtle tick dots + left/right endpoint captions below.
 pub fn slider_column<'a, M: 'a>(
@@ -655,18 +731,31 @@ pub fn text_field<'a, M: Clone + 'static>(
         .style(field_style(edge, look))
 }
 
-/// ColorField: a 22 px swatch of `current` (radius 7, hairline edge) and
-/// the 90 x 24 hex field beside it, 8 px apart.
+/// ColorField: a clickable 22 px swatch of `current` (radius 7, hairline edge)
+/// that opens the HSV color picker, and the 90 x 24 hex field beside it, 8 px apart.
 pub fn color_field<'a, M: Clone + 'static>(
     current: Color,
     text_value: &'a str,
     on_input: impl Fn(String) -> M + 'a,
     on_submit: M,
+    on_pick: M,
     look: &Look,
 ) -> Element<'a, M> {
-    let swatch = plain(widget::Space::new(), current, Border { radius: RADIUS_CTL.into(), width: 0.5, color: Color::from_rgba(0.0, 0.0, 0.0, 0.12) })
+    let swatch = widget::mouse_area(
+        plain(
+            widget::Space::new(),
+            current,
+            Border {
+                radius: RADIUS_CTL.into(),
+                width: 1.0,
+                color: if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.20) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.14) },
+            },
+        )
         .width(22)
-        .height(22);
+        .height(22),
+    )
+    .interaction(cosmic::iced::mouse::Interaction::Pointer)
+    .on_press(on_pick);
     let field = text_field(
         widget::text_input("#RRGGBB", text_value)
             .on_input(on_input)
@@ -1284,4 +1373,84 @@ pub fn tile_state<'a, M: 'a>(info: &crate::sections::Info, size: f32, _radius: f
     .width(size)
     .height(size)
     .into()
+}
+
+/// LumeOS circular icon button style (full pill radius + subtle 1 px glass edge).
+pub fn round_button_class(look: &Look, radius: f32) -> cosmic::style::Button {
+    let (bg, hover, pressed, edge, fg) = (
+        look.control_bg,
+        look.control_hover,
+        look.control_pressed,
+        look.card_edge,
+        look.fg,
+    );
+    let make = move |fill: Color, border_color: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(fill));
+        s.border_radius = radius.into();
+        s.border_width = 1.0;
+        s.border_color = border_color;
+        s.text_color = Some(fg);
+        s.icon_color = Some(fg);
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| make(bg, edge)),
+        disabled: Box::new(move |_| make(bg, edge)),
+        hovered: Box::new(move |_, _| make(hover, edge)),
+        pressed: Box::new(move |_, _| make(pressed, edge)),
+    }
+}
+
+/// Animated 8-spoke macOS/LumeOS activity spinner (advance `step` every ~85 ms).
+pub fn spinner<'a, M: 'a>(size: f32, step: u8, color: Color) -> Element<'a, M> {
+    cosmic::iced::widget::canvas::Canvas::new(SpinnerProgram { step, color })
+        .width(size)
+        .height(size)
+        .into()
+}
+
+struct SpinnerProgram {
+    step: u8,
+    color: Color,
+}
+
+impl<M> cosmic::iced::widget::canvas::Program<M, cosmic::Theme, cosmic::Renderer> for SpinnerProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        bounds: cosmic::iced::Rectangle,
+        _cursor: cosmic::iced::mouse::Cursor,
+    ) -> Vec<cosmic::iced::widget::canvas::Geometry<cosmic::Renderer>> {
+        use cosmic::iced::widget::canvas::{Frame, LineCap, Path, Stroke};
+        use std::f32::consts::TAU;
+
+        let mut frame = Frame::new(renderer, bounds.size());
+        let cx = bounds.width / 2.0;
+        let cy = bounds.height / 2.0;
+        let r_outer = bounds.width.min(bounds.height) * 0.44;
+        let r_inner = r_outer * 0.46;
+        let lw = (bounds.width.min(bounds.height) * 0.125).max(1.5);
+        const SPOKES: u8 = 8;
+
+        for i in 0..SPOKES {
+            let angle = (f32::from(i) / f32::from(SPOKES)) * TAU - std::f32::consts::FRAC_PI_2;
+            let dist = (SPOKES + (self.step % SPOKES) - i) % SPOKES;
+            let alpha = 0.18 + 0.82 * (1.0 - f32::from(dist) / f32::from(SPOKES));
+            let p0 = cosmic::iced::Point::new(cx + angle.cos() * r_inner, cy + angle.sin() * r_inner);
+            let p1 = cosmic::iced::Point::new(cx + angle.cos() * r_outer, cy + angle.sin() * r_outer);
+            frame.stroke(
+                &Path::line(p0, p1),
+                Stroke::default()
+                    .with_color(Color { a: self.color.a * alpha, ..self.color })
+                    .with_width(lw)
+                    .with_line_cap(LineCap::Round),
+            );
+        }
+        vec![frame.into_geometry()]
+    }
 }
