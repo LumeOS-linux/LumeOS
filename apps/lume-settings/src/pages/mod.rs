@@ -171,6 +171,11 @@ macro_rules! pages {
                             p.left();
                         }
                     }
+                    Section::Motion => {
+                        if let Some(p) = &mut self.motion {
+                            p.left();
+                        }
+                    }
                     _ => {}
                 }
             }

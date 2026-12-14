@@ -776,7 +776,8 @@ impl Page {
 
         let pair_btn = text_button("+ Pair Device")
             .filled()
-            .height(28.0)
+            .height(38.0)
+            .radius(widgets::RADIUS_SQUIRCLE)
             .view(Some(Msg::OpenPairModal), look);
 
         widget::row::with_children(vec![
@@ -1748,7 +1749,7 @@ fn segmented_tabs<'a, T: Copy + PartialEq + 'static>(
             let fg_active = look.fg;
             let mk = move |h: bool| {
                 let mut s = widget::button::Style::new();
-                s.border_radius = 6.0.into();
+                s.border_radius = 8.5.into();
                 s.background = if active {
                     Some(Background::Color(bg))
                 } else if h {
@@ -1760,9 +1761,14 @@ fn segmented_tabs<'a, T: Copy + PartialEq + 'static>(
                 s
             };
             widget::button::custom(
-                widget::container(text::<Msg>(caption, 12.0, fg, if active { Weight::Semibold } else { Weight::Normal }))
-                    .padding([4, 11])
-                    .align_y(Alignment::Center),
+                widget::container(
+                    text::<Msg>(caption, 12.5, fg, if active { Weight::Semibold } else { Weight::Medium })
+                        .wrapping(Wrapping::None),
+                )
+                .height(32.0)
+                .padding([0, 14])
+                .align_x(cosmic::iced::alignment::Horizontal::Center)
+                .align_y(cosmic::iced::alignment::Vertical::Center),
             )
             .padding(0)
             .class(cosmic::style::Button::Custom {
@@ -1777,12 +1783,12 @@ fn segmented_tabs<'a, T: Copy + PartialEq + 'static>(
         .collect();
     let track_bg = look.control_bg;
     let track_edge = look.card_edge;
-    widget::container(widget::row::with_children(items).spacing(2).align_y(Alignment::Center))
-        .padding(2)
+    widget::container(widget::row::with_children(items).spacing(3).align_y(Alignment::Center))
+        .padding(3)
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
             cosmic::iced::widget::container::Style {
                 background: Some(track_bg.into()),
-                border: Border { radius: 8.0.into(), width: 1.0, color: track_edge },
+                border: Border { radius: widgets::RADIUS_SQUIRCLE.into(), width: 1.0, color: track_edge },
                 ..Default::default()
             }
         })))

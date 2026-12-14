@@ -553,7 +553,7 @@ impl Page {
             let make = move |bg: Option<Color>| {
                 let mut s = widget::button::Style::new();
                 s.background = bg.map(Background::Color);
-                s.border_radius = 8.0.into();
+                s.border_radius = 8.5.into();
                 s.border_width = if active { 1.0 } else { 0.0 };
                 s.border_color = border_col;
                 s.text_color = Some(ink);
@@ -562,12 +562,13 @@ impl Page {
             };
             let btn = widget::button::custom(
                 widget::container(
-                    text::<Msg>(title, 12.5, ink, if active { Weight::Semibold } else { Weight::Medium })
+                    text::<Msg>(title, 13.0, ink, if active { Weight::Semibold } else { Weight::Medium })
                         .wrapping(Wrapping::None),
                 )
                 .width(Length::Fill)
-                .height(28)
-                .center(Length::Fill),
+                .height(34)
+                .align_x(cosmic::iced::alignment::Horizontal::Center)
+                .align_y(cosmic::iced::alignment::Vertical::Center),
             )
             .width(Length::Fill)
             .padding(0)
@@ -582,7 +583,7 @@ impl Page {
                 widget::container(btn)
                     .width(Length::FillPortion(1))
                     .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
-                        border: Border { radius: 8.0.into(), ..Default::default() },
+                        border: Border { radius: 8.5.into(), ..Default::default() },
                         shadow,
                         ..Default::default()
                     })))
@@ -1094,15 +1095,17 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SandboxCanvas {
             Color { a: 0.28, ..self.fg },
         );
 
-        // 2. Two overlapping mini windows drawn in z-order (lower first, raised on top).
+        // 2. Two overlapping mini windows drawn in separate Frames so the rear
+        // window's text never renders above the front window's opaque body.
         let (files_rect, term_rect) = sandbox_rects(bounds.size());
-        let draw_order = match self.raised {
-            SandboxWin::Files => [(SandboxWin::Terminal, term_rect), (SandboxWin::Files, files_rect)],
-            SandboxWin::Terminal => [(SandboxWin::Files, files_rect), (SandboxWin::Terminal, term_rect)],
+        let (back_win, back_rect, front_win, front_rect) = match self.raised {
+            SandboxWin::Files => (SandboxWin::Terminal, term_rect, SandboxWin::Files, files_rect),
+            SandboxWin::Terminal => (SandboxWin::Files, files_rect, SandboxWin::Terminal, term_rect),
         };
-        for (win, rect) in draw_order {
-            self.draw_window(&mut frame, win, rect);
-        }
+        self.draw_window(&mut frame, back_win, back_rect);
+
+        let mut front_frame = Frame::new(renderer, bounds.size());
+        self.draw_window(&mut front_frame, front_win, front_rect);
 
         // 3. Bottom status / hint pill.
         if !self.hover_focus {
@@ -1122,12 +1125,12 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SandboxCanvas {
             } else {
                 Color::from_rgba(0.059, 0.090, 0.165, 0.12)
             };
-            frame.fill(&rrect(pill_rect, pill_h * 0.5), pill_bg);
-            frame.stroke(
+            front_frame.fill(&rrect(pill_rect, pill_h * 0.5), pill_bg);
+            front_frame.stroke(
                 &rrect(pill_rect, pill_h * 0.5),
                 Stroke::default().with_color(pill_edge).with_width(1.0),
             );
-            frame.fill_text(canvas::Text {
+            front_frame.fill_text(canvas::Text {
                 content: "Hover focus is Off — click a window to focus it".to_string(),
                 position: pill_rect.center(),
                 color: self.fg,
@@ -1143,7 +1146,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SandboxCanvas {
             } else {
                 format!("Hover over the unfocused window ({} ms) or click to focus", self.hover_delay_ms)
             };
-            frame.fill_text(canvas::Text {
+            front_frame.fill_text(canvas::Text {
                 content: hint,
                 position: Point::new(w * 0.5, h - 14.0),
                 color: Color { a: 0.78, ..self.fg_subtle },
@@ -1163,11 +1166,11 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SandboxCanvas {
                 None => Point::new(w * 0.5, h * 0.5),
             };
             let center = cursor.position_in(bounds).unwrap_or(fallback_center);
-            frame.fill(
+            front_frame.fill(
                 &Path::circle(center, 14.0),
                 Color::from_rgba(0.0, 0.0, 0.0, 0.42),
             );
-            frame.stroke(
+            front_frame.stroke(
                 &Path::circle(center, 10.5),
                 Stroke::default().with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.28)).with_width(2.2),
             );
@@ -1180,7 +1183,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SandboxCanvas {
                     end_angle: Radians(-FRAC_PI_2 + sweep),
                 });
             });
-            frame.stroke(
+            front_frame.stroke(
                 &arc,
                 Stroke::default()
                     .with_color(Color::WHITE)
@@ -1189,7 +1192,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SandboxCanvas {
             );
         }
 
-        vec![frame.into_geometry()]
+        vec![frame.into_geometry(), front_frame.into_geometry()]
     }
 
     fn mouse_interaction(&self, _state: &Self::State, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {

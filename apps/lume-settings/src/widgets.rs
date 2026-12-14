@@ -19,6 +19,10 @@ use crate::look::Look;
 
 /// Card radius (LumeOS balanced 14 px, matches settings-lume.html).
 pub const RADIUS_GROUP: f32 = 14.0;
+/// Sidebar search & page toolbar squircle (matches `Search settings…`: 11 px @ 31 px tall).
+pub const RADIUS_SQUIRCLE: f32 = 11.0;
+/// Standard toolbar control height matching the sidebar search capsule.
+pub const TOOLBAR_H: f32 = 31.0;
 /// Controls: compact macOS Tahoe rounded-rectangle buttons & fields.
 pub const RADIUS_CTL: f32 = 6.5;
 /// A push button's height and its label's inset (24 px Tahoe compact height).
@@ -855,13 +859,23 @@ pub struct TextButton<'a> {
     filled: bool,
     danger: bool,
     height: Option<f32>,
+    radius: Option<f32>,
 }
 
 /// Theme.settingsCardBg in dark mode: the `surface` of Applications' buttons.
 pub const DARK_CARD_SURFACE: Color = Color::from_rgb(34.0 / 255.0, 34.0 / 255.0, 36.0 / 255.0);
 
 pub fn text_button(label: &str) -> TextButton<'_> {
-    TextButton { label, glyph: None, compact: false, surface: Color::from_rgb(0.22, 0.22, 0.24), filled: false, danger: false, height: None }
+    TextButton {
+        label,
+        glyph: None,
+        compact: false,
+        surface: Color::from_rgb(0.22, 0.22, 0.24),
+        filled: false,
+        danger: false,
+        height: None,
+        radius: None,
+    }
 }
 
 impl<'a> TextButton<'a> {
@@ -899,6 +913,12 @@ impl<'a> TextButton<'a> {
         self
     }
 
+    /// Custom corner radius (e.g. `RADIUS_SQUIRCLE` for toolbar buttons).
+    pub fn radius(mut self, r: f32) -> Self {
+        self.radius = Some(r);
+        self
+    }
+
     pub fn view<M: Clone + 'static>(self, on_press: Option<M>, look: &Look) -> Element<'a, M> {
         // Compact Tahoe control height (22 px dense / 24 px standard) with pure neutral grey fill.
         let (height, pad, px, icon, weight) =
@@ -928,7 +948,8 @@ impl<'a> TextButton<'a> {
         if let Some(name) = self.glyph {
             content = content.push(crate::icons::glyph(name, icon, fg));
         }
-        let style = move |bg: Color| button_style(bg, fg, RADIUS_CTL);
+        let radius = self.radius.unwrap_or(RADIUS_CTL);
+        let style = move |bg: Color| button_style(bg, fg, radius);
         let button = widget::button::custom(widget::container(content).height(height).center_y(height).padding([0.0, pad]))
             .padding(0)
             .class(cosmic::style::Button::Custom {
@@ -982,9 +1003,8 @@ pub fn search_field<'a, M: Clone + 'static>(
     search_field_sized(placeholder, value, on_input, None, 24.0, look)
 }
 
-/// A search field `height` tall. With `on_clear`, an 18 px round clear
-/// button 6 px in from the right while there is text (Shortcuts' 28 px
-/// "large" field); the text stops 4 px before it either way.
+/// A search field `height` tall, styled with the same squircle capsule as the
+/// sidebar search field (`RADIUS_SQUIRCLE` at `TOOLBAR_H`).
 pub fn search_field_sized<'a, M: Clone + 'static>(
     placeholder: &'a str,
     value: &'a str,
@@ -993,13 +1013,20 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
     height: f32,
     look: &Look,
 ) -> Element<'a, M> {
-    let pad = (height - line_px(13.0)) / 2.0;
-    let right = if on_clear.is_some() { 28.0 } else { 10.0 };
-    let field = text_field(widget::text_input(placeholder, value).on_input(on_input), 13.0, FieldEdge::Outlined, look)
-        .padding(Padding { top: pad, bottom: pad, left: 28.0, right })
+    let radius = if height >= 28.0 { RADIUS_SQUIRCLE } else { (height * 0.36).min(RADIUS_SQUIRCLE) };
+    let line = line_px(12.5);
+    let input = widget::text_input(placeholder, value)
+        .on_input(on_input)
+        .style(field_style(FieldEdge::Capsule, look))
+        .size(12.5)
+        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line.into()))
+        .padding(0)
         .width(Length::Fill);
-    let icon = widget::container(crate::icons::glyph("search", 14.0, look.fg_subtle)).center_y(height).padding([0, 8]);
-    let mut layers = cosmic::iced::widget::Stack::new().push(field).push(icon);
+    let mut row = widget::row::with_capacity(3)
+        .push(crate::icons::glyph("search", 13.0, look.fg_subtle))
+        .push(input)
+        .spacing(7)
+        .align_y(Alignment::Center);
     if let (Some(clear), false) = (on_clear, value.is_empty()) {
         let hover = look.control_hover;
         let round = move |bg: Color| button_style(bg, Color::TRANSPARENT, 9.0);
@@ -1014,14 +1041,21 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
                 pressed: Box::new(move |_, _| round(hover)),
             })
             .on_press(clear);
-        layers = layers.push(
-            widget::container(button)
-                .align_right(Length::Fill)
-                .center_y(height)
-                .padding(Padding { right: 6.0, ..Padding::ZERO }),
-        );
+        row = row.push(button);
     }
-    layers.width(Length::Fill).height(height).into()
+    let bg = look.search_bg;
+    let edge = look.card_edge;
+    widget::container(row)
+        .height(height)
+        .width(Length::Fill)
+        .padding([0, 10])
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { radius: radius.into(), width: 1.0, color: edge },
+            ..Default::default()
+        })))
+        .into()
 }
 
 /// Bench only (`LUME_SETTINGS_DEMO_OPEN`, see `profile::demo_open`): the

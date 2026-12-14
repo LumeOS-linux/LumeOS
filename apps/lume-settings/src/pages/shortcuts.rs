@@ -645,21 +645,23 @@ impl Page {
         let custom_count = entries.iter().filter(|e| e.custom).count();
         let has_overrides = !self.overrides.items.is_empty();
 
-        // Top toolbar: live search + `+ New Shortcut` + `Reset All`.
+        // Top toolbar: live search + `+ New Shortcut` + `Reset All` matching the sidebar squircle.
         let search = widgets::search_field_sized(
             "Search shortcuts",
             &self.query,
             Msg::Query,
             Some(Msg::Query(String::new())),
-            28.0,
+            widgets::TOOLBAR_H,
             look,
         );
         let add_btn = text_button("+ New Shortcut")
             .filled()
-            .height(28.0)
+            .height(widgets::TOOLBAR_H)
+            .radius(widgets::RADIUS_SQUIRCLE)
             .view(Some(Msg::OpenNewModal), look);
         let reset_all_btn = text_button("Reset All")
-            .height(28.0)
+            .height(widgets::TOOLBAR_H)
+            .radius(widgets::RADIUS_SQUIRCLE)
             .view(has_overrides.then_some(Msg::ResetAll), look);
 
         let toolbar = widget::row::with_children(vec![search, add_btn, reset_all_btn])

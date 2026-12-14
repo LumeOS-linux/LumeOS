@@ -15,12 +15,15 @@ use std::f32::consts::PI;
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
+use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::border::Radius;
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::canvas::gradient::Linear;
 use cosmic::iced::widget::canvas::{
     self, Action, Canvas, Fill, Frame, Geometry, Gradient, LineCap, LineDash, LineJoin, Path, Stroke,
 };
+use cosmic::iced::widget::scrollable::{Direction, Scrollbar};
+use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Font, Length, Pixels, Point, Rectangle, Size,
     Subscription, Task, mouse, window,
@@ -36,13 +39,14 @@ use lume_shell_core::hypr;
 use super::Ctx;
 use crate::look::Look;
 use crate::widgets::{
-    self, RADIUS_CTL, RADIUS_GROUP, accent_button, card, card_flush, group_title, page, slider,
-    slider_row, small_button, switch_row, text,
+    self, RADIUS_GROUP, RADIUS_SQUIRCLE, card, card_flush, group_title, page, slider,
+    slider_row, small_button, switch_row, text, text_button,
 };
 
 const STAGE_H: f32 = 210.0;
-const PLOT_SIZE: f32 = 176.0;
+const PLOT_SIZE: f32 = 192.0;
 const DEBOUNCE_MS: u64 = 90;
+const LOOP_PAUSE_MS: u64 = 650;
 
 const GENIE_GRID_LABELS: &[&str] = &["12 × 12", "16 × 16", "24 × 24"];
 const GENIE_GRID_VALUES: &[u32] = &[12, 16, 24];
@@ -152,18 +156,24 @@ pub struct Page {
     cfg: MotionConfig,
     scene: Scene,
     slow_mo: bool,
+    loop_mode: bool,
+    loop_gen: u64,
     playing: bool,
     anim_start: Instant,
     anim_t: f32,
     anim_dir: bool,
     curve_names: Vec<String>,
     apply_gen: u64,
+    show_lua: bool,
+    copied_lua: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     SelectScene(Scene),
     ToggleSlowMo,
+    ToggleLoop,
+    LoopNext(u64),
     Replay,
     Frame(Instant),
     ApplyPreset(PresetId),
@@ -181,6 +191,9 @@ pub enum Msg {
     SetGenieGrid(usize),
     SliderReleased,
     FlushApply(u64),
+    ToggleLuaPreview,
+    CopyLua,
+    ClearCopied,
     Done,
 }
 
@@ -235,12 +248,16 @@ impl Page {
             cfg,
             scene: Scene::Open,
             slow_mo: false,
+            loop_mode: true,
+            loop_gen: 0,
             playing: true,
             anim_start: Instant::now(),
             anim_t: 0.0,
             anim_dir: true,
             curve_names,
             apply_gen: 0,
+            show_lua: false,
+            copied_lua: false,
         };
         (page, Task::none())
     }
@@ -249,6 +266,11 @@ impl Page {
         self.cfg = MotionConfig::load(&ctx.store);
         self.replay();
         Task::none()
+    }
+
+    pub fn left(&mut self) {
+        self.playing = false;
+        self.loop_gen = self.loop_gen.wrapping_add(1);
     }
 
     fn active_bezier(&self) -> &BezierAnim {
@@ -281,6 +303,7 @@ impl Page {
     }
 
     fn replay(&mut self) {
+        self.loop_gen = self.loop_gen.wrapping_add(1);
         self.anim_dir = !self.anim_dir;
         self.anim_start = Instant::now();
         if self.cfg.enabled {
@@ -290,6 +313,19 @@ impl Page {
             self.anim_t = 1.0;
             self.playing = false;
         }
+    }
+
+    fn schedule_loop_next(&mut self) -> Task<Msg> {
+        if !self.loop_mode || !self.cfg.enabled {
+            return Task::none();
+        }
+        self.loop_gen = self.loop_gen.wrapping_add(1);
+        let generation = self.loop_gen;
+        let pause_ms = if self.slow_mo { LOOP_PAUSE_MS + 250 } else { LOOP_PAUSE_MS };
+        Task::future(async move {
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+            Msg::LoopNext(generation)
+        })
     }
 
     /// Saves to `ctx.store`, writes `gui_overrides.lua`, and evaluates live in Hyprland.
@@ -364,6 +400,18 @@ impl Page {
                 self.slow_mo = !self.slow_mo;
                 self.replay();
             }
+            Msg::ToggleLoop => {
+                self.loop_mode = !self.loop_mode;
+                self.loop_gen = self.loop_gen.wrapping_add(1);
+                if self.loop_mode && !self.playing && self.cfg.enabled {
+                    self.replay();
+                }
+            }
+            Msg::LoopNext(generation) => {
+                if generation == self.loop_gen && self.loop_mode && self.cfg.enabled {
+                    self.replay();
+                }
+            }
             Msg::Replay => {
                 self.replay();
             }
@@ -375,6 +423,7 @@ impl Page {
                     self.anim_t = t;
                     if t >= 1.0 {
                         self.playing = false;
+                        return self.schedule_loop_next();
                     }
                 }
             }
@@ -462,6 +511,23 @@ impl Page {
                     return self.commit_now(ctx);
                 }
             }
+            Msg::ToggleLuaPreview => {
+                self.show_lua = !self.show_lua;
+            }
+            Msg::CopyLua => {
+                self.copied_lua = true;
+                let lua = self.cfg.to_lua();
+                return Task::batch([
+                    cosmic::iced::clipboard::write::<Msg>(lua),
+                    Task::future(async {
+                        tokio::time::sleep(Duration::from_millis(1800)).await;
+                        Msg::ClearCopied
+                    }),
+                ]);
+            }
+            Msg::ClearCopied => {
+                self.copied_lua = false;
+            }
             Msg::Done => {}
         }
         Task::none()
@@ -483,6 +549,7 @@ impl Page {
             self.preset_strip(look),
             self.global_card(look),
             self.tuning_section(look),
+            self.lua_disclosure_section(look),
             widget::Space::new().height(8).into(),
         ];
 
@@ -493,17 +560,18 @@ impl Page {
     // 1. Live Preview Stage Card
     // -------------------------------------------------------------------------
     fn stage_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let dark = look.dark;
         let tabs: Vec<Element<'a, Msg>> = Scene::ALL
             .iter()
             .map(|&sc| {
                 let active = self.scene == sc;
-                let bg = look.card_bg;
+                let bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.13) } else { Color::WHITE };
                 let hover = look.control_hover;
                 let fg = if active { look.fg } else { look.fg_subtle };
                 let fg_active = look.fg;
                 let mk = move |h: bool| {
                     let mut s = widget::button::Style::new();
-                    s.border_radius = 6.5.into();
+                    s.border_radius = 8.5.into();
                     s.background = if active {
                         Some(Background::Color(bg))
                     } else if h {
@@ -515,15 +583,22 @@ impl Page {
                     s
                 };
                 widget::button::custom(
-                    container(text::<Msg>(
-                        sc.tab_label(),
-                        11.5,
-                        fg,
-                        if active { Weight::Semibold } else { Weight::Medium },
-                    ))
-                    .padding([4, 8])
-                    .align_y(Alignment::Center),
+                    container(
+                        text::<Msg>(
+                            sc.tab_label(),
+                            12.0,
+                            fg,
+                            if active { Weight::Semibold } else { Weight::Medium },
+                        )
+                        .wrapping(Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .height(32.0)
+                    .padding([0, 6])
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
                 )
+                .width(Length::FillPortion(1))
                 .padding(0)
                 .class(cosmic::style::Button::Custom {
                     active: Box::new(move |_, _| mk(false)),
@@ -538,59 +613,22 @@ impl Page {
 
         let track_bg = look.search_bg;
         let track_edge = look.card_edge;
-        let scene_bar: Element<'a, Msg> =
-            container(widget::row::with_children(tabs).spacing(2).align_y(Alignment::Center))
-                .padding(2)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                    cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(track_bg)),
-                        border: Border { radius: 8.5.into(), width: 1.0, color: track_edge },
-                        ..Default::default()
-                    }
-                })))
-                .into();
-
-        let slow_btn: Element<'a, Msg> = if self.slow_mo {
-            let accent = look.accent;
-            let hover = crate::look::mix(Color::WHITE, accent, 0.08);
-            let pressed = crate::look::mix(Color::BLACK, accent, 0.12);
-            let mk = move |bg: Color| {
-                let mut s = widget::button::Style::new();
-                s.background = Some(Background::Color(bg));
-                s.border_radius = RADIUS_CTL.into();
-                s.text_color = Some(Color::WHITE);
-                s
-            };
-            widget::button::custom(
-                container(text::<Msg>("0.25× Slow-Mo", 11.5, Color::WHITE, Weight::Semibold))
-                    .center_y(24.0),
-            )
-            .padding([0.0, 10.0])
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| mk(accent)),
-                disabled: Box::new(move |_| mk(accent)),
-                hovered: Box::new(move |_, _| mk(hover)),
-                pressed: Box::new(move |_, _| mk(pressed)),
-            })
-            .on_press(Msg::ToggleSlowMo)
-            .into()
-        } else {
-            small_button("0.25× Slow-Mo", Some(Msg::ToggleSlowMo), look)
-        };
-
-        let replay_btn = accent_button("▶ Replay", Some(Msg::Replay), look);
-
-        let toolbar = widget::row::with_children(vec![
-            scene_bar,
-            widget::Space::new().width(Length::Fill).into(),
-            widget::row::with_children(vec![slow_btn, replay_btn])
-                .spacing(6)
+        let scene_bar: Element<'a, Msg> = container(
+            widget::row::with_children(tabs)
+                .spacing(3)
                 .align_y(Alignment::Center)
-                .into(),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+                .width(Length::Fill),
+        )
+        .padding(3)
+        .width(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(track_bg)),
+                border: Border { radius: RADIUS_SQUIRCLE.into(), width: 1.0, color: track_edge },
+                ..Default::default()
+            }
+        })))
+        .into();
 
         let stage_prog = StageCanvas {
             scene: self.scene,
@@ -628,31 +666,41 @@ impl Page {
                 }
             })));
 
+        // Playback controls sit cleanly in the stage footer so tabs never crowd them.
+        let loop_btn = {
+            let b = text_button("↻ Loop").height(28.0).radius(9.0);
+            if self.loop_mode { b.filled() } else { b }.view(Some(Msg::ToggleLoop), look)
+        };
+        let slow_btn = {
+            let b = text_button("0.25× Slow-Mo").height(28.0).radius(9.0);
+            if self.slow_mo { b.filled() } else { b }.view(Some(Msg::ToggleSlowMo), look)
+        };
+        let replay_btn = text_button("▶ Replay")
+            .filled()
+            .height(28.0)
+            .radius(9.0)
+            .view(Some(Msg::Replay), look);
+
         let caption_bg = look.content_bg;
         let caption_edge = look.card_edge;
         let caption = container(
             widget::row::with_children(vec![
-                widget::text(self.stage_status_caption())
-                    .size(11.0)
-                    .font(Font::MONOSPACE)
-                    .class(cosmic::style::Text::Color(look.fg_subtle))
-                    .into(),
-                widget::Space::new().width(Length::Fill).into(),
-                text::<Msg>(
-                    if self.playing {
-                        "Playing…"
-                    } else if self.slow_mo {
-                        "0.25× ready"
-                    } else {
-                        "Click Replay to test"
-                    },
-                    11.0,
-                    look.fg_subtle,
-                    Weight::Normal,
+                container(
+                    widget::text(self.stage_status_caption())
+                        .size(11.0)
+                        .font(Font::MONOSPACE)
+                        .wrapping(Wrapping::None)
+                        .class(cosmic::style::Text::Color(look.fg_subtle)),
                 )
+                .width(Length::Fill)
+                .clip(true)
                 .into(),
+                widget::row::with_children(vec![loop_btn, slow_btn, replay_btn])
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into(),
             ])
-            .spacing(8)
+            .spacing(10)
             .align_y(Alignment::Center)
             .width(Length::Fill),
         )
@@ -661,13 +709,13 @@ impl Page {
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
             cosmic::iced::widget::container::Style {
                 background: Some(Background::Color(caption_bg)),
-                border: Border { radius: 8.0.into(), width: 1.0, color: caption_edge },
+                border: Border { radius: RADIUS_SQUIRCLE.into(), width: 1.0, color: caption_edge },
                 ..Default::default()
             }
         })));
 
         let body = widget::column::with_children(vec![
-            toolbar.into(),
+            scene_bar,
             stage_frame.into(),
             caption.into(),
         ])
@@ -813,41 +861,133 @@ impl Page {
             Scene::Open | Scene::Workspace | Scene::Popup => self.bezier_editor(look),
         };
 
-        let lua_bg = look.content_bg;
-        let lua_preview = container(
-            widget::text(self.cfg.to_lua())
-                .size(11.0)
-                .font(Font::MONOSPACE)
-                .class(cosmic::style::Text::Color(look.fg_subtle)),
-        )
-        .padding([10, 14])
-        .width(Length::Fill)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| {
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(lua_bg)),
-                border: Border {
-                    radius: Radius {
-                        top_left: 0.0,
-                        top_right: 0.0,
-                        bottom_right: RADIUS_GROUP,
-                        bottom_left: RADIUS_GROUP,
-                    },
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        })));
-
-        let card_body = widget::column::with_children(vec![
-            container(editor_row).padding([14, 16]).width(Length::Fill).into(),
-            widgets::fill(look.row_divider, Length::Fill, 1),
-            lua_preview.into(),
-        ])
-        .width(Length::Fill);
+        let card_body = container(editor_row).padding([14, 16]).width(Length::Fill);
 
         widget::column::with_children(vec![
             group_title(self.scene.tuning_heading(), look),
             card_flush(card_body, look),
+        ])
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Collapsible Generated Lua Inspector (collapsed by default)
+    // -------------------------------------------------------------------------
+    fn lua_disclosure_section<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let chevron = if self.show_lua { "⌄" } else { "›" };
+        let header_left = widget::column::with_children(vec![
+            text::<Msg>("Generated Hyprland Lua", 13.0, look.fg, Weight::Medium).into(),
+            text::<Msg>(
+                "~/.config/hypr/config/gui_overrides.lua · applied live",
+                11.0,
+                look.fg_subtle,
+                Weight::Normal,
+            )
+            .into(),
+        ])
+        .spacing(1)
+        .width(Length::Fill);
+
+        let hover_bg = look.control_hover;
+        let disclosure_btn = widget::button::custom(
+            widget::row::with_children(vec![
+                header_left.into(),
+                text::<Msg>(
+                    if self.show_lua { "Hide" } else { "Inspect" },
+                    11.5,
+                    look.fg_subtle,
+                    Weight::Medium,
+                )
+                .wrapping(Wrapping::None)
+                .into(),
+                text::<Msg>(chevron, 14.0, look.fg_subtle, Weight::Medium)
+                    .wrapping(Wrapping::None)
+                    .into(),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(|_, _| widget::button::Style::new()),
+            disabled: Box::new(|_| widget::button::Style::new()),
+            hovered: Box::new(move |_, _| {
+                let mut s = widget::button::Style::new();
+                s.background = Some(Background::Color(hover_bg));
+                s.border_radius = RADIUS_GROUP.into();
+                s
+            }),
+            pressed: Box::new(move |_, _| {
+                let mut s = widget::button::Style::new();
+                s.background = Some(Background::Color(hover_bg));
+                s.border_radius = RADIUS_GROUP.into();
+                s
+            }),
+        })
+        .on_press(Msg::ToggleLuaPreview);
+
+        let copy_btn = text_button(if self.copied_lua { "Copied" } else { "Copy Lua" })
+            .height(26.0)
+            .radius(8.0)
+            .view(Some(Msg::CopyLua), look);
+
+        let header = widget::row::with_children(vec![
+            container(disclosure_btn).width(Length::Fill).into(),
+            container(copy_btn).padding([0, 12, 0, 4]).into(),
+        ])
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let mut col = widget::column::with_capacity(3).push(header);
+
+        if self.show_lua {
+            let code_bg = if look.dark {
+                Color::from_rgb8(0x0E, 0x12, 0x1B)
+            } else {
+                Color::from_rgb8(0x16, 0x1B, 0x26)
+            };
+            let code_fg = Color::from_rgb8(0xD8, 0xE1, 0xF0);
+            let code_scroll = widget::scrollable(
+                container(
+                    widget::text(self.cfg.to_lua())
+                        .size(11.0)
+                        .font(Font::MONOSPACE)
+                        .wrapping(Wrapping::None)
+                        .class(cosmic::style::Text::Color(code_fg)),
+                )
+                .padding([12, 14]),
+            )
+            .direction(Direction::Horizontal(Scrollbar::new().width(5).scroller_width(5)))
+            .width(Length::Fill);
+
+            let code_box = container(code_scroll)
+                .width(Length::Fill)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                    cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(code_bg)),
+                        border: Border {
+                            radius: Radius {
+                                top_left: 0.0,
+                                top_right: 0.0,
+                                bottom_right: RADIUS_GROUP,
+                                bottom_left: RADIUS_GROUP,
+                            },
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })));
+
+            col = col.push(widgets::fill(look.row_divider, Length::Fill, 1)).push(code_box);
+        }
+
+        widget::column::with_children(vec![
+            group_title("Advanced", look),
+            card_flush(col.width(Length::Fill), look),
         ])
         .spacing(6)
         .width(Length::Fill)
@@ -861,14 +1001,15 @@ impl Page {
             widget::column::with_children(vec![
                 canvas,
                 widget::text(caption)
-                    .size(10.5)
+                    .size(10.0)
                     .font(Font::MONOSPACE)
-                    .align_x(cosmic::iced::alignment::Horizontal::Center)
+                    .wrapping(Wrapping::None)
+                    .align_x(Horizontal::Center)
                     .width(Length::Fill)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
             ])
-            .spacing(5)
+            .spacing(6)
             .align_x(Alignment::Center)
             .width(Length::Fixed(PLOT_SIZE)),
         )
