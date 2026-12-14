@@ -158,6 +158,17 @@ end
 
 local dockEngaged = false
 
+-- True when any app has an open popover/context menu (xdg_popup), queried from
+-- the native lume-winanim plugin since hl.get_windows() does not expose popups.
+local popupWasActive = false
+
+local function hasActivePopup(c)
+    local fn = hl.plugin and hl.plugin.lume_winanim and hl.plugin.lume_winanim.has_active_popup
+    if not fn then return false end
+    local ok, res = pcall(fn, c and c.x or nil, c and c.y or nil)
+    return ok and res == true
+end
+
 local function hasBlockingLayer(c)
     local ok, layers = pcall(hl.get_layers)
     if not (ok and layers) then
@@ -344,6 +355,19 @@ hl.timer(function()
     local dy = lastCursorY and (c.y - lastCursorY) or 0
     local stepDist = math.sqrt(dx * dx + dy * dy)
     lastCursorX, lastCursorY = c.x, c.y
+
+    if hasActivePopup(c) then
+        -- Active popover/context menu (xdg_popup): never switch focus to the
+        -- window behind it, and disarm hover when it closes so clicking an item
+        -- overhanging another window never steals focus.
+        popupWasActive = true
+        clearPending()
+        return
+    elseif popupWasActive then
+        popupWasActive = false
+        disarmHover(true)
+        return
+    end
 
     if hasBlockingLayer(c) then
         clearPending()

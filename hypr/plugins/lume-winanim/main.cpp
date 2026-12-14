@@ -45,6 +45,8 @@ extern "C" {
 #include <hyprland/src/desktop/rule/windowRule/WindowRuleApplicator.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/desktop/view/Popup.hpp>
+#include <hyprland/src/desktop/view/WLSurface.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowBackend.hpp>
 #include <hyprland/src/desktop/view/window/WindowEffectsController.hpp>
@@ -53,6 +55,8 @@ extern "C" {
 #include <hyprland/src/helpers/DeformableMesh.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/target/Target.hpp>
+#include <hyprland/src/managers/SeatManager.hpp>
+#include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
@@ -898,6 +902,100 @@ namespace {
         return 1;
     }
 
+    // Native Hyprland 0.57.2 Lua entry point:
+    //   hl.plugin.lume_winanim.has_active_popup([cx, cy])
+    // Returns true while an app popup/popover/context menu (xdg_popup) is active
+    // or under the cursor, so hover-focus in focus.lua never steals focus to the
+    // window behind an overflowing menu.
+    int luaHasActivePopup(lua_State* L) {
+        Vector2D cursorPos{};
+        bool     hasCursor = false;
+        if (lua_gettop(L) >= 2 && lua_isnumber(L, 1) && lua_isnumber(L, 2)) {
+            cursorPos = Vector2D{lua_tonumber(L, 1), lua_tonumber(L, 2)};
+            hasCursor = true;
+        } else if (g_pInputManager) {
+            cursorPos = g_pInputManager->getMouseCoordsInternal();
+            hasCursor = true;
+        }
+
+        // 1. Active Wayland seat grab (standard xdg_popup context menus / dropdowns).
+        if (g_pSeatManager && g_pSeatManager->m_seatGrab) {
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+
+        // 2. Pointer currently focused on a popup surface (non-grabbing xdg_popup).
+        if (g_pSeatManager) {
+            if (auto pf = g_pSeatManager->m_state.pointerFocus.lock()) {
+                if (auto wlSurf = Desktop::View::CWLSurface::fromResource(pf)) {
+                    if (auto v = wlSurf->view(); v && v->type() == Desktop::View::VIEW_TYPE_POPUP) {
+                        lua_pushboolean(L, 1);
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        // 3. Mapped xdg_popup under the cursor (with margin for submenu gaps/shadows)
+        //    or overflowing outside the active window's bounds.
+        const auto activeWin = Desktop::focusState() ? Desktop::focusState()->window() : PHLWINDOW{};
+        if (Desktop::windowState()) {
+            for (const auto& w : Desktop::windowState()->windows()) {
+                if (!w || !w->mapped() || w->isHidden())
+                    continue;
+                const auto& head = w->popupHead();
+                if (!head || head->allMappedChildrenCount() == 0)
+                    continue;
+
+                if (hasCursor && head->at(cursorPos, false)) {
+                    lua_pushboolean(L, 1);
+                    return 1;
+                }
+
+                const bool isActive = (w == activeWin);
+                const CBox winBox   = w->getWindowMainSurfaceBox();
+                bool       found    = false;
+
+                head->breadthfirst(
+                    [&](SP<Desktop::View::CPopup> p, void*) {
+                        if (found || !p || p == head || !p->mapped() || p->inert())
+                            return;
+                        const auto box = p->logicalBox();
+                        if (!box || box->w <= 2.0 || box->h <= 2.0)
+                            return;
+                        if (hasCursor) {
+                            CBox padded = *box;
+                            padded.expand(8.0);
+                            if (padded.containsPoint(cursorPos)) {
+                                found = true;
+                                return;
+                            }
+                        }
+                        if (isActive && box->w >= 48.0 && box->h >= 36.0) {
+                            const bool overflows =
+                                box->x < winBox.x - 1.0 ||
+                                box->y < winBox.y - 1.0 ||
+                                (box->x + box->w) > (winBox.x + winBox.w + 1.0) ||
+                                (box->y + box->h) > (winBox.y + winBox.h + 1.0);
+                            if (overflows) {
+                                found = true;
+                                return;
+                            }
+                        }
+                    },
+                    nullptr);
+
+                if (found) {
+                    lua_pushboolean(L, 1);
+                    return 1;
+                }
+            }
+        }
+
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
     using SendWmCapsFn = void (*)(void*, wl_array*);
 
     void hkSendWmCapabilities(void* thisptr, wl_array* caps) {
@@ -1106,6 +1204,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     HyprlandAPI::addDispatcherV2(PHANDLE, "lume:minimize", &dispatchMinimize);
     HyprlandAPI::addLuaFunction(PHANDLE, "lume_winanim", "minimize", &luaMinimize);
+    HyprlandAPI::addLuaFunction(PHANDLE, "lume_winanim", "has_active_popup", &luaHasActivePopup);
 
     // Seed workspace tracking & backend stateRequest listeners for windows already open
     for (const auto& w : Desktop::windowState()->windows()) {
@@ -1210,6 +1309,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
 
     HyprlandAPI::removeDispatcher(PHANDLE, "lume:minimize");
     HyprlandAPI::removeLuaFunction(PHANDLE, "lume_winanim", "minimize");
+    HyprlandAPI::removeLuaFunction(PHANDLE, "lume_winanim", "has_active_popup");
 
     // Remove every transformer and restore Hyprland rule overrides before unloading the .so
     if (Desktop::windowState()) {
