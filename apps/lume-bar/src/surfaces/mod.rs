@@ -95,6 +95,18 @@ pub enum Placement {
     Spotlight,
 }
 
+/// Which display(s) a surface opens on when not anchored under a bar pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceMonitor {
+    /// Focused monitor (the default).
+    #[default]
+    Focused,
+    /// Primary (bar) monitor.
+    Primary,
+    /// Every connected monitor (focused monitor + mirrored layers on others).
+    All,
+}
+
 /// One popover, island, OSD or toast.
 pub trait Surface: Default + 'static {
     type Msg: Clone + std::fmt::Debug + Send + 'static;
@@ -168,6 +180,14 @@ pub trait Surface: Default + 'static {
     fn anchor(&self, _screen: &Screen) -> Option<Point> {
         None
     }
+    /// Dynamic backdrop scrim dim (0..=1); defaults to `Self::DIM`.
+    fn dim(&self) -> f32 {
+        Self::DIM
+    }
+    /// Target display policy when opened without a bar widget; defaults to Focused.
+    fn monitor(&self) -> SurfaceMonitor {
+        SurfaceMonitor::Focused
+    }
     /// Called once shortly after bar startup (`WARM_AFTER`) to preload slow
     /// data off the UI thread so the first click opens immediately with cached
     /// content and 0% idle CPU.
@@ -219,6 +239,11 @@ impl Cx<'_, '_> {
     /// opening the Wi-Fi island).
     pub fn open_other(&mut self, name: &'static str) {
         self.outbox.push(Message::Surfaces(Event::Request(Request::Open(name, None))));
+    }
+
+    /// Toggle another surface where its PLACEMENT puts it, after this update.
+    pub fn toggle_other(&mut self, name: &'static str) {
+        self.outbox.push(Message::Surfaces(Event::Request(Request::Toggle(name, None))));
     }
 
     /// Open this surface where its PLACEMENT puts it (as `Request::Open`
@@ -651,6 +676,9 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Popov
 struct Host {
     /// The window and the output it is on.
     window: Option<(window::Id, String)>,
+    /// Mirrored windows on secondary outputs when `Surface::monitor()` is `All`:
+    /// `(window_id, output_name, inset, screen)`.
+    extra_windows: Vec<(window::Id, String, f32, Screen)>,
     /// None when closed (parked or never made).
     reveal: Option<Reveal>,
     /// The card's left edge in its surface.
@@ -780,15 +808,19 @@ impl<S: Surface> Slot<S> {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Message> {
+        self.view_on(shared, self.host.screen.as_ref(), self.host.inset, true)
+    }
+
+    fn view_on<'a>(&'a self, shared: &Shared<'a>, screen: Option<&Screen>, inset: f32, primary: bool) -> Element<'a, Message> {
         let wrap = self.wrap;
-        let width = self.host.screen.as_ref().map_or(S::WIDTH, |s| self.surface.width(shared, s));
+        let width = screen.map_or(S::WIDTH, |s| self.surface.width(shared, s));
         let content = self.surface.view(shared).map(move |m| Message::Surfaces(Event::Msg(wrap(m))));
         let card: Element<'a, Message> = if S::FRAMELESS {
             container(content).width(width).into()
         } else {
             kit::card_frame(width, S::RADIUS, &shared.look, content)
         };
-        let card = container(card).id(card_id(self.name));
+        let card = if primary { container(card).id(card_id(self.name)) } else { container(card) };
         let card: Element<'a, Message> = if let Some(anim) = &self.host.popover_anim {
             Element::new(PopoverMotion { content: card.into(), anim: std::rc::Rc::clone(anim) })
         } else {
@@ -802,7 +834,7 @@ impl<S: Surface> Slot<S> {
                 .into()
         } else {
             container(card)
-                .padding(Padding { top: TOP_PAD, left: self.host.inset, right: 0.0, bottom: 0.0 })
+                .padding(Padding { top: TOP_PAD, left: inset, right: 0.0, bottom: 0.0 })
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -821,10 +853,12 @@ trait AnySlot {
     fn placement(&self) -> Placement;
     fn keyboard(&self) -> KeyboardInteractivity;
     fn dim(&self) -> f32;
+    fn monitor(&self) -> SurfaceMonitor;
     fn modal(&self) -> bool;
     fn menu(&self) -> bool;
     fn piece(&self) -> Option<&'static str>;
     fn layer(&self, id: window::Id, output: WlOutput, open_at: Option<(f32, f32, f32, (u32, u32))>) -> SctkLayerSurfaceSettings;
+    fn mirror_layer(&self, id: window::Id, output: WlOutput, open_at: (f32, f32, f32, (u32, u32))) -> SctkLayerSurfaceSettings;
     fn warmed(&mut self, shared: &Shared) -> Task<Message>;
     fn opened(&mut self, shared: &Shared, screen: &Screen) -> Task<Message>;
     fn ipc(&self, verb: &str, arg: &str) -> Option<Event>;
@@ -875,7 +909,10 @@ impl<S: Surface> AnySlot for Slot<S> {
         S::MENU
     }
     fn dim(&self) -> f32 {
-        S::DIM
+        self.surface.dim()
+    }
+    fn monitor(&self) -> SurfaceMonitor {
+        self.surface.monitor()
     }
     fn piece(&self) -> Option<&'static str> {
         S::PIECE
@@ -916,6 +953,24 @@ impl<S: Surface> AnySlot for Slot<S> {
             exclusive_zone: -1,
             input_zone: Some(input),
             // The open size depends on the screen it opens on.
+            size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
+            ..Default::default()
+        }
+    }
+    fn mirror_layer(&self, id: window::Id, output: WlOutput, (top, left, inset, size): (f32, f32, f32, (u32, u32))) -> SctkLayerSurfaceSettings {
+        let card_w = (size.0 as f32 - 2.0 * BLEED).max(1.0);
+        let card_h = (size.1 as f32 - TOP_PAD - BLEED).max(1.0);
+        SctkLayerSurfaceSettings {
+            id,
+            layer: Layer::Overlay,
+            keyboard_interactivity: KeyboardInteractivity::None,
+            anchor: Anchor::TOP | Anchor::LEFT,
+            output: IcedOutput::Output(output),
+            namespace: S::NAMESPACE.to_string(),
+            margin: IcedMargin { top: top as i32, right: 0, bottom: 0, left: left as i32 },
+            size: Some((Some(size.0), Some(size.1))),
+            exclusive_zone: -1,
+            input_zone: Some(vec![Rectangle::new(Point::new(inset, TOP_PAD), Size::new(card_w, card_h))]),
             size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
             ..Default::default()
         }
@@ -1000,6 +1055,9 @@ impl Registry {
             }
             if s.host().reveal.is_none() {
                 if let Some((id, _)) = s.host_mut().window.take() {
+                    tasks.push(destroy_layer_surface(id));
+                }
+                for (id, _, _, _) in s.host_mut().extra_windows.drain(..) {
                     tasks.push(destroy_layer_surface(id));
                 }
             }
@@ -1271,9 +1329,15 @@ impl Registry {
             return Task::none();
         }
         // A pill's card opens on the bar's screen; anything else on the
-        // focused monitor, unless it anchors under the bar's pills.
+        // focused monitor (or primary/all per `Surface::monitor`), unless it
+        // anchors under the bar's pills.
         let on_bar = under || slot.placement() == Placement::UnderPill;
-        let target = if on_bar { env.bar.clone() } else { env.focused.clone().or_else(|| env.bar.clone()) };
+        let monitor_policy = slot.monitor();
+        let target = if on_bar || monitor_policy == SurfaceMonitor::Primary {
+            env.bar.clone().or_else(|| env.focused.clone())
+        } else {
+            env.focused.clone().or_else(|| env.bar.clone())
+        };
         let Some((output_name, output)) = target else { return Task::none() };
         let bar_screen = env.bar.as_ref().is_some_and(|(n, _)| *n == output_name);
         let screen = env.screens.iter().find(|(s, _)| s.name == output_name).map(|(s, _)| s.clone()).unwrap_or(Screen {
@@ -1369,9 +1433,30 @@ impl Registry {
         if let Some((old, _)) = slot.host_mut().window.take() {
             tasks.push(destroy_layer_surface(old));
         }
+        for (old, _, _, _) in slot.host_mut().extra_windows.drain(..) {
+            tasks.push(destroy_layer_surface(old));
+        }
         let id = window::Id::unique();
         tasks.push(get_layer_surface(slot.layer(id, output.clone(), Some((top, left, inset, (sw, sh))))));
         slot.host_mut().window = Some((id, output_name.clone()));
+        if !on_bar && monitor_policy == SurfaceMonitor::All {
+            for (scr, wl) in &env.screens {
+                if scr.name == output_name {
+                    continue;
+                }
+                let ew = slot.width(shared, scr);
+                let eanchor = slot.anchor(scr);
+                let ecard_x = eanchor.map_or((scr.width - ew) / 2.0, |p| p.x).clamp(EDGE, (scr.width - ew - EDGE).max(EDGE));
+                let eleft = (ecard_x - BLEED).max(0.0).round();
+                let einset = ecard_x - eleft;
+                let (esw, esh) = slot.size(shared, Some(scr));
+                let eplaced = ((scr.height - (esh as f32 - TOP_PAD - BLEED)) / 2.0 - TOP_PAD).max(BAR_H).round();
+                let etop = eanchor.map_or(eplaced, |p| (p.y - TOP_PAD).max(BAR_H).round());
+                let extra_id = window::Id::unique();
+                tasks.push(get_layer_surface(slot.mirror_layer(extra_id, wl.clone(), (etop, eleft, einset, (esw, esh)))));
+                slot.host_mut().extra_windows.push((extra_id, scr.name.clone(), einset, scr.clone()));
+            }
+        }
         let origin = match slot.placement() {
             Placement::Center | Placement::Spotlight => None,
             Placement::TopCenter | Placement::TopEdge => Some(w / 2.0),
@@ -1681,10 +1766,14 @@ impl Registry {
             return Task::none();
         }
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
-        match slot.host_mut().window.take() {
-            Some((id, _)) => destroy_layer_surface(id),
-            None => Task::none(),
+        let mut tasks = Vec::new();
+        if let Some((id, _)) = slot.host_mut().window.take() {
+            tasks.push(destroy_layer_surface(id));
         }
+        for (id, _, _, _) in slot.host_mut().extra_windows.drain(..) {
+            tasks.push(destroy_layer_surface(id));
+        }
+        chain(tasks)
     }
 
     /// A frame while something moves: overlays (including island absorption),
@@ -1903,6 +1992,13 @@ macro_rules! surfaces {
                 $(if self.$name.host.id() == Some(id) {
                     return Some(if self.$name.host.reveal.is_some() || self.$name.host.popover_anim.is_some() || self.$name.host.warm_once() {
                         self.$name.view(shared)
+                    } else {
+                        widget::Space::new().into()
+                    });
+                }
+                if let Some((_, _, inset, scr)) = self.$name.host.extra_windows.iter().find(|w| w.0 == id) {
+                    return Some(if self.$name.host.reveal.is_some() || self.$name.host.popover_anim.is_some() {
+                        self.$name.view_on(shared, Some(scr), *inset, false)
                     } else {
                         widget::Space::new().into()
                     });

@@ -207,6 +207,7 @@ pages! {
     Decorations => decorations,
     Shortcuts => shortcuts,
     Multitasking => multitasking,
+    Switcher => switcher,
     Island => island,
     Displays => displays,
     Audio => audio,

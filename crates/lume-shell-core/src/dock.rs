@@ -149,8 +149,130 @@ impl AutohideTiledRule {
     }
 }
 
+/// Which displays host the Dock in a multi-monitor setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DockDisplayMode {
+    #[default]
+    All,
+    Primary,
+    Active,
+    Specific,
+}
+
+impl DockDisplayMode {
+    pub const ALL: [Self; 4] = [Self::All, Self::Primary, Self::Active, Self::Specific];
+    pub const LABELS: [&'static str; 4] = [
+        "All Displays",
+        "Primary Display Only",
+        "Active Display (follows focus)",
+        "Specific Display…",
+    ];
+
+    pub fn from_key(s: &str) -> Self {
+        match s {
+            "primary" => Self::Primary,
+            "active" => Self::Active,
+            "specific" => Self::Specific,
+            _ => Self::All,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Primary => "primary",
+            Self::Active => "active",
+            Self::Specific => "specific",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&m| m == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::All)
+    }
+}
+
+/// Edge where a monitor's Dock sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DockPosition {
+    #[default]
+    Bottom,
+    Left,
+    Right,
+}
+
+impl DockPosition {
+    pub const ALL: [Self; 3] = [Self::Bottom, Self::Left, Self::Right];
+    pub const LABELS: [&'static str; 3] = ["Bottom", "Left Sidebar", "Right Sidebar"];
+
+    pub fn from_key(s: &str) -> Self {
+        match s {
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => Self::Bottom,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+/// Resistance feel inside a split-edge Dock trigger zone on stacked monitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EdgeBarrier {
+    Off,
+    Soft,
+    #[default]
+    Firm,
+}
+
+impl EdgeBarrier {
+    pub const ALL: [Self; 3] = [Self::Firm, Self::Soft, Self::Off];
+    pub const LABELS: [&'static str; 3] = [
+        "Firm (recommended for stacked monitors)",
+        "Soft (light friction)",
+        "Off (dwell only)",
+    ];
+
+    pub fn from_key(s: &str) -> Self {
+        match s {
+            "off" => Self::Off,
+            "soft" => Self::Soft,
+            _ => Self::Firm,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Soft => "soft",
+            Self::Firm => "firm",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&b| b == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::Firm)
+    }
+}
+
 /// Live Dock configuration read from `settings.json`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DockConfig {
     pub enabled: bool,
     pub autohide: bool,
@@ -161,6 +283,29 @@ pub struct DockConfig {
     pub magnify_scale: f32,
     pub click_minimize: bool,
     pub preview_size: f32,
+    /// Multi-monitor placement & shared bottom-edge zones.
+    pub display_mode: DockDisplayMode,
+    pub specific_display: String,
+    pub primary_position: DockPosition,
+    /// Automatically move the upper monitor's Dock to a vertical sidebar when
+    /// another monitor is stacked directly below it.
+    pub auto_sidebar_below: bool,
+    /// Preferred side when `auto_sidebar_below` moves a bottom Dock to the side.
+    pub auto_sidebar_side: DockPosition,
+    /// Divide a stacked upper monitor's bottom edge into Dock trigger vs
+    /// cursor pass-through zones.
+    pub split_edge: bool,
+    /// Left boundary (0..100%) of the inner zone along the bottom edge.
+    pub edge_handle_a: f32,
+    /// Right boundary (0..100%) of the inner zone along the bottom edge.
+    pub edge_handle_b: f32,
+    /// `true`: `[a..b]` summons the Dock and outside passes through;
+    /// `false`: `[a..b]` passes through and outside summons the Dock.
+    pub edge_dock_inside: bool,
+    /// Dwell time (ms) inside a split-edge Dock zone before showing the Dock.
+    pub edge_dwell_ms: u32,
+    /// Edge resistance feel inside the Dock trigger zone.
+    pub edge_barrier: EdgeBarrier,
 }
 
 impl Default for DockConfig {
@@ -175,6 +320,17 @@ impl Default for DockConfig {
             magnify_scale: MAGNIFY,
             click_minimize: true,
             preview_size: PREVIEW_SIZE_DEFAULT,
+            display_mode: DockDisplayMode::All,
+            specific_display: String::new(),
+            primary_position: DockPosition::Bottom,
+            auto_sidebar_below: false,
+            auto_sidebar_side: DockPosition::Left,
+            split_edge: true,
+            edge_handle_a: 30.0,
+            edge_handle_b: 70.0,
+            edge_dock_inside: true,
+            edge_dwell_ms: 80,
+            edge_barrier: EdgeBarrier::Firm,
         }
     }
 }
@@ -186,7 +342,15 @@ impl DockConfig {
 
     pub fn read_at(path: &Path) -> Self {
         let s = Store::open(path);
+        Self::from_store(&s)
+    }
+
+    pub fn from_store(s: &Store) -> Self {
         let d = Self::default();
+        let a = (s.f64("dock_edge_handle_a", f64::from(d.edge_handle_a)) as f32).clamp(0.0, 100.0);
+        let b = (s.f64("dock_edge_handle_b", f64::from(d.edge_handle_b)) as f32).clamp(0.0, 100.0);
+        let (edge_handle_a, edge_handle_b) = if a <= b { (a, b) } else { (b, a) };
+        let auto_side = DockPosition::from_key(s.str("dock_auto_sidebar_side", "left"));
         Self {
             enabled: s.bool("dock_enabled", d.enabled),
             autohide: s.bool("dock_autohide", d.autohide),
@@ -200,6 +364,17 @@ impl DockConfig {
             click_minimize: s.bool("dock_click_minimize", d.click_minimize),
             preview_size: (s.f64("dock_preview_size", f64::from(d.preview_size)) as f32)
                 .clamp(PREVIEW_SIZE_MIN, PREVIEW_SIZE_MAX),
+            display_mode: DockDisplayMode::from_key(s.str("dock_display_mode", d.display_mode.as_key())),
+            specific_display: s.str("dock_specific_display", "").to_string(),
+            primary_position: DockPosition::from_key(s.str("dock_primary_position", d.primary_position.as_key())),
+            auto_sidebar_below: s.bool("dock_auto_sidebar_below", d.auto_sidebar_below),
+            auto_sidebar_side: if auto_side.is_vertical() { auto_side } else { DockPosition::Left },
+            split_edge: s.bool("dock_split_edge", d.split_edge),
+            edge_handle_a,
+            edge_handle_b,
+            edge_dock_inside: s.bool("dock_edge_dock_inside", d.edge_dock_inside),
+            edge_dwell_ms: (s.f64("dock_edge_dwell_ms", f64::from(d.edge_dwell_ms)) as u32).clamp(30, 260),
+            edge_barrier: EdgeBarrier::from_key(s.str("dock_edge_barrier", d.edge_barrier.as_key())),
         }
     }
 }
@@ -249,6 +424,125 @@ pub fn dock_outputs(monitors: &[hypr::Monitor]) -> Vec<String> {
         .filter(|m| monitor_below(monitors, &m.name).is_none())
         .map(|m| m.name.clone())
         .collect()
+}
+
+/// Resolves which monitor is considered primary: the monitor anchored at
+/// `(0, 0)`, or the highest-area monitor, falling back to the first monitor.
+pub fn primary_monitor_name(monitors: &[hypr::Monitor]) -> Option<&str> {
+    monitors
+        .iter()
+        .find(|m| m.x == 0 && m.y == 0)
+        .or_else(|| {
+            monitors.iter().max_by(|a, b| {
+                let (aw, ah) = a.logical_size();
+                let (bw, bh) = b.logical_size();
+                (aw * ah).total_cmp(&(bw * bh))
+            })
+        })
+        .or_else(|| monitors.first())
+        .map(|m| m.name.as_str())
+}
+
+/// Effective edge position for `output`'s Dock given the live monitor topology
+/// and user preferences.
+pub fn dock_position_for(cfg: &DockConfig, monitors: &[hypr::Monitor], output: &str) -> DockPosition {
+    let is_primary = primary_monitor_name(monitors) == Some(output);
+    let has_below = monitor_below(monitors, output).is_some();
+
+    if is_primary {
+        if cfg.primary_position.is_vertical() {
+            return cfg.primary_position;
+        }
+        if cfg.auto_sidebar_below && has_below {
+            return if cfg.auto_sidebar_side.is_vertical() {
+                cfg.auto_sidebar_side
+            } else {
+                DockPosition::Left
+            };
+        }
+        DockPosition::Bottom
+    } else if cfg.auto_sidebar_below && has_below {
+        if cfg.auto_sidebar_side.is_vertical() {
+            cfg.auto_sidebar_side
+        } else {
+            DockPosition::Left
+        }
+    } else {
+        DockPosition::Bottom
+    }
+}
+
+/// Outputs that should host a Dock surface given `cfg`, the live `monitors`,
+/// and the currently focused output name.
+pub fn dock_outputs_for_config(
+    cfg: &DockConfig,
+    monitors: &[hypr::Monitor],
+    focused_output: Option<&str>,
+) -> Vec<String> {
+    if !cfg.enabled || monitors.is_empty() {
+        return Vec::new();
+    }
+    match cfg.display_mode {
+        DockDisplayMode::All => monitors.iter().map(|m| m.name.clone()).collect(),
+        DockDisplayMode::Primary => primary_monitor_name(monitors)
+            .map(|n| vec![n.to_string()])
+            .unwrap_or_default(),
+        DockDisplayMode::Active => focused_output
+            .and_then(|name| monitors.iter().find(|m| m.name == name))
+            .or_else(|| monitors.iter().find(|m| m.focused))
+            .or_else(|| monitors.first())
+            .map(|m| vec![m.name.clone()])
+            .unwrap_or_default(),
+        DockDisplayMode::Specific => {
+            if !cfg.specific_display.is_empty()
+                && monitors.iter().any(|m| m.name == cfg.specific_display)
+            {
+                vec![cfg.specific_display.clone()]
+            } else {
+                primary_monitor_name(monitors)
+                    .map(|n| vec![n.to_string()])
+                    .unwrap_or_default()
+            }
+        }
+    }
+}
+
+/// Active trigger spans `(start_px, end_px)` along a bottom-edge Dock's
+/// monitor width (`logical_width`). On a monitor with another display stacked
+/// beneath it and `cfg.split_edge == true`, only the blue Dock zone(s) receive
+/// pointer hits; the rest of the edge stays empty so the cursor crosses freely.
+pub fn dock_trigger_spans(
+    cfg: &DockConfig,
+    monitors: &[hypr::Monitor],
+    output: &str,
+    logical_width: f32,
+) -> Vec<(f32, f32)> {
+    let w = logical_width.max(0.0);
+    if w <= 0.0 {
+        return Vec::new();
+    }
+    if dock_position_for(cfg, monitors, output).is_vertical() {
+        return vec![(0.0, w)];
+    }
+    if !cfg.split_edge || monitor_below(monitors, output).is_none() {
+        return vec![(0.0, w)];
+    }
+    let a = (cfg.edge_handle_a.min(cfg.edge_handle_b).clamp(0.0, 100.0) / 100.0) * w;
+    let b = (cfg.edge_handle_a.max(cfg.edge_handle_b).clamp(0.0, 100.0) / 100.0) * w;
+    let mut spans = Vec::with_capacity(2);
+    if cfg.edge_dock_inside {
+        if b - a >= 4.0 {
+            spans.push((a, b));
+        }
+    } else {
+        if a >= 4.0 {
+            spans.push((0.0, a));
+        }
+        if w - b >= 4.0 {
+            spans.push((b, w));
+        }
+    }
+    spans
 }
 
 /// Resolves which monitor should host the Dock for `output`, walking down any

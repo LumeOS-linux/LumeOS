@@ -187,7 +187,21 @@ async fn spawn_and_wait(
     };
 
     let exe = match std::env::current_exe() {
-        Ok(p) => p,
+        Ok(p) => {
+            // After an atomic binary replacement (`mv -f`), Linux appends
+            // " (deleted)" to `/proc/self/exe`. Strip it if the replaced binary
+            // exists at the original path so the portal keeps working without a restart.
+            if !p.exists() {
+                if let Some(clean) = p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+                    let candidate = PathBuf::from(clean);
+                    if candidate.exists() { candidate } else { p }
+                } else {
+                    p
+                }
+            } else {
+                p
+            }
+        }
         Err(err) => {
             log::warn!("failed to resolve lume-files executable: {err}");
             return (2, HashMap::new());

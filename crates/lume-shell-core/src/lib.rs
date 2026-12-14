@@ -46,6 +46,7 @@ pub mod shell;
 pub mod pieces;
 pub mod shortcuts;
 pub mod shot;
+pub mod switcher;
 pub mod system;
 pub mod tailscale;
 pub mod tied;

@@ -246,8 +246,8 @@ struct Up {
     peek: Option<(String, f32)>,
     /// Smooth 0..1 entrance/exit/swap progress of the tactile preview card.
     peek_anim: Glide,
-    /// Smooth horizontal glide of the preview card when switching between apps.
-    peek_x: Glide,
+    /// Smooth glide of the preview card along the dock's main axis when switching between apps.
+    peek_axis: Glide,
     /// Pending 300 ms leave grace timer for the open preview card.
     peek_linger: Option<u64>,
     /// Pending exit-animation cleanup token for the closing preview card.
@@ -275,7 +275,7 @@ impl Up {
             menu: None,
             peek: None,
             peek_anim: Glide::still(0.0),
-            peek_x: Glide::still(0.0),
+            peek_axis: Glide::still(0.0),
             peek_linger: None,
             peek_closing: None,
             peek_hover: None,
@@ -289,8 +289,13 @@ impl Up {
 pub struct Dock {
     monitors: Vec<String>,
     focused: String,
-    /// Each monitor's width, as the host last gave it.
+    /// Latest Hyprland monitors snapshot (for multi-monitor placement, sidebar & split-edge math).
+    hypr_monitors: Vec<hypr::Monitor>,
+    /// Currently focused output name as reported by Hyprland.
+    focused_output: Option<String>,
+    /// Each monitor's width and height, as the host last gave them.
     widths: RefCell<HashMap<String, f32>>,
+    heights: RefCell<HashMap<String, f32>>,
     up: Option<Up>,
     favorites: Vec<String>,
     /// The running apps, in the order they appeared.
@@ -405,9 +410,80 @@ impl Dock {
         PEEK_PAD * 2.0 + PEEK_HEAD + (TILE_PAD * 2.0 + thumb_h + TILE_THUMB_FOOT_GAP + TILE_FOOT)
     }
 
+    fn position(&self, output: &str) -> core::DockPosition {
+        core::dock_position_for(&self.cfg, &self.hypr_monitors, output)
+    }
+
+    fn reset_up_transient(up: &mut Up) {
+        up.menu = None;
+        up.plate.reset();
+        up.peek = None;
+        up.peek_linger = None;
+        up.peek_closing = None;
+        up.peek_anim = Glide::still(0.0);
+        up.peek_hover = None;
+        up.over = None;
+        up.press = None;
+        up.drag = None;
+        up.pointer = None;
+        up.magnify = false;
+        up.glass.clear();
+        up.glass_at = None;
+    }
+
+    fn refresh_monitors(&mut self) {
+        self.monitors = core::dock_outputs_for_config(
+            &self.cfg,
+            &self.hypr_monitors,
+            self.focused_output.as_deref(),
+        );
+        self.focused = self
+            .focused_output
+            .as_deref()
+            .filter(|n| self.monitors.iter().any(|m| m == n))
+            .map(str::to_string)
+            .or_else(|| {
+                self.focused_output
+                    .as_deref()
+                    .and_then(|n| core::dock_output_for(&self.hypr_monitors, n))
+                    .filter(|n| self.monitors.iter().any(|m| m == n))
+                    .map(str::to_string)
+            })
+            .or_else(|| self.monitors.first().cloned())
+            .unwrap_or_default();
+        if self.up.as_ref().is_some_and(|u| !self.monitors.contains(&u.output)) {
+            self.up = None;
+        }
+        if self.dwell.as_ref().is_some_and(|(o, _)| !self.monitors.contains(o)) {
+            self.dwell = None;
+        }
+    }
+
+    fn dwell_duration(&self, output: &str) -> Duration {
+        if !self.position(output).is_vertical()
+            && self.cfg.split_edge
+            && core::monitor_below(&self.hypr_monitors, output).is_some()
+        {
+            Duration::from_millis(u64::from(self.cfg.edge_dwell_ms))
+        } else {
+            DWELL
+        }
+    }
+
     fn layer_h(&self) -> f32 {
         let needed = BOTTOM + self.plate_h() + PEEK_AIR + Self::peek_h_for(self.thumb_h()) + 28.0;
         MIN_LAYER_H.max(needed.ceil())
+    }
+
+    fn sidebar_layer_w(&self, output: &str) -> f32 {
+        let screen_w = self.width(output);
+        let plate_side = BOTTOM + self.plate_h() + PEEK_AIR;
+        let peek_room = (self.thumb_max() * 1.8 + PEEK_PAD * 2.0 + TILE_PAD * 4.0 + TILE_GAP)
+            .clamp(420.0, 860.0);
+        let menu_room = BOTTOM + self.plate_h() + 14.0 + MENU_W + 24.0;
+        let tip_room = BOTTOM + self.plate_h() + self.icon_size() * self.magnify_scale() + 12.0 + 320.0;
+        let wanted = (plate_side + peek_room + 20.0).max(menu_room).max(tip_room).ceil();
+        wanted.min((screen_w - 16.0).max(plate_side + 248.0)).min(screen_w)
     }
 
     fn capture_max(&self) -> u32 {
@@ -420,7 +496,42 @@ impl Dock {
     }
 
     fn width(&self, output: &str) -> f32 {
-        self.widths.borrow().get(output).copied().unwrap_or(1200.0)
+        self.widths
+            .borrow()
+            .get(output)
+            .copied()
+            .or_else(|| self.hypr_monitors.iter().find(|m| m.name == output).map(|m| m.logical_size().0))
+            .unwrap_or(1200.0)
+    }
+
+    fn height(&self, output: &str) -> f32 {
+        self.heights
+            .borrow()
+            .get(output)
+            .copied()
+            .or_else(|| self.hypr_monitors.iter().find(|m| m.name == output).map(|m| m.logical_size().1))
+            .unwrap_or(1080.0)
+    }
+
+    fn axis_len(&self, output: &str) -> f32 {
+        if self.position(output).is_vertical() {
+            self.height(output)
+        } else {
+            self.width(output)
+        }
+    }
+
+    fn axis_coord(&self, output: &str, p: Point) -> f32 {
+        if self.position(output).is_vertical() { p.y } else { p.x }
+    }
+
+    fn in_plate_band(&self, output: &str, p: Point) -> bool {
+        let reach = BOTTOM + self.plate_h() + self.icon_size() * self.magnify_scale();
+        match self.position(output) {
+            core::DockPosition::Bottom => p.y >= self.layer_h() - reach,
+            core::DockPosition::Left => p.x <= reach,
+            core::DockPosition::Right => p.x >= self.sidebar_layer_w(output) - reach,
+        }
     }
 
     fn pinned(&self) -> usize {
@@ -432,7 +543,7 @@ impl Dock {
         core::layout_with(
             pinned,
             self.apps.len() - pinned,
-            self.width(output),
+            self.axis_len(output),
             self.icon_size(),
             self.magnify_scale(),
             lens,
@@ -441,7 +552,10 @@ impl Dock {
 
     /// The icons where they are drawn now.
     fn layout_now(&self, up: &Up) -> Layout {
-        self.layout(&up.output, up.pointer.map(|p| (p.x, up.glass.as_slice())))
+        self.layout(
+            &up.output,
+            up.pointer.map(|p| (self.axis_coord(&up.output, p), up.glass.as_slice())),
+        )
     }
 
     /// Where the glass is heading, icon by icon.
@@ -451,7 +565,13 @@ impl Dock {
             return vec![0.0; self.apps.len()];
         }
         match up.pointer.filter(|_| up.magnify) {
-            Some(p) => core::glass(pinned, self.apps.len() - pinned, self.width(&up.output), self.icon_size(), p.x),
+            Some(p) => core::glass(
+                pinned,
+                self.apps.len() - pinned,
+                self.axis_len(&up.output),
+                self.icon_size(),
+                self.axis_coord(&up.output, p),
+            ),
             None => vec![0.0; self.apps.len()],
         }
     }
@@ -462,10 +582,11 @@ impl Dock {
     }
 
     /// The icon under the pointer. With a menu open the whole layer takes the
-    /// pointer, so its height counts too.
+    /// pointer, so its perpendicular span counts too.
     fn under(&self, up: &Up) -> Option<usize> {
-        let top = self.layer_h() - BOTTOM - self.plate_h() - self.icon_size() * self.magnify_scale();
-        up.pointer.filter(|p| p.y >= top).and_then(|p| self.layout_now(up).at(p.x))
+        up.pointer
+            .filter(|&p| self.in_plate_band(&up.output, p))
+            .and_then(|p| self.layout_now(up).at(self.axis_coord(&up.output, p)))
     }
 
     /// The apps as Hyprland is now; the task draws the icons not had yet.
@@ -504,21 +625,27 @@ impl Dock {
     fn publish_dock_targets(&self, st: &hypr::State) {
         let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return };
         let pinned = self.apps.iter().filter(|a| a.pinned).count();
-        let icon_y_from_bottom = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
+        let edge_off = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
         let mut buf = String::new();
         for m in &st.monitors {
             let (mw, mh) = m.logical_size();
+            let pos = core::dock_position_for(&self.cfg, &st.monitors, &m.name);
+            let axis = if pos.is_vertical() { mh } else { mw };
             let layout = core::layout_with(
                 pinned,
                 self.apps.len().saturating_sub(pinned),
-                mw,
+                axis,
                 self.icon_size(),
                 self.magnify_scale(),
                 None,
             );
-            let cy = (mh - icon_y_from_bottom).max(16.0);
             for (app, slot) in self.apps.iter().zip(layout.slots.iter()) {
-                let cx = slot.x + slot.size * 0.5;
+                let main = slot.x + slot.size * 0.5;
+                let (cx, cy) = match pos {
+                    core::DockPosition::Bottom => (main, (mh - edge_off).max(16.0)),
+                    core::DockPosition::Left => (edge_off.min((mw - 16.0).max(16.0)), main),
+                    core::DockPosition::Right => ((mw - edge_off).max(16.0), main),
+                };
                 let mut seen: Vec<String> = Vec::new();
                 let mut push_cls = |raw: &str| {
                     let cls = raw.trim().to_ascii_lowercase();
@@ -548,13 +675,20 @@ impl Dock {
     /// Whether a point of its layer is on the dock: where the pointer keeps
     /// it up.
     fn holds(&self, up: &Up, p: Point) -> bool {
-        let grown = self.icon_size() * self.magnify_scale();
-        let layer_h = self.layer_h();
         match &up.menu {
-            // Its height is the menu's own business: its column, whole.
-            Some((_, x)) => {
-                (p.x - x).abs() <= MENU_W / 2.0 + 16.0 || p.y >= layer_h - BOTTOM - self.plate_h() - grown
-            }
+            Some((_, centre)) => match self.position(&up.output) {
+                core::DockPosition::Bottom => {
+                    (p.x - centre).abs() <= MENU_W / 2.0 + 16.0 || self.in_plate_band(&up.output, p)
+                }
+                core::DockPosition::Left => {
+                    p.x <= BOTTOM + self.plate_h() + 14.0 + MENU_W + 16.0 || self.in_plate_band(&up.output, p)
+                }
+                core::DockPosition::Right => {
+                    let layer_w = self.sidebar_layer_w(&up.output);
+                    p.x >= layer_w - BOTTOM - self.plate_h() - 14.0 - MENU_W - 16.0
+                        || self.in_plate_band(&up.output, p)
+                }
+            },
             None => self.zones(up).iter().any(|z| z.contains(p)),
         }
     }
@@ -588,8 +722,9 @@ impl Dock {
             return Some(Task::none());
         }
         let wait = self.wait();
+        let dwell = self.dwell_duration(&output);
         self.dwell = Some((output.clone(), wait));
-        Some(after(DWELL, Msg::Dwell(wait, output)))
+        Some(after(dwell, Msg::Dwell(wait, output)))
     }
 
     fn bring_up(&mut self, output: String, cx: &OverlayCx<'_, '_>) -> Task<Msg> {
@@ -644,8 +779,16 @@ impl Dock {
     fn peek(&self, up: &Up) -> Option<(&App, Vec<f32>, f32, Rectangle)> {
         let (key, centre) = up.peek.as_ref()?;
         let app = self.app(key).filter(|a| a.running())?;
-        let screen = self.width(&up.output);
-        let avail = (screen - 2.0 * (PEEK_PAD + 8.0)).max(THUMB_MIN_FLOOR);
+        let pos = self.position(&up.output);
+        let avail = match pos {
+            core::DockPosition::Bottom => (self.width(&up.output) - 2.0 * (PEEK_PAD + 8.0)).max(THUMB_MIN_FLOOR),
+            core::DockPosition::Left | core::DockPosition::Right => {
+                let layer_w = self.sidebar_layer_w(&up.output);
+                let plate_side = BOTTOM + self.plate_h() + PEEK_AIR;
+                let max_card_w = (layer_w - plate_side - 8.0).max(248.0);
+                (max_card_w - 2.0 * PEEK_PAD).max(THUMB_MIN_FLOOR)
+            }
+        };
         let base_h = self.thumb_h();
         let min_w = self.thumb_min();
         let max_w = self.thumb_max();
@@ -693,8 +836,27 @@ impl Dock {
             + TILE_GAP * widths.len().saturating_sub(1) as f32;
         let width = (inner + 2.0 * PEEK_PAD).max(248.0);
         let peek_h = Self::peek_h_for(thumb_h);
-        let x = (centre - width / 2.0).clamp(8.0, (screen - width - 8.0).max(8.0)).round();
-        let y = self.layer_h() - BOTTOM - self.plate_h() - PEEK_AIR - peek_h;
+        let (x, y) = match pos {
+            core::DockPosition::Bottom => {
+                let screen = self.width(&up.output);
+                let x = (centre - width / 2.0).clamp(8.0, (screen - width - 8.0).max(8.0)).round();
+                let y = self.layer_h() - BOTTOM - self.plate_h() - PEEK_AIR - peek_h;
+                (x, y)
+            }
+            core::DockPosition::Left => {
+                let screen_h = self.height(&up.output);
+                let x = (BOTTOM + self.plate_h() + PEEK_AIR).round();
+                let y = (centre - peek_h / 2.0).clamp(8.0, (screen_h - peek_h - 8.0).max(8.0)).round();
+                (x, y)
+            }
+            core::DockPosition::Right => {
+                let layer_w = self.sidebar_layer_w(&up.output);
+                let screen_h = self.height(&up.output);
+                let x = (layer_w - BOTTOM - self.plate_h() - PEEK_AIR - width).max(8.0).round();
+                let y = (centre - peek_h / 2.0).clamp(8.0, (screen_h - peek_h - 8.0).max(8.0)).round();
+                (x, y)
+            }
+        };
         Some((app, widths, thumb_h, Rectangle::new(Point::new(x, y), Size::new(width, peek_h))))
     }
 
@@ -745,34 +907,36 @@ impl Dock {
         Task::batch(tasks)
     }
 
-    /// Shows `key`'s windows over its icon, gliding smoothly from the previous
-    /// card's position when switching apps or floating in softly on fresh open.
+    /// Shows `key`'s windows over/beside its icon, gliding smoothly from the
+    /// previous card's position when switching apps or floating in softly on fresh open.
     fn show_peek(&mut self, key: String) -> Task<Msg> {
         let Some(at) = self.apps.iter().position(|a| a.key == key) else { return Task::none() };
         let running = self.apps[at].running();
+        let vertical = self.up.as_ref().is_some_and(|up| self.position(&up.output).is_vertical());
+        let card_axis = |card: Rectangle| if vertical { card.y } else { card.x };
         let old_state = self.up.as_ref().and_then(|up| {
             let (old_key, _) = up.peek.as_ref()?;
             let (_, _, _, old_card) = self.peek(up)?;
-            let cur_x = if up.peek_x.running() { up.peek_x.value() } else { old_card.x };
-            Some((old_key.clone(), cur_x))
+            let cur = if up.peek_axis.running() { up.peek_axis.value() } else { card_axis(old_card) };
+            Some((old_key.clone(), cur))
         });
         let centre = self.up.as_ref().and_then(|up| self.layout_now(up).slots.get(at).map(|s| s.x + s.size / 2.0));
         if let Some(up) = self.up.as_mut() {
-            up.peek = centre.filter(|_| running).map(|x| (key.clone(), x));
+            up.peek = centre.filter(|_| running).map(|c| (key.clone(), c));
             up.peek_linger = None;
             up.peek_closing = None;
             up.peek_hover = None;
         }
-        let new_x = self.up.as_ref().and_then(|up| self.peek(up).map(|(_, _, _, card)| card.x));
-        if let (Some(up), Some(target_x)) = (self.up.as_mut(), new_x) {
+        let new_axis = self.up.as_ref().and_then(|up| self.peek(up).map(|(_, _, _, card)| card_axis(card)));
+        if let (Some(up), Some(target)) = (self.up.as_mut(), new_axis) {
             if self.still {
-                up.peek_x = Glide::still(target_x);
+                up.peek_axis = Glide::still(target);
                 up.peek_anim = Glide::still(1.0);
-            } else if let Some((old_key, old_x)) = old_state {
+            } else if let Some((old_key, old_val)) = old_state {
                 if old_key != key {
-                    up.peek_x = Glide {
-                        from: old_x,
-                        to: target_x,
+                    up.peek_axis = Glide {
+                        from: old_val,
+                        to: target,
                         start: Instant::now(),
                         ms: PEEK_SLIDE_MS,
                         curve: ease::out_quint,
@@ -788,7 +952,7 @@ impl Dock {
                     up.peek_anim.go(1.0, PEEK_IN_MS, ease::out_quint);
                 }
             } else {
-                up.peek_x = Glide::still(target_x);
+                up.peek_axis = Glide::still(target);
                 up.peek_anim = Glide {
                     from: 0.0,
                     to: 1.0,
@@ -883,18 +1047,42 @@ impl Overlay for Dock {
 
     fn geometry(&self, screen: &Screen) -> Geometry {
         self.widths.borrow_mut().insert(screen.name.clone(), screen.width);
+        self.heights.borrow_mut().insert(screen.name.clone(), screen.height);
         let up = self.up.as_ref().is_some_and(|u| u.output == screen.name);
-        Geometry {
-            anchor: Anchor::BOTTOM,
-            margin: (0, 0, 0, 0),
-            size: (screen.width as u32, if up { self.layer_h() } else { STRIP } as u32),
+        match self.position(&screen.name) {
+            core::DockPosition::Bottom => Geometry {
+                anchor: Anchor::BOTTOM,
+                margin: (0, 0, 0, 0),
+                size: (screen.width as u32, if up { self.layer_h() } else { STRIP } as u32),
+            },
+            core::DockPosition::Left => Geometry {
+                anchor: Anchor::LEFT,
+                margin: (0, 0, 0, 0),
+                size: (if up { self.sidebar_layer_w(&screen.name) } else { STRIP } as u32, screen.height as u32),
+            },
+            core::DockPosition::Right => Geometry {
+                anchor: Anchor::RIGHT,
+                margin: (0, 0, 0, 0),
+                size: (if up { self.sidebar_layer_w(&screen.name) } else { STRIP } as u32, screen.height as u32),
+            },
         }
     }
 
     fn input(&self, output: &str) -> Vec<Rectangle> {
-        let w = self.width(output);
         let Some(up) = self.up.as_ref().filter(|u| u.output == output) else {
-            return vec![Rectangle::new(Point::ORIGIN, Size::new(w, STRIP))];
+            return match self.position(output) {
+                core::DockPosition::Bottom => {
+                    let w = self.width(output);
+                    core::dock_trigger_spans(&self.cfg, &self.hypr_monitors, output, w)
+                        .into_iter()
+                        .map(|(x0, x1)| Rectangle::new(Point::new(x0, 0.0), Size::new(x1 - x0, STRIP)))
+                        .collect()
+                }
+                core::DockPosition::Left | core::DockPosition::Right => {
+                    let h = self.height(output);
+                    vec![Rectangle::new(Point::ORIGIN, Size::new(STRIP, h))]
+                }
+            };
         };
         self.zones(up)
     }
@@ -912,7 +1100,7 @@ impl Overlay for Dock {
                 || self.glass_moving(u)
                 || u.plate.running(Instant::now())
                 || u.peek_anim.running()
-                || u.peek_x.running()
+                || u.peek_axis.running()
         })
     }
 
@@ -943,19 +1131,15 @@ impl Overlay for Dock {
             return Task::none();
         }
         let st = &cx.shared.sv.hypr;
-        self.monitors = core::dock_outputs(&st.monitors);
-        self.focused = st
-            .monitors
-            .iter()
-            .find(|m| m.focused)
-            .and_then(|m| core::dock_output_for(&st.monitors, &m.name))
-            .map(str::to_string)
-            .unwrap_or_default();
-        if self.up.as_ref().is_some_and(|u| !self.monitors.contains(&u.output)) {
-            self.up = None;
-        }
-        if self.dwell.as_ref().is_some_and(|(o, _)| !self.monitors.contains(o)) {
-            self.dwell = None;
+        let prev_up_pos = self.up.as_ref().map(|u| self.position(&u.output));
+        self.hypr_monitors = st.monitors.clone();
+        self.focused_output = st.monitors.iter().find(|m| m.focused).map(|m| m.name.clone());
+        self.refresh_monitors();
+        if let (Some(prev_pos), Some(up_out)) = (prev_up_pos, self.up.as_ref().map(|u| u.output.clone()))
+            && prev_pos != self.position(&up_out)
+            && let Some(up) = self.up.as_mut()
+        {
+            Self::reset_up_transient(up);
         }
         let vis_task = self.sync_autohide(cx);
         // Keep `lume-dock-targets.tsv` fresh even while auto-hidden so Genie minimize
@@ -1014,17 +1198,17 @@ impl Overlay for Dock {
                     return task;
                 }
                 let magnify_enabled = self.cfg.magnify;
-                let magnify_threshold =
-                    self.layer_h() - BOTTOM - self.plate_h() - self.icon_size() * self.magnify_scale();
+                let in_band = self.in_plate_band(&output, p);
+                let axis_p = self.axis_coord(&output, p);
                 let Some(up) = self.up.as_mut() else { return Task::none() };
                 up.pointer = Some(p);
                 if up.menu.is_none() && up.drag.is_none() {
                     // Over the windows' card the glass closes.
-                    up.magnify = magnify_enabled && p.y >= magnify_threshold;
+                    up.magnify = magnify_enabled && in_band;
                 }
-                if let Some((i, x)) = up.press
+                if let Some((i, start)) = up.press
                     && up.drag.is_none()
-                    && (p.x - x).abs() > DRAG_AT
+                    && (axis_p - start).abs() > DRAG_AT
                     && self.apps.get(i).is_some_and(|a| a.pinned)
                 {
                     up.drag = Some(Drag { from: i, to: i });
@@ -1032,7 +1216,7 @@ impl Overlay for Dock {
                     up.magnify = false;
                 }
                 if self.up.as_ref().is_some_and(|u| u.drag.is_some()) {
-                    let to = self.layout(&output, None).drop_at(p.x, self.pinned());
+                    let to = self.layout(&output, None).drop_at(axis_p, self.pinned());
                     if let Some(drag) = self.up.as_mut().and_then(|u| u.drag.as_mut()) {
                         drag.to = to;
                     }
@@ -1124,10 +1308,19 @@ impl Overlay for Dock {
                 let quiet = up.seen.is_some_and(|t| t.elapsed() >= CHECK);
                 let monitor = cx.shared.sv.hypr.monitors.iter().find(|m| m.name == up.output);
                 if let (true, Some((x, y)), Some(m)) = (quiet, at, monitor) {
-                    let top = m.y as f32 + m.logical_size().1 - self.layer_h();
-                    if self.should_autohide(&cx.shared.sv.hypr, &up.output)
-                        && !self.holds(up, Point::new(x as f32 - m.x as f32, y as f32 - top))
-                    {
+                    let (mw, mh) = m.logical_size();
+                    let local = match self.position(&up.output) {
+                        core::DockPosition::Bottom => {
+                            let top = m.y as f32 + mh - self.layer_h();
+                            Point::new(x as f32 - m.x as f32, y as f32 - top)
+                        }
+                        core::DockPosition::Left => Point::new(x as f32 - m.x as f32, y as f32 - m.y as f32),
+                        core::DockPosition::Right => {
+                            let left = m.x as f32 + mw - self.sidebar_layer_w(&up.output);
+                            Point::new(x as f32 - left, y as f32 - m.y as f32)
+                        }
+                    };
+                    if self.should_autohide(&cx.shared.sv.hypr, &up.output) && !self.holds(up, local) {
                         return self.hide(animations);
                     }
                 }
@@ -1156,7 +1349,7 @@ impl Overlay for Dock {
             Msg::Press => {
                 let Some(up) = self.up.as_ref().filter(|u| !u.hiding) else { return Task::none() };
                 let menu = up.menu.is_some();
-                let press = self.under(up).zip(up.pointer.map(|p| p.x));
+                let press = self.under(up).zip(up.pointer.map(|p| self.axis_coord(&up.output, p)));
                 let wait = self.wait();
                 if let Some(up) = self.up.as_mut() {
                     up.menu = None;
@@ -1331,24 +1524,45 @@ impl Overlay for Dock {
                 });
             }
             Msg::ConfigChanged(cfg) => {
-                let prev = self.cfg;
-                self.cfg = cfg;
-                if !cfg.enabled {
+                let prev_up_pos = self.up.as_ref().map(|u| self.position(&u.output));
+                let prev = std::mem::replace(&mut self.cfg, cfg);
+                if !cx.shared.sv.hypr.monitors.is_empty() {
+                    self.hypr_monitors = cx.shared.sv.hypr.monitors.clone();
+                    self.focused_output =
+                        self.hypr_monitors.iter().find(|m| m.focused).map(|m| m.name.clone());
+                }
+                if !self.cfg.enabled {
+                    self.monitors.clear();
                     self.up = None;
                     self.dwell = None;
                     self.auto_hiding = false;
                     return Task::none();
                 }
-                if (cfg.preview_size - prev.preview_size).abs() > 0.5 {
+                self.refresh_monitors();
+                if let (Some(prev_pos), Some(up_out)) = (prev_up_pos, self.up.as_ref().map(|u| u.output.clone()))
+                    && prev_pos != self.position(&up_out)
+                    && let Some(up) = self.up.as_mut()
+                {
+                    Self::reset_up_transient(up);
+                }
+                if (self.cfg.preview_size - prev.preview_size).abs() > 0.5 {
                     self.thumbs.clear();
                 }
+                let placement_changed = self.cfg.display_mode != prev.display_mode
+                    || self.cfg.specific_display != prev.specific_display
+                    || self.cfg.primary_position != prev.primary_position
+                    || self.cfg.auto_sidebar_below != prev.auto_sidebar_below
+                    || self.cfg.auto_sidebar_side != prev.auto_sidebar_side;
                 let vis_task = self.sync_autohide(cx);
-                let icons_task = if (cfg.icon_size - prev.icon_size).abs() > 0.1
-                    || cfg.magnify != prev.magnify
-                    || (cfg.magnify_scale - prev.magnify_scale).abs() > 0.01
+                let icons_task = if (self.cfg.icon_size - prev.icon_size).abs() > 0.1
+                    || self.cfg.magnify != prev.magnify
+                    || (self.cfg.magnify_scale - prev.magnify_scale).abs() > 0.01
                 {
                     self.rebuild(&cx.shared.sv.hypr)
                 } else {
+                    if placement_changed {
+                        self.publish_dock_targets(&cx.shared.sv.hypr);
+                    }
                     Task::none()
                 };
                 return Task::batch([vis_task, icons_task]);
@@ -1365,8 +1579,15 @@ impl Overlay for Dock {
             let mut up = Up::new(output.to_string(), Glide::still(1.0));
             up.magnify = true;
             let flat = self.layout(output, None);
-            let layer_h = self.layer_h();
-            up.pointer = flat.slots.get(flat.slots.len() / 2).map(|s| Point::new(s.x + s.size / 2.0, layer_h - 40.0));
+            let pos = self.position(output);
+            up.pointer = flat.slots.get(flat.slots.len() / 2).map(|s| {
+                let c = s.x + s.size / 2.0;
+                match pos {
+                    core::DockPosition::Bottom => Point::new(c, self.layer_h() - 40.0),
+                    core::DockPosition::Left => Point::new(40.0, c),
+                    core::DockPosition::Right => Point::new(self.sidebar_layer_w(output) - 40.0, c),
+                }
+            });
             up.glass = self.glass_to(&up);
             demo = up;
             Some(&demo)
@@ -1407,55 +1628,142 @@ impl Overlay for Dock {
 impl Dock {
     /// The parts of the layer that take the pointer with the dock up.
     fn zones(&self, up: &Up) -> Vec<Rectangle> {
-        let (output, w) = (up.output.as_str(), self.width(&up.output));
-        let layer_h = self.layer_h();
-        let edge = Rectangle::new(Point::new(0.0, layer_h - STRIP), Size::new(w, STRIP));
-        if up.hiding {
-            return vec![edge];
-        }
-        if up.menu.is_some() {
-            // A press beside the menu closes it.
-            return vec![Rectangle::new(Point::ORIGIN, Size::new(w, layer_h))];
-        }
-        // The plate down to the edge, with the room its icons grow into:
-        // fixed, so a moving pointer never changes it.
+        let output = up.output.as_str();
+        let pos = self.position(output);
         let l = self.layout(output, None);
         let room = self.icon_size() * self.magnify_scale();
-        let top = layer_h - BOTTOM - self.plate_h() - room;
-        let mut zones =
-            vec![Rectangle::new(Point::new(l.x - 2.0 * room, top), Size::new(l.width + 4.0 * room, layer_h - top)), edge];
-        if let Some((_, _, _, card)) = self.peek(up) {
-            // Down to the plate: the pointer goes from the icon to the card
-            // without leaving the dock.
-            zones.push(Rectangle { height: top - card.y, ..card });
+        match pos {
+            core::DockPosition::Bottom => {
+                let w = self.width(output);
+                let layer_h = self.layer_h();
+                let edge_spans: Vec<Rectangle> = core::dock_trigger_spans(&self.cfg, &self.hypr_monitors, output, w)
+                    .into_iter()
+                    .map(|(x0, x1)| Rectangle::new(Point::new(x0, layer_h - STRIP), Size::new(x1 - x0, STRIP)))
+                    .collect();
+                if up.hiding {
+                    return edge_spans;
+                }
+                if up.menu.is_some() {
+                    // A press beside the menu closes it.
+                    return vec![Rectangle::new(Point::ORIGIN, Size::new(w, layer_h))];
+                }
+                // The plate down to the edge, with the room its icons grow into:
+                // fixed, so a moving pointer never changes it.
+                let top = layer_h - BOTTOM - self.plate_h() - room;
+                let x0 = (l.x - 2.0 * room).max(0.0);
+                let x1 = (l.x + l.width + 2.0 * room).min(w);
+                let mut zones = vec![Rectangle::new(
+                    Point::new(x0, top),
+                    Size::new((x1 - x0).max(1.0), layer_h - top),
+                )];
+                zones.extend(edge_spans);
+                if let Some((_, _, _, card)) = self.peek(up) {
+                    // Down to the plate: the pointer goes from the icon to the card
+                    // without leaving the dock.
+                    zones.push(Rectangle { height: (top - card.y).max(card.height), ..card });
+                }
+                zones
+            }
+            core::DockPosition::Left => {
+                let layer_w = self.sidebar_layer_w(output);
+                let h = self.height(output);
+                let edge = Rectangle::new(Point::ORIGIN, Size::new(STRIP, h));
+                if up.hiding {
+                    return vec![edge];
+                }
+                if up.menu.is_some() {
+                    return vec![Rectangle::new(Point::ORIGIN, Size::new(layer_w, h))];
+                }
+                let right = BOTTOM + self.plate_h() + room;
+                let y0 = (l.x - 2.0 * room).max(0.0);
+                let y1 = (l.x + l.width + 2.0 * room).min(h);
+                let mut zones = vec![
+                    Rectangle::new(Point::new(0.0, y0), Size::new(right, (y1 - y0).max(1.0))),
+                    edge,
+                ];
+                if let Some((_, _, _, card)) = self.peek(up) {
+                    let bridge_x = right.min(card.x);
+                    let bridge_w = (card.x + card.width - bridge_x).max(card.width);
+                    zones.push(Rectangle::new(Point::new(bridge_x, card.y), Size::new(bridge_w, card.height)));
+                }
+                zones
+            }
+            core::DockPosition::Right => {
+                let layer_w = self.sidebar_layer_w(output);
+                let h = self.height(output);
+                let edge = Rectangle::new(Point::new(layer_w - STRIP, 0.0), Size::new(STRIP, h));
+                if up.hiding {
+                    return vec![edge];
+                }
+                if up.menu.is_some() {
+                    return vec![Rectangle::new(Point::ORIGIN, Size::new(layer_w, h))];
+                }
+                let left = (layer_w - BOTTOM - self.plate_h() - room).max(0.0);
+                let y0 = (l.x - 2.0 * room).max(0.0);
+                let y1 = (l.x + l.width + 2.0 * room).min(h);
+                let mut zones = vec![
+                    Rectangle::new(Point::new(left, y0), Size::new(layer_w - left, (y1 - y0).max(1.0))),
+                    edge,
+                ];
+                if let Some((_, _, _, card)) = self.peek(up) {
+                    let bridge_right = (card.x + card.width).max(left);
+                    zones.push(Rectangle::new(
+                        Point::new(card.x, card.y),
+                        Size::new((bridge_right - card.x).max(card.width), card.height),
+                    ));
+                }
+                zones
+            }
         }
-        zones
     }
 
     fn view_up<'a>(&'a self, up: &Up, shared: &Shared<'a>) -> Element<'a, Msg> {
+        use cosmic::iced::Alignment;
+
         let look = &shared.look;
+        let pos = self.position(&up.output);
         let l = self.layout_now(up);
         let layer_h = self.layer_h();
+        let layer_w = self.sidebar_layer_w(&up.output);
+        let screen_h = self.height(&up.output);
         let plate_h = self.plate_h();
         let plate_top = layer_h - BOTTOM - plate_h;
+        let plate_left_right = layer_w - BOTTOM - plate_h;
         let mut layers: Vec<Element<'a, Msg>> = Vec::new();
 
         let (bg, edge, shadow) = (look.panel, look.card.edge, look.card.shadow);
+        let (plate_w, plate_h_dim, plate_x, plate_y, shadow_off) = match pos {
+            core::DockPosition::Bottom => (l.width, plate_h, l.x, plate_top, Vector::new(0.0, 4.0)),
+            core::DockPosition::Left => (plate_h, l.width, BOTTOM, l.x, Vector::new(4.0, 0.0)),
+            core::DockPosition::Right => (plate_h, l.width, plate_left_right, l.x, Vector::new(-4.0, 0.0)),
+        };
         layers.push(
-            pin(container(widget::Space::new().width(l.width).height(plate_h)).class(cosmic::style::Container::Custom(Box::new(
-                move |_| container::Style {
-                    background: Some(bg.into()),
-                    border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: edge },
-                    shadow: Shadow { color: shadow, offset: Vector::new(0.0, 4.0), blur_radius: 16.0 },
-                    ..Default::default()
-                },
-            ))))
-            .x(l.x)
-            .y(plate_top)
+            pin(
+                container(widget::Space::new().width(plate_w).height(plate_h_dim)).class(
+                    cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                        background: Some(bg.into()),
+                        border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: edge },
+                        shadow: Shadow { color: shadow, offset: shadow_off, blur_radius: 16.0 },
+                        ..Default::default()
+                    })),
+                ),
+            )
+            .x(plate_x)
+            .y(plate_y)
             .into(),
         );
-        if let Some(x) = l.separator {
-            layers.push(fill(x.round(), plate_top + 12.0, 1.0, plate_h - 24.0, 0.0, look.divider));
+        if let Some(sep) = l.separator {
+            match pos {
+                core::DockPosition::Bottom => {
+                    layers.push(fill(sep.round(), plate_top + 12.0, 1.0, plate_h - 24.0, 0.0, look.divider));
+                }
+                core::DockPosition::Left => {
+                    layers.push(fill(BOTTOM + 12.0, sep.round(), plate_h - 24.0, 1.0, 0.0, look.divider));
+                }
+                core::DockPosition::Right => {
+                    layers.push(fill(plate_left_right + 12.0, sep.round(), plate_h - 24.0, 1.0, 0.0, look.divider));
+                }
+            }
         }
 
         // The icons in the order a drop would give them; the dragged one
@@ -1471,10 +1779,31 @@ impl Dock {
             let (app, slot) = (&self.apps[i], l.slots[place]);
             let dragged = up.drag.as_ref().is_some_and(|d| d.from == i);
             let pressed = up.press.is_some_and(|(p, _)| p == i) && up.drag.is_none();
-            let y = layer_h - BOTTOM - DOT_ROOM - slot.size;
-            let x = match up.pointer {
-                Some(p) if dragged => p.x - slot.size / 2.0,
-                _ => slot.x,
+            let (x, y) = match pos {
+                core::DockPosition::Bottom => {
+                    let y = layer_h - BOTTOM - DOT_ROOM - slot.size;
+                    let x = match up.pointer {
+                        Some(p) if dragged => p.x - slot.size / 2.0,
+                        _ => slot.x,
+                    };
+                    (x, y)
+                }
+                core::DockPosition::Left => {
+                    let x = BOTTOM + DOT_ROOM;
+                    let y = match up.pointer {
+                        Some(p) if dragged => p.y - slot.size / 2.0,
+                        _ => slot.x,
+                    };
+                    (x, y)
+                }
+                core::DockPosition::Right => {
+                    let x = layer_w - BOTTOM - DOT_ROOM - slot.size;
+                    let y = match up.pointer {
+                        Some(p) if dragged => p.y - slot.size / 2.0,
+                        _ => slot.x,
+                    };
+                    (x, y)
+                }
             };
             let icon = self.icon(app, slot.size, if pressed { 0.6 } else { 1.0 }, look);
             let icon: Element<'a, Msg> = pin(icon).x(x).y(y).into();
@@ -1487,11 +1816,15 @@ impl Dock {
                 // One indicator dot per open window (capped at MAX_DOTS):
                 // focused = accent solid, visible = subtle solid, minimized = hollow ring.
                 let count = app.windows.len().min(MAX_DOTS);
-                let total_w = count as f32 * DOT + count.saturating_sub(1) as f32 * DOT_GAP;
-                let start_x = slot.x + (slot.size - total_w) / 2.0;
-                let dot_y = layer_h - BOTTOM - (DOT_ROOM + DOT) / 2.0;
+                let total_span = count as f32 * DOT + count.saturating_sub(1) as f32 * DOT_GAP;
+                let start_main = slot.x + (slot.size - total_span) / 2.0;
                 for (di, w) in app.windows.iter().take(MAX_DOTS).enumerate() {
-                    let dot_x = start_x + di as f32 * (DOT + DOT_GAP);
+                    let main_pos = start_main + di as f32 * (DOT + DOT_GAP);
+                    let (dot_x, dot_y) = match pos {
+                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - (DOT_ROOM + DOT) / 2.0),
+                        core::DockPosition::Left => (BOTTOM + (DOT_ROOM - DOT) / 2.0, main_pos),
+                        core::DockPosition::Right => (layer_w - BOTTOM - (DOT_ROOM + DOT) / 2.0, main_pos),
+                    };
                     if core::minimized(w) {
                         layers.push(ring(dot_x, dot_y, DOT, look.fg_subtle));
                     } else {
@@ -1503,28 +1836,57 @@ impl Dock {
         }
         layers.extend(held);
 
-        // Above an icon: its menu, or its name under the pointer.
-        let over = |el: Element<'a, Msg>, centre: f32, width: f32, gap: f32| -> Element<'a, Msg> {
+        // Above (Bottom) or beside (Left/Right) an icon: its menu, peek card, or hover tooltip.
+        let over_bottom = |el: Element<'a, Msg>, centre: f32, width: f32, gap: f32| -> Element<'a, Msg> {
             let h = plate_top - gap;
             let x = (centre - width / 2.0).clamp(8.0, (self.width(&up.output) - width - 8.0).max(8.0));
             pin(container(el).width(width).center_x(width).height(h).align_bottom(h)).x(x).into()
         };
-        if let Some((app, x)) = up.menu.as_ref().and_then(|(key, x)| Some((self.app(key)?, *x))) {
-            layers.push(over(menu(app, look, &up.plate), x, MENU_W, 14.0));
+        if let Some((app, centre)) = up.menu.as_ref().and_then(|(key, c)| Some((self.app(key)?, *c))) {
+            let menu_el = menu(app, look, &up.plate);
+            match pos {
+                core::DockPosition::Bottom => {
+                    layers.push(over_bottom(menu_el, centre, MENU_W, 14.0));
+                }
+                core::DockPosition::Left => {
+                    let mh = menu_height(app);
+                    let mx = (BOTTOM + plate_h + 14.0).round();
+                    let my = (centre - mh / 2.0).clamp(8.0, (screen_h - mh - 8.0).max(8.0)).round();
+                    layers.push(pin(menu_el).x(mx).y(my).into());
+                }
+                core::DockPosition::Right => {
+                    let mh = menu_height(app);
+                    let mx = (layer_w - BOTTOM - plate_h - 14.0 - MENU_W).max(8.0).round();
+                    let my = (centre - mh / 2.0).clamp(8.0, (screen_h - mh - 8.0).max(8.0)).round();
+                    layers.push(pin(menu_el).x(mx).y(my).into());
+                }
+            }
         } else if let Some((app, widths, thumb_h, card)) = self.peek(up) {
             let t = up.peek_anim.value().clamp(0.0, 1.0);
-            let draw_x = if up.peek_x.running() { up.peek_x.value() } else { card.x };
-            let y_off = (1.0 - t) * 10.0;
+            let (draw_x, draw_y, anim_off) = match pos {
+                core::DockPosition::Bottom => {
+                    let dx = if up.peek_axis.running() { up.peek_axis.value() } else { card.x };
+                    (dx, card.y, Vector::new(0.0, (1.0 - t) * 10.0))
+                }
+                core::DockPosition::Left => {
+                    let dy = if up.peek_axis.running() { up.peek_axis.value() } else { card.y };
+                    (card.x, dy, Vector::new(-(1.0 - t) * 10.0, 0.0))
+                }
+                core::DockPosition::Right => {
+                    let dy = if up.peek_axis.running() { up.peek_axis.value() } else { card.y };
+                    (card.x, dy, Vector::new((1.0 - t) * 10.0, 0.0))
+                }
+            };
             let scale = 0.965 + 0.035 * t;
             // Geometric hit-test from `up.pointer` avoids mouse_area on_enter/on_exit races
             // and never loses hover across tile borders, badges, or quick action buttons.
-            let hovered_addr = peek_hovered_addr(up, app, &widths, thumb_h, draw_x, card.y);
+            let hovered_addr = peek_hovered_addr(up, app, &widths, thumb_h, draw_x, draw_y);
             let card_el = self.windows_card(app, &widths, thumb_h, card.width, hovered_addr, look, &shared.sv.hypr);
             // Always keep `widget::motion` in the tree so finishing the animation never tears down
             // child widget state or drops hover/press tracking.
             let animated: Element<'a, Msg> =
-                widget::motion(card_el).opacity(t).offset(Vector::new(0.0, y_off)).scale(scale).into();
-            layers.push(pin(animated).x(draw_x).y(card.y).into());
+                widget::motion(card_el).opacity(t).offset(anim_off).scale(scale).into();
+            layers.push(pin(animated).x(draw_x).y(draw_y).into());
         } else if let Some(i) = hovered.filter(|_| up.drag.is_none() && !up.hiding) {
             let (bg, edge) = (Color { a: 1.0, ..look.card.bg }, look.card.edge);
             let name = container(
@@ -1539,13 +1901,45 @@ impl Dock {
                 ..Default::default()
             })));
             let slot = l.slots[i];
-            layers.push(over(name.into(), slot.x + slot.size / 2.0, 320.0, self.icon_size() * self.magnify_scale() + 4.0));
+            let centre = slot.x + slot.size / 2.0;
+            match pos {
+                core::DockPosition::Bottom => {
+                    layers.push(over_bottom(name.into(), centre, 320.0, self.icon_size() * self.magnify_scale() + 4.0));
+                }
+                core::DockPosition::Left => {
+                    let tip_x = (BOTTOM + DOT_ROOM + slot.size + 10.0).round();
+                    let tip_y = (centre - 16.0).clamp(8.0, (screen_h - 40.0).max(8.0)).round();
+                    layers.push(pin(container(name).height(32.0).align_y(Alignment::Center)).x(tip_x).y(tip_y).into());
+                }
+                core::DockPosition::Right => {
+                    let tip_w = (layer_w - BOTTOM - DOT_ROOM - slot.size - 10.0 - 8.0).clamp(80.0, 320.0);
+                    let tip_x = (layer_w - BOTTOM - DOT_ROOM - slot.size - 10.0 - tip_w).max(8.0).round();
+                    let tip_y = (centre - 16.0).clamp(8.0, (screen_h - 40.0).max(8.0)).round();
+                    layers.push(
+                        pin(container(name).width(tip_w).align_x(Alignment::End).height(32.0).align_y(Alignment::Center))
+                            .x(tip_x)
+                            .y(tip_y)
+                            .into(),
+                    );
+                }
+            }
         }
 
-        let down = (1.0 - up.slide.value()) * self.travel();
-        widget::motion(container(stack(layers).width(Length::Fill).height(Length::Fill)).width(Length::Fill).height(layer_h))
-            .offset(Vector::new(0.0, down))
-            .into()
+        let travel = (1.0 - up.slide.value()) * self.travel();
+        let slide_off = match pos {
+            core::DockPosition::Bottom => Vector::new(0.0, travel),
+            core::DockPosition::Left => Vector::new(-travel, 0.0),
+            core::DockPosition::Right => Vector::new(travel, 0.0),
+        };
+        let root = match pos {
+            core::DockPosition::Bottom => {
+                container(stack(layers).width(Length::Fill).height(Length::Fill)).width(Length::Fill).height(layer_h)
+            }
+            core::DockPosition::Left | core::DockPosition::Right => {
+                container(stack(layers).width(Length::Fill).height(Length::Fill)).width(layer_w).height(Length::Fill)
+            }
+        };
+        widget::motion(root).offset(slide_off).into()
     }
 
     /// An app's windows ("Cards Táteis" Tahoe redesign):
@@ -1974,6 +2368,27 @@ pub(crate) fn draw_icon(path: &Path, px: u32) -> Option<image::Handle> {
     Some(image::Handle::from_path(path))
 }
 
+/// Exact rendered height of `menu(app, ..)` for vertical clamping in sidebar mode.
+fn menu_height(app: &App) -> f32 {
+    let mut h = app.windows.len().min(MENU_WINDOWS) as f32 * MENU_ROW_H;
+    let (shown, gone) = (app.shown().count(), app.minimized().count());
+    if app.running() {
+        h += kit::MENU_SEP_H;
+        if shown > 0 {
+            h += MENU_ROW_H;
+        }
+        if gone > 0 {
+            h += MENU_ROW_H;
+        }
+        h += kit::MENU_SEP_H;
+    }
+    h += 2.0 * MENU_ROW_H;
+    if app.running() {
+        h += kit::MENU_SEP_H + MENU_ROW_H;
+    }
+    h + lume_ui::tokens::menu::CARD_PAD * 2.0 + 4.0
+}
+
 /// An app's menu: its windows (a minimized one marked ◆ and faded),
 /// minimize or restore them, a new one, pin or unpin, close; over the one
 /// highlight plate (lume_ui::shell::menu_plate).
@@ -2126,7 +2541,7 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let mut last = core::DockConfig::read();
-        if out.send(Msg::ConfigChanged(last)).await.is_err() {
+        if out.send(Msg::ConfigChanged(last.clone())).await.is_err() {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -2140,7 +2555,7 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
             while rx.try_recv().is_ok() {}
             let now = core::DockConfig::read();
             if now != last {
-                last = now;
+                last = now.clone();
                 if out.send(Msg::ConfigChanged(now)).await.is_err() {
                     return;
                 }
