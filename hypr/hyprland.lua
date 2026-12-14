@@ -17,3 +17,4 @@ require("config.misc")
 require("config.monitors")
 require("config.windowrules")
 require("config.opacity_exceptions") -- after windowrules: per-app opacity overrides
+pcall(require, "config.gui_overrides")

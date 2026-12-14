@@ -104,6 +104,8 @@ macro_rules! pages {
                     Section::Displays => self.displays.as_ref().is_some_and(|p| p.confirming()),
                     Section::Appearance => self.appearance.as_ref().is_some_and(|p| p.picker_open()),
                     Section::Decorations => self.decorations.as_ref().is_some_and(|p| p.picker_open()),
+                    Section::Devices => self.devices.as_ref().is_some_and(|p| p.modal_open()),
+                    Section::Shortcuts => self.shortcuts.as_ref().is_some_and(|p| p.modal_open()),
                     _ => false,
                 }
             }
@@ -130,6 +132,16 @@ macro_rules! pages {
                         .as_ref()
                         .and_then(|p| p.picker_overlay(&ctx.look))
                         .map(|el| el.map(PageMsg::Decorations)),
+                    Section::Devices => self
+                        .devices
+                        .as_ref()
+                        .and_then(|p| p.modal_overlay(&ctx.look))
+                        .map(|el| el.map(PageMsg::Devices)),
+                    Section::Shortcuts => self
+                        .shortcuts
+                        .as_ref()
+                        .and_then(|p| p.modal_overlay(&ctx.look))
+                        .map(|el| el.map(PageMsg::Shortcuts)),
                     _ => None,
                 }
             }
@@ -146,6 +158,16 @@ macro_rules! pages {
                     }
                     Section::Bluetooth => {
                         if let Some(p) = &mut self.bluetooth {
+                            p.left();
+                        }
+                    }
+                    Section::Devices => {
+                        if let Some(p) = &mut self.devices {
+                            p.left();
+                        }
+                    }
+                    Section::Shortcuts => {
+                        if let Some(p) = &mut self.shortcuts {
                             p.left();
                         }
                     }
@@ -176,6 +198,7 @@ pages! {
     General => general,
     Appearance => appearance,
     Wallpapers => wallpapers,
+    Motion => motion,
     Decorations => decorations,
     Shortcuts => shortcuts,
     Multitasking => multitasking,
@@ -186,6 +209,7 @@ pages! {
     Mouse => mouse,
     Wifi => wifi,
     Network => network,
+    Devices => devices,
     Bluetooth => bluetooth,
     Storage => storage,
     Power => power,

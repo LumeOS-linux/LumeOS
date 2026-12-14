@@ -1,55 +1,544 @@
-//! Shortcuts (ShortcutsPage.qml): read-only list of Hyprland keybinds parsed
-//! from `~/.config/hypr/config/keybinds.lua`, grouped by section with live
-//! search and an action to open the file in the default editor.
+//! Shortcuts: interactive Hyprland & Lume Shell shortcut editor backed by
+//! `~/.config/hypr/config/keybinds.lua` plus user `ShortcutOverrides` persisted
+//! via `lume_settings_core::hypr_studio` and applied live via Hyprland reload.
+
+use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::iced::font::Weight;
+use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
-use cosmic::iced::{Alignment, Font, Length, Subscription, Task};
+use cosmic::iced::widget::{Stack, mouse_area};
+use cosmic::iced::{Alignment, Background, Border, Color, Event, Font, Length, Shadow, Subscription, Task, Vector, event};
 use cosmic::widget;
+use lume_settings_core::hypr_studio::{
+    self, FocusConfig, MotionConfig, ShortcutOverride, ShortcutOverrides,
+};
+use lume_settings_core::keybinds::{self, BindGroup};
+use lume_ui::symbol::{sym, symbol};
 
 use super::Ctx;
-use crate::look::Look;
-use crate::widgets::{self, group, page, text};
-use lume_settings_core::keybinds::{self, Bind, BindGroup};
+use crate::look::{Look, mix};
+use crate::widgets::{
+    self, FieldEdge, RADIUS_CTL, button_class, card_pad, group_title_owned, line_px, page, plain,
+    select, small_button, text, text_button, text_field,
+};
+
+const MODAL_IN_MS: f32 = 220.0;
+const MODAL_OUT_MS: f32 = 150.0;
+const STATUS_TTL: Duration = Duration::from_secs(4);
+const MODAL_RECORD_ID: &str = "__new_shortcut_modal__";
+
+const ACTION_TYPE_LABELS: &[&str] = &[
+    "Lume Shell Action",
+    "Hyprland Dispatcher",
+    "Launch Application",
+    "Custom Command",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    All,
+    Windows,
+    Workspaces,
+    Shell,
+    Apps,
+    Custom,
+}
+
+impl Category {
+    const ALL: &'static [(Category, &'static str)] = &[
+        (Category::All, "All"),
+        (Category::Windows, "Windows"),
+        (Category::Workspaces, "Workspaces"),
+        (Category::Shell, "Shell"),
+        (Category::Apps, "Apps"),
+        (Category::Custom, "Custom"),
+    ];
+
+    fn from_group_title(title: &str) -> Category {
+        let low = title.to_lowercase();
+        if low.contains("window")
+            || low.contains("focus")
+            || low.contains("tiling")
+            || low.contains("layout")
+            || low.contains("group")
+        {
+            Category::Windows
+        } else if low.contains("workspace") || low.contains("monitor") || low.contains("desk") {
+            Category::Workspaces
+        } else if low.contains("app")
+            || low.contains("launch")
+            || low.contains("program")
+            || low.contains("terminal")
+            || low.contains("browser")
+        {
+            Category::Apps
+        } else if low.contains("custom") {
+            Category::Custom
+        } else {
+            Category::Shell
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Category::All => "All",
+            Category::Windows => "Windows",
+            Category::Workspaces => "Workspaces",
+            Category::Shell => "Shell",
+            Category::Apps => "Apps",
+            Category::Custom => "Custom",
+        }
+    }
+}
+
+/// Flattened, merged shortcut row representing either a parsed Lua bind (with
+/// any user override layered on top) or a user-created custom shortcut.
+#[derive(Debug, Clone)]
+struct Entry {
+    id: String,
+    group_title: String,
+    category: Category,
+    title: String,
+    original_keys: String,
+    keys: String,
+    action: String,
+    repeating: bool,
+    modified: bool,
+    custom: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Conflict {
+    /// Target shortcut id being edited, or `MODAL_RECORD_ID` when recording inside `+ New Shortcut`.
+    target_id: String,
+    combo: String,
+    existing_id: String,
+    existing_title: String,
+}
+
+#[derive(Debug, Clone)]
+struct StatusBanner {
+    text: String,
+    is_error: bool,
+    generation: u64,
+}
 
 pub struct Page {
     groups: Vec<BindGroup>,
+    overrides: ShortcutOverrides,
     query: String,
+    category: Category,
     loaded: bool,
+
+    /// Active key-recording target: either a shortcut `Entry::id` or `MODAL_RECORD_ID`.
+    recording: Option<String>,
+    conflict: Option<Conflict>,
+
+    status: Option<StatusBanner>,
+    status_gen: u64,
+
+    // `+ New Shortcut` modal state
+    new_modal_open: bool,
+    modal_born: Option<Instant>,
+    modal_closing: Option<Instant>,
+    new_name: String,
+    new_action_type: usize,
+    new_target: String,
+    new_keys: String,
+    /// Optional conflicting bind to unbind when the new shortcut is saved.
+    new_replace_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Read(Vec<BindGroup>),
     Query(String),
+    SelectCategory(Category),
+    StartRecord(String),
+    KeyCaptured(Key, Modifiers),
+    CancelConflict,
+    ReplaceConflict,
+    ResetBind(String),
+    DeleteCustom(String),
+    ResetAll,
     OpenEditor,
+
+    // `+ New Shortcut` modal
+    OpenNewModal,
+    CloseNewModal,
+    ModalTick,
+    NewNameInput(String),
+    NewActionTypePick(usize),
+    NewTargetInput(String),
+    StartModalRecord,
+    ClearModalKeys,
+    SubmitNewShortcut,
+
+    // Reload / feedback
+    ReloadDone(Result<(), String>),
+    ClearStatus(u64),
+    DismissStatus,
+    Noop,
 }
 
-fn read() -> Task<Msg> {
+fn read_task() -> Task<Msg> {
     Task::future(async {
         let groups = tokio::task::spawn_blocking(keybinds::read).await.unwrap_or_default();
         Msg::Read(groups)
     })
 }
 
+fn reload_hypr_task() -> Task<Msg> {
+    Task::future(async {
+        let res = lume_shell_core::hypr::request("reload config-only")
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        Msg::ReloadDone(res)
+    })
+}
+
 impl Page {
-    pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
-        (Page { groups: Vec::new(), query: String::new(), loaded: false }, read())
+    pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
+        let overrides = ShortcutOverrides::load(&ctx.store);
+        (
+            Page {
+                groups: Vec::new(),
+                overrides,
+                query: String::new(),
+                category: Category::All,
+                loaded: false,
+                recording: None,
+                conflict: None,
+                status: None,
+                status_gen: 0,
+                new_modal_open: false,
+                modal_born: None,
+                modal_closing: None,
+                new_name: String::new(),
+                new_action_type: 0,
+                new_target: String::new(),
+                new_keys: String::new(),
+                new_replace_id: None,
+            },
+            read_task(),
+        )
     }
 
-    /// Re-read on return in case the user edited keybinds.lua.
-    pub fn shown(&mut self, _ctx: &Ctx) -> Task<Msg> {
-        read()
+    /// Re-read on return in case the user edited `keybinds.lua` or settings.
+    pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        self.overrides = ShortcutOverrides::load(&ctx.store);
+        read_task()
     }
 
-    pub fn update(&mut self, msg: Msg, _ctx: &mut Ctx) -> Task<Msg> {
+    pub fn left(&mut self) {
+        self.recording = None;
+        self.conflict = None;
+        self.close_modal_immediately();
+    }
+
+    pub fn modal_open(&self) -> bool {
+        self.new_modal_open
+    }
+
+    pub fn modal_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
+        if self.new_modal_open {
+            Some(self.new_shortcut_modal(look))
+        } else {
+            None
+        }
+    }
+
+    fn set_status(&mut self, message: impl Into<String>, is_error: bool) -> Task<Msg> {
+        self.status_gen = self.status_gen.wrapping_add(1);
+        let generation = self.status_gen;
+        self.status = Some(StatusBanner { text: message.into(), is_error, generation });
+        Task::future(async move {
+            tokio::time::sleep(STATUS_TTL).await;
+            Msg::ClearStatus(generation)
+        })
+    }
+
+    fn persist_and_reload(&mut self, ctx: &mut Ctx, note: impl Into<String>) -> Task<Msg> {
+        let _ = self.overrides.save(&mut ctx.store);
+        let motion = MotionConfig::load(&ctx.store);
+        let focus = FocusConfig::load(&ctx.store);
+        let _ = hypr_studio::write_gui_overrides(&motion, &focus, &self.overrides);
+        let status = self.set_status(note, false);
+        Task::batch([status, reload_hypr_task()])
+    }
+
+    fn begin_modal_close(&mut self) {
+        if self.new_modal_open && self.modal_closing.is_none() {
+            if self.recording.as_deref() == Some(MODAL_RECORD_ID) {
+                self.recording = None;
+            }
+            if self.conflict.as_ref().is_some_and(|c| c.target_id == MODAL_RECORD_ID) {
+                self.conflict = None;
+            }
+            self.modal_closing = Some(Instant::now());
+        }
+    }
+
+    fn close_modal_immediately(&mut self) {
+        self.new_modal_open = false;
+        self.modal_born = None;
+        self.modal_closing = None;
+        self.new_replace_id = None;
+        if self.recording.as_deref() == Some(MODAL_RECORD_ID) {
+            self.recording = None;
+        }
+        if self.conflict.as_ref().is_some_and(|c| c.target_id == MODAL_RECORD_ID) {
+            self.conflict = None;
+        }
+    }
+
+    fn modal_animating(&self) -> bool {
+        if !self.new_modal_open {
+            return false;
+        }
+        if self.modal_closing.is_some() {
+            return true;
+        }
+        self.modal_born.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < MODAL_IN_MS + 16.0)
+    }
+
+    fn modal_progress(&self) -> f32 {
+        if let Some(at) = self.modal_closing {
+            let u = (at.elapsed().as_secs_f32() * 1000.0 / MODAL_OUT_MS).clamp(0.0, 1.0);
+            return 1.0 - u * u * u;
+        }
+        let Some(born) = self.modal_born else {
+            return 1.0;
+        };
+        let u = (born.elapsed().as_secs_f32() * 1000.0 / MODAL_IN_MS).clamp(0.0, 1.0);
+        1.0 - (1.0 - u).powi(3)
+    }
+
+    /// Builds the merged list of all active shortcuts (Lua binds overlaid with
+    /// non-custom overrides + user custom shortcuts).
+    fn all_entries(&self) -> Vec<Entry> {
+        let mut out = Vec::new();
+        for g in &self.groups {
+            let cat = Category::from_group_title(&g.title);
+            for (idx, b) in g.binds.iter().enumerate() {
+                let id = make_bind_id(&g.title, &b.keys, &b.action, idx);
+                let ov = self.overrides.items.iter().find(|o| {
+                    !o.custom
+                        && (o.id == id
+                            || (o.original_keys.eq_ignore_ascii_case(&b.keys)
+                                && o.title.eq_ignore_ascii_case(&b.action)))
+                });
+                let (keys, modified) = match ov {
+                    Some(o) => (o.keys.clone(), !normalize_combo(&o.keys).eq_ignore_ascii_case(&normalize_combo(&b.keys))),
+                    None => (b.keys.clone(), false),
+                };
+                out.push(Entry {
+                    id,
+                    group_title: g.title.clone(),
+                    category: cat,
+                    title: b.action.clone(),
+                    original_keys: b.keys.clone(),
+                    keys,
+                    action: b.action.clone(),
+                    repeating: b.repeating,
+                    modified,
+                    custom: false,
+                });
+            }
+        }
+        for o in self.overrides.items.iter().filter(|o| o.custom) {
+            out.push(Entry {
+                id: o.id.clone(),
+                group_title: "Custom Shortcuts".to_string(),
+                category: Category::Custom,
+                title: if o.title.is_empty() { o.action.clone() } else { o.title.clone() },
+                original_keys: o.original_keys.clone(),
+                keys: o.keys.clone(),
+                action: o.action.clone(),
+                repeating: false,
+                modified: false,
+                custom: true,
+            });
+        }
+        out
+    }
+
+    fn find_conflict(&self, target_id: &str, combo: &str) -> Option<(String, String)> {
+        let norm = normalize_combo(combo);
+        if norm.is_empty() {
+            return None;
+        }
+        self.all_entries().into_iter().find_map(|e| {
+            if e.id != target_id && normalize_combo(&e.keys) == norm {
+                Some((e.id, e.title))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn apply_keys_to_entry(&mut self, target_id: &str, new_keys: String) {
+        // Custom shortcut: update in place.
+        if let Some(existing) = self.overrides.items.iter_mut().find(|o| o.custom && o.id == target_id) {
+            existing.keys = new_keys;
+            return;
+        }
+
+        // Built-in Lua bind: find source entry.
+        let Some(entry) = self.all_entries().into_iter().find(|e| e.id == target_id) else {
+            return;
+        };
+
+        // If user set it back to its original keys, remove the override cleanly.
+        if normalize_combo(&new_keys) == normalize_combo(&entry.original_keys) {
+            self.overrides.items.retain(|o| {
+                o.custom
+                    || !(o.id == target_id
+                        || (o.original_keys.eq_ignore_ascii_case(&entry.original_keys)
+                            && o.title.eq_ignore_ascii_case(&entry.title)))
+            });
+            return;
+        }
+
+        if let Some(existing) = self.overrides.items.iter_mut().find(|o| {
+            !o.custom
+                && (o.id == target_id
+                    || (o.original_keys.eq_ignore_ascii_case(&entry.original_keys)
+                        && o.title.eq_ignore_ascii_case(&entry.title)))
+        }) {
+            existing.id = entry.id;
+            existing.keys = new_keys;
+        } else {
+            self.overrides.items.push(ShortcutOverride {
+                id: entry.id,
+                category: entry.category.as_str().to_string(),
+                title: entry.title,
+                original_keys: entry.original_keys,
+                keys: new_keys,
+                action: entry.action,
+                custom: false,
+            });
+        }
+    }
+
+    pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
             Msg::Read(groups) => {
                 self.groups = groups;
                 self.loaded = true;
             }
             Msg::Query(q) => self.query = q,
+            Msg::SelectCategory(cat) => self.category = cat,
+            Msg::StartRecord(id) => {
+                self.conflict = None;
+                if self.recording.as_deref() == Some(id.as_str()) {
+                    self.recording = None;
+                } else {
+                    self.recording = Some(id);
+                }
+            }
+            Msg::KeyCaptured(key, mods) => {
+                let Some(target_id) = self.recording.clone() else {
+                    return Task::none();
+                };
+
+                // Ignore bare modifier presses.
+                if is_bare_modifier(&key) {
+                    return Task::none();
+                }
+
+                let no_mods = !mods.control() && !mods.alt() && !mods.logo() && !mods.shift();
+                // Esc cancels recording.
+                if no_mods && matches!(key, Key::Named(Named::Escape)) {
+                    self.recording = None;
+                    return Task::none();
+                }
+
+                // Backspace unbinds.
+                if no_mods && matches!(key, Key::Named(Named::Backspace)) {
+                    self.recording = None;
+                    self.conflict = None;
+                    if target_id == MODAL_RECORD_ID {
+                        self.new_keys.clear();
+                        self.new_replace_id = None;
+                        return Task::none();
+                    }
+                    self.apply_keys_to_entry(&target_id, String::new());
+                    return self.persist_and_reload(ctx, "Shortcut unbound");
+                }
+
+                let Some(combo) = format_captured_combo(&key, mods) else {
+                    return Task::none();
+                };
+
+                self.recording = None;
+
+                // Conflict detection against every other shortcut.
+                if let Some((existing_id, existing_title)) = self.find_conflict(&target_id, &combo) {
+                    self.conflict = Some(Conflict {
+                        target_id,
+                        combo,
+                        existing_id,
+                        existing_title,
+                    });
+                    return Task::none();
+                }
+
+                self.conflict = None;
+                if target_id == MODAL_RECORD_ID {
+                    self.new_keys = combo;
+                    self.new_replace_id = None;
+                    return Task::none();
+                }
+
+                self.apply_keys_to_entry(&target_id, combo.clone());
+                return self.persist_and_reload(ctx, format!("Assigned \"{combo}\""));
+            }
+            Msg::CancelConflict => {
+                self.conflict = None;
+            }
+            Msg::ReplaceConflict => {
+                let Some(conflict) = self.conflict.take() else {
+                    return Task::none();
+                };
+                if conflict.target_id == MODAL_RECORD_ID {
+                    self.new_keys = conflict.combo;
+                    self.new_replace_id = Some(conflict.existing_id);
+                    return Task::none();
+                }
+                self.apply_keys_to_entry(&conflict.existing_id, String::new());
+                self.apply_keys_to_entry(&conflict.target_id, conflict.combo.clone());
+                return self.persist_and_reload(
+                    ctx,
+                    format!("Reassigned \"{}\" (unbound \"{}\")", conflict.combo, conflict.existing_title),
+                );
+            }
+            Msg::ResetBind(id) => {
+                self.overrides.items.retain(|o| o.custom || o.id != id);
+                if self.recording.as_deref() == Some(id.as_str()) {
+                    self.recording = None;
+                }
+                if self.conflict.as_ref().is_some_and(|c| c.target_id == id) {
+                    self.conflict = None;
+                }
+                return self.persist_and_reload(ctx, "Shortcut restored to default");
+            }
+            Msg::DeleteCustom(id) => {
+                self.overrides.items.retain(|o| !(o.custom && o.id == id));
+                if self.recording.as_deref() == Some(id.as_str()) {
+                    self.recording = None;
+                }
+                return self.persist_and_reload(ctx, "Custom shortcut deleted");
+            }
+            Msg::ResetAll => {
+                self.overrides.items.clear();
+                self.recording = None;
+                self.conflict = None;
+                return self.persist_and_reload(ctx, "All shortcut overrides reset");
+            }
             Msg::OpenEditor => {
                 std::thread::spawn(|| {
                     if let Err(err) = keybinds::open_in_editor() {
@@ -57,15 +546,106 @@ impl Page {
                     }
                 });
             }
+            Msg::OpenNewModal => {
+                self.recording = None;
+                self.conflict = None;
+                self.new_name.clear();
+                self.new_action_type = 0;
+                self.new_target.clear();
+                self.new_keys.clear();
+                self.new_replace_id = None;
+                self.new_modal_open = true;
+                self.modal_born = Some(Instant::now());
+                self.modal_closing = None;
+            }
+            Msg::CloseNewModal => {
+                self.begin_modal_close();
+            }
+            Msg::ModalTick => {
+                if let Some(at) = self.modal_closing
+                    && at.elapsed().as_secs_f32() * 1000.0 >= MODAL_OUT_MS
+                {
+                    self.close_modal_immediately();
+                }
+            }
+            Msg::NewNameInput(s) => self.new_name = s,
+            Msg::NewActionTypePick(idx) => self.new_action_type = idx.min(ACTION_TYPE_LABELS.len() - 1),
+            Msg::NewTargetInput(s) => self.new_target = s,
+            Msg::StartModalRecord => {
+                self.conflict = None;
+                if self.recording.as_deref() == Some(MODAL_RECORD_ID) {
+                    self.recording = None;
+                } else {
+                    self.recording = Some(MODAL_RECORD_ID.to_string());
+                }
+            }
+            Msg::ClearModalKeys => {
+                self.new_keys.clear();
+                self.new_replace_id = None;
+                if self.recording.as_deref() == Some(MODAL_RECORD_ID) {
+                    self.recording = None;
+                }
+            }
+            Msg::SubmitNewShortcut => {
+                let name = self.new_name.trim().to_string();
+                let target = self.new_target.trim().to_string();
+                let keys = self.new_keys.trim().to_string();
+                if name.is_empty() || target.is_empty() || keys.is_empty() {
+                    return Task::none();
+                }
+
+                if let Some(replace_id) = self.new_replace_id.take() {
+                    self.apply_keys_to_entry(&replace_id, String::new());
+                }
+
+                let action = format_new_action(self.new_action_type, &target);
+                let id = format!(
+                    "custom:{}:{}",
+                    slug(&name),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                );
+
+                self.overrides.items.push(ShortcutOverride {
+                    id,
+                    category: "Custom".to_string(),
+                    title: name.clone(),
+                    original_keys: String::new(),
+                    keys: keys.clone(),
+                    action,
+                    custom: true,
+                });
+
+                self.begin_modal_close();
+                return self.persist_and_reload(ctx, format!("Added \"{name}\" ({keys})"));
+            }
+            Msg::ReloadDone(Ok(())) => {}
+            Msg::ReloadDone(Err(err)) => {
+                log::warn!("hyprland reload config-only: {err}");
+                return self.set_status(format!("Saved, but Hyprland reload failed: {err}"), true);
+            }
+            Msg::ClearStatus(generation) => {
+                if self.status.as_ref().is_some_and(|s| s.generation == generation) {
+                    self.status = None;
+                }
+            }
+            Msg::DismissStatus => {
+                self.status = None;
+            }
+            Msg::Noop => {}
         }
         Task::none()
     }
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
-        let filtered = keybinds::filter(&self.groups, &self.query);
+        let entries = self.all_entries();
+        let custom_count = entries.iter().filter(|e| e.custom).count();
+        let has_overrides = !self.overrides.items.is_empty();
 
-        // The page's "large" field and the button beside it: 28 px.
+        // Top toolbar: live search + `+ New Shortcut` + `Reset All`.
         let search = widgets::search_field_sized(
             "Search shortcuts",
             &self.query,
@@ -74,72 +654,595 @@ impl Page {
             28.0,
             look,
         );
-        let open = widgets::text_button("Open keybinds.lua")
-            .glyph("arrow_up_right_square")
+        let add_btn = text_button("+ New Shortcut")
             .filled()
             .height(28.0)
-            .view(Some(Msg::OpenEditor), look);
-        let toolbar = widget::row::with_children(vec![search, open])
+            .view(Some(Msg::OpenNewModal), look);
+        let reset_all_btn = text_button("Reset All")
+            .height(28.0)
+            .view(has_overrides.then_some(Msg::ResetAll), look);
+
+        let toolbar = widget::row::with_children(vec![search, add_btn, reset_all_btn])
             .spacing(8)
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
-        let mut blocks: Vec<Element<'a, Msg>> = Vec::with_capacity(filtered.len() + 3);
-        blocks.push(toolbar.into());
+        // Category filter pills.
+        let pills: Vec<Element<'a, Msg>> = Category::ALL
+            .iter()
+            .map(|&(cat, title)| {
+                let caption = if cat == Category::Custom && custom_count > 0 {
+                    format!("{title} ({custom_count})")
+                } else {
+                    title.to_string()
+                };
+                category_pill(caption, self.category == cat, Msg::SelectCategory(cat), look)
+            })
+            .collect();
+        let filter_row = widget::row::with_children(pills)
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
 
-        for (title, binds) in &filtered {
-            // Each row 7 px above and below its line, 2 px in; a divider
-            // on top of all but the first, the card 14 px in.
-            let mut col = widget::column::with_capacity(binds.len() * 2);
-            for (i, b) in binds.iter().enumerate() {
+        let mut blocks: Vec<Element<'a, Msg>> = Vec::new();
+        blocks.push(
+            widget::column::with_children(vec![toolbar.into(), filter_row.into()])
+                .spacing(10)
+                .width(Length::Fill)
+                .into(),
+        );
+
+        // Inline status banner (save/reload feedback).
+        if let Some(banner) = &self.status {
+            blocks.push(status_banner(banner, look));
+        }
+
+        // Inline conflict banner when recording a row shortcut (modal conflicts render inside the modal).
+        if let Some(conflict) = &self.conflict
+            && conflict.target_id != MODAL_RECORD_ID
+        {
+            blocks.push(conflict_banner(conflict, look));
+        }
+
+        // Group filtered entries preserving original group order.
+        let q = self.query.trim().to_lowercase();
+        let mut grouped: Vec<(String, Vec<Entry>)> = Vec::new();
+        for e in entries {
+            if self.category != Category::All && e.category != self.category {
+                continue;
+            }
+            if !q.is_empty()
+                && !e.title.to_lowercase().contains(&q)
+                && !e.keys.to_lowercase().contains(&q)
+                && !e.original_keys.to_lowercase().contains(&q)
+                && !e.action.to_lowercase().contains(&q)
+                && !e.group_title.to_lowercase().contains(&q)
+            {
+                continue;
+            }
+            if let Some(last) = grouped.last_mut().filter(|(t, _)| *t == e.group_title) {
+                last.1.push(e);
+            } else {
+                let title = e.group_title.clone();
+                grouped.push((title, vec![e]));
+            }
+        }
+
+        for (title, binds) in grouped {
+            let mut col = widget::column::with_capacity(binds.len() * 2).width(Length::Fill);
+            for (i, entry) in binds.into_iter().enumerate() {
                 if i > 0 {
                     col = col.push(widgets::fill(look.row_divider, Length::Fill, 1));
                 }
-                col = col.push(bind_row(b, look));
+                let is_recording = self.recording.as_deref() == Some(entry.id.as_str());
+                col = col.push(shortcut_row(entry, is_recording, look));
             }
-            blocks.push(group(title, widgets::card_pad(col.width(Length::Fill), 14.0, look), look));
+            blocks.push(
+                widget::column::with_children(vec![
+                    group_title_owned(title, look),
+                    card_pad(col, 14.0, look),
+                ])
+                .spacing(6)
+                .width(Length::Fill)
+                .into(),
+            );
         }
 
-        if self.loaded && self.groups.is_empty() {
+        if self.loaded && self.groups.is_empty() && custom_count == 0 {
             blocks.push(empty_message("No keybinds found", look));
-        } else if !self.query.is_empty() && filtered.is_empty() && !self.groups.is_empty() {
-            blocks.push(empty_message("No results", look));
+        } else if blocks.len() <= 2 && self.loaded {
+            // Only toolbar (+ optional status/conflict) present -> nothing matched.
+            let msg = if self.category == Category::Custom && custom_count == 0 {
+                "No custom shortcuts yet — click \"+ New Shortcut\" to create one"
+            } else {
+                "No shortcuts match your filter"
+            };
+            blocks.push(empty_message(msg, look));
         }
 
+        // Clean footer with `Open keybinds.lua` for power users.
+        let footer = card_pad(
+            widget::row::with_children(vec![
+                widget::column::with_children(vec![
+                    text::<Msg>("Advanced Keybinds Configuration", 13.0, look.fg, Weight::Medium).into(),
+                    text::<Msg>(
+                        "Click any key pill above to rebind live, or edit ~/.config/hypr/config/keybinds.lua directly.",
+                        11.5,
+                        look.fg_subtle,
+                        Weight::Normal,
+                    )
+                    .into(),
+                ])
+                .spacing(2)
+                .width(Length::Fill)
+                .into(),
+                text_button("Open keybinds.lua")
+                    .glyph("arrow_up_right_square")
+                    .height(26.0)
+                    .view(Some(Msg::OpenEditor), look),
+            ])
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            12.0,
+            look,
+        );
+        blocks.push(footer);
         blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
         page(blocks)
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        Subscription::none()
+        let mut subs = Vec::new();
+        // Subscribe to raw keyboard events ONLY while actively recording a shortcut!
+        if self.recording.is_some() {
+            subs.push(event::listen_with(|ev, _, _| match ev {
+                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    Some(Msg::KeyCaptured(key, modifiers))
+                }
+                _ => None,
+            }));
+        }
+        if self.modal_animating() {
+            subs.push(cosmic::iced::time::every(Duration::from_millis(12)).map(|_| Msg::ModalTick));
+        }
+        Subscription::batch(subs)
+    }
+
+    fn new_shortcut_modal<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let is_recording = self.recording.as_deref() == Some(MODAL_RECORD_ID);
+        let can_add = !self.new_name.trim().is_empty()
+            && !self.new_target.trim().is_empty()
+            && !self.new_keys.trim().is_empty();
+
+        let target_placeholder = match self.new_action_type {
+            0 => "e.g. lume:notifcenter-toggle",
+            1 => "e.g. hl.dsp.window.fullscreen({ mode = 1 })",
+            2 => "e.g. firefox",
+            _ => "e.g. kitty -e btop",
+        };
+
+        let name_input = text_field(
+            widget::text_input("e.g. Toggle Notifications", &self.new_name)
+                .on_input(Msg::NewNameInput)
+                .width(Length::Fill),
+            13.0,
+            FieldEdge::Filled,
+            look,
+        );
+
+        let target_input = text_field(
+            widget::text_input(target_placeholder, &self.new_target)
+                .on_input(Msg::NewTargetInput)
+                .width(Length::Fill),
+            13.0,
+            FieldEdge::Filled,
+            look,
+        );
+
+        let rec_caption = if is_recording {
+            "Press keys… (Esc cancel)".to_string()
+        } else if self.new_keys.is_empty() {
+            "Click to record key combination…".to_string()
+        } else {
+            self.new_keys.clone()
+        };
+
+        let mut rec_row = widget::row::with_capacity(2)
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(key_recorder_button(
+                rec_caption,
+                is_recording,
+                self.new_keys.is_empty(),
+                true,
+                Msg::StartModalRecord,
+                look,
+            ));
+
+        if !self.new_keys.is_empty() && !is_recording {
+            rec_row = rec_row.push(small_button("Clear", Some(Msg::ClearModalKeys), look));
+        }
+
+        let mut form = widget::column::with_capacity(6)
+            .spacing(12)
+            .width(Length::Fill)
+            .push(
+                widget::column::with_children(vec![
+                    text::<Msg>("Name", 12.0, look.fg_subtle, Weight::Medium).into(),
+                    name_input.into(),
+                ])
+                .spacing(4)
+                .width(Length::Fill),
+            )
+            .push(
+                widget::row::with_children(vec![
+                    text::<Msg>("Action Type", 12.5, look.fg, Weight::Medium).width(Length::Fill).into(),
+                    select(ACTION_TYPE_LABELS, Some(self.new_action_type), Msg::NewActionTypePick, look),
+                ])
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .push(
+                widget::column::with_children(vec![
+                    text::<Msg>("Target / Command", 12.0, look.fg_subtle, Weight::Medium).into(),
+                    target_input.into(),
+                ])
+                .spacing(4)
+                .width(Length::Fill),
+            )
+            .push(
+                widget::column::with_children(vec![
+                    text::<Msg>("Shortcut Keys", 12.0, look.fg_subtle, Weight::Medium).into(),
+                    rec_row.into(),
+                ])
+                .spacing(4)
+                .width(Length::Fill),
+            );
+
+        if let Some(conflict) = &self.conflict
+            && conflict.target_id == MODAL_RECORD_ID
+        {
+            form = form.push(conflict_banner(conflict, look));
+        }
+
+        let buttons = widget::row::with_children(vec![
+            modal_sheet_btn("Cancel", false, Some(Msg::CloseNewModal), look),
+            modal_sheet_btn("Add Shortcut", true, can_add.then_some(Msg::SubmitNewShortcut), look),
+        ])
+        .spacing(8)
+        .width(Length::Fill);
+
+        let col = widget::column::with_children(vec![
+            text::<Msg>("New Shortcut", 16.0, look.fg, Weight::Bold)
+                .align_x(cosmic::iced::alignment::Horizontal::Center)
+                .into(),
+            text::<Msg>(
+                "Create a custom shortcut saved to your Hyprland GUI overrides.",
+                12.0,
+                look.fg_subtle,
+                Weight::Normal,
+            )
+            .align_x(cosmic::iced::alignment::Horizontal::Center)
+            .into(),
+            widget::Space::new().height(8).into(),
+            form.into(),
+            widget::Space::new().height(12).into(),
+            buttons.into(),
+        ])
+        .spacing(6)
+        .align_x(Alignment::Center)
+        .width(Length::Fill);
+
+        dialog_frame(col.into(), 404.0, Msg::CloseNewModal, self.modal_progress(), look)
     }
 }
 
-fn bind_row<'a>(bind: &'a Bind, look: &Look) -> Element<'a, Msg> {
-    let line = widgets::line_px(13.0);
-    let keys = widget::container(
-        widget::text(bind.keys.as_str())
-            .size(13.0)
-            .line_height(LineHeight::Absolute(line.into()))
-            .font(Font::MONOSPACE)
-            .class(cosmic::style::Text::Color(look.fg))
-            .wrapping(Wrapping::None),
-    )
-    .width(Length::Fill)
-    .clip(true);
+// ─── Row & UI Helpers ────────────────────────────────────────────────────────
 
-    let mut right = widget::row::with_capacity(2).spacing(6).align_y(Alignment::Center);
-    if bind.repeating {
-        right = right.push(crate::icons::glyph("repeat", 12.0, look.fg_subtle));
-    }
-    right = right.push(text::<Msg>(format!("→  {}", bind.action), 13.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None));
-
-    widget::row::with_children(vec![keys.into(), right.into()])
-        .spacing(10)
+fn shortcut_row<'a>(entry: Entry, is_recording: bool, look: &Look) -> Element<'a, Msg> {
+    let mut left_top = widget::row::with_capacity(4)
+        .spacing(6)
         .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .padding([7, 2])
+        .push(
+            text::<Msg>(entry.title.clone(), 13.0, look.fg, Weight::Medium)
+                .wrapping(Wrapping::None),
+        );
+
+    if entry.repeating {
+        left_top = left_top.push(crate::icons::glyph("repeat", 11.5, look.fg_subtle));
+    }
+
+    if entry.custom {
+        left_top = left_top.push(inline_tag("Custom", look.accent, look));
+    } else if entry.modified {
+        left_top = left_top.push(inline_tag("Modified", look.accent, look));
+    }
+
+    let left_col: Element<'a, Msg> = if entry.custom && entry.action != entry.title {
+        widget::column::with_children(vec![
+            left_top.into(),
+            text::<Msg>(entry.action.clone(), 11.0, look.fg_subtle, Weight::Normal)
+                .wrapping(Wrapping::None)
+                .into(),
+        ])
+        .spacing(2)
         .into()
+    } else if entry.modified && !entry.original_keys.is_empty() {
+        widget::column::with_children(vec![
+            left_top.into(),
+            text::<Msg>(format!("Default: {}", entry.original_keys), 11.0, look.fg_subtle, Weight::Normal)
+                .wrapping(Wrapping::None)
+                .into(),
+        ])
+        .spacing(2)
+        .into()
+    } else {
+        left_top.into()
+    };
+
+    let pill_label = if is_recording {
+        "Press keys… (Esc)".to_string()
+    } else if entry.keys.is_empty() {
+        "Unbound".to_string()
+    } else {
+        entry.keys.clone()
+    };
+
+    let mut right = widget::row::with_capacity(3)
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(key_recorder_button(
+            pill_label,
+            is_recording,
+            entry.keys.is_empty(),
+            false,
+            Msg::StartRecord(entry.id.clone()),
+            look,
+        ));
+
+    if entry.modified && !entry.custom {
+        let reset_btn = widget::button::custom(
+            widget::container(
+                symbol(sym::ARROW_COUNTERCLOCKWISE, 12.0, Weight::Medium)
+                    .class(cosmic::style::Text::Color(look.fg_subtle)),
+            )
+            .center(24),
+        )
+        .width(24)
+        .height(24)
+        .padding(0)
+        .class(button_class(look, RADIUS_CTL))
+        .on_press(Msg::ResetBind(entry.id.clone()));
+        right = right.push(reset_btn);
+    }
+
+    if entry.custom {
+        let del_btn = widget::button::custom(
+            widget::container(
+                symbol(sym::XMARK, 11.5, Weight::Medium)
+                    .class(cosmic::style::Text::Color(look.palette.danger)),
+            )
+            .center(24),
+        )
+        .width(24)
+        .height(24)
+        .padding(0)
+        .class(button_class(look, RADIUS_CTL))
+        .on_press(Msg::DeleteCustom(entry.id.clone()));
+        right = right.push(del_btn);
+    }
+
+    widget::row::with_children(vec![
+        widget::container(left_col).width(Length::Fill).clip(true).into(),
+        right.into(),
+    ])
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .padding([8, 2])
+    .into()
+}
+
+fn key_recorder_button<'a>(
+    caption: String,
+    recording: bool,
+    unbound: bool,
+    full_width: bool,
+    on_press: Msg,
+    look: &Look,
+) -> Element<'a, Msg> {
+    let accent = look.accent;
+    let (bg_rest, bg_hover, border_col, fg) = if recording {
+        let fill = if look.dark {
+            Color { a: 0.22, ..accent }
+        } else {
+            mix(accent, Color::WHITE, 0.14)
+        };
+        (fill, fill, accent, accent)
+    } else if unbound {
+        (look.control_bg, look.control_hover, look.card_edge, look.fg_subtle)
+    } else {
+        (look.control_bg, look.control_hover, look.card_edge, look.fg)
+    };
+    let bw = if recording { 1.5 } else { 1.0 };
+
+    let mk = move |bg: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(bg));
+        s.border_radius = 7.0.into();
+        s.border_width = bw;
+        s.border_color = border_col;
+        s.text_color = Some(fg);
+        s
+    };
+
+    let line = line_px(12.0);
+    let label_widget = widget::text(caption)
+        .size(12.0)
+        .line_height(LineHeight::Absolute(line.into()))
+        .font(if recording || unbound {
+            widgets::font(Weight::Medium)
+        } else {
+            Font { weight: Weight::Medium, ..Font::MONOSPACE }
+        })
+        .class(cosmic::style::Text::Color(fg))
+        .wrapping(Wrapping::None);
+
+    let mut inner = widget::container(label_widget)
+        .height(26.0)
+        .center_y(26.0)
+        .padding([0, 10]);
+    if full_width {
+        inner = inner.center_x(Length::Fill).width(Length::Fill);
+    }
+
+    let mut btn = widget::button::custom(inner)
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| mk(bg_rest)),
+            disabled: Box::new(move |_| mk(bg_rest)),
+            hovered: Box::new(move |_, _| mk(bg_hover)),
+            pressed: Box::new(move |_, _| mk(bg_hover)),
+        })
+        .on_press(on_press);
+    if full_width {
+        btn = btn.width(Length::Fill);
+    }
+    btn.into()
+}
+
+fn category_pill<'a>(caption: String, active: bool, on_press: Msg, look: &Look) -> Element<'a, Msg> {
+    let accent = look.accent;
+    let (bg_rest, bg_hover, fg, edge) = if active {
+        (accent, mix(Color::WHITE, accent, 0.08), Color::WHITE, accent)
+    } else {
+        (look.control_bg, look.control_hover, look.fg_subtle, look.card_edge)
+    };
+    let mk = move |bg: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(bg));
+        s.border_radius = 999.0.into();
+        s.border_width = 1.0;
+        s.border_color = edge;
+        s.text_color = Some(fg);
+        s
+    };
+    widget::button::custom(
+        widget::container(text::<Msg>(caption, 12.0, fg, if active { Weight::Semibold } else { Weight::Medium }).wrapping(Wrapping::None))
+            .padding([4, 11])
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .class(cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| mk(bg_rest)),
+        disabled: Box::new(move |_| mk(bg_rest)),
+        hovered: Box::new(move |_, _| mk(bg_hover)),
+        pressed: Box::new(move |_, _| mk(bg_hover)),
+    })
+    .on_press(on_press)
+    .into()
+}
+
+fn conflict_banner<'a>(conflict: &'a Conflict, look: &Look) -> Element<'a, Msg> {
+    let danger = look.palette.danger;
+    let bg = if look.dark {
+        Color { a: 0.18, ..danger }
+    } else {
+        mix(danger, Color::WHITE, 0.12)
+    };
+    let edge = Color { a: 0.45, ..danger };
+
+    let msg_text = format!(
+        "\"{}\" is already assigned to \"{}\".",
+        conflict.combo, conflict.existing_title
+    );
+
+    let replace_btn = text_button("Replace")
+        .compact()
+        .danger(true)
+        .view(Some(Msg::ReplaceConflict), look);
+    let cancel_btn = text_button("Cancel")
+        .compact()
+        .view(Some(Msg::CancelConflict), look);
+
+    plain(
+        widget::row::with_children(vec![
+            text::<Msg>(msg_text, 12.0, look.fg, Weight::Medium)
+                .width(Length::Fill)
+                .into(),
+            cancel_btn,
+            replace_btn,
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        bg,
+        Border { radius: 10.0.into(), width: 1.0, color: edge },
+    )
+    .padding([9, 12])
+    .width(Length::Fill)
+    .into()
+}
+
+fn status_banner<'a>(banner: &'a StatusBanner, look: &Look) -> Element<'a, Msg> {
+    let tone = if banner.is_error { look.palette.danger } else { look.palette.success };
+    let bg = if look.dark {
+        Color { a: 0.16, ..tone }
+    } else {
+        mix(tone, Color::WHITE, 0.12)
+    };
+    let edge = Color { a: 0.35, ..tone };
+
+    let dismiss = widget::button::custom(
+        symbol(sym::XMARK, 11.0, Weight::Medium).class(cosmic::style::Text::Color(look.fg_subtle)),
+    )
+    .padding([2, 6])
+    .class(button_class(look, RADIUS_CTL))
+    .on_press(Msg::DismissStatus);
+
+    plain(
+        widget::row::with_children(vec![
+            plain(
+                widget::Space::new(),
+                tone,
+                Border { radius: 4.0.into(), ..Default::default() },
+            )
+            .width(8.0)
+            .height(8.0)
+            .into(),
+            text::<Msg>(banner.text.as_str(), 12.5, look.fg, Weight::Medium)
+                .width(Length::Fill)
+                .into(),
+            dismiss.into(),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        bg,
+        Border { radius: 10.0.into(), width: 1.0, color: edge },
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .into()
+}
+
+fn inline_tag<'a>(caption: &'a str, tone: Color, look: &Look) -> Element<'a, Msg> {
+    let bg = if look.dark {
+        Color { a: 0.20, ..tone }
+    } else {
+        mix(tone, Color::WHITE, 0.12)
+    };
+    plain(
+        widget::container(text::<Msg>(caption, 10.0, tone, Weight::Semibold).wrapping(Wrapping::None)).center_y(16.0),
+        bg,
+        Border { radius: 8.0.into(), ..Default::default() },
+    )
+    .padding([0.0, 6.0])
+    .height(16.0)
+    .into()
 }
 
 fn empty_message<'a>(msg: &'static str, look: &Look) -> Element<'a, Msg> {
@@ -147,4 +1250,301 @@ fn empty_message<'a>(msg: &'static str, look: &Look) -> Element<'a, Msg> {
         .center_x(Length::Fill)
         .padding([12, 0, 0, 0])
         .into()
+}
+
+fn modal_sheet_btn<'a>(
+    label_text: &'a str,
+    primary: bool,
+    on_press: Option<Msg>,
+    look: &Look,
+) -> Element<'a, Msg> {
+    let enabled = on_press.is_some();
+    let (rest, hover, pressed, fg) = if primary {
+        let base = look.accent;
+        (base, mix(Color::WHITE, base, 0.08), mix(Color::BLACK, base, 0.12), Color::WHITE)
+    } else if look.dark {
+        (
+            Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.17),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+            look.fg,
+        )
+    } else {
+        (
+            Color::from_rgba(0.059, 0.090, 0.165, 0.075),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.13),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.18),
+            look.fg,
+        )
+    };
+    let alpha = if enabled { 1.0 } else { 0.45 };
+    let style = move |bg: Color, a: f32| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(Color { a: bg.a * a, ..bg }));
+        s.border_radius = 999.0.into();
+        s.text_color = Some(Color { a: fg.a * a, ..fg });
+        s
+    };
+    let weight = if primary { Weight::Semibold } else { Weight::Medium };
+    let content = widget::container(text::<Msg>(label_text, 13.0, Color { a: fg.a * alpha, ..fg }, weight))
+        .width(Length::Fill)
+        .height(32)
+        .center(Length::Fill);
+    widget::button::custom(content)
+        .width(Length::Fill)
+        .height(32)
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(rest, alpha)),
+            disabled: Box::new(move |_| style(rest, 0.45)),
+            hovered: Box::new(move |_, _| style(hover, alpha)),
+            pressed: Box::new(move |_, _| style(pressed, alpha)),
+        })
+        .on_press_maybe(on_press)
+        .into()
+}
+
+fn dialog_frame<'a>(
+    inner: Element<'a, Msg>,
+    width: f32,
+    on_dismiss: Msg,
+    progress: f32,
+    look: &Look,
+) -> Element<'a, Msg> {
+    let t = progress.clamp(0.0, 1.0);
+    let dark = look.dark;
+    let card_bg = if dark {
+        Color::from_rgb8(0x26, 0x29, 0x32)
+    } else {
+        Color::from_rgb8(0xFB, 0xFC, 0xFD)
+    };
+    let card_edge = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.11)
+    };
+    let card_shadow = Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.56 } else { 0.24 });
+
+    let card_box = widget::container(inner)
+        .padding([22, 20, 18, 20])
+        .width(width)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border { radius: 20.0.into(), width: 1.0, color: card_edge },
+                shadow: Shadow { color: card_shadow, offset: Vector::new(0.0, 16.0), blur_radius: 40.0 },
+                ..Default::default()
+            }
+        })));
+
+    let card_shield: Element<'a, Msg> = mouse_area(card_box).on_press(Msg::Noop).into();
+    let animated_card: Element<'a, Msg> = if t < 0.999 {
+        let scale = 0.91 + 0.09 * t;
+        let offset_y = (1.0 - t) * 8.0;
+        widget::motion(card_shield)
+            .opacity(t)
+            .scale(scale)
+            .offset(Vector::new(0.0, offset_y))
+            .into()
+    } else {
+        card_shield
+    };
+
+    let scrim_alpha = (if dark { 0.44 } else { 0.22 }) * t;
+    let scrim_bg = Color::from_rgba(0.0, 0.0, 0.0, scrim_alpha);
+    let scrim = mouse_area(
+        widget::container(widget::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(scrim_bg)),
+                    ..Default::default()
+                }
+            }))),
+    )
+    .on_press(on_dismiss);
+
+    Stack::new()
+        .push(scrim)
+        .push(
+            widget::container(animated_card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([24, 24])
+                .center(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+// ─── Key Formatting & Normalization ──────────────────────────────────────────
+
+fn is_bare_modifier(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Unidentified
+            | Key::Named(
+                Named::Shift
+                    | Named::Control
+                    | Named::Alt
+                    | Named::Super
+                    | Named::Meta
+                    | Named::Hyper
+                    | Named::AltGraph
+                    | Named::CapsLock
+                    | Named::NumLock
+                    | Named::ScrollLock
+                    | Named::Fn
+                    | Named::FnLock
+            )
+    )
+}
+
+fn format_captured_combo(key: &Key, mods: Modifiers) -> Option<String> {
+    let key_name = match key {
+        Key::Named(n) => format_named_key(*n)?,
+        Key::Character(c) => format_char_key(c.as_str())?,
+        Key::Unidentified => return None,
+    };
+
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if mods.logo() {
+        parts.push("Super".to_string());
+    }
+    if mods.control() {
+        parts.push("Ctrl".to_string());
+    }
+    if mods.alt() {
+        parts.push("Alt".to_string());
+    }
+    if mods.shift() {
+        parts.push("Shift".to_string());
+    }
+    parts.push(key_name);
+    Some(parts.join(" + "))
+}
+
+fn format_char_key(s: &str) -> Option<String> {
+    let ch = s.chars().next()?;
+    if ch.is_control() {
+        return None;
+    }
+    let mapped = match s {
+        " " => "Space".to_string(),
+        "+" => "Plus".to_string(),
+        "-" => "Minus".to_string(),
+        "=" => "Equal".to_string(),
+        "," => "Comma".to_string(),
+        "." => "Period".to_string(),
+        "/" => "Slash".to_string(),
+        "\\" => "Backslash".to_string(),
+        ";" => "Semicolon".to_string(),
+        "'" => "Apostrophe".to_string(),
+        "`" => "Grave".to_string(),
+        "[" => "BracketLeft".to_string(),
+        "]" => "BracketRight".to_string(),
+        _ => s.to_uppercase(),
+    };
+    Some(mapped)
+}
+
+fn format_named_key(n: Named) -> Option<String> {
+    let s = match n {
+        Named::Enter => "Return",
+        Named::Tab => "Tab",
+        Named::Escape => "Escape",
+        Named::Backspace => "BackSpace",
+        Named::Delete => "Delete",
+        Named::Insert => "Insert",
+        Named::Home => "Home",
+        Named::End => "End",
+        Named::PageUp => "Page_Up",
+        Named::PageDown => "Page_Down",
+        Named::ArrowUp => "Up",
+        Named::ArrowDown => "Down",
+        Named::ArrowLeft => "Left",
+        Named::ArrowRight => "Right",
+        Named::PrintScreen => "Print",
+        Named::F1 => "F1",
+        Named::F2 => "F2",
+        Named::F3 => "F3",
+        Named::F4 => "F4",
+        Named::F5 => "F5",
+        Named::F6 => "F6",
+        Named::F7 => "F7",
+        Named::F8 => "F8",
+        Named::F9 => "F9",
+        Named::F10 => "F10",
+        Named::F11 => "F11",
+        Named::F12 => "F12",
+        Named::F13 => "F13",
+        Named::F14 => "F14",
+        Named::F15 => "F15",
+        Named::F16 => "F16",
+        Named::F17 => "F17",
+        Named::F18 => "F18",
+        Named::F19 => "F19",
+        Named::F20 => "F20",
+        Named::F21 => "F21",
+        Named::F22 => "F22",
+        Named::F23 => "F23",
+        Named::F24 => "F24",
+        Named::AudioVolumeUp => "XF86AudioRaiseVolume",
+        Named::AudioVolumeDown => "XF86AudioLowerVolume",
+        Named::AudioVolumeMute => "XF86AudioMute",
+        Named::MediaPlayPause => "XF86AudioPlay",
+        Named::MediaTrackNext => "XF86AudioNext",
+        Named::MediaTrackPrevious => "XF86AudioPrev",
+        Named::MediaStop => "XF86AudioStop",
+        _ => return None,
+    };
+    Some(s.to_string())
+}
+
+fn normalize_combo(combo: &str) -> String {
+    combo
+        .split('+')
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn make_bind_id(group_title: &str, keys: &str, action: &str, idx: usize) -> String {
+    format!("lua:{}:{}:{}:{}", slug(group_title), slug(action), slug(keys), idx)
+}
+
+fn slug(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn format_new_action(action_type: usize, target: &str) -> String {
+    let trimmed = target.trim();
+    match action_type {
+        0 => {
+            if trimmed.starts_with("hl.dsp.") {
+                trimmed.to_string()
+            } else {
+                let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("hl.dsp.global(\"{escaped}\")")
+            }
+        }
+        _ => trimmed.to_string(),
+    }
 }

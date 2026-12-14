@@ -1,6 +1,7 @@
 -- Window focus, hover-raise, and keyboard move/raise helpers for LumeOS.
 --
 -- Exposes `FocusRaise`:
+--   * FocusRaise.apply(opts)   : live-update hover-focus / raise / warp flags from Settings
 --   * FocusRaise.toggleHover() : toggle hover-to-raise on floating windows (Super+H)
 --   * FocusRaise.focus(dir)    : directional focus that also raises the target window
 --   * FocusRaise.move(dir)     : stepped move for floating windows, swap for tiled windows
@@ -8,6 +9,10 @@
 FocusRaise = {}
 
 local HOVER_FOCUS_DELAY_MS = 220
+local hoverFocus = true
+local ignoreFastPass = true
+local keepFocusOnPopovers = true
+local warpOnOpen = true
 local HOVER_POLL_MS = 25
 local ARM_DISTANCE_PX = 10
 local SETTLE_STEP_PX = 6
@@ -348,6 +353,10 @@ hl.on("layer.opened", function(l)
 end)
 
 hl.timer(function()
+    if not hoverFocus then
+        clearPending()
+        return
+    end
     local c = hl.get_cursor_pos()
     if not c then return end
 
@@ -356,7 +365,7 @@ hl.timer(function()
     local stepDist = math.sqrt(dx * dx + dy * dy)
     lastCursorX, lastCursorY = c.x, c.y
 
-    if hasActivePopup(c) then
+    if keepFocusOnPopovers and hasActivePopup(c) then
         -- Active popover/context menu (xdg_popup): never switch focus to the
         -- window behind it, and disarm hover when it closes so clicking an item
         -- overhanging another window never steals focus.
@@ -417,7 +426,7 @@ hl.timer(function()
         return
     end
 
-    if stepDist > SETTLE_STEP_PX then
+    if ignoreFastPass and stepDist > SETTLE_STEP_PX then
         pendingKind, pendingKey, pendingMs = kind, key, 0
         return
     end
@@ -445,6 +454,33 @@ hl.timer(function()
         focusNoWarp(hl.dsp.focus({ monitor = targetKey }))
     end
 end, { timeout = HOVER_POLL_MS, type = "repeat" })
+
+function FocusRaise.apply(opts)
+    if type(opts) ~= "table" then return end
+    if opts.hover_focus ~= nil then
+        hoverFocus = opts.hover_focus == true
+        if not hoverFocus then clearPending() end
+    end
+    if opts.hover_delay_ms ~= nil then
+        local ms = tonumber(opts.hover_delay_ms)
+        if ms then
+            HOVER_FOCUS_DELAY_MS = math.max(0, math.min(2000, math.floor(ms)))
+        end
+    end
+    if opts.hover_raise ~= nil then
+        hoverRaise = opts.hover_raise == true
+        writeState(hoverRaise)
+    end
+    if opts.ignore_fast_pass ~= nil then
+        ignoreFastPass = opts.ignore_fast_pass == true
+    end
+    if opts.keep_focus_on_popovers ~= nil then
+        keepFocusOnPopovers = opts.keep_focus_on_popovers == true
+    end
+    if opts.warp_on_open ~= nil then
+        warpOnOpen = opts.warp_on_open == true
+    end
+end
 
 function FocusRaise.toggleHover()
     hoverRaise = not hoverRaise
@@ -533,6 +569,7 @@ local WARP_PENDING_MS = 2000
 local pendingWarp = {}
 
 local function warpToCenter(addr)
+    if not warpOnOpen then return end
     hl.timer(function()
         local a = hl.get_window("address:" .. addr)
         if not (a and a.mapped and a.visible) or a.hidden then return end

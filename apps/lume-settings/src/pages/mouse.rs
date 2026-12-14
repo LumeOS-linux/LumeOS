@@ -9,14 +9,19 @@
 use std::time::Duration;
 
 use cosmic::Element;
-use cosmic::iced::{Length, Subscription, Task};
+use cosmic::iced::font::Weight;
+use cosmic::iced::{Alignment, Length, Subscription, Task, mouse};
 use cosmic::widget;
 use serde_json::json;
 
 use super::Ctx;
 use crate::look::Look;
-use crate::widgets::{card, group, page, row, slider, switch_row};
+use crate::widgets::{
+    CARD_PAD_H, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, hover_bg, page, row,
+    row_hover_color, slider, switch_row, text,
+};
 use lume_settings_core::hypr_input::{self as hi, ACCEL_PROFILES, MouseState};
+use lume_settings_core::hypr_studio::FocusConfig;
 use lume_shell_core::hypr;
 
 pub struct Page {
@@ -38,6 +43,7 @@ pub enum Msg {
     TapToClick(bool),
     NaturalScroll(bool),
     DisableWhileTyping(bool),
+    OpenWindowFocus,
     Done,
 }
 
@@ -163,6 +169,9 @@ impl Page {
                 ctx.set_in_object(hi::SETTINGS_KEY, "disableWhileTyping", json!(on));
                 return apply(hi::eval_touchpad("disable_while_typing", hi::lua_bool(on)));
             }
+            Msg::OpenWindowFocus => {
+                ctx.goto = Some(crate::sections::Section::Decorations);
+            }
             Msg::Done => {}
         }
         Task::none()
@@ -224,6 +233,32 @@ impl Page {
             );
             blocks.push(group("TOUCHPAD", touchpad_card, look));
         }
+
+        let focus = FocusConfig::load(&ctx.store);
+        let focus_summary = if focus.hover_focus {
+            format!("Hover focus On · {} ms delay", focus.hover_delay_ms)
+        } else {
+            "Hover focus Off · Click to focus".to_string()
+        };
+        let chevron = text::<Msg>("›", 18.0, look.fg_subtle, Weight::Normal);
+        let focus_row_inner = widget::row::with_children(vec![
+            widget::Space::new().width(0).height(ROW_MIN_H - 2.0 * ROW_PAD).into(),
+            widget::container(row("Window hover focus & raise", Some(focus_summary.into()), chevron, look))
+                .width(Length::Fill)
+                .into(),
+        ])
+        .align_y(Alignment::Center);
+        let focus_card = card_flush(
+            widget::mouse_area(hover_bg(
+                widget::container(focus_row_inner).padding([ROW_PAD, CARD_PAD_H]).width(Length::Fill),
+                row_hover_color(look),
+                RADIUS_GROUP,
+            ))
+            .interaction(mouse::Interaction::Pointer)
+            .on_press(Msg::OpenWindowFocus),
+            look,
+        );
+        blocks.push(group("Window Behavior", focus_card, look));
 
         blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
         page(blocks)

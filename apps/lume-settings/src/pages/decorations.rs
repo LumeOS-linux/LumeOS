@@ -1,31 +1,82 @@
-//! Window Decorations (WindowDecorationsPage.qml + HyprDecorations.qml as
-//! the Settings app runs it): gaps, corner radius, shadow, opacity, per-app
-//! opacity exceptions, border size and colours, and Restore defaults.
+//! Windows & Focus (Focus & Hover + Decorations & Glass):
 //!
-//! Values are read from the compositor once per visit. A change shows at
-//! once, applies 50 ms later in one `eval hl.config(...)` and is stored
-//! 300 ms later as a sparse override (`hypr_decorations`); the shell
-//! re-applies the overrides on every Hyprland reload.
+//! - **Focus & Hover**: interactive 2-window Hover Focus Sandbox, hover focus
+//!   switches/delay, window placement & cursor options backed by
+//!   `lume_settings_core::hypr_studio::FocusConfig` (persisted to `settings.json`,
+//!   written to `gui_overrides.lua`, and applied live via `hypr::request`).
+//! - **Decorations & Glass**: gaps, corner radius, shadow, opacity, per-app
+//!   opacity exceptions, border size and colours (with HSV color picker modal),
+//!   and Restore defaults.
 
-use std::time::Duration;
+use std::f32::consts::{FRAC_PI_2, TAU};
+use std::time::{Duration, Instant};
 
 use cosmic::Element;
-use cosmic::iced::{Alignment, Background, Border, Length, Subscription, Task};
+use cosmic::iced::alignment::Vertical;
+use cosmic::iced::border::Radius;
+use cosmic::iced::font::Weight;
+use cosmic::iced::widget::canvas::{
+    self, Action, Canvas, Fill, Frame, Geometry, Gradient, LineCap, Path, Stroke,
+    gradient::Linear as CanvasLinear,
+    path::Arc,
+};
+use cosmic::iced::widget::text::{Alignment as TextAlign, Wrapping};
+use cosmic::iced::{
+    Alignment, Background, Border, Color, Event, Length, Pixels, Point, Radians, Rectangle, Shadow,
+    Size, Subscription, Task, Vector, mouse, window,
+};
 use cosmic::widget;
 use serde_json::{Map, Value, json};
 
 use super::Ctx;
 use crate::color_picker::{PickerMsg, PickerState};
-use crate::look::Look;
-use crate::widgets::{self, card, card_raw, group, label, page, row, small_button, stepper, switch_row, text};
+use crate::look::{Look, mix};
+use crate::widgets::{
+    self, card, card_flush, card_raw, group, label, page, row, small_button, stepper, switch_row,
+    text,
+};
 use lume_settings_core::decorations::{self as deco, Current, Exception};
+use lume_settings_core::hypr_studio::{self, FocusConfig, MotionConfig, ShortcutOverrides};
 use lume_shell_core::hypr;
 
-const ROWS: [(&str, &[&str]); 2] = [("Focused window", &["active1", "active2"]), ("Unfocused window", &["inactive"])];
+const ROWS: [(&str, &[&str]); 2] = [
+    ("Focused window", &["active1", "active2"]),
+    ("Unfocused window", &["inactive"]),
+];
 /// Temporarily locks window opacity at 100% while blur & transparency are being reworked.
 const OPACITY_LOCKED: bool = true;
+const SANDBOX_H: f32 = 184.0;
+const WINDOW_MODES: [&str; 2] = ["Floating (Desktop style)", "Tiled (Dwindle)"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Focus,
+    Decorations,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxWin {
+    Files,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingFocus {
+    target: SandboxWin,
+    started: Instant,
+    delay_ms: u32,
+}
 
 pub struct Page {
+    tab: Tab,
+    focus: FocusConfig,
+    window_modes: Vec<String>,
+    sandbox_focused: SandboxWin,
+    sandbox_raised: SandboxWin,
+    sandbox_hover: Option<SandboxWin>,
+    sandbox_pending: Option<PendingFocus>,
+    sandbox_now: Instant,
+
     current: Current,
     /// Changes not yet stored (the QML's `_staged`).
     staged: Map<String, Value>,
@@ -46,6 +97,21 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
+    // Tabs & Focus
+    Tab(Tab),
+    SandboxHover(Option<SandboxWin>),
+    SandboxClick(SandboxWin),
+    SandboxFrame,
+    FocusHover(bool),
+    FocusHoverDelay(f32),
+    FocusHoverRaise(bool),
+    FocusIgnoreFastPass(bool),
+    FocusKeepPopovers(bool),
+    FocusDefaultMode(usize),
+    FocusWarpOnOpen(bool),
+    FocusClampTopbar(bool),
+
+    // Decorations & Glass
     Read(Box<Current>, Vec<String>, bool),
     Options(Box<Current>),
     Set(&'static str, Value),
@@ -94,6 +160,15 @@ async fn send(req: String) {
 impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let mut page = Page {
+            tab: Tab::Focus,
+            focus: FocusConfig::load(&ctx.store),
+            window_modes: WINDOW_MODES.iter().map(|s| (*s).to_string()).collect(),
+            sandbox_focused: SandboxWin::Files,
+            sandbox_raised: SandboxWin::Files,
+            sandbox_hover: None,
+            sandbox_pending: None,
+            sandbox_now: Instant::now(),
+
             current: Current::default(),
             staged: Map::new(),
             opaque: false,
@@ -112,6 +187,9 @@ impl Page {
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        self.focus = FocusConfig::load(&ctx.store);
+        self.sandbox_pending = None;
+        self.sandbox_hover = None;
         self.border_edit = [None, None];
         self.picker = None;
         let merged = self.merged(ctx);
@@ -129,6 +207,20 @@ impl Page {
 
     pub fn picker_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
         self.picker.as_ref().map(|(_, p)| p.view(look, Msg::Picker))
+    }
+
+    fn commit_focus(&self, ctx: &mut Ctx) -> Task<Msg> {
+        self.focus.save(&mut ctx.store);
+        let motion = MotionConfig::load(&ctx.store);
+        let shortcuts = ShortcutOverrides::load(&ctx.store);
+        if let Err(e) = hypr_studio::write_gui_overrides(&motion, &self.focus, &shortcuts) {
+            log::warn!("gui_overrides.lua: {e}");
+        }
+        let req = format!("eval {}", self.focus.lua_eval_snippet());
+        Task::future(async move {
+            send(req).await;
+            Msg::Done
+        })
     }
 
     fn commit_border(&mut self, i: usize, hex: &str, ctx: &mut Ctx) -> Task<Msg> {
@@ -188,6 +280,99 @@ impl Page {
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
+            Msg::Tab(tab) => {
+                self.tab = tab;
+                if tab != Tab::Focus {
+                    self.sandbox_pending = None;
+                    self.sandbox_hover = None;
+                }
+            }
+            Msg::SandboxHover(target) => {
+                self.sandbox_hover = target;
+                if self.focus.hover_focus
+                    && let Some(win) = target
+                    && win != self.sandbox_focused
+                {
+                    if self.focus.hover_delay_ms == 0 {
+                        self.sandbox_focused = win;
+                        if self.focus.hover_raise {
+                            self.sandbox_raised = win;
+                        }
+                        self.sandbox_pending = None;
+                    } else {
+                        let now = Instant::now();
+                        self.sandbox_now = now;
+                        self.sandbox_pending = Some(PendingFocus {
+                            target: win,
+                            started: now,
+                            delay_ms: self.focus.hover_delay_ms,
+                        });
+                    }
+                } else {
+                    self.sandbox_pending = None;
+                }
+            }
+            Msg::SandboxClick(win) => {
+                self.sandbox_focused = win;
+                self.sandbox_raised = win;
+                self.sandbox_hover = Some(win);
+                self.sandbox_pending = None;
+            }
+            Msg::SandboxFrame => {
+                if let Some(pending) = self.sandbox_pending {
+                    let now = Instant::now();
+                    self.sandbox_now = now;
+                    let elapsed = now.saturating_duration_since(pending.started);
+                    if elapsed >= Duration::from_millis(u64::from(pending.delay_ms)) {
+                        self.sandbox_focused = pending.target;
+                        if self.focus.hover_raise {
+                            self.sandbox_raised = pending.target;
+                        }
+                        self.sandbox_pending = None;
+                    }
+                }
+            }
+            Msg::FocusHover(on) => {
+                self.focus.hover_focus = on;
+                self.sandbox_pending = None;
+                return self.commit_focus(ctx);
+            }
+            Msg::FocusHoverDelay(v) => {
+                let ms = (((v / 20.0).round() as u32) * 20).clamp(0, 600);
+                if ms != self.focus.hover_delay_ms {
+                    self.focus.hover_delay_ms = ms;
+                    self.sandbox_pending = None;
+                    return self.commit_focus(ctx);
+                }
+            }
+            Msg::FocusHoverRaise(on) => {
+                self.focus.hover_raise = on;
+                return self.commit_focus(ctx);
+            }
+            Msg::FocusIgnoreFastPass(on) => {
+                self.focus.ignore_fast_pass = on;
+                return self.commit_focus(ctx);
+            }
+            Msg::FocusKeepPopovers(on) => {
+                self.focus.keep_focus_on_popovers = on;
+                return self.commit_focus(ctx);
+            }
+            Msg::FocusDefaultMode(idx) => {
+                let floating = idx == 0;
+                if floating != self.focus.default_floating {
+                    self.focus.default_floating = floating;
+                    return self.commit_focus(ctx);
+                }
+            }
+            Msg::FocusWarpOnOpen(on) => {
+                self.focus.warp_on_open = on;
+                return self.commit_focus(ctx);
+            }
+            Msg::FocusClampTopbar(on) => {
+                self.focus.clamp_topbar_ceiling = on;
+                return self.commit_focus(ctx);
+            }
+
             Msg::Read(current, classes, opaque) => {
                 self.current = *current;
                 self.open_classes = classes;
@@ -322,6 +507,249 @@ impl Page {
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
+        let mut items: Vec<Element<'a, Msg>> = vec![self.tab_switcher(look)];
+        match self.tab {
+            Tab::Focus => items.extend(self.focus_blocks(look)),
+            Tab::Decorations => items.extend(self.decorations_blocks(ctx)),
+        }
+        items.push(widget::Space::new().height(8).into());
+        page(items)
+    }
+
+    /// Clean Tahoe segmented tab bar at the top of the page.
+    fn tab_switcher<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let dark = look.dark;
+        let seg = |title: &'static str, tab: Tab| -> Element<'a, Msg> {
+            let active = self.tab == tab;
+            let ink = if active { look.fg } else { look.fg_subtle };
+            let pill_bg = if active {
+                Some(if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.13) } else { Color::WHITE })
+            } else {
+                None
+            };
+            let hover_bg = if active {
+                pill_bg
+            } else {
+                Some(if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.06) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.04) })
+            };
+            let border_col = if active {
+                if dark {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                } else {
+                    Color::from_rgba(0.059, 0.090, 0.165, 0.12)
+                }
+            } else {
+                Color::TRANSPARENT
+            };
+            let shadow = if active {
+                Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.32 } else { 0.09 }),
+                    offset: Vector::new(0.0, 1.5),
+                    blur_radius: 5.0,
+                }
+            } else {
+                Shadow::default()
+            };
+            let make = move |bg: Option<Color>| {
+                let mut s = widget::button::Style::new();
+                s.background = bg.map(Background::Color);
+                s.border_radius = 8.0.into();
+                s.border_width = if active { 1.0 } else { 0.0 };
+                s.border_color = border_col;
+                s.text_color = Some(ink);
+                s.icon_color = Some(ink);
+                s
+            };
+            let btn = widget::button::custom(
+                widget::container(
+                    text::<Msg>(title, 12.5, ink, if active { Weight::Semibold } else { Weight::Medium })
+                        .wrapping(Wrapping::None),
+                )
+                .width(Length::Fill)
+                .height(28)
+                .center(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(0)
+            .on_press(Msg::Tab(tab))
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| make(pill_bg)),
+                disabled: Box::new(move |_| make(pill_bg)),
+                hovered: Box::new(move |_, _| make(hover_bg)),
+                pressed: Box::new(move |_, _| make(hover_bg)),
+            });
+            if active {
+                widget::container(btn)
+                    .width(Length::FillPortion(1))
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                        border: Border { radius: 8.0.into(), ..Default::default() },
+                        shadow,
+                        ..Default::default()
+                    })))
+                    .into()
+            } else {
+                widget::container(btn).width(Length::FillPortion(1)).into()
+            }
+        };
+
+        let track_bg = if dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.065)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.055)
+        };
+        let track_edge = look.card_edge;
+        widget::container(
+            widget::row::with_children(vec![
+                seg("Focus & Hover", Tab::Focus),
+                seg("Decorations & Glass", Tab::Decorations),
+            ])
+            .spacing(3)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding(3)
+        .width(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(track_bg)),
+            border: Border { radius: 11.0.into(), width: 1.0, color: track_edge },
+            ..Default::default()
+        })))
+        .into()
+    }
+
+    fn focus_blocks<'a>(&'a self, look: &Look) -> Vec<Element<'a, Msg>> {
+        let progress = self.sandbox_pending.and_then(|pending| {
+            if pending.delay_ms == 0 {
+                return None;
+            }
+            let elapsed = self.sandbox_now.saturating_duration_since(pending.started).as_secs_f32() * 1000.0;
+            Some((elapsed / pending.delay_ms as f32).clamp(0.0, 1.0))
+        });
+
+        let sandbox_canvas: Element<'a, Msg> = Canvas::new(SandboxCanvas {
+            focused: self.sandbox_focused,
+            raised: self.sandbox_raised,
+            hovered: self.sandbox_hover,
+            hover_focus: self.focus.hover_focus,
+            hover_delay_ms: self.focus.hover_delay_ms,
+            pending_target: self.sandbox_pending.map(|p| p.target),
+            progress,
+            dark: look.dark,
+            accent: look.accent,
+            fg: look.fg,
+            fg_subtle: look.fg_subtle,
+        })
+        .width(Length::Fill)
+        .height(Length::Fixed(SANDBOX_H))
+        .into();
+
+        let sandbox_card = card_flush(sandbox_canvas, look);
+
+        let delay_value = format!("{} ms", self.focus.hover_delay_ms);
+        let delay_row = if self.focus.hover_focus {
+            widgets::slider_row(
+                "Hover focus delay",
+                Some("Wait time before switching focus to a hovered window".into()),
+                delay_value,
+                widgets::slider(
+                    0.0..=600.0,
+                    self.focus.hover_delay_ms as f32,
+                    20.0,
+                    Msg::FocusHoverDelay,
+                    None,
+                    look,
+                ),
+                0.0,
+                look,
+            )
+        } else {
+            widgets::slider_row_disabled(
+                "Hover focus delay",
+                Some("Wait time before switching focus to a hovered window".into()),
+                delay_value,
+                widgets::slider_disabled(0.0..=600.0, self.focus.hover_delay_ms as f32, look),
+                0.0,
+                look,
+            )
+        };
+
+        let hover_card = card(
+            vec![
+                switch_row(
+                    "Focus follows mouse (Hover Focus)",
+                    Some("Automatically focus the window under your pointer".into()),
+                    self.focus.hover_focus,
+                    Msg::FocusHover,
+                    look,
+                ),
+                delay_row,
+                switch_row(
+                    "Raise floating window on hover",
+                    Some("Bring overlapped floating windows to the front (Super+H)".into()),
+                    self.focus.hover_raise,
+                    Msg::FocusHoverRaise,
+                    look,
+                ),
+                switch_row(
+                    "Ignore fast pass-through",
+                    Some("Crossing a window quickly never steals focus".into()),
+                    self.focus.ignore_fast_pass,
+                    Msg::FocusIgnoreFastPass,
+                    look,
+                ),
+                switch_row(
+                    "Keep focus while app menus & popovers are open",
+                    Some("Prevents overflowing context menus from focusing the window behind them".into()),
+                    self.focus.keep_focus_on_popovers,
+                    Msg::FocusKeepPopovers,
+                    look,
+                ),
+            ],
+            look,
+        );
+
+        let mode_select = crate::widgets::select(
+            &self.window_modes,
+            Some(if self.focus.default_floating { 0 } else { 1 }),
+            Msg::FocusDefaultMode,
+            look,
+        );
+
+        let placement_card = card(
+            vec![
+                row(
+                    "Default window mode",
+                    Some("How newly opened windows are positioned on screen".into()),
+                    mode_select,
+                    look,
+                ),
+                switch_row(
+                    "Move cursor to newly opened windows",
+                    Some("Center the pointer on newly opened windows".into()),
+                    self.focus.warp_on_open,
+                    Msg::FocusWarpOnOpen,
+                    look,
+                ),
+                switch_row(
+                    "Keep floating windows below top bar",
+                    Some("Prevent floating windows from sliding underneath the top bar".into()),
+                    self.focus.clamp_topbar_ceiling,
+                    Msg::FocusClampTopbar,
+                    look,
+                ),
+            ],
+            look,
+        );
+
+        vec![
+            widgets::group_flush("HOVER FOCUS SANDBOX", sandbox_card, look),
+            group("HOVER FOCUS", hover_card, look),
+            group("WINDOW PLACEMENT & CURSOR", placement_card, look),
+        ]
+    }
+
+    fn decorations_blocks<'a>(&'a self, ctx: &'a Ctx) -> Vec<Element<'a, Msg>> {
+        let look = &ctx.look;
         let c = &self.current;
         let px = |key: &'static str, v: i64, max: f32| -> Element<'a, Msg> {
             stepper(v as f32, 0.0..=max, 1.0, move |x| Msg::Set(key, json!(x)), look).suffix(" px").view()
@@ -416,14 +844,19 @@ impl Page {
                         ..Default::default()
                     }))),
             )
-            .interaction(cosmic::iced::mouse::Interaction::Pointer)
+            .interaction(mouse::Interaction::Pointer)
             .on_press(Msg::BorderPick(i));
             let value = self.border_edit[i].clone().unwrap_or(stored);
             let input = widget::text_input("#rrggbb", value)
                 .on_input(move |s| Msg::BorderEdit(i, s))
                 .on_submit(move |_| Msg::BorderSubmit(i))
                 .width(Length::Fixed(96.0));
-            let suffix = widget::row::with_children(vec![swatch.into(), widgets::text_field(input, 13.0, widgets::FieldEdge::Filled, look).into()]).spacing(8).align_y(Alignment::Center);
+            let suffix = widget::row::with_children(vec![
+                swatch.into(),
+                widgets::text_field(input, 13.0, widgets::FieldEdge::Filled, look).into(),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center);
             let sub = if look.dark { "Color in dark mode" } else { "Color in light mode" };
             border_rows.push(row(*title, Some(sub.into()), suffix, look));
         }
@@ -440,8 +873,7 @@ impl Page {
                 look,
             ));
         }
-        items.push(widget::Space::new().height(8).into());
-        page(items)
+        items
     }
 
     fn exceptions_card<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
@@ -452,7 +884,7 @@ impl Page {
                 "These apps ignore the opacity above and keep their own, focused and unfocused. Every other window follows the opacity above.",
                 11.0,
                 look.fg_subtle,
-                cosmic::iced::font::Weight::Normal,
+                Weight::Normal,
             ))
             .padding([10, 0]),
         );
@@ -492,6 +924,542 @@ impl Page {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        Subscription::none()
+        if self.tab == Tab::Focus && self.sandbox_pending.is_some() {
+            window::frames().map(|_| Msg::SandboxFrame)
+        } else {
+            Subscription::none()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interactive 2-Window Hover Focus Sandbox Canvas
+// ---------------------------------------------------------------------------
+
+struct SandboxCanvas {
+    focused: SandboxWin,
+    raised: SandboxWin,
+    hovered: Option<SandboxWin>,
+    hover_focus: bool,
+    hover_delay_ms: u32,
+    pending_target: Option<SandboxWin>,
+    progress: Option<f32>,
+    dark: bool,
+    accent: Color,
+    fg: Color,
+    fg_subtle: Color,
+}
+
+#[derive(Default)]
+struct SandboxCanvasState {
+    last_hovered: Option<SandboxWin>,
+}
+
+fn sandbox_rects(size: Size) -> (Rectangle, Rectangle) {
+    let w = size.width.max(240.0);
+    let win_w = (w * 0.47).clamp(172.0, 276.0);
+    let win_h = 98.0;
+    let pair_w = (win_w * 1.64).min((w - 32.0).max(win_w));
+    let left_x = ((w - pair_w) * 0.5).max(16.0);
+    let right_x = (left_x + pair_w - win_w).max(left_x + 34.0);
+    let files = Rectangle { x: left_x, y: 24.0, width: win_w, height: win_h };
+    let terminal = Rectangle { x: right_x, y: 52.0, width: win_w, height: win_h };
+    (files, terminal)
+}
+
+fn hit_sandbox_win(local: Point, size: Size, raised: SandboxWin) -> Option<SandboxWin> {
+    let (files, terminal) = sandbox_rects(size);
+    let order = match raised {
+        SandboxWin::Files => [(SandboxWin::Files, files), (SandboxWin::Terminal, terminal)],
+        SandboxWin::Terminal => [(SandboxWin::Terminal, terminal), (SandboxWin::Files, files)],
+    };
+    for (win, rect) in order {
+        if rect.contains(local) {
+            return Some(win);
+        }
+    }
+    None
+}
+
+fn rrect(rect: Rectangle, r: f32) -> Path {
+    let r = r.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+    Path::rounded_rectangle(rect.position(), rect.size(), Radius::from(r))
+}
+
+impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SandboxCanvas {
+    type State = SandboxCanvasState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Msg>> {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(local) = cursor.position_in(bounds)
+                    && let Some(win) = hit_sandbox_win(local, bounds.size(), self.raised)
+                {
+                    state.last_hovered = Some(win);
+                    return Some(Action::publish(Msg::SandboxClick(win)).and_capture());
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let hovered = cursor
+                    .position_in(bounds)
+                    .and_then(|local| hit_sandbox_win(local, bounds.size(), self.raised));
+                if hovered != state.last_hovered {
+                    state.last_hovered = hovered;
+                    return Some(Action::publish(Msg::SandboxHover(hovered)));
+                }
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.last_hovered.is_some() {
+                    state.last_hovered = None;
+                    return Some(Action::publish(Msg::SandboxHover(None)));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<Geometry<cosmic::Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+
+        // 1. Subtle Tahoe desktop gradient background clipped to the card's corner radius.
+        let bg_rect = Rectangle::new(Point::ORIGIN, bounds.size());
+        let bg_path = rrect(bg_rect, widgets::RADIUS_GROUP - 1.0);
+        let bg_grad = if self.dark {
+            CanvasLinear::new(Point::new(0.0, 0.0), Point::new(w, h))
+                .add_stop(0.0, Color::from_rgb8(0x14, 0x1A, 0x28))
+                .add_stop(0.55, Color::from_rgb8(0x1A, 0x22, 0x35))
+                .add_stop(1.0, Color::from_rgb8(0x19, 0x1D, 0x2B))
+        } else {
+            CanvasLinear::new(Point::new(0.0, 0.0), Point::new(w, h))
+                .add_stop(0.0, Color::from_rgb8(0xDC, 0xE7, 0xF7))
+                .add_stop(0.55, Color::from_rgb8(0xEA, 0xF0, 0xFA))
+                .add_stop(1.0, Color::from_rgb8(0xE2, 0xE6, 0xF5))
+        };
+        frame.fill(&bg_path, Fill::from(Gradient::Linear(bg_grad)));
+
+        // Soft accent wash kept well inside the card's rounded corners.
+        frame.fill(
+            &Path::circle(Point::new(w * 0.78, h * 0.38), 54.0),
+            Color { a: if self.dark { 0.11 } else { 0.08 }, ..self.accent },
+        );
+        frame.fill(
+            &Path::circle(Point::new(w * 0.22, h * 0.64), 50.0),
+            Color { a: if self.dark { 0.08 } else { 0.06 }, ..self.accent },
+        );
+
+        // Subtle mini top bar across the desktop preview.
+        let bar_h = 15.0;
+        let bar_path = Path::rounded_rectangle(
+            Point::ORIGIN,
+            Size::new(w, bar_h),
+            Radius {
+                top_left: widgets::RADIUS_GROUP - 1.0,
+                top_right: widgets::RADIUS_GROUP - 1.0,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+        );
+        frame.fill(
+            &bar_path,
+            if self.dark {
+                Color::from_rgba(0.06, 0.08, 0.12, 0.55)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.55)
+            },
+        );
+        let bar_ink = Color { a: 0.45, ..self.fg };
+        frame.fill(&Path::circle(Point::new(14.0, bar_h * 0.5), 2.5), bar_ink);
+        frame.fill(
+            &rrect(Rectangle::new(Point::new(22.0, bar_h * 0.5 - 2.0), Size::new(26.0, 4.0)), 2.0),
+            Color { a: 0.25, ..self.fg },
+        );
+        frame.fill(
+            &rrect(Rectangle::new(Point::new(w - 38.0, bar_h * 0.5 - 2.0), Size::new(24.0, 4.0)), 2.0),
+            Color { a: 0.28, ..self.fg },
+        );
+
+        // 2. Two overlapping mini windows drawn in z-order (lower first, raised on top).
+        let (files_rect, term_rect) = sandbox_rects(bounds.size());
+        let draw_order = match self.raised {
+            SandboxWin::Files => [(SandboxWin::Terminal, term_rect), (SandboxWin::Files, files_rect)],
+            SandboxWin::Terminal => [(SandboxWin::Files, files_rect), (SandboxWin::Terminal, term_rect)],
+        };
+        for (win, rect) in draw_order {
+            self.draw_window(&mut frame, win, rect);
+        }
+
+        // 3. Bottom status / hint pill.
+        if !self.hover_focus {
+            let pill_w = 278.0_f32.min(w - 24.0);
+            let pill_h = 21.0;
+            let pill_rect = Rectangle::new(
+                Point::new((w - pill_w) * 0.5, h - pill_h - 6.0),
+                Size::new(pill_w, pill_h),
+            );
+            let pill_bg = if self.dark {
+                Color::from_rgba(0.08, 0.09, 0.13, 0.80)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.88)
+            };
+            let pill_edge = if self.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.12)
+            };
+            frame.fill(&rrect(pill_rect, pill_h * 0.5), pill_bg);
+            frame.stroke(
+                &rrect(pill_rect, pill_h * 0.5),
+                Stroke::default().with_color(pill_edge).with_width(1.0),
+            );
+            frame.fill_text(canvas::Text {
+                content: "Hover focus is Off — click a window to focus it".to_string(),
+                position: pill_rect.center(),
+                color: self.fg,
+                size: Pixels(10.5),
+                font: widgets::font(Weight::Medium),
+                align_x: TextAlign::Center,
+                align_y: Vertical::Center,
+                ..canvas::Text::default()
+            });
+        } else {
+            let hint = if self.hover_delay_ms == 0 {
+                "Hover over the unfocused window to switch focus instantly".to_string()
+            } else {
+                format!("Hover over the unfocused window ({} ms) or click to focus", self.hover_delay_ms)
+            };
+            frame.fill_text(canvas::Text {
+                content: hint,
+                position: Point::new(w * 0.5, h - 14.0),
+                color: Color { a: 0.78, ..self.fg_subtle },
+                size: Pixels(10.5),
+                font: widgets::font(Weight::Normal),
+                align_x: TextAlign::Center,
+                align_y: Vertical::Center,
+                ..canvas::Text::default()
+            });
+        }
+
+        // 4. Crisp white radial progress ring at the cursor while counting down.
+        if let Some(progress) = self.progress {
+            let fallback_center = match self.pending_target {
+                Some(SandboxWin::Files) => files_rect.center(),
+                Some(SandboxWin::Terminal) => term_rect.center(),
+                None => Point::new(w * 0.5, h * 0.5),
+            };
+            let center = cursor.position_in(bounds).unwrap_or(fallback_center);
+            frame.fill(
+                &Path::circle(center, 14.0),
+                Color::from_rgba(0.0, 0.0, 0.0, 0.42),
+            );
+            frame.stroke(
+                &Path::circle(center, 10.5),
+                Stroke::default().with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.28)).with_width(2.2),
+            );
+            let sweep = progress.clamp(0.02, 1.0) * TAU;
+            let arc = Path::new(|b| {
+                b.arc(Arc {
+                    center,
+                    radius: 10.5,
+                    start_angle: Radians(-FRAC_PI_2),
+                    end_angle: Radians(-FRAC_PI_2 + sweep),
+                });
+            });
+            frame.stroke(
+                &arc,
+                Stroke::default()
+                    .with_color(Color::WHITE)
+                    .with_width(2.6)
+                    .with_line_cap(LineCap::Round),
+            );
+        }
+
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(&self, _state: &Self::State, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        if let Some(local) = cursor.position_in(bounds)
+            && hit_sandbox_win(local, bounds.size(), self.raised).is_some()
+        {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+}
+
+impl SandboxCanvas {
+    fn draw_window(&self, frame: &mut Frame<cosmic::Renderer>, win: SandboxWin, rect: Rectangle) {
+        let is_focused = self.focused == win;
+        let is_raised = self.raised == win;
+        let is_hovered = self.hovered == Some(win);
+        let radius = 10.0;
+
+        // Soft layered elevation shadow.
+        let shadow_alpha = if is_raised {
+            if self.dark { 0.44 } else { 0.16 }
+        } else if self.dark {
+            0.26
+        } else {
+            0.09
+        };
+        let shadow_rect = Rectangle {
+            x: rect.x - 1.0,
+            y: rect.y + if is_raised { 5.0 } else { 3.0 },
+            width: rect.width + 2.0,
+            height: rect.height + 2.0,
+        };
+        frame.fill(&rrect(shadow_rect, radius + 1.0), Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha));
+
+        // Window background surface.
+        let body_bg = if self.dark {
+            if is_focused { Color::from_rgb8(0x23, 0x27, 0x33) } else { Color::from_rgb8(0x1B, 0x1E, 0x28) }
+        } else if is_focused {
+            Color::WHITE
+        } else {
+            Color::from_rgb8(0xF1, 0xF4, 0xF9)
+        };
+        frame.fill(&rrect(rect, radius), body_bg);
+
+        // Titlebar band.
+        let title_h = 24.0;
+        let title_bg = if self.dark {
+            if is_focused { Color::from_rgb8(0x2A, 0x2F, 0x3D) } else { Color::from_rgb8(0x21, 0x25, 0x31) }
+        } else if is_focused {
+            Color::from_rgb8(0xF6, 0xF8, 0xFC)
+        } else {
+            Color::from_rgb8(0xE8, 0xEC, 0xF4)
+        };
+        let title_path = Path::rounded_rectangle(
+            rect.position(),
+            Size::new(rect.width, title_h),
+            Radius { top_left: radius, top_right: radius, bottom_right: 0.0, bottom_left: 0.0 },
+        );
+        frame.fill(&title_path, title_bg);
+
+        // Titlebar bottom hairline.
+        let divider = if self.dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+        } else {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.07)
+        };
+        frame.fill(
+            &Path::rectangle(Point::new(rect.x, rect.y + title_h), Size::new(rect.width, 1.0)),
+            divider,
+        );
+
+        // Traffic light dots.
+        let dots = if is_focused {
+            [
+                Color::from_rgb8(0xFF, 0x5F, 0x56),
+                Color::from_rgb8(0xFF, 0xBD, 0x2E),
+                Color::from_rgb8(0x27, 0xC9, 0x3F),
+            ]
+        } else {
+            let muted = if self.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+            } else {
+                Color::from_rgba(0.0, 0.0, 0.0, 0.14)
+            };
+            [muted, muted, muted]
+        };
+        for (i, dot_color) in dots.into_iter().enumerate() {
+            frame.fill(
+                &Path::circle(Point::new(rect.x + 12.0 + i as f32 * 10.5, rect.y + title_h * 0.5), 3.2),
+                dot_color,
+            );
+        }
+
+        // Window title.
+        let title = match win {
+            SandboxWin::Files => "Files",
+            SandboxWin::Terminal => "Terminal",
+        };
+        frame.fill_text(canvas::Text {
+            content: title.to_string(),
+            position: Point::new(rect.x + 47.0, rect.y + title_h * 0.5),
+            color: if is_focused { self.fg } else { self.fg_subtle },
+            size: Pixels(10.5),
+            font: widgets::font(Weight::Semibold),
+            align_x: TextAlign::Left,
+            align_y: Vertical::Center,
+            ..canvas::Text::default()
+        });
+
+        // "Focused" accent pill on the active window.
+        if is_focused {
+            let pill_w = 50.0;
+            let pill_h = 15.0;
+            let pill = Rectangle::new(
+                Point::new(rect.x + rect.width - pill_w - 7.0, rect.y + (title_h - pill_h) * 0.5),
+                Size::new(pill_w, pill_h),
+            );
+            frame.fill(&rrect(pill, pill_h * 0.5), self.accent);
+            frame.fill_text(canvas::Text {
+                content: "Focused".to_string(),
+                position: pill.center(),
+                color: Color::WHITE,
+                size: Pixels(8.8),
+                font: widgets::font(Weight::Semibold),
+                align_x: TextAlign::Center,
+                align_y: Vertical::Center,
+                ..canvas::Text::default()
+            });
+        }
+
+        // Content skeleton lines tailored to each window.
+        let body_y = rect.y + title_h + 1.0;
+        let body_h = rect.height - title_h - 1.0;
+        let skel_strong = if self.dark {
+            Color::from_rgba(1.0, 1.0, 1.0, if is_focused { 0.16 } else { 0.09 })
+        } else {
+            Color::from_rgba(0.06, 0.09, 0.17, if is_focused { 0.13 } else { 0.07 })
+        };
+        let skel_soft = if self.dark {
+            Color::from_rgba(1.0, 1.0, 1.0, if is_focused { 0.09 } else { 0.05 })
+        } else {
+            Color::from_rgba(0.06, 0.09, 0.17, if is_focused { 0.075 } else { 0.04 })
+        };
+
+        match win {
+            SandboxWin::Files => {
+                // Left mini sidebar strip.
+                let side_w = 52.0;
+                let side_path = Path::rounded_rectangle(
+                    Point::new(rect.x, body_y),
+                    Size::new(side_w, body_h),
+                    Radius { top_left: 0.0, top_right: 0.0, bottom_right: 0.0, bottom_left: radius },
+                );
+                frame.fill(
+                    &side_path,
+                    if self.dark {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.03)
+                    } else {
+                        Color::from_rgba(0.06, 0.09, 0.17, 0.035)
+                    },
+                );
+                frame.fill(
+                    &Path::rectangle(Point::new(rect.x + side_w, body_y), Size::new(1.0, body_h)),
+                    divider,
+                );
+                for (idx, frac) in [0.68_f32, 0.52, 0.60].into_iter().enumerate() {
+                    let y = body_y + 11.0 + idx as f32 * 18.0;
+                    let fill = if idx == 0 && is_focused {
+                        Color { a: 0.35, ..self.accent }
+                    } else {
+                        skel_soft
+                    };
+                    frame.fill(
+                        &rrect(Rectangle::new(Point::new(rect.x + 9.0, y), Size::new((side_w - 18.0) * frac, 6.0)), 3.0),
+                        fill,
+                    );
+                }
+
+                // Right file rows.
+                let content_x = rect.x + side_w + 12.0;
+                let avail_w = (rect.width - side_w - 24.0).max(40.0);
+                for (idx, frac) in [0.76_f32, 0.58, 0.68].into_iter().enumerate() {
+                    let y = body_y + 10.0 + idx as f32 * 19.0;
+                    let icon_col = if idx == 0 && is_focused {
+                        Color { a: 0.75, ..self.accent }
+                    } else {
+                        skel_strong
+                    };
+                    frame.fill(&rrect(Rectangle::new(Point::new(content_x, y), Size::new(9.0, 8.0)), 2.5), icon_col);
+                    frame.fill(
+                        &rrect(
+                            Rectangle::new(Point::new(content_x + 15.0, y + 1.0), Size::new((avail_w - 15.0) * frac, 6.0)),
+                            3.0,
+                        ),
+                        if idx == 0 { skel_strong } else { skel_soft },
+                    );
+                }
+            }
+            SandboxWin::Terminal => {
+                // Darker terminal canvas inset.
+                let inset = Path::rounded_rectangle(
+                    Point::new(rect.x, body_y),
+                    Size::new(rect.width, body_h),
+                    Radius { top_left: 0.0, top_right: 0.0, bottom_right: radius, bottom_left: radius },
+                );
+                frame.fill(
+                    &inset,
+                    if self.dark {
+                        Color::from_rgba(0.05, 0.06, 0.09, 0.45)
+                    } else {
+                        Color::from_rgba(0.07, 0.09, 0.14, 0.045)
+                    },
+                );
+                let x = rect.x + 12.0;
+                let avail_w = (rect.width - 28.0).max(40.0);
+                let prompt_color = if is_focused {
+                    mix(Color::from_rgb8(0x30, 0xD1, 0x58), self.accent, 0.35)
+                } else {
+                    skel_strong
+                };
+                for (idx, (has_prompt, frac)) in [(true, 0.62_f32), (false, 0.80), (true, 0.44)].into_iter().enumerate() {
+                    let y = body_y + 12.0 + idx as f32 * 18.0;
+                    let bar_x = if has_prompt {
+                        frame.fill(&Path::circle(Point::new(x + 3.0, y + 3.0), 2.5), prompt_color);
+                        x + 11.0
+                    } else {
+                        x + 4.0
+                    };
+                    let bar_w = (avail_w - (bar_x - x)) * frac;
+                    frame.fill(
+                        &rrect(Rectangle::new(Point::new(bar_x, y), Size::new(bar_w, 6.0)), 3.0),
+                        if has_prompt { skel_strong } else { skel_soft },
+                    );
+                    if idx == 2 && is_focused {
+                        frame.fill(
+                            &rrect(Rectangle::new(Point::new(bar_x + bar_w + 5.0, y - 1.0), Size::new(5.0, 8.0)), 1.5),
+                            self.accent,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Window border & focus ring.
+        if is_focused {
+            frame.stroke(
+                &rrect(
+                    Rectangle { x: rect.x - 1.0, y: rect.y - 1.0, width: rect.width + 2.0, height: rect.height + 2.0 },
+                    radius + 1.0,
+                ),
+                Stroke::default().with_color(Color { a: 0.24, ..self.accent }).with_width(3.0),
+            );
+            frame.stroke(
+                &rrect(rect, radius),
+                Stroke::default().with_color(self.accent).with_width(1.75),
+            );
+        } else if is_hovered && self.hover_focus {
+            frame.stroke(
+                &rrect(rect, radius),
+                Stroke::default().with_color(Color { a: 0.50, ..self.accent }).with_width(1.25),
+            );
+        } else {
+            let edge = if self.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.12)
+            };
+            frame.stroke(&rrect(rect, radius), Stroke::default().with_color(edge).with_width(1.0));
+        }
     }
 }

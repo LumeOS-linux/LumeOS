@@ -1,0 +1,2110 @@
+//! Connected Devices: Lume Connect (`lumed`), Cross-Device Continuity
+//! (ClipSync, file receive, notification mirroring, earbuds handoff), and
+//! Syncthing folder sync.
+
+use std::time::{Duration, Instant};
+
+use cosmic::Element;
+use cosmic::iced::font::Weight;
+use cosmic::iced::widget::canvas::{self, Canvas, Frame, Geometry};
+use cosmic::iced::widget::text::{LineHeight, Wrapping};
+use cosmic::iced::widget::{Stack, mouse_area};
+use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Point, Rectangle, Shadow, Size, Subscription, Task, Vector};
+use cosmic::widget;
+use lume_settings_core::devices::{
+    self, CrossDevicePrefs, LumeConnectState, PeerDevice, Snapshot, SyncFolder, SyncthingState,
+};
+use lume_shell_core::buds;
+use lume_ui::symbol::{Symbol, sym, symbol};
+
+use super::Ctx;
+use crate::look::{Look, mix};
+use crate::widgets::{
+    self, FieldEdge, RADIUS_CTL, accent_button, button_class, card, card_pad, group, line_px,
+    page, plain, row, select, small_button, stepper, switch_row, text, text_button, text_field,
+};
+
+const MODAL_IN_MS: f32 = 220.0;
+const MODAL_OUT_MS: f32 = 150.0;
+const STATUS_TTL: Duration = Duration::from_secs(5);
+const REFRESH_AFTER_ACTION: Duration = Duration::from_millis(900);
+
+const TRANSPORTS: &[(&str, &str, &str)] = &[
+    ("tailscale", "1. Tailscale Direct", "Encrypted WireGuard mesh"),
+    ("relay", "2. WSS Relay", "Zero-config cloud fallback"),
+    ("bt", "3. Bluetooth PAN", "Offline local peer link"),
+];
+
+const PILL_MODES: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("always", "Always"),
+    ("hidden", "Hidden"),
+];
+
+const PILL_MODE_LABELS: &[&str] = &["Auto", "Always", "Hidden"];
+
+const SYNC_DIRECTIONS: &[(&str, &str)] = &[
+    ("sendreceive", "Send & Receive"),
+    ("sendonly", "Send Only"),
+    ("receiveonly", "Receive Only"),
+];
+
+const SYNC_DIRECTION_LABELS: &[&str] = &["Send & Receive", "Send Only", "Receive Only"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Connect,
+    CrossDevice,
+    Syncthing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalKind {
+    PairDevice,
+    AddFolder,
+}
+
+#[derive(Debug, Clone)]
+struct StatusBanner {
+    text: String,
+    is_error: bool,
+    generation: u64,
+}
+
+pub struct Page {
+    tab: Tab,
+    connect: LumeConnectState,
+    syncthing: SyncthingState,
+    prefs: CrossDevicePrefs,
+    buds: buds::State,
+    loaded: bool,
+    busy: bool,
+
+    expanded_device: Option<String>,
+    status: Option<StatusBanner>,
+    status_gen: u64,
+
+    // Active modal state + smooth Tahoe sheet animation.
+    modal: Option<ModalKind>,
+    modal_born: Option<Instant>,
+    modal_closing: Option<Instant>,
+
+    // Add Folder modal form fields.
+    folder_label: String,
+    folder_path: String,
+    folder_mode_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    SelectTab(Tab),
+    Refresh,
+    SnapshotLoaded(Option<Box<Snapshot>>),
+    BudsState(Box<buds::State>),
+
+    // Lume Connect actions
+    RestartLumed,
+    SelectTransport(&'static str),
+    ToggleDeviceExpand(String),
+    PingDevice(String),
+    ScreenMirror(String),
+    SendFiles(String),
+    ToggleDeviceClip(String),
+    ToggleDeviceNotif(String),
+    ToggleDeviceRadios(String),
+    CopyToken,
+
+    // Shared Audio (Earbuds Handoff)
+    BudsBringHere,
+    BudsLocate,
+    BudsNoise(i32),
+
+    // Cross-Device preferences
+    SetClipSync(bool),
+    SetClipImages(bool),
+    SetClipMaxMb(f32),
+    SetClipPrivacy(bool),
+    SendTestClip,
+    SetReceiveDir(String),
+    CommitReceiveDir,
+    OpenReceiveDir,
+    SetMirrorNotifs(bool),
+    SetRemoteRadios(bool),
+    SetLowBatteryPct(f32),
+
+    // Syncthing actions & bridge preferences
+    SyncthingToggleAll,
+    SyncthingRescanAll,
+    SyncthingOpenUi,
+    SyncthingToggleFolder(String, bool),
+    SyncthingRescanFolder(String),
+    OpenFolder(String),
+    SetAutoLinkSyncthing(bool),
+    SetPauseOnMetered(bool),
+    SetPillMode(usize),
+    SetRateLimit(f32),
+
+    // Modals
+    OpenPairModal,
+    OpenAddFolderModal,
+    CloseModal,
+    ModalTick,
+    FolderLabelInput(String),
+    FolderPathInput(String),
+    FolderModePick(usize),
+    SubmitAddFolder,
+
+    // Async action feedback
+    ActionDone { ok: bool, message: String, refresh: bool },
+    ClearStatus(u64),
+    DismissStatus,
+    Noop,
+}
+
+fn empty_connect() -> LumeConnectState {
+    LumeConnectState {
+        daemon_running: false,
+        socket_exists: false,
+        relay_url: String::new(),
+        token_present: false,
+        preferred_transport: "tailscale".to_string(),
+        devices: Vec::new(),
+        pairing_pin: "000000".to_string(),
+    }
+}
+
+fn empty_syncthing() -> SyncthingState {
+    SyncthingState {
+        running: false,
+        api_available: false,
+        web_url: String::new(),
+        connected_peers: 0,
+        total_peers: 0,
+        all_paused: false,
+        folders: Vec::new(),
+    }
+}
+
+fn read_snapshot_task(store: lume_settings_core::store::Store) -> Task<Msg> {
+    Task::future(async move {
+        let snap = tokio::task::spawn_blocking(move || devices::read_snapshot(&store)).await.ok();
+        Msg::SnapshotLoaded(snap.map(Box::new))
+    })
+}
+
+fn refresh_after(delay: Duration) -> Task<Msg> {
+    Task::future(async move {
+        tokio::time::sleep(delay).await;
+        Msg::Refresh
+    })
+}
+
+fn buds_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
+    cosmic::iced::stream::channel(4, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut rx = buds::spawn();
+        let initial = rx.borrow().clone();
+        if out.send(Msg::BudsState(Box::new(initial))).await.is_err() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            let state = rx.borrow().clone();
+            if out.send(Msg::BudsState(Box::new(state))).await.is_err() {
+                break;
+            }
+        }
+        std::future::pending::<()>().await;
+    })
+}
+
+impl Page {
+    pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
+        let prefs = CrossDevicePrefs::load(&ctx.store);
+        buds::set_watching(true);
+        let page = Page {
+            tab: Tab::Connect,
+            connect: empty_connect(),
+            syncthing: empty_syncthing(),
+            prefs,
+            buds: buds::State::default(),
+            loaded: false,
+            busy: false,
+            expanded_device: None,
+            status: None,
+            status_gen: 0,
+            modal: None,
+            modal_born: None,
+            modal_closing: None,
+            folder_label: String::new(),
+            folder_path: String::new(),
+            folder_mode_idx: 0,
+        };
+        (page, read_snapshot_task(ctx.store.clone()))
+    }
+
+    pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        self.prefs = CrossDevicePrefs::load(&ctx.store);
+        buds::set_watching(true);
+        read_snapshot_task(ctx.store.clone())
+    }
+
+    pub fn left(&mut self) {
+        self.close_modal_immediately();
+        buds::set_watching(false);
+    }
+
+    pub fn modal_open(&self) -> bool {
+        self.modal.is_some()
+    }
+
+    pub fn modal_overlay<'a>(&'a self, look: &'a Look) -> Option<Element<'a, Msg>> {
+        match self.modal? {
+            ModalKind::PairDevice => Some(self.pair_modal(look)),
+            ModalKind::AddFolder => Some(self.add_folder_modal(look)),
+        }
+    }
+
+    fn set_status(&mut self, message: impl Into<String>, is_error: bool) -> Task<Msg> {
+        self.status_gen = self.status_gen.wrapping_add(1);
+        let generation = self.status_gen;
+        self.status = Some(StatusBanner { text: message.into(), is_error, generation });
+        Task::future(async move {
+            tokio::time::sleep(STATUS_TTL).await;
+            Msg::ClearStatus(generation)
+        })
+    }
+
+    fn save_prefs(&self, ctx: &mut Ctx) {
+        self.prefs.save(&mut ctx.store);
+        ctx.set_in_object(
+            "connected_devices",
+            "preferred_transport",
+            serde_json::json!(self.connect.preferred_transport),
+        );
+    }
+
+    fn open_modal(&mut self, kind: ModalKind) {
+        self.modal = Some(kind);
+        self.modal_born = Some(Instant::now());
+        self.modal_closing = None;
+    }
+
+    fn begin_modal_close(&mut self) {
+        if self.modal.is_some() && self.modal_closing.is_none() {
+            self.modal_closing = Some(Instant::now());
+        }
+    }
+
+    fn close_modal_immediately(&mut self) {
+        self.modal = None;
+        self.modal_born = None;
+        self.modal_closing = None;
+    }
+
+    fn modal_animating(&self) -> bool {
+        if self.modal.is_none() {
+            return false;
+        }
+        if self.modal_closing.is_some() {
+            return true;
+        }
+        self.modal_born.is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < MODAL_IN_MS + 16.0)
+    }
+
+    fn modal_progress(&self) -> f32 {
+        if let Some(at) = self.modal_closing {
+            let u = (at.elapsed().as_secs_f32() * 1000.0 / MODAL_OUT_MS).clamp(0.0, 1.0);
+            return 1.0 - u * u * u;
+        }
+        let Some(born) = self.modal_born else {
+            return 1.0;
+        };
+        let u = (born.elapsed().as_secs_f32() * 1000.0 / MODAL_IN_MS).clamp(0.0, 1.0);
+        1.0 - (1.0 - u).powi(3)
+    }
+
+    pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
+        match msg {
+            Msg::SelectTab(tab) => {
+                self.tab = tab;
+            }
+            Msg::Refresh => {
+                return read_snapshot_task(ctx.store.clone());
+            }
+            Msg::SnapshotLoaded(Some(snap)) => {
+                self.connect = snap.connect;
+                self.syncthing = snap.syncthing;
+                self.loaded = true;
+            }
+            Msg::SnapshotLoaded(None) => {
+                self.loaded = true;
+            }
+            Msg::BudsState(state) => {
+                self.buds = *state;
+            }
+            Msg::RestartLumed => {
+                self.busy = true;
+                return Task::future(async {
+                    let res = tokio::task::spawn_blocking(devices::restart_lumed)
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone { ok: true, message: "lumed restarted".into(), refresh: true },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Restart failed: {e}"), refresh: true },
+                    }
+                });
+            }
+            Msg::SelectTransport(transport) => {
+                self.connect.preferred_transport = transport.to_string();
+                ctx.set_in_object("connected_devices", "preferred_transport", serde_json::json!(transport));
+                let title = TRANSPORTS.iter().find(|t| t.0 == transport).map(|t| t.1).unwrap_or(transport);
+                return self.set_status(format!("Preferred transport set to {title}"), false);
+            }
+            Msg::ToggleDeviceExpand(id) => {
+                if self.expanded_device.as_deref() == Some(id.as_str()) {
+                    self.expanded_device = None;
+                } else {
+                    self.expanded_device = Some(id);
+                }
+            }
+            Msg::PingDevice(id) => {
+                let name = self
+                    .connect
+                    .devices
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                return Task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || devices::ping_device(&id))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(reply) if !reply.trim().is_empty() => {
+                            Msg::ActionDone { ok: true, message: format!("{name}: {reply}"), refresh: false }
+                        }
+                        Ok(_) => Msg::ActionDone { ok: true, message: format!("Pinged {name}"), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Ping {name} failed: {e}"), refresh: false },
+                    }
+                });
+            }
+            Msg::ScreenMirror(id) => {
+                let name = self
+                    .connect
+                    .devices
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                return Task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        std::process::Command::new("scrcpy")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone {
+                            ok: true,
+                            message: format!("Started screen mirror for {name}"),
+                            refresh: false,
+                        },
+                        Err(e) => Msg::ActionDone {
+                            ok: false,
+                            message: format!("Screen mirror unavailable ({e})"),
+                            refresh: false,
+                        },
+                    }
+                });
+            }
+            Msg::SendFiles(id) => {
+                let name = self
+                    .connect
+                    .devices
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                let dir = if self.prefs.receive_dir.trim().is_empty() {
+                    "~/Downloads".to_string()
+                } else {
+                    self.prefs.receive_dir.clone()
+                };
+                return Task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || devices::open_folder(&dir))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone {
+                            ok: true,
+                            message: format!("Opened transfer folder for {name}"),
+                            refresh: false,
+                        },
+                        Err(e) => Msg::ActionDone {
+                            ok: false,
+                            message: format!("Could not open folder: {e}"),
+                            refresh: false,
+                        },
+                    }
+                });
+            }
+            Msg::ToggleDeviceClip(id) => {
+                if let Some(dev) = self.connect.devices.iter_mut().find(|d| d.id == id) {
+                    dev.clip_sync = !dev.clip_sync;
+                    let state = if dev.clip_sync { "enabled" } else { "paused" };
+                    let name = dev.name.clone();
+                    ctx.set_in_object("lume_connect_devices", &format!("{id}.clip_sync"), serde_json::json!(dev.clip_sync));
+                    return self.set_status(format!("ClipSync {state} for {name}"), false);
+                }
+            }
+            Msg::ToggleDeviceNotif(id) => {
+                if let Some(dev) = self.connect.devices.iter_mut().find(|d| d.id == id) {
+                    dev.notif_mirror = !dev.notif_mirror;
+                    let state = if dev.notif_mirror { "enabled" } else { "muted" };
+                    let name = dev.name.clone();
+                    ctx.set_in_object("lume_connect_devices", &format!("{id}.notif_mirror"), serde_json::json!(dev.notif_mirror));
+                    return self.set_status(format!("Notification mirroring {state} for {name}"), false);
+                }
+            }
+            Msg::ToggleDeviceRadios(id) => {
+                if let Some(dev) = self.connect.devices.iter_mut().find(|d| d.id == id) {
+                    dev.radios = !dev.radios;
+                    let state = if dev.radios { "enabled" } else { "disabled" };
+                    let name = dev.name.clone();
+                    ctx.set_in_object("lume_connect_devices", &format!("{id}.radios"), serde_json::json!(dev.radios));
+                    return self.set_status(format!("Remote radios {state} for {name}"), false);
+                }
+            }
+            Msg::CopyToken => {
+                return Task::future(async {
+                    let res = tokio::task::spawn_blocking(devices::copy_token_to_clipboard)
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone { ok: true, message: "Relay token copied to clipboard".into(), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Copy token failed: {e}"), refresh: false },
+                    }
+                });
+            }
+            Msg::BudsBringHere => {
+                buds::bring_here();
+                return self.set_status("Requesting earbuds handoff to this PC…", false);
+            }
+            Msg::BudsLocate => {
+                buds::locate();
+                return self.set_status("Locating earbuds…", false);
+            }
+            Msg::BudsNoise(mode) => {
+                buds::set_noise(mode);
+                let label = match mode {
+                    1 => "ANC On",
+                    2 => "Ambient",
+                    _ => "Off",
+                };
+                return self.set_status(format!("Earbuds noise mode set to {label}"), false);
+            }
+            Msg::SetClipSync(on) => {
+                self.prefs.clip_sync = on;
+                self.save_prefs(ctx);
+            }
+            Msg::SetClipImages(on) => {
+                self.prefs.clip_images = on;
+                self.save_prefs(ctx);
+            }
+            Msg::SetClipMaxMb(val) => {
+                self.prefs.clip_max_mb = (val.round() as u32).clamp(2, 50);
+                self.save_prefs(ctx);
+            }
+            Msg::SetClipPrivacy(on) => {
+                self.prefs.clip_privacy_guard = on;
+                self.save_prefs(ctx);
+            }
+            Msg::SendTestClip => {
+                return Task::future(async {
+                    let res = tokio::task::spawn_blocking(devices::send_test_clip)
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(m) if !m.trim().is_empty() => Msg::ActionDone { ok: true, message: m, refresh: false },
+                        Ok(_) => Msg::ActionDone { ok: true, message: "Sent test clipboard item".into(), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Test clip failed: {e}"), refresh: false },
+                    }
+                });
+            }
+            Msg::SetReceiveDir(dir) => {
+                self.prefs.receive_dir = dir;
+            }
+            Msg::CommitReceiveDir => {
+                self.save_prefs(ctx);
+                return self.set_status("Receive folder saved", false);
+            }
+            Msg::OpenReceiveDir => {
+                let dir = self.prefs.receive_dir.clone();
+                return Task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || devices::open_folder(&dir))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone { ok: true, message: "Opened receive folder".into(), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Open folder failed: {e}"), refresh: false },
+                    }
+                });
+            }
+            Msg::SetMirrorNotifs(on) => {
+                self.prefs.mirror_notifications = on;
+                self.save_prefs(ctx);
+            }
+            Msg::SetRemoteRadios(on) => {
+                self.prefs.remote_radios = on;
+                self.save_prefs(ctx);
+            }
+            Msg::SetLowBatteryPct(val) => {
+                self.prefs.low_battery_pct = (val.round() as u32).clamp(5, 40);
+                self.save_prefs(ctx);
+            }
+            Msg::SyncthingToggleAll => {
+                let next_paused = !self.syncthing.all_paused;
+                self.syncthing.all_paused = next_paused;
+                return Task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || devices::syncthing_set_all_paused(next_paused))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    let verb = if next_paused { "Paused all Syncthing folders" } else { "Resumed all Syncthing folders" };
+                    match res {
+                        Ok(()) => Msg::ActionDone { ok: true, message: verb.into(), refresh: true },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Syncthing error: {e}"), refresh: true },
+                    }
+                });
+            }
+            Msg::SyncthingRescanAll => {
+                return Task::future(async {
+                    let res = tokio::task::spawn_blocking(|| devices::syncthing_rescan(None))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone { ok: true, message: "Rescanning all folders…".into(), refresh: true },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Rescan failed: {e}"), refresh: false },
+                    }
+                });
+            }
+            Msg::SyncthingOpenUi => {
+                return Task::future(async {
+                    let res = tokio::task::spawn_blocking(devices::open_syncthing_ui)
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone { ok: true, message: "Opened Syncthing Web UI".into(), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Could not open Web UI: {e}"), refresh: false },
+                    }
+                });
+            }
+            Msg::SyncthingToggleFolder(id, pause) => {
+                if let Some(f) = self.syncthing.folders.iter_mut().find(|f| f.id == id) {
+                    f.paused = pause;
+                }
+                return Task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || devices::syncthing_set_folder_paused(&id, pause))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    let msg = if pause { "Folder paused" } else { "Folder resumed" };
+                    match res {
+                        Ok(()) => Msg::ActionDone { ok: true, message: msg.into(), refresh: true },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Syncthing error: {e}"), refresh: true },
+                    }
+                });
+            }
+            Msg::SyncthingRescanFolder(id) => {
+                return Task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || devices::syncthing_rescan(Some(&id)))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone { ok: true, message: "Rescanning folder…".into(), refresh: true },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Rescan failed: {e}"), refresh: false },
+                    }
+                });
+            }
+            Msg::OpenFolder(path) => {
+                return Task::future(async move {
+                    let res = tokio::task::spawn_blocking(move || devices::open_folder(&path))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone { ok: true, message: "Opened folder".into(), refresh: false },
+                        Err(e) => Msg::ActionDone { ok: false, message: format!("Open folder failed: {e}"), refresh: false },
+                    }
+                });
+            }
+            Msg::SetAutoLinkSyncthing(on) => {
+                self.prefs.auto_link_syncthing = on;
+                self.save_prefs(ctx);
+            }
+            Msg::SetPauseOnMetered(on) => {
+                self.prefs.pause_on_metered = on;
+                self.save_prefs(ctx);
+            }
+            Msg::SetPillMode(idx) => {
+                if let Some(&(mode, _)) = PILL_MODES.get(idx) {
+                    self.prefs.syncthing_pill_mode = mode.to_string();
+                    self.save_prefs(ctx);
+                }
+            }
+            Msg::SetRateLimit(val) => {
+                self.prefs.syncthing_limit_mb = (val.round() as u32).clamp(0, 100);
+                self.save_prefs(ctx);
+            }
+            Msg::OpenPairModal => {
+                self.open_modal(ModalKind::PairDevice);
+            }
+            Msg::OpenAddFolderModal => {
+                self.folder_label.clear();
+                self.folder_path.clear();
+                self.folder_mode_idx = 0;
+                self.open_modal(ModalKind::AddFolder);
+            }
+            Msg::CloseModal => {
+                self.begin_modal_close();
+            }
+            Msg::ModalTick => {
+                if let Some(at) = self.modal_closing
+                    && at.elapsed().as_secs_f32() * 1000.0 >= MODAL_OUT_MS
+                {
+                    self.close_modal_immediately();
+                }
+            }
+            Msg::FolderLabelInput(s) => self.folder_label = s,
+            Msg::FolderPathInput(s) => self.folder_path = s,
+            Msg::FolderModePick(idx) => self.folder_mode_idx = idx.min(SYNC_DIRECTIONS.len() - 1),
+            Msg::SubmitAddFolder => {
+                let label_val = self.folder_label.trim().to_string();
+                let path_val = self.folder_path.trim().to_string();
+                if label_val.is_empty() || path_val.is_empty() {
+                    return Task::none();
+                }
+                let mode = SYNC_DIRECTIONS[self.folder_mode_idx].0.to_string();
+                self.begin_modal_close();
+                return Task::future(async move {
+                    let label_copy = label_val.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        devices::syncthing_add_folder(&label_val, &path_val, &mode)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                    match res {
+                        Ok(()) => Msg::ActionDone {
+                            ok: true,
+                            message: format!("Added synced folder \"{label_copy}\""),
+                            refresh: true,
+                        },
+                        Err(e) => Msg::ActionDone {
+                            ok: false,
+                            message: format!("Add folder failed: {e}"),
+                            refresh: false,
+                        },
+                    }
+                });
+            }
+            Msg::ActionDone { ok, message, refresh } => {
+                self.busy = false;
+                let status_task = self.set_status(message, !ok);
+                if refresh {
+                    return Task::batch([
+                        status_task,
+                        read_snapshot_task(ctx.store.clone()),
+                        refresh_after(REFRESH_AFTER_ACTION),
+                    ]);
+                }
+                return status_task;
+            }
+            Msg::ClearStatus(generation) => {
+                if self.status.as_ref().is_some_and(|s| s.generation == generation) {
+                    self.status = None;
+                }
+            }
+            Msg::DismissStatus => {
+                self.status = None;
+            }
+            Msg::Noop => {}
+        }
+        Task::none()
+    }
+
+    pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
+        let look = &ctx.look;
+        let mut blocks: Vec<Element<'a, Msg>> = Vec::with_capacity(6);
+
+        blocks.push(self.top_bar(look));
+
+        if let Some(banner) = &self.status {
+            blocks.push(status_banner(banner, look));
+        }
+
+        match self.tab {
+            Tab::Connect => self.view_connect(&mut blocks, look),
+            Tab::CrossDevice => self.view_cross_device(&mut blocks, look),
+            Tab::Syncthing => self.view_syncthing(&mut blocks, look),
+        }
+
+        blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
+        page(blocks)
+    }
+
+    pub fn subscription(&self) -> Subscription<Msg> {
+        let mut subs = vec![Subscription::run(buds_stream)];
+        if self.modal_animating() {
+            subs.push(cosmic::iced::time::every(Duration::from_millis(12)).map(|_| Msg::ModalTick));
+        }
+        Subscription::batch(subs)
+    }
+
+    fn top_bar<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let tabs = segmented_tabs(
+            &[
+                (Tab::Connect, "Lume Connect"),
+                (Tab::CrossDevice, "Cross-Device"),
+                (Tab::Syncthing, "Syncthing"),
+            ],
+            self.tab,
+            Msg::SelectTab,
+            look,
+        );
+
+        let pair_btn = text_button("+ Pair Device")
+            .filled()
+            .height(28.0)
+            .view(Some(Msg::OpenPairModal), look);
+
+        widget::row::with_children(vec![
+            tabs,
+            widget::Space::new().width(Length::Fill).into(),
+            pair_btn,
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    }
+
+    // ─── Tab 1: Lume Connect ─────────────────────────────────────────────────
+
+    fn view_connect<'a>(&'a self, blocks: &mut Vec<Element<'a, Msg>>, look: &Look) {
+        // Desktop Hub status + Transport priority card
+        let online_count = self.connect.devices.iter().filter(|d| d.online).count();
+        let total_count = self.connect.devices.len();
+        let dot_color = if self.connect.daemon_running { look.palette.success } else { look.palette.danger };
+        let hub_status = if !self.loaded {
+            "Checking lumed daemon…".to_string()
+        } else if self.connect.daemon_running {
+            let sock = if self.connect.socket_exists { "Socket ready" } else { "Socket missing" };
+            format!("Running · {sock} · {online_count} of {total_count} online")
+        } else {
+            "Daemon stopped · Start or restart lumed to accept peer connections".to_string()
+        };
+
+        let hub_header = widget::row::with_children(vec![
+            status_dot(dot_color, 9.0),
+            widget::column::with_children(vec![
+                text::<Msg>("Desktop Hub (lumed)", 14.0, look.fg, Weight::Semibold).into(),
+                text::<Msg>(hub_status, 11.5, look.fg_subtle, Weight::Normal).into(),
+            ])
+            .spacing(2)
+            .width(Length::Fill)
+            .into(),
+            small_button("Refresh", Some(Msg::Refresh), look),
+            small_button(if self.busy { "Restarting…" } else { "Restart" }, (!self.busy).then_some(Msg::RestartLumed), look),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        // 3-card transport priority selector
+        let transport_cards: Vec<Element<'a, Msg>> = TRANSPORTS
+            .iter()
+            .map(|&(key, title, sub)| {
+                let selected = self.connect.preferred_transport.eq_ignore_ascii_case(key);
+                transport_card(title, sub, selected, Msg::SelectTransport(key), look)
+            })
+            .collect();
+
+        let transport_section = widget::column::with_children(vec![
+            text::<Msg>("Transport Priority", 12.0, look.fg_subtle, Weight::Medium).into(),
+            widget::row::with_children(transport_cards).spacing(8).width(Length::Fill).into(),
+        ])
+        .spacing(8)
+        .width(Length::Fill);
+
+        let hub_card = card_pad(
+            widget::column::with_children(vec![
+                hub_header.into(),
+                widgets::fill(look.row_divider, Length::Fill, 1),
+                transport_section.into(),
+            ])
+            .spacing(12)
+            .width(Length::Fill),
+            14.0,
+            look,
+        );
+        blocks.push(group("Desktop Hub", hub_card, look));
+
+        // Paired Devices list
+        if self.connect.devices.is_empty() {
+            let empty_card = card_pad(
+                widget::column::with_children(vec![
+                    symbol(sym::LAPTOPCOMPUTER_AND_IPHONE, 28.0, Weight::Normal)
+                        .class(cosmic::style::Text::Color(look.accent))
+                        .into(),
+                    text::<Msg>("No paired devices yet", 14.0, look.fg, Weight::Semibold).into(),
+                    text::<Msg>(
+                        "Pair your phone, tablet, or laptop with Lume Connect to sync clipboards, mirror notifications, and transfer files.",
+                        12.0,
+                        look.fg_subtle,
+                        Weight::Normal,
+                    )
+                    .align_x(cosmic::iced::alignment::Horizontal::Center)
+                    .into(),
+                    widget::Space::new().height(4).into(),
+                    accent_button("+ Pair Device", Some(Msg::OpenPairModal), look),
+                ])
+                .spacing(6)
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+                20.0,
+                look,
+            );
+            blocks.push(group("Paired Devices", empty_card, look));
+        } else {
+            let mut dev_col = widget::column::with_capacity(self.connect.devices.len()).spacing(10).width(Length::Fill);
+            for dev in &self.connect.devices {
+                let expanded = self.expanded_device.as_deref() == Some(dev.id.as_str());
+                dev_col = dev_col.push(device_card(dev, expanded, look));
+            }
+            blocks.push(group("Paired Devices", dev_col.into(), look));
+        }
+
+        // Shared Audio (Earbuds Handoff)
+        blocks.push(group("Shared Audio", self.earbuds_card(look), look));
+
+        // Relay & Security
+        let relay_display = if self.connect.relay_url.is_empty() {
+            "Not configured".to_string()
+        } else {
+            self.connect.relay_url.clone()
+        };
+        let token_badge = if self.connect.token_present {
+            pill_badge("Token Present", look.palette.success, look)
+        } else {
+            pill_badge("No Token", look.fg_subtle, look)
+        };
+        let relay_rows = vec![
+            row(
+                "Relay URL",
+                Some("WSS fallback endpoint for remote peers".into()),
+                mono_label(relay_display, 12.0, look.fg),
+                look,
+            ),
+            row(
+                "Authentication Token",
+                Some("Shared secret used to pair and authenticate peers".into()),
+                widget::row::with_children(vec![
+                    token_badge,
+                    small_button("Copy Token", self.connect.token_present.then_some(Msg::CopyToken), look),
+                ])
+                .spacing(8)
+                .align_y(Alignment::Center),
+                look,
+            ),
+        ];
+        blocks.push(group("Relay & Security", card(relay_rows, look), look));
+    }
+
+    fn earbuds_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let title = if self.buds.name.is_empty() {
+            "Earbuds Handoff".to_string()
+        } else {
+            self.buds.name.clone()
+        };
+        let subtitle = if self.buds.connected {
+            let mut parts: Vec<String> = vec!["Connected to this PC".into()];
+            if self.buds.left >= 0 {
+                let chg = if self.buds.charging_left { "⚡" } else { "" };
+                parts.push(format!("L {}%{chg}", self.buds.left));
+            }
+            if self.buds.right >= 0 {
+                let chg = if self.buds.charging_right { "⚡" } else { "" };
+                parts.push(format!("R {}%{chg}", self.buds.right));
+            }
+            if self.buds.case_level >= 0 {
+                parts.push(format!("Case {}%", self.buds.case_level));
+            }
+            parts.join(" · ")
+        } else if !self.buds.where_at.is_empty() && self.buds.where_at != "none" {
+            let bat = if self.buds.where_battery >= 0 {
+                format!(" · {}%", self.buds.where_battery)
+            } else {
+                String::new()
+            };
+            format!("Connected on {}{bat}", self.buds.where_at)
+        } else {
+            "Ready to hand off between phone, tablet, and desktop".to_string()
+        };
+
+        let status_dot_c = if self.buds.connected { look.palette.success } else { look.fg_subtle };
+        let bring_label = if self.buds.bringing { "Bringing…" } else { "Bring Earbuds Here" };
+        let locate_label = if self.buds.locating { "Locating…" } else { "Locate" };
+
+        let header = widget::row::with_children(vec![
+            symbol(sym::AIRPODSPRO, 20.0, Weight::Normal)
+                .class(cosmic::style::Text::Color(if self.buds.connected { look.accent } else { look.fg_subtle }))
+                .into(),
+            widget::column::with_children(vec![
+                widget::row::with_children(vec![
+                    text::<Msg>(title, 13.5, look.fg, Weight::Semibold).into(),
+                    status_dot(status_dot_c, 7.0),
+                ])
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                text::<Msg>(subtitle, 11.5, look.fg_subtle, Weight::Normal).into(),
+            ])
+            .spacing(2)
+            .width(Length::Fill)
+            .into(),
+            small_button(locate_label, (!self.buds.locating).then_some(Msg::BudsLocate), look),
+            text_button(bring_label)
+                .filled()
+                .view((!self.buds.bringing).then_some(Msg::BudsBringHere), look),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let anc_seg = segmented_tabs(
+            &[(1_i32, "ANC On"), (2_i32, "Ambient"), (0_i32, "Off")],
+            if self.buds.noise_mode >= 0 { self.buds.noise_mode } else { 0 },
+            Msg::BudsNoise,
+            look,
+        );
+        let anc_row = row(
+            "Noise Control",
+            Some("Switch active noise cancellation or ambient pass-through".into()),
+            anc_seg,
+            look,
+        );
+
+        card_pad(
+            widget::column::with_children(vec![
+                header.into(),
+                widgets::fill(look.row_divider, Length::Fill, 1),
+                anc_row,
+            ])
+            .spacing(12)
+            .width(Length::Fill),
+            14.0,
+            look,
+        )
+    }
+
+    // ─── Tab 2: Cross-Device ─────────────────────────────────────────────────
+
+    fn view_cross_device<'a>(&'a self, blocks: &mut Vec<Element<'a, Msg>>, look: &Look) {
+        let clip_rows = vec![
+            switch_row(
+                "Enable Universal Clipboard (ClipSync)",
+                Some("Share copied text and links seamlessly across paired devices".into()),
+                self.prefs.clip_sync,
+                Msg::SetClipSync,
+                look,
+            ),
+            switch_row(
+                "Sync Images",
+                Some("Include screenshots and copied images in clipboard sync".into()),
+                self.prefs.clip_images,
+                Msg::SetClipImages,
+                look,
+            ),
+            row(
+                "Maximum Image Size",
+                Some("Skip images larger than this threshold to save bandwidth".into()),
+                stepper(self.prefs.clip_max_mb as f32, 2.0..=50.0, 2.0, Msg::SetClipMaxMb, look)
+                    .enabled(self.prefs.clip_sync && self.prefs.clip_images)
+                    .suffix(" MB")
+                    .view(),
+                look,
+            ),
+            switch_row(
+                "Privacy Guard",
+                Some("Automatically ignore password manager and concealed clipboard items".into()),
+                self.prefs.clip_privacy_guard,
+                Msg::SetClipPrivacy,
+                look,
+            ),
+            row(
+                "Verify Sync Pipeline",
+                Some("Send a harmless test snippet to all online paired devices".into()),
+                small_button("Send Test Clip", Some(Msg::SendTestClip), look),
+                look,
+            ),
+        ];
+        blocks.push(group("Universal Clipboard (ClipSync)", card(clip_rows, look), look));
+
+        let dir_input = text_field(
+            widget::text_input("~/Downloads", &self.prefs.receive_dir)
+                .on_input(Msg::SetReceiveDir)
+                .on_submit(|_| Msg::CommitReceiveDir)
+                .width(Length::Fixed(190.0)),
+            12.5,
+            FieldEdge::Filled,
+            look,
+        );
+        let dir_ctl = widget::row::with_children(vec![
+            dir_input.into(),
+            small_button("Save", Some(Msg::CommitReceiveDir), look),
+            small_button("Open", Some(Msg::OpenReceiveDir), look),
+        ])
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let continuity_rows = vec![
+            row(
+                "Receive Folder",
+                Some("Destination directory for incoming files from paired devices".into()),
+                dir_ctl,
+                look,
+            ),
+            switch_row(
+                "Mirror Notifications",
+                Some("Display incoming phone notifications on this desktop".into()),
+                self.prefs.mirror_notifications,
+                Msg::SetMirrorNotifs,
+                look,
+            ),
+            switch_row(
+                "Remote Radio Controls",
+                Some("Allow quick Wi-Fi, Bluetooth, and DND toggles for paired phones".into()),
+                self.prefs.remote_radios,
+                Msg::SetRemoteRadios,
+                look,
+            ),
+            row(
+                "Low Battery Alert",
+                Some("Notify when a paired device drops below this battery percentage".into()),
+                stepper(self.prefs.low_battery_pct as f32, 5.0..=40.0, 5.0, Msg::SetLowBatteryPct, look)
+                    .suffix("%")
+                    .view(),
+                look,
+            ),
+        ];
+        blocks.push(group("Files, Screen & Notifications", card(continuity_rows, look), look));
+    }
+
+    // ─── Tab 3: Syncthing ────────────────────────────────────────────────────
+
+    fn view_syncthing<'a>(&'a self, blocks: &mut Vec<Element<'a, Msg>>, look: &Look) {
+        let dot_color = if self.syncthing.running { look.palette.success } else { look.palette.danger };
+        let sub = if !self.loaded {
+            "Checking Syncthing service…".to_string()
+        } else if self.syncthing.running {
+            let api = if self.syncthing.api_available { "API connected" } else { "API unreachable" };
+            let paused = if self.syncthing.all_paused { " · All paused" } else { "" };
+            format!(
+                "Running · {api} · {}/{} peers connected{paused}",
+                self.syncthing.connected_peers, self.syncthing.total_peers
+            )
+        } else {
+            "Syncthing daemon is stopped".to_string()
+        };
+
+        let pause_label = if self.syncthing.all_paused { "Resume All" } else { "Pause All" };
+        let banner = card_pad(
+            widget::row::with_children(vec![
+                status_dot(dot_color, 9.0),
+                widget::column::with_children(vec![
+                    text::<Msg>("Syncthing", 14.0, look.fg, Weight::Semibold).into(),
+                    text::<Msg>(sub, 11.5, look.fg_subtle, Weight::Normal).into(),
+                ])
+                .spacing(2)
+                .width(Length::Fill)
+                .into(),
+                small_button(pause_label, self.syncthing.running.then_some(Msg::SyncthingToggleAll), look),
+                small_button("Rescan", self.syncthing.running.then_some(Msg::SyncthingRescanAll), look),
+                text_button("Web UI")
+                    .glyph("arrow_up_right_square")
+                    .view(Some(Msg::SyncthingOpenUi), look),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            14.0,
+            look,
+        );
+        blocks.push(group("Syncthing Status", banner, look));
+
+        // Synced Folders header with + Add Folder button
+        let folders_head = widget::row::with_children(vec![
+            widget::container(text::<Msg>("SYNCED FOLDERS", 11.0, look.fg_subtle, Weight::Semibold))
+                .padding(cosmic::iced::Padding { left: 6.0, ..cosmic::iced::Padding::ZERO })
+                .width(Length::Fill)
+                .into(),
+            text_button("+ Add Folder")
+                .compact()
+                .filled()
+                .view(Some(Msg::OpenAddFolderModal), look),
+        ])
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let folders_body: Element<'a, Msg> = if !self.syncthing.running {
+            card_pad(
+                widget::column::with_children(vec![
+                    symbol(sym::FOLDER, 24.0, Weight::Normal)
+                        .class(cosmic::style::Text::Color(look.fg_subtle))
+                        .into(),
+                    text::<Msg>("Syncthing is not running", 13.5, look.fg, Weight::Semibold).into(),
+                    text::<Msg>(
+                        "Start the syncthing user service to view and manage synced folders across your devices.",
+                        12.0,
+                        look.fg_subtle,
+                        Weight::Normal,
+                    )
+                    .align_x(cosmic::iced::alignment::Horizontal::Center)
+                    .into(),
+                    widget::Space::new().height(4).into(),
+                    widget::row::with_children(vec![
+                        small_button("Refresh", Some(Msg::Refresh), look),
+                        text_button("Web UI")
+                            .glyph("arrow_up_right_square")
+                            .view(Some(Msg::SyncthingOpenUi), look),
+                    ])
+                    .spacing(8)
+                    .into(),
+                ])
+                .spacing(6)
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+                18.0,
+                look,
+            )
+        } else if self.syncthing.folders.is_empty() {
+            card_pad(
+                widget::column::with_children(vec![
+                    symbol(sym::FOLDER_BADGE_PLUS, 24.0, Weight::Normal)
+                        .class(cosmic::style::Text::Color(look.accent))
+                        .into(),
+                    text::<Msg>("No synced folders yet", 13.5, look.fg, Weight::Semibold).into(),
+                    text::<Msg>(
+                        "Add a local folder to start syncing files automatically between your paired devices.",
+                        12.0,
+                        look.fg_subtle,
+                        Weight::Normal,
+                    )
+                    .align_x(cosmic::iced::alignment::Horizontal::Center)
+                    .into(),
+                    widget::Space::new().height(4).into(),
+                    accent_button("+ Add Folder", Some(Msg::OpenAddFolderModal), look),
+                ])
+                .spacing(6)
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+                18.0,
+                look,
+            )
+        } else {
+            let mut rows_col = widget::column::with_capacity(self.syncthing.folders.len() * 2).spacing(0).width(Length::Fill);
+            for (i, folder) in self.syncthing.folders.iter().enumerate() {
+                if i > 0 {
+                    rows_col = rows_col.push(widgets::fill(look.row_divider, Length::Fill, 1));
+                }
+                rows_col = rows_col.push(folder_row(folder, look));
+            }
+            card_pad(rows_col, 14.0, look)
+        };
+
+        blocks.push(
+            widget::column::with_children(vec![folders_head.into(), folders_body])
+                .spacing(6)
+                .width(Length::Fill)
+                .into(),
+        );
+
+        // Lume Connect ↔ Syncthing Bridge card
+        let pill_idx = PILL_MODES
+            .iter()
+            .position(|p| p.0.eq_ignore_ascii_case(&self.prefs.syncthing_pill_mode))
+            .unwrap_or(0);
+
+        let bridge_rows = vec![
+            switch_row(
+                "Auto-link Syncthing IDs via Lume Connect",
+                Some("Automatically exchange Syncthing device IDs when pairing a new device".into()),
+                self.prefs.auto_link_syncthing,
+                Msg::SetAutoLinkSyncthing,
+                look,
+            ),
+            switch_row(
+                "Pause sync on metered connections",
+                Some("Suspend background folder sync while tethered or on cellular hotspots".into()),
+                self.prefs.pause_on_metered,
+                Msg::SetPauseOnMetered,
+                look,
+            ),
+            row(
+                "Top bar pill",
+                Some("When to display the Syncthing activity pill in the status bar".into()),
+                select(PILL_MODE_LABELS, Some(pill_idx), Msg::SetPillMode, look),
+                look,
+            ),
+            row(
+                "Rate limit",
+                Some("Cap Syncthing transfer throughput (0 = unlimited)".into()),
+                stepper(self.prefs.syncthing_limit_mb as f32, 0.0..=100.0, 5.0, Msg::SetRateLimit, look)
+                    .suffix(" MB/s")
+                    .special_text("Unlimited")
+                    .view(),
+                look,
+            ),
+        ];
+        blocks.push(group("Lume Connect ↔ Syncthing Bridge", card(bridge_rows, look), look));
+    }
+
+    // ─── Modals ──────────────────────────────────────────────────────────────
+
+    fn pair_modal<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let pin = if self.connect.pairing_pin.trim().is_empty() {
+            "482910"
+        } else {
+            self.connect.pairing_pin.trim()
+        };
+        let formatted_pin = format_pin(pin);
+        let seed_payload = format!("{}|{}", pin, self.connect.relay_url);
+
+        let qr_plate = widget::container(
+            Canvas::new(QrMatrixProgram::new(&seed_payload))
+                .width(156.0)
+                .height(156.0),
+        )
+        .padding(12)
+        .class(cosmic::style::Container::Custom(Box::new(|_| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(Color::WHITE)),
+                border: Border {
+                    radius: 14.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.08),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.14),
+                    offset: Vector::new(0.0, 4.0),
+                    blur_radius: 14.0,
+                },
+                ..Default::default()
+            }
+        })));
+
+        let pin_bg = if look.dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.07)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.06)
+        };
+        let pin_edge = look.card_edge;
+        let pin_box = widget::container(
+            widget::text(formatted_pin)
+                .size(20.0)
+                .font(Font { weight: Weight::Bold, ..Font::MONOSPACE })
+                .class(cosmic::style::Text::Color(look.fg)),
+        )
+        .padding([8, 20])
+        .class(cosmic::style::Container::Custom(Box::new(move |_| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(pin_bg)),
+                border: Border { radius: 10.0.into(), width: 1.0, color: pin_edge },
+                ..Default::default()
+            }
+        })));
+
+        let relay_hint = if self.connect.relay_url.is_empty() {
+            "Local network / Tailscale discovery active".to_string()
+        } else {
+            format!("Relay: {}", self.connect.relay_url)
+        };
+
+        let col = widget::column::with_children(vec![
+            text::<Msg>("Pair New Device", 16.0, look.fg, Weight::Bold)
+                .align_x(cosmic::iced::alignment::Horizontal::Center)
+                .into(),
+            text::<Msg>(
+                "Scan this QR code in Lume Connect on your phone or enter the 6-digit PIN.",
+                12.0,
+                look.fg_subtle,
+                Weight::Normal,
+            )
+            .align_x(cosmic::iced::alignment::Horizontal::Center)
+            .into(),
+            widget::Space::new().height(8).into(),
+            qr_plate.into(),
+            widget::Space::new().height(8).into(),
+            pin_box.into(),
+            text::<Msg>(relay_hint, 11.0, look.fg_subtle, Weight::Normal)
+                .align_x(cosmic::iced::alignment::Horizontal::Center)
+                .into(),
+            widget::Space::new().height(4).into(),
+            text::<Msg>(
+                "1. Open Lume Connect on your peer device\n2. Tap Pair Device and scan the code or type the PIN",
+                11.5,
+                look.fg_subtle,
+                Weight::Normal,
+            )
+            .align_x(cosmic::iced::alignment::Horizontal::Center)
+            .into(),
+            widget::Space::new().height(10).into(),
+            modal_sheet_btn("Done", true, Some(Msg::CloseModal), look),
+        ])
+        .spacing(6)
+        .align_x(Alignment::Center)
+        .width(Length::Fill);
+
+        dialog_frame(col.into(), 364.0, Msg::CloseModal, self.modal_progress(), look)
+    }
+
+    fn add_folder_modal<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let can_submit = !self.folder_label.trim().is_empty() && !self.folder_path.trim().is_empty();
+
+        let label_field = text_field(
+            widget::text_input("e.g. Documents", &self.folder_label)
+                .on_input(Msg::FolderLabelInput)
+                .width(Length::Fill),
+            13.0,
+            FieldEdge::Filled,
+            look,
+        );
+        let path_field = text_field(
+            widget::text_input("e.g. ~/Documents/Shared", &self.folder_path)
+                .on_input(Msg::FolderPathInput)
+                .on_submit(|_| Msg::SubmitAddFolder)
+                .width(Length::Fill),
+            13.0,
+            FieldEdge::Filled,
+            look,
+        );
+
+        let form = widget::column::with_children(vec![
+            widget::column::with_children(vec![
+                text::<Msg>("Label", 12.0, look.fg_subtle, Weight::Medium).into(),
+                label_field.into(),
+            ])
+            .spacing(4)
+            .width(Length::Fill)
+            .into(),
+            widget::column::with_children(vec![
+                text::<Msg>("Local Path", 12.0, look.fg_subtle, Weight::Medium).into(),
+                path_field.into(),
+            ])
+            .spacing(4)
+            .width(Length::Fill)
+            .into(),
+            widget::row::with_children(vec![
+                text::<Msg>("Sync Direction", 12.5, look.fg, Weight::Medium).width(Length::Fill).into(),
+                select(SYNC_DIRECTION_LABELS, Some(self.folder_mode_idx), Msg::FolderModePick, look),
+            ])
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into(),
+        ])
+        .spacing(12)
+        .width(Length::Fill);
+
+        let buttons = widget::row::with_children(vec![
+            modal_sheet_btn("Cancel", false, Some(Msg::CloseModal), look),
+            modal_sheet_btn("Add & Share", true, can_submit.then_some(Msg::SubmitAddFolder), look),
+        ])
+        .spacing(8)
+        .width(Length::Fill);
+
+        let col = widget::column::with_children(vec![
+            text::<Msg>("Add Synced Folder", 16.0, look.fg, Weight::Bold)
+                .align_x(cosmic::iced::alignment::Horizontal::Center)
+                .into(),
+            text::<Msg>(
+                "Register a local directory in Syncthing and share it with connected peers.",
+                12.0,
+                look.fg_subtle,
+                Weight::Normal,
+            )
+            .align_x(cosmic::iced::alignment::Horizontal::Center)
+            .into(),
+            widget::Space::new().height(8).into(),
+            form.into(),
+            widget::Space::new().height(12).into(),
+            buttons.into(),
+        ])
+        .spacing(6)
+        .align_x(Alignment::Center)
+        .width(Length::Fill);
+
+        dialog_frame(col.into(), 384.0, Msg::CloseModal, self.modal_progress(), look)
+    }
+}
+
+// ─── Helper widgets ──────────────────────────────────────────────────────────
+
+fn device_card<'a>(dev: &'a PeerDevice, expanded: bool, look: &Look) -> Element<'a, Msg> {
+    let icon = device_symbol(&dev.kind);
+    let dot_c = if dev.online { look.palette.success } else { look.fg_subtle };
+    let badge_text = if dev.online {
+        if dev.transport.is_empty() { "Online" } else { dev.transport.as_str() }
+    } else {
+        "Offline"
+    };
+    let badge_color = if dev.online { look.accent } else { look.fg_subtle };
+
+    let mut meta: Vec<String> = Vec::new();
+    if let Some(bat) = dev.battery {
+        let bolt = if dev.charging { " ⚡" } else { "" };
+        meta.push(format!("Battery {bat}%{bolt}"));
+    }
+    if !dev.signal.is_empty() {
+        meta.push(dev.signal.clone());
+    }
+    if meta.is_empty() {
+        meta.push(if dev.online { "Connected".into() } else { "Last seen offline".into() });
+    }
+
+    let head = widget::row::with_children(vec![
+        symbol(icon, 20.0, Weight::Normal)
+            .class(cosmic::style::Text::Color(if dev.online { look.accent } else { look.fg_subtle }))
+            .into(),
+        widget::column::with_children(vec![
+            widget::row::with_children(vec![
+                text::<Msg>(dev.name.as_str(), 13.5, look.fg, Weight::Semibold)
+                    .wrapping(Wrapping::None)
+                    .into(),
+                status_dot(dot_c, 7.0),
+                pill_badge(badge_text, badge_color, look),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+            text::<Msg>(meta.join(" · "), 11.5, look.fg_subtle, Weight::Normal).into(),
+        ])
+        .spacing(2)
+        .width(Length::Fill)
+        .into(),
+        small_button(if expanded { "Done" } else { "Configure" }, Some(Msg::ToggleDeviceExpand(dev.id.clone())), look),
+    ])
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let clip_label = if dev.clip_sync { "ClipSync: On" } else { "ClipSync: Paused" };
+    let actions = widget::row::with_children(vec![
+        text_button("Screen Mirror")
+            .compact()
+            .view(dev.online.then(|| Msg::ScreenMirror(dev.id.clone())), look),
+        text_button("Send Files")
+            .compact()
+            .view(Some(Msg::SendFiles(dev.id.clone())), look),
+        text_button("Ping")
+            .compact()
+            .view(Some(Msg::PingDevice(dev.id.clone())), look),
+        text_button(clip_label)
+            .compact()
+            .view(Some(Msg::ToggleDeviceClip(dev.id.clone())), look),
+    ])
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let mut col = widget::column::with_capacity(4)
+        .spacing(10)
+        .width(Length::Fill)
+        .push(head)
+        .push(actions);
+
+    if expanded {
+        let id_clip = dev.id.clone();
+        let id_notif = dev.id.clone();
+        let id_radios = dev.id.clone();
+        let drawer = widget::column::with_children(vec![
+            switch_row(
+                "Clipboard Sync (ClipSync)",
+                Some("Share clipboard entries with this device".into()),
+                dev.clip_sync,
+                move |_| Msg::ToggleDeviceClip(id_clip.clone()),
+                look,
+            ),
+            widgets::fill(look.row_divider, Length::Fill, 1),
+            switch_row(
+                "Notification Mirroring",
+                Some("Forward notifications from this device to the desktop".into()),
+                dev.notif_mirror,
+                move |_| Msg::ToggleDeviceNotif(id_notif.clone()),
+                look,
+            ),
+            widgets::fill(look.row_divider, Length::Fill, 1),
+            switch_row(
+                "Remote Radios",
+                Some("Allow toggling Wi-Fi, Bluetooth, and Do Not Disturb remotely".into()),
+                dev.radios,
+                move |_| Msg::ToggleDeviceRadios(id_radios.clone()),
+                look,
+            ),
+        ])
+        .spacing(8)
+        .width(Length::Fill);
+
+        col = col
+            .push(widgets::fill(look.row_divider, Length::Fill, 1))
+            .push(drawer);
+    }
+
+    card_pad(col, 14.0, look)
+}
+
+fn folder_row<'a>(folder: &'a SyncFolder, look: &Look) -> Element<'a, Msg> {
+    let (badge_label, badge_color) = if folder.paused {
+        ("Paused".to_string(), look.fg_subtle)
+    } else if folder.pct < 100 {
+        (format!("Syncing {}%", folder.pct), look.accent)
+    } else if !folder.state.is_empty()
+        && !folder.state.eq_ignore_ascii_case("idle")
+        && !folder.state.eq_ignore_ascii_case("up to date")
+    {
+        (folder.state.clone(), look.accent)
+    } else {
+        ("Up to date".to_string(), look.palette.success)
+    };
+
+    let pause_btn_label = if folder.paused { "Resume" } else { "Pause" };
+    let top = widget::row::with_children(vec![
+        symbol(sym::FOLDER, 16.0, Weight::Normal)
+            .class(cosmic::style::Text::Color(if folder.paused { look.fg_subtle } else { look.accent }))
+            .into(),
+        text::<Msg>(folder.label.as_str(), 13.5, look.fg, Weight::Semibold)
+            .wrapping(Wrapping::None)
+            .into(),
+        pill_badge_owned(badge_label, badge_color, look),
+        widget::Space::new().width(Length::Fill).into(),
+        text_button(pause_btn_label)
+            .compact()
+            .view(Some(Msg::SyncthingToggleFolder(folder.id.clone(), !folder.paused)), look),
+        text_button("Rescan")
+            .compact()
+            .view((!folder.paused).then(|| Msg::SyncthingRescanFolder(folder.id.clone())), look),
+        text_button("Open")
+            .compact()
+            .view(Some(Msg::OpenFolder(folder.path.clone())), look),
+    ])
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let mut sub_parts: Vec<&str> = Vec::new();
+    if !folder.path.is_empty() {
+        sub_parts.push(folder.path.as_str());
+    }
+    if !folder.mode.is_empty() {
+        sub_parts.push(folder.mode.as_str());
+    }
+    if !folder.summary.is_empty() {
+        sub_parts.push(folder.summary.as_str());
+    }
+
+    let mut col = widget::column::with_capacity(4)
+        .spacing(6)
+        .width(Length::Fill)
+        .push(top)
+        .push(text::<Msg>(sub_parts.join(" · "), 11.5, look.fg_subtle, Weight::Normal));
+
+    if folder.pct < 100 && !folder.paused {
+        col = col.push(progress_bar(folder.pct, look));
+    }
+
+    if !folder.peers.is_empty() {
+        let chips: Vec<Element<'a, Msg>> = folder
+            .peers
+            .iter()
+            .map(|peer| peer_chip(peer.as_str(), look))
+            .collect();
+        col = col.push(widget::row::with_children(chips).spacing(6).align_y(Alignment::Center));
+    }
+
+    widget::container(col).padding([10, 0]).width(Length::Fill).into()
+}
+
+fn progress_bar<'a>(pct: u8, look: &Look) -> Element<'a, Msg> {
+    let filled = pct.min(100) as u16;
+    let empty = 100_u16.saturating_sub(filled);
+    let mut parts: Vec<Element<'a, Msg>> = Vec::with_capacity(2);
+    if filled > 0 {
+        parts.push(
+            plain(
+                widget::Space::new(),
+                look.accent,
+                Border { radius: 3.0.into(), ..Default::default() },
+            )
+            .width(Length::FillPortion(filled))
+            .height(5.0)
+            .into(),
+        );
+    }
+    if empty > 0 {
+        parts.push(widget::Space::new().width(Length::FillPortion(empty)).height(5.0).into());
+    }
+    plain(
+        widget::row::with_children(parts).width(Length::Fill).height(5.0),
+        look.control_bg,
+        Border { radius: 3.0.into(), ..Default::default() },
+    )
+    .width(Length::Fill)
+    .height(5.0)
+    .into()
+}
+
+fn peer_chip<'a>(peer: &'a str, look: &Look) -> Element<'a, Msg> {
+    plain(
+        text::<Msg>(peer, 10.5, look.fg_subtle, Weight::Medium).wrapping(Wrapping::None),
+        look.control_bg,
+        Border { radius: 999.0.into(), width: 1.0, color: look.card_edge },
+    )
+    .padding([2, 8])
+    .into()
+}
+
+fn transport_card<'a>(
+    title: &'a str,
+    subtitle: &'a str,
+    selected: bool,
+    on_press: Msg,
+    look: &Look,
+) -> Element<'a, Msg> {
+    let accent = look.accent;
+    let bg_rest = if selected {
+        if look.dark {
+            Color { a: 0.16, ..accent }
+        } else {
+            mix(accent, Color::WHITE, 0.10)
+        }
+    } else {
+        look.control_bg
+    };
+    let bg_hover = if selected {
+        if look.dark {
+            Color { a: 0.22, ..accent }
+        } else {
+            mix(accent, Color::WHITE, 0.15)
+        }
+    } else {
+        look.control_hover
+    };
+    let border_col = if selected { accent } else { look.card_edge };
+    let border_w = if selected { 1.25 } else { 1.0 };
+
+    let mk = move |bg: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(bg));
+        s.border_radius = 10.0.into();
+        s.border_width = border_w;
+        s.border_color = border_col;
+        s
+    };
+
+    let content = widget::column::with_children(vec![
+        text::<Msg>(title, 12.0, if selected { accent } else { look.fg }, Weight::Semibold).into(),
+        text::<Msg>(subtitle, 10.5, look.fg_subtle, Weight::Normal).into(),
+    ])
+    .spacing(3)
+    .width(Length::Fill);
+
+    widget::button::custom(widget::container(content).padding([9, 10]).width(Length::Fill))
+        .padding(0)
+        .width(Length::FillPortion(1))
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| mk(bg_rest)),
+            disabled: Box::new(move |_| mk(bg_rest)),
+            hovered: Box::new(move |_, _| mk(bg_hover)),
+            pressed: Box::new(move |_, _| mk(bg_hover)),
+        })
+        .on_press(on_press)
+        .into()
+}
+
+fn segmented_tabs<'a, T: Copy + PartialEq + 'static>(
+    options: &[(T, &'static str)],
+    current: T,
+    on_pick: impl Fn(T) -> Msg + Copy + 'static,
+    look: &Look,
+) -> Element<'a, Msg> {
+    let items: Vec<Element<'a, Msg>> = options
+        .iter()
+        .map(|&(val, caption)| {
+            let active = current == val;
+            let bg = look.card_bg;
+            let hover = look.control_hover;
+            let fg = if active { look.fg } else { look.fg_subtle };
+            let fg_active = look.fg;
+            let mk = move |h: bool| {
+                let mut s = widget::button::Style::new();
+                s.border_radius = 6.0.into();
+                s.background = if active {
+                    Some(Background::Color(bg))
+                } else if h {
+                    Some(Background::Color(hover))
+                } else {
+                    None
+                };
+                s.text_color = Some(if active || h { fg_active } else { fg });
+                s
+            };
+            widget::button::custom(
+                widget::container(text::<Msg>(caption, 12.0, fg, if active { Weight::Semibold } else { Weight::Normal }))
+                    .padding([4, 11])
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| mk(false)),
+                disabled: Box::new(move |_| mk(false)),
+                hovered: Box::new(move |_, _| mk(true)),
+                pressed: Box::new(move |_, _| mk(true)),
+            })
+            .on_press(on_pick(val))
+            .into()
+        })
+        .collect();
+    let track_bg = look.control_bg;
+    let track_edge = look.card_edge;
+    widget::container(widget::row::with_children(items).spacing(2).align_y(Alignment::Center))
+        .padding(2)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| {
+            cosmic::iced::widget::container::Style {
+                background: Some(track_bg.into()),
+                border: Border { radius: 8.0.into(), width: 1.0, color: track_edge },
+                ..Default::default()
+            }
+        })))
+        .into()
+}
+
+fn status_banner<'a>(banner: &'a StatusBanner, look: &Look) -> Element<'a, Msg> {
+    let tone = if banner.is_error { look.palette.danger } else { look.palette.success };
+    let bg = if look.dark {
+        Color { a: 0.16, ..tone }
+    } else {
+        mix(tone, Color::WHITE, 0.12)
+    };
+    let edge = Color { a: 0.35, ..tone };
+
+    let dismiss = widget::button::custom(
+        symbol(sym::XMARK, 11.0, Weight::Medium).class(cosmic::style::Text::Color(look.fg_subtle)),
+    )
+    .padding([2, 6])
+    .class(button_class(look, RADIUS_CTL))
+    .on_press(Msg::DismissStatus);
+
+    plain(
+        widget::row::with_children(vec![
+            status_dot(tone, 8.0),
+            text::<Msg>(banner.text.as_str(), 12.5, look.fg, Weight::Medium)
+                .width(Length::Fill)
+                .into(),
+            dismiss.into(),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        bg,
+        Border { radius: 10.0.into(), width: 1.0, color: edge },
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .into()
+}
+
+fn status_dot<'a>(color: Color, size: f32) -> Element<'a, Msg> {
+    plain(
+        widget::Space::new(),
+        color,
+        Border { radius: (size / 2.0).into(), ..Default::default() },
+    )
+    .width(size)
+    .height(size)
+    .into()
+}
+
+fn pill_badge<'a>(caption: &'a str, tone: Color, look: &Look) -> Element<'a, Msg> {
+    pill_badge_owned(caption.to_string(), tone, look)
+}
+
+fn pill_badge_owned<'a>(caption: String, tone: Color, look: &Look) -> Element<'a, Msg> {
+    let bg = if look.dark {
+        Color { a: 0.20, ..tone }
+    } else {
+        mix(tone, Color::WHITE, 0.12)
+    };
+    plain(
+        widget::container(text::<Msg>(caption, 10.5, tone, Weight::Semibold).wrapping(Wrapping::None)).center_y(18.0),
+        bg,
+        Border { radius: 9.0.into(), ..Default::default() },
+    )
+    .padding([0.0, 7.0])
+    .height(18.0)
+    .into()
+}
+
+fn mono_label<'a>(value: String, size: f32, color: Color) -> Element<'a, Msg> {
+    widget::text(value)
+        .size(size)
+        .line_height(LineHeight::Absolute(line_px(size).into()))
+        .font(Font::MONOSPACE)
+        .class(cosmic::style::Text::Color(color))
+        .wrapping(Wrapping::None)
+        .into()
+}
+
+fn device_symbol(kind: &str) -> Symbol {
+    match kind.to_lowercase().as_str() {
+        "phone" | "mobile" | "android" | "ios" | "iphone" => sym::IPHONE,
+        "tablet" | "ipad" => sym::IPAD,
+        "laptop" | "notebook" => sym::LAPTOPCOMPUTER,
+        _ => sym::DESKTOPCOMPUTER,
+    }
+}
+
+fn format_pin(pin: &str) -> String {
+    let clean: String = pin.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.len() == 6 {
+        format!("{} {}", &clean[..3], &clean[3..])
+    } else if clean.is_empty() {
+        "— — —".to_string()
+    } else {
+        clean
+    }
+}
+
+fn modal_sheet_btn<'a>(
+    label_text: &'a str,
+    primary: bool,
+    on_press: Option<Msg>,
+    look: &Look,
+) -> Element<'a, Msg> {
+    let enabled = on_press.is_some();
+    let (rest, hover, pressed, fg) = if primary {
+        let base = look.accent;
+        (base, mix(Color::WHITE, base, 0.08), mix(Color::BLACK, base, 0.12), Color::WHITE)
+    } else if look.dark {
+        (
+            Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.17),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+            look.fg,
+        )
+    } else {
+        (
+            Color::from_rgba(0.059, 0.090, 0.165, 0.075),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.13),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.18),
+            look.fg,
+        )
+    };
+    let alpha = if enabled { 1.0 } else { 0.45 };
+    let style = move |bg: Color, a: f32| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(Color { a: bg.a * a, ..bg }));
+        s.border_radius = 999.0.into();
+        s.text_color = Some(Color { a: fg.a * a, ..fg });
+        s
+    };
+    let weight = if primary { Weight::Semibold } else { Weight::Medium };
+    let content = widget::container(text::<Msg>(label_text, 13.0, Color { a: fg.a * alpha, ..fg }, weight))
+        .width(Length::Fill)
+        .height(32)
+        .center(Length::Fill);
+    widget::button::custom(content)
+        .width(Length::Fill)
+        .height(32)
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(rest, alpha)),
+            disabled: Box::new(move |_| style(rest, 0.45)),
+            hovered: Box::new(move |_, _| style(hover, alpha)),
+            pressed: Box::new(move |_, _| style(pressed, alpha)),
+        })
+        .on_press_maybe(on_press)
+        .into()
+}
+
+fn dialog_frame<'a>(
+    inner: Element<'a, Msg>,
+    width: f32,
+    on_dismiss: Msg,
+    progress: f32,
+    look: &Look,
+) -> Element<'a, Msg> {
+    let t = progress.clamp(0.0, 1.0);
+    let dark = look.dark;
+    let card_bg = if dark {
+        Color::from_rgb8(0x26, 0x29, 0x32)
+    } else {
+        Color::from_rgb8(0xFB, 0xFC, 0xFD)
+    };
+    let card_edge = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.11)
+    };
+    let card_shadow = Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.56 } else { 0.24 });
+
+    let card_box = widget::container(inner)
+        .padding([22, 20, 18, 20])
+        .width(width)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border { radius: 20.0.into(), width: 1.0, color: card_edge },
+                shadow: Shadow { color: card_shadow, offset: Vector::new(0.0, 16.0), blur_radius: 40.0 },
+                ..Default::default()
+            }
+        })));
+
+    let card_shield: Element<'a, Msg> = mouse_area(card_box).on_press(Msg::Noop).into();
+    let animated_card: Element<'a, Msg> = if t < 0.999 {
+        let scale = 0.91 + 0.09 * t;
+        let offset_y = (1.0 - t) * 8.0;
+        widget::motion(card_shield)
+            .opacity(t)
+            .scale(scale)
+            .offset(Vector::new(0.0, offset_y))
+            .into()
+    } else {
+        card_shield
+    };
+
+    let scrim_alpha = (if dark { 0.44 } else { 0.22 }) * t;
+    let scrim_bg = Color::from_rgba(0.0, 0.0, 0.0, scrim_alpha);
+    let scrim = mouse_area(
+        widget::container(widget::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(scrim_bg)),
+                    ..Default::default()
+                }
+            }))),
+    )
+    .on_press(on_dismiss);
+
+    Stack::new()
+        .push(scrim)
+        .push(
+            widget::container(animated_card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([24, 24])
+                .center(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+// ─── Stylized deterministic QR matrix Canvas ─────────────────────────────────
+
+struct QrMatrixProgram {
+    seed: u64,
+}
+
+impl QrMatrixProgram {
+    fn new(payload: &str) -> Self {
+        // FNV-1a 64-bit hash for deterministic visual QR matrix from pairing PIN + relay URL.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in payload.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        Self { seed: h }
+    }
+
+    fn module_dark(&self, r: usize, c: usize, n: usize) -> bool {
+        // 3 corner finder patterns (7x7) + 1-cell quiet separator.
+        let in_finder = |dr: usize, dc: usize| -> Option<bool> {
+            if dr < 7 && dc < 7 {
+                let outer = dr == 0 || dr == 6 || dc == 0 || dc == 6;
+                let center = (2..=4).contains(&dr) && (2..=4).contains(&dc);
+                return Some(outer || center);
+            }
+            if dr < 8 && dc < 8 {
+                return Some(false);
+            }
+            None
+        };
+        if let Some(v) = in_finder(r, c) {
+            return v;
+        }
+        if c >= n - 8
+            && let Some(v) = in_finder(r, (n - 1) - c)
+        {
+            return v;
+        }
+        if r >= n - 8
+            && let Some(v) = in_finder((n - 1) - r, c)
+        {
+            return v;
+        }
+        // Timing patterns along row 6 and col 6.
+        if r == 6 {
+            return c % 2 == 0;
+        }
+        if c == 6 {
+            return r % 2 == 0;
+        }
+        // Deterministic pseudo-random data modules.
+        let mut x = self.seed ^ ((r as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ ((c as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        (x & 1) == 1
+    }
+}
+
+impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for QrMatrixProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        bounds: Rectangle,
+        _cursor: cosmic::iced::mouse::Cursor,
+    ) -> Vec<Geometry<cosmic::Renderer>> {
+        const GRID: usize = 21;
+        let mut frame = Frame::new(renderer, bounds.size());
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
+
+        let side = bounds.width.min(bounds.height);
+        let cell = side / (GRID as f32);
+        let ox = (bounds.width - side) * 0.5;
+        let oy = (bounds.height - side) * 0.5;
+        let ink = Color::from_rgb8(0x11, 0x14, 0x1B);
+
+        for r in 0..GRID {
+            for c in 0..GRID {
+                if self.module_dark(r, c, GRID) {
+                    frame.fill_rectangle(
+                        Point::new(ox + c as f32 * cell, oy + r as f32 * cell),
+                        Size::new(cell + 0.35, cell + 0.35),
+                        ink,
+                    );
+                }
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}

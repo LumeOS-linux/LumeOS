@@ -28,6 +28,7 @@ pub enum Section {
     General,
     Appearance,
     Wallpapers,
+    Motion,
     Decorations,
     Shortcuts,
     Multitasking,
@@ -38,6 +39,7 @@ pub enum Section {
     Mouse,
     Wifi,
     Network,
+    Devices,
     Bluetooth,
     Storage,
     Power,
@@ -73,6 +75,7 @@ pub const ALL: &[Info] = &[
     Info { section: Wifi, id: "wifi", label: "Wi-Fi", group: Connect, keywords: &["network", "wireless", "internet"], symbolic: "devices/symbolic/network-wireless-symbolic.svg", sf: "wifi", tint: 0x2F7CF6 },
     Info { section: Bluetooth, id: "bluetooth", label: "Bluetooth", group: Connect, keywords: &["devices", "pair", "wireless"], symbolic: "apps/symbolic/org.gnome.Settings-bluetooth-symbolic.svg", sf: "", tint: 0x2F7CF6 },
     Info { section: Network, id: "network", label: "Network", group: Connect, keywords: &["ethernet", "wired", "vpn", "proxy", "internet"], symbolic: "apps/symbolic/org.gnome.Settings-network-symbolic.svg", sf: "network", tint: 0x0EA5E9 },
+    Info { section: Devices, id: "devices", label: "Connected Devices", group: Connect, keywords: &["devices", "lume connect", "phone", "tablet", "android", "clipsync", "syncthing", "earbuds", "continuity", "sync"], symbolic: "devices/symbolic/phone-symbolic.svg", sf: "iphone", tint: 0x14B8A6 },
     Info { section: Power, id: "power", label: "Power", group: Connect, keywords: &["battery", "suspend", "sleep", "idle", "screen off", "energy"], symbolic: "apps/symbolic/org.gnome.Settings-power-symbolic.svg", sf: "battery.100percent", tint: 0x22C55E },
     Info { section: General, id: "general", label: "General", group: System, keywords: &["system", "about", "storage", "date", "time", "applications", "default apps", "login"], symbolic: "apps/symbolic/preferences-system-details-symbolic.svg", sf: "gearshape.fill", tint: 0x64748B },
     Info { section: Appearance, id: "appearance", label: "Appearance", group: System, keywords: &["theme", "color", "font", "icon", "cursor", "dark", "accent", "animations"], symbolic: "apps/symbolic/org.gnome.Settings-appearance-symbolic.svg", sf: "circle.lefthalf.filled", tint: 0x6366F1 },
@@ -84,8 +87,9 @@ pub const ALL: &[Info] = &[
     Info { section: Audio, id: "audio", label: "Sound", group: Alerts, keywords: &["volume", "speaker", "microphone", "input", "output", "mic"], symbolic: "apps/symbolic/org.gnome.Settings-sound-symbolic.svg", sf: "speaker.wave.3.fill", tint: 0xF43F5E },
     Info { section: Keyboard, id: "keyboard", label: "Keyboard", group: Input, keywords: &["layout", "repeat", "numlock", "input", "language"], symbolic: "apps/symbolic/org.gnome.Settings-keyboard-symbolic.svg", sf: "keyboard", tint: 0x64748B },
     Info { section: Mouse, id: "mouse", label: "Mouse & Touchpad", group: Input, keywords: &["pointer", "sensitivity", "touchpad", "trackpad", "click", "scroll"], symbolic: "apps/symbolic/org.gnome.Settings-mouse-symbolic.svg", sf: "computermouse.fill", tint: 0x64748B },
-    Info { section: Decorations, id: "decorations", label: "Window Decorations", group: Lume, keywords: &["gaps", "rounding", "opacity", "border", "corners"], symbolic: "actions/symbolic/window-symbolic.svg", sf: "", tint: 0x7C3AED },
-    Info { section: Shortcuts, id: "shortcuts", label: "Keyboard Shortcuts", group: Lume, keywords: &["keybinds", "hotkeys", "shortcuts", "bindings"], symbolic: "apps/symbolic/preferences-desktop-keyboard-shortcuts-symbolic.svg", sf: "", tint: 0x475569 },
+    Info { section: Motion, id: "motion", label: "Motion & Animations", group: Lume, keywords: &["motion", "animations", "bezier", "spring", "genie", "speed", "curve", "overshoot", "hyprland"], symbolic: "actions/symbolic/window-symbolic.svg", sf: "hare", tint: 0x0EA5E9 },
+    Info { section: Decorations, id: "decorations", label: "Windows & Focus", group: Lume, keywords: &["windows", "focus", "hover", "raise", "delay", "warp", "floating", "tiling", "gaps", "rounding", "opacity", "border", "corners", "blur"], symbolic: "actions/symbolic/window-symbolic.svg", sf: "", tint: 0x7C3AED },
+    Info { section: Shortcuts, id: "shortcuts", label: "Keyboard Shortcuts", group: Lume, keywords: &["keybinds", "hotkeys", "shortcuts", "bindings", "hyprland"], symbolic: "apps/symbolic/preferences-desktop-keyboard-shortcuts-symbolic.svg", sf: "", tint: 0x475569 },
     Info { section: About, id: "about", label: "About", group: InGeneral, keywords: &["system", "kernel", "hardware", "cpu", "gpu", "memory", "version"], symbolic: "apps/symbolic/org.gnome.Settings-about-symbolic.svg", sf: "info.circle", tint: 0x64748B },
     Info { section: Storage, id: "storage", label: "Storage", group: InGeneral, keywords: &["disk", "drive", "mount", "space"], symbolic: "devices/symbolic/drive-harddisk-symbolic.svg", sf: "externaldrive.fill", tint: 0x64748B },
     Info { section: DateTime, id: "datetime", label: "Date & Time", group: InGeneral, keywords: &["timezone", "clock", "ntp", "24 hour", "calendar"], symbolic: "apps/symbolic/org.gnome.Settings-time-symbolic.svg", sf: "clock.fill", tint: 0x2F7CF6 },
@@ -103,6 +107,9 @@ impl Section {
             "default-apps" => "defaults",
             "date-time" => "datetime",
             "sound" => "audio",
+            "animations" => "motion",
+            "windows" | "focus" => "decorations",
+            "lume-connect" | "syncthing" | "cross-device" => "devices",
             other => other,
         };
         ALL.iter().find(|i| i.id == id).map(|i| i.section)
@@ -181,7 +188,7 @@ mod tests {
             assert_eq!(s.sidebar_row(), Section::General);
         }
         let order: Vec<_> = sidebar_order().map(|s| s.info().id).collect();
-        assert_eq!(&order[..5], ["wifi", "bluetooth", "network", "power", "general"]);
-        assert_eq!(&order[order.len() - 2..], ["decorations", "shortcuts"]);
+        assert_eq!(&order[..5], ["wifi", "bluetooth", "network", "devices", "power"]);
+        assert_eq!(&order[order.len() - 3..], ["motion", "decorations", "shortcuts"]);
     }
 }

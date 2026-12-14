@@ -7,12 +7,16 @@
 //! as in the QML, are not written to the Hyprland config.
 
 use cosmic::Element;
-use cosmic::iced::{Length, Subscription, Task};
+use cosmic::iced::font::Weight;
+use cosmic::iced::{Alignment, Length, Subscription, Task, mouse};
 use cosmic::widget;
 use serde_json::json;
 
 use super::Ctx;
-use crate::widgets::{card, group, label, page, row, stepper, switch_row};
+use crate::widgets::{
+    CARD_PAD_H, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, hover_bg, label, page,
+    row, row_hover_color, stepper, switch_row, text,
+};
 use lume_settings_core::hypr_input;
 use lume_shell_core::hypr;
 
@@ -50,6 +54,7 @@ pub enum Msg {
     RepeatRate(f32),
     RepeatDelay(f32),
     Numlock(bool),
+    OpenShortcuts,
     Applied,
 }
 
@@ -192,6 +197,9 @@ impl Page {
                 ctx.set_in_object(hypr_input::SETTINGS_KEY, "numlockByDefault", json!(on));
                 return apply_input("numlock_by_default", hypr_input::lua_bool(on).into());
             }
+            Msg::OpenShortcuts => {
+                ctx.goto = Some(crate::sections::Section::Shortcuts);
+            }
             Msg::Applied => {}
         }
         Task::none()
@@ -244,10 +252,35 @@ impl Page {
             look,
         );
 
+        let chevron = text::<Msg>("›", 18.0, look.fg_subtle, Weight::Normal);
+        let shortcuts_row_inner = widget::row::with_children(vec![
+            widget::Space::new().width(0).height(ROW_MIN_H - 2.0 * ROW_PAD).into(),
+            widget::container(row(
+                "Keyboard Shortcuts",
+                Some("Customize Hyprland window, workspace, and shell keybinds".into()),
+                chevron,
+                look,
+            ))
+            .width(Length::Fill)
+            .into(),
+        ])
+        .align_y(Alignment::Center);
+        let shortcuts_card = card_flush(
+            widget::mouse_area(hover_bg(
+                widget::container(shortcuts_row_inner).padding([ROW_PAD, CARD_PAD_H]).width(Length::Fill),
+                row_hover_color(look),
+                RADIUS_GROUP,
+            ))
+            .interaction(mouse::Interaction::Pointer)
+            .on_press(Msg::OpenShortcuts),
+            look,
+        );
+
         page(vec![
             crate::widgets::group_flush("Layout", layout_card, look),
             group("Repeat", repeat_card, look),
             group("NumLock", numlock_card, look),
+            group("Shortcuts", shortcuts_card, look),
             widget::Space::new().height(Length::Fixed(8.0)).into(),
         ])
     }
