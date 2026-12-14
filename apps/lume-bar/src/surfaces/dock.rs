@@ -332,6 +332,8 @@ pub struct Dock {
     auto_hiding: bool,
     /// Pixel size last used to rasterize icons (invalidates cache on resize).
     icon_px: u32,
+    /// Last compositor edge-barrier state pushed to `plugin:lume_winanim`.
+    last_barrier: Option<(bool, i32, i32, bool, u8)>,
 }
 
 fn after(wait: Duration, msg: Msg) -> Task<Msg> {
@@ -457,6 +459,41 @@ impl Dock {
         if self.dwell.as_ref().is_some_and(|(o, _)| !self.monitors.contains(o)) {
             self.dwell = None;
         }
+    }
+
+    fn sync_edge_barrier(&mut self) -> Task<Msg> {
+        let mode: u8 = match self.cfg.edge_barrier {
+            core::EdgeBarrier::Off => 0,
+            core::EdgeBarrier::Soft => 1,
+            core::EdgeBarrier::Firm => 2,
+        };
+        let any_stacked_bottom = self.cfg.enabled
+            && self.cfg.split_edge
+            && mode > 0
+            && self.monitors.iter().any(|out| {
+                !self.position(out).is_vertical()
+                    && core::monitor_below(&self.hypr_monitors, out).is_some()
+            });
+        let a_i = (self.cfg.edge_handle_a.clamp(0.0, 100.0) * 10.0).round() as i32;
+        let b_i = (self.cfg.edge_handle_b.clamp(0.0, 100.0) * 10.0).round() as i32;
+        let state = (any_stacked_bottom, a_i, b_i, self.cfg.edge_dock_inside, mode);
+        if self.last_barrier == Some(state) {
+            return Task::none();
+        }
+        self.last_barrier = Some(state);
+        let a = f64::from(a_i) / 10.0;
+        let b = f64::from(b_i) / 10.0;
+        let enabled_lua = if any_stacked_bottom { "true" } else { "false" };
+        let inside_lua = if self.cfg.edge_dock_inside { "true" } else { "false" };
+        let req = format!(
+            "eval if hl.get_config(\"plugin.lume_winanim.edge_barrier_enabled\") ~= nil then \
+             hl.config({{ plugin = {{ lume_winanim = {{ edge_barrier_enabled = {enabled_lua}, \
+             edge_barrier_a = {a:.1}, edge_barrier_b = {b:.1}, \
+             edge_barrier_inside = {inside_lua}, edge_barrier_mode = {mode} }} }} }}) end"
+        );
+        run(async move {
+            let _ = hypr::request(&req).await;
+        })
     }
 
     fn dwell_duration(&self, output: &str) -> Duration {
@@ -1142,6 +1179,7 @@ impl Overlay for Dock {
             Self::reset_up_transient(up);
         }
         let vis_task = self.sync_autohide(cx);
+        let barrier_task = self.sync_edge_barrier();
         // Keep `lume-dock-targets.tsv` fresh even while auto-hidden so Genie minimize
         // always aims at each running app's exact Dock icon X/Y.
         let dragging = self.up.as_ref().is_some_and(|u| u.press.is_some());
@@ -1163,7 +1201,7 @@ impl Overlay for Dock {
         } else {
             Task::none()
         };
-        Task::batch([vis_task, icons_task])
+        Task::batch([vis_task, barrier_task, icons_task])
     }
 
     fn subscription(&self) -> cosmic::iced::Subscription<Msg> {
@@ -1536,7 +1574,7 @@ impl Overlay for Dock {
                     self.up = None;
                     self.dwell = None;
                     self.auto_hiding = false;
-                    return Task::none();
+                    return self.sync_edge_barrier();
                 }
                 self.refresh_monitors();
                 if let (Some(prev_pos), Some(up_out)) = (prev_up_pos, self.up.as_ref().map(|u| u.output.clone()))
@@ -1554,6 +1592,7 @@ impl Overlay for Dock {
                     || self.cfg.auto_sidebar_below != prev.auto_sidebar_below
                     || self.cfg.auto_sidebar_side != prev.auto_sidebar_side;
                 let vis_task = self.sync_autohide(cx);
+        let barrier_task = self.sync_edge_barrier();
                 let icons_task = if (self.cfg.icon_size - prev.icon_size).abs() > 0.1
                     || self.cfg.magnify != prev.magnify
                     || (self.cfg.magnify_scale - prev.magnify_scale).abs() > 0.01
@@ -1565,7 +1604,7 @@ impl Overlay for Dock {
                     }
                     Task::none()
                 };
-                return Task::batch([vis_task, icons_task]);
+                return Task::batch([vis_task, barrier_task, icons_task]);
             }
         }
         Task::none()

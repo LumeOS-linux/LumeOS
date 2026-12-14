@@ -60,6 +60,7 @@ extern "C" {
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
+#include <hyprland/src/pointer/PointerManager.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/pass/ClearPassElement.hpp>
@@ -122,6 +123,11 @@ namespace {
             SP<Config::Values::CFloatValue> dockYOffset;
             SP<Config::Values::CBoolValue>  interceptNativeMinimize;
             SP<Config::Values::CBoolValue>  clampTopbarCeiling;
+            SP<Config::Values::CBoolValue>  edgeBarrierEnabled;
+            SP<Config::Values::CFloatValue> edgeBarrierA;
+            SP<Config::Values::CFloatValue> edgeBarrierB;
+            SP<Config::Values::CBoolValue>  edgeBarrierInside;
+            SP<Config::Values::CIntValue>   edgeBarrierMode;
         } config;
 
         CConfigValue<Config::IComplexConfigValue> gapsOut;
@@ -145,6 +151,9 @@ namespace {
         //     for SBackendStateRequest::minimized (CWindow::onUpdateState drops it).
         CFunctionHook*                                              sendWmCapsHook   = nullptr;
         CFunctionHook*                                              setPosGlobalHook = nullptr;
+        CFunctionHook*                                              pointerMoveHook  = nullptr;
+        double                                                      softEdgePushAccum = 0.0;
+        std::chrono::steady_clock::time_point                       lastEdgePush{};
         std::unordered_map<Desktop::View::CWindow*, CHyprSignalListener> stateReqListeners;
     };
 
@@ -1167,6 +1176,119 @@ namespace {
         orig(target, clamped, flags);
     }
 
+    using PointerMoveFn = void (*)(Pointer::CPointerManager*, const Vector2D&);
+
+    PHLMONITOR findMonitorContainingPoint(const Vector2D& pt) {
+        if (!State::monitorState())
+            return nullptr;
+        for (const auto& m : State::monitorState()->monitors()) {
+            if (!m)
+                continue;
+            if (pt.x >= m->m_position.x && pt.x < m->m_position.x + m->m_size.x &&
+                pt.y >= m->m_position.y && pt.y < m->m_position.y + m->m_size.y)
+                return m;
+        }
+        return nullptr;
+    }
+
+    bool hasMonitorBelow(const PHLMONITOR& mon) {
+        if (!mon || !State::monitorState())
+            return false;
+        const double mLeft   = mon->m_position.x;
+        const double mRight  = mLeft + mon->m_size.x;
+        const double mBottom = mon->m_position.y + mon->m_size.y;
+        for (const auto& other : State::monitorState()->monitors()) {
+            if (!other || other == mon)
+                continue;
+            const double oLeft  = other->m_position.x;
+            const double oRight = oLeft + other->m_size.x;
+            const double oTop   = other->m_position.y;
+            if (std::abs(oTop - mBottom) > 16.0)
+                continue;
+            const double overlap = std::min(mRight, oRight) - std::max(mLeft, oLeft);
+            if (overlap >= 40.0)
+                return true;
+        }
+        return false;
+    }
+
+    // Physical cursor barrier along the Dock Trigger Zone of a stacked upper
+    // monitor's bottom edge: behaves as if there were no monitor below inside
+    // the configured blue Dock zone while leaving the green pass-through zone
+    // completely free (and always allowing upward return from the lower display).
+    void hkPointerMove(Pointer::CPointerManager* self, const Vector2D& delta) {
+        if (!g_state || !g_state->pointerMoveHook || !g_state->pointerMoveHook->m_original)
+            return;
+        auto orig = reinterpret_cast<PointerMoveFn>(g_state->pointerMoveHook->m_original);
+
+        const bool enabled = g_state->config.edgeBarrierEnabled && g_state->config.edgeBarrierEnabled->value();
+        const int  mode    = g_state->config.edgeBarrierMode ? static_cast<int>(g_state->config.edgeBarrierMode->value()) : 0;
+
+        if (!self || !enabled || mode <= 0 || delta.y <= 0.0) {
+            if (delta.y < -1.0)
+                g_state->softEdgePushAccum = 0.0;
+            orig(self, delta);
+            return;
+        }
+
+        const Vector2D pos = self->untransformedPosition();
+        const auto     MON = findMonitorContainingPoint(pos);
+        if (!MON || MON->m_size.x <= 1.0 || !hasMonitorBelow(MON)) {
+            g_state->softEdgePushAccum = 0.0;
+            orig(self, delta);
+            return;
+        }
+
+        const double mLeft   = MON->m_position.x;
+        const double mWidth  = MON->m_size.x;
+        const double mBottom = MON->m_position.y + MON->m_size.y;
+        const double wallY   = mBottom - 1.0;
+
+        if (pos.y + delta.y < wallY) {
+            if (pos.y < wallY - 8.0)
+                g_state->softEdgePushAccum = 0.0;
+            orig(self, delta);
+            return;
+        }
+
+        const double t      = (delta.y > 1e-6) ? std::clamp((wallY - pos.y) / delta.y, 0.0, 1.0) : 0.0;
+        const double crossX = pos.x + delta.x * t;
+        const double pct    = std::clamp(((crossX - mLeft) / mWidth) * 100.0, 0.0, 100.0);
+
+        const double rawA   = g_state->config.edgeBarrierA ? static_cast<double>(g_state->config.edgeBarrierA->value()) : 30.0;
+        const double rawB   = g_state->config.edgeBarrierB ? static_cast<double>(g_state->config.edgeBarrierB->value()) : 70.0;
+        const double a      = std::clamp(std::min(rawA, rawB), 0.0, 100.0);
+        const double b      = std::clamp(std::max(rawA, rawB), 0.0, 100.0);
+        const bool   inside = !g_state->config.edgeBarrierInside || g_state->config.edgeBarrierInside->value();
+
+        const bool inRange = (pct >= a && pct <= b);
+        const bool blocked = inside ? inRange : !inRange;
+
+        if (!blocked) {
+            g_state->softEdgePushAccum = 0.0;
+            orig(self, delta);
+            return;
+        }
+
+        if (mode == 1) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto dt  = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_state->lastEdgePush).count();
+            if (dt > 200 || pos.y < wallY - 8.0)
+                g_state->softEdgePushAccum = 0.0;
+            g_state->lastEdgePush = now;
+            g_state->softEdgePushAccum += delta.y;
+            if (g_state->softEdgePushAccum >= 120.0) {
+                g_state->softEdgePushAccum = 0.0;
+                orig(self, delta);
+                return;
+            }
+        }
+
+        Vector2D clamped = delta;
+        clamped.y        = std::max(0.0, wallY - pos.y);
+        orig(self, clamped);
+    }
+
 } // namespace
 
 APICALL EXPORT std::string PLUGIN_API_VERSION() {
@@ -1191,6 +1313,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     config.dockYOffset             = makeShared<Config::Values::CFloatValue>("plugin:lume_winanim:dock_y_offset", "Logical distance from monitor bottom to Dock target", 28.0F);
     config.interceptNativeMinimize = makeShared<Config::Values::CBoolValue>("plugin:lume_winanim:intercept_native_minimize", "Intercept native Wayland/X11 minimize button requests", true);
     config.clampTopbarCeiling      = makeShared<Config::Values::CBoolValue>("plugin:lume_winanim:clamp_topbar_ceiling", "Hard-clamp floating windows below the topbar while dragging/resizing", true);
+    config.edgeBarrierEnabled      = makeShared<Config::Values::CBoolValue>("plugin:lume_winanim:edge_barrier_enabled", "Enable bottom-edge cursor barrier inside the Dock trigger zone on stacked monitors", false);
+    config.edgeBarrierA            = makeShared<Config::Values::CFloatValue>("plugin:lume_winanim:edge_barrier_a", "Left boundary percentage (0..100) of the inner split-edge zone", 30.0F);
+    config.edgeBarrierB            = makeShared<Config::Values::CFloatValue>("plugin:lume_winanim:edge_barrier_b", "Right boundary percentage (0..100) of the inner split-edge zone", 70.0F);
+    config.edgeBarrierInside       = makeShared<Config::Values::CBoolValue>("plugin:lume_winanim:edge_barrier_inside", "True = [a..b] blocks cursor for Dock; false = outside [a..b] blocks cursor for Dock", true);
+    config.edgeBarrierMode         = makeShared<Config::Values::CIntValue>("plugin:lume_winanim:edge_barrier_mode", "Edge barrier resistance: 0=Off, 1=Soft, 2=Firm (solid wall)", 2);
 
     g_state->gapsOut.bind("general:gaps_out");
 
@@ -1201,6 +1328,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addConfigValueV2(PHANDLE, config.dockYOffset);
     HyprlandAPI::addConfigValueV2(PHANDLE, config.interceptNativeMinimize);
     HyprlandAPI::addConfigValueV2(PHANDLE, config.clampTopbarCeiling);
+    HyprlandAPI::addConfigValueV2(PHANDLE, config.edgeBarrierEnabled);
+    HyprlandAPI::addConfigValueV2(PHANDLE, config.edgeBarrierA);
+    HyprlandAPI::addConfigValueV2(PHANDLE, config.edgeBarrierB);
+    HyprlandAPI::addConfigValueV2(PHANDLE, config.edgeBarrierInside);
+    HyprlandAPI::addConfigValueV2(PHANDLE, config.edgeBarrierMode);
 
     HyprlandAPI::addDispatcherV2(PHANDLE, "lume:minimize", &dispatchMinimize);
     HyprlandAPI::addLuaFunction(PHANDLE, "lume_winanim", "minimize", &luaMinimize);
@@ -1264,6 +1396,19 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         }
     }
 
+    // Hook: Physical bottom-edge cursor barrier inside the Dock trigger zone on stacked monitors.
+    for (const auto& m : HyprlandAPI::findFunctionsByName(PHANDLE, "move")) {
+        if (m.signature == "_ZN7Pointer15CPointerManager4moveERKN9Hyprutils4Math8Vector2DE"
+            || m.demangled.find("Pointer::CPointerManager::move(Hyprutils::Math::Vector2D const&)") != std::string::npos) {
+            g_state->pointerMoveHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, reinterpret_cast<void*>(&hkPointerMove));
+            if (g_state->pointerMoveHook && !g_state->pointerMoveHook->hook()) {
+                HyprlandAPI::removeFunctionHook(PHANDLE, g_state->pointerMoveHook);
+                g_state->pointerMoveHook = nullptr;
+            }
+            break;
+        }
+    }
+
     on.emplace_back(events.window.close.listen([](PHLWINDOW w) {
         if (!g_state || !w)
             return;
@@ -1300,6 +1445,10 @@ APICALL EXPORT void PLUGIN_EXIT() {
     if (g_state->setPosGlobalHook) {
         HyprlandAPI::removeFunctionHook(PHANDLE, g_state->setPosGlobalHook);
         g_state->setPosGlobalHook = nullptr;
+    }
+    if (g_state->pointerMoveHook) {
+        HyprlandAPI::removeFunctionHook(PHANDLE, g_state->pointerMoveHook);
+        g_state->pointerMoveHook = nullptr;
     }
     if (g_state->parkIdle) {
         wl_event_source_remove(g_state->parkIdle);
