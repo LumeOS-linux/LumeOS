@@ -749,7 +749,9 @@ install_hypr_preset() {
 
   local dst_hypr="${CONFIG_DIR}/hypr"
   if [[ -d "$dst_hypr" ]]; then
-    local backup="${dst_hypr}.bak-$(date +%Y%m%d-%H%M%S)"
+    local ts backup
+    ts="$(date +%Y%m%d-%H%M%S)"
+    backup="${dst_hypr}.bak-${ts}"
     cp -a "$dst_hypr" "$backup"
     ok "backed up existing ${dst_hypr} -> ${backup}"
   fi

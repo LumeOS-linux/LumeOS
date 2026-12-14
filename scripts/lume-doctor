@@ -257,10 +257,10 @@ section "LumeOS Binaries & PATH"
 LOCAL_BIN="${HOME}/.local/bin"
 case ":${PATH}:" in
   *":${LOCAL_BIN}:"*)
-    item_ok "~/.local/bin in PATH" "present"
+    item_ok '$HOME/.local/bin in PATH' "present"
     ;;
   *)
-    item_warn "~/.local/bin in PATH" "missing — add 'export PATH=\"\$HOME/.local/bin:\$PATH\"' to your shell profile"
+    item_warn '$HOME/.local/bin in PATH' "missing — add 'export PATH=\"\$HOME/.local/bin:\$PATH\"' to your shell profile"
     ;;
 esac
 
