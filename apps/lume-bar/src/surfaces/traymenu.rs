@@ -376,7 +376,8 @@ fn entry_row<'a>(
     cols.push(
         container(
             text(clean_label(&entry.label))
-                .size(lume_ui::text::px(13.0))
+                .size(lume_ui::text::px(lume_ui::text::SIZE_ROW))
+                .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(text_color)),
         )

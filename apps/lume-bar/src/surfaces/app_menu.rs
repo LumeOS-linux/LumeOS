@@ -302,6 +302,7 @@ fn menu_row<'a>(
         container(
             text(title.to_string())
                 .size(lume_ui::text::px(tm::FONT))
+                .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(ink)),
         )
