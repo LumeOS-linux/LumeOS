@@ -742,22 +742,25 @@ mod tests {
     }
 
     #[test]
-    fn routes_actionable_and_chat_notifications_to_island() {
+    fn routes_only_inline_reply_notifications_to_island() {
         let plain = notif("Calendar", vec![]);
         assert!(!plain.is_island_actionable());
 
         let default_only = notif("System", vec![("default", "Open")]);
         assert!(!default_only.is_island_actionable());
 
+        // Generic button notifications (e.g. Chrome "Settings" or CI link) stay in corner toasts.
         let with_btn = notif("GitLab CI", vec![("view", "View Pipeline")]);
-        assert!(with_btn.is_island_actionable());
+        assert!(!with_btn.is_island_actionable());
 
+        // WhatsApp web notification with only Settings/default stays in corner toasts.
+        let whatsapp_web = notif("WhatsApp", vec![("default", "Open"), ("settings", "Settings")]);
+        assert!(!whatsapp_web.is_island_actionable());
+
+        // Only genuine inline-reply notifications route to the Dynamic Island banner.
         let with_reply = notif("WhatsApp", vec![("inline-reply", "Reply")]);
         assert!(with_reply.has_inline_reply());
         assert!(with_reply.is_island_actionable());
-
-        let chat_default = notif("WhatsApp", vec![("default", "Open")]);
-        assert!(chat_default.is_island_actionable());
     }
 
     #[test]

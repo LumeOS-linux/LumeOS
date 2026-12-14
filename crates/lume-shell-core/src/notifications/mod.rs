@@ -280,16 +280,15 @@ impl Notification {
 
     /// True when this notification should route through the Dynamic Island
     /// actionable banner (`TopCenter`) rather than the corner toast stack:
-    /// any live notification with `inline-reply`, explicit non-default action
-    /// buttons, or an actionable chat-app message (excluding local screenshot
-    /// and color-picker cards which keep their specialized corner toast UI).
+    /// strictly live notifications that offer an actual `inline-reply` input
+    /// box. Regular app & web-app notifications (such as WhatsApp Web / Chrome
+    /// notifications that only attach generic buttons like "Settings") stay in
+    /// the standard top-right notification toast stack.
     pub fn is_island_actionable(&self) -> bool {
         if self.frozen || !self.shot_kind().is_empty() || self.color().is_some() {
             return false;
         }
         self.has_inline_reply()
-            || !self.button_actions().is_empty()
-            || (self.is_chat_app() && !self.actions.is_empty())
     }
 }
 
