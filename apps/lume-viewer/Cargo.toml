@@ -1,0 +1,22 @@
+[package]
+name = "lume-viewer"
+description = "lume image viewer: lume frontend over the COSMIC Image Viewer libraries (decoding, EXIF, folder navigation, canvas)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+lume-ui.workspace = true
+viewer-core.workspace = true
+viewer-canvas.workspace = true
+viewer-config.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+trash = "5"
+log.workspace = true
+notify = "8"
+url = "2"
+kamadak-exif = "0.6"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

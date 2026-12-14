@@ -1,0 +1,659 @@
+//! Notification toasts (NotificationPopups.qml): ONE card per app, at most
+//! three, in the top-right corner of the monitor that had focus when the app
+//! notified. A newcomer from an app on screen joins its card (count, a card
+//! peeking under it) and restarts its life; the count expands the group in
+//! place (up to three cards); a click plays the exit first and then opens
+//! the app (opening closes a non-resident notification, which would yank the
+//! card away mid-animation). Hovering or expanding holds the group on EVERY
+//! monitor (the service's holds), otherwise the first screen's timer closed
+//! it everywhere.
+//!
+//! The groups themselves are the service's (`State::popups`); this overlay
+//! keeps only their motion, life timers and what is hovered or expanded. One
+//! `reveal` drives opacity, the 4 px drop and the box height together, so
+//! they never drift apart; the box heights come from the model (fixed 64 px
+//! cards), never from measuring.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use cosmic::Element;
+use cosmic::app::Task;
+use cosmic::iced::platform_specific::shell::commands::layer_surface::Anchor;
+use cosmic::iced::{Alignment, Border, Length, Padding, Point, Rectangle, Shadow, Size, Subscription, Vector};
+use cosmic::widget::{self, container, mouse_area};
+use lume_shell_core::notifications::{self, Command, Id, Notification, State};
+use lume_ui::anim::{self, ease};
+
+use super::notifications::pill::{self, Msgs, Opts, PEEK_H, PILL_H, Tokens};
+use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
+
+const WIDTH: f32 = 360.0;
+const SIDE: f32 = 8.0;
+const BLEED: f32 = 32.0;
+const BAR_H: f32 = 32.0;
+/// Between two groups; inside each box, so it collapses with the toast.
+const GAP: f32 = 8.0;
+/// Between the cards of an expanded group.
+const OLDER_GAP: f32 = 6.0;
+const DEFAULT_LIFE: Duration = Duration::from_millis(5000);
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    State(Box<State>),
+    Tick,
+    /// The pointer entered or left a group on a monitor.
+    Hover { key: String, output: String, on: bool },
+    Activate { key: String, id: Id },
+    /// The front card's X: the whole group leaves the toasts (it stays in
+    /// the history).
+    Dismiss(String),
+    /// An expanded group's card X: that one leaves its group only.
+    DropMember { key: String, id: Id },
+    ToggleExpand { key: String, output: String },
+    /// A colour picker card's hex or chip: copy that format.
+    CopyColor { key: String, id: Id, fmt: &'static str, text: String },
+    /// A screenshot card's button.
+    ShotAction { key: String, id: Id, action: &'static str },
+    Nothing,
+}
+
+/// One group's motion and life.
+#[derive(Debug, Clone)]
+struct Toast {
+    born: Instant,
+    exit_at: Option<Instant>,
+    /// Opened from the latch, once the exit has played.
+    pending_activate: Option<Id>,
+    /// A trashed screenshot alone in its group: dismissed once the exit played.
+    pending_dismiss: Option<Id>,
+    /// The colour format a click just copied on this group's card.
+    color_copied: Option<(Id, &'static str)>,
+    expanded: bool,
+    expand_from: f32,
+    expand_at: Instant,
+    /// When it became a group (the peek eases in).
+    peek_at: Option<Instant>,
+    touched: i64,
+    /// None while held (or leaving).
+    deadline: Option<Instant>,
+    life: Duration,
+    /// Outputs where the pointer is on it.
+    hovered: HashSet<String>,
+    /// The output it was expanded on (expanded = being read there).
+    expanded_on: String,
+    /// The hold this overlay told the service, per output.
+    held_sent: HashSet<String>,
+}
+
+#[derive(Default)]
+pub struct Toasts {
+    toasts: HashMap<String, Toast>,
+    monitors: Vec<String>,
+    focused: String,
+    animations: bool,
+    /// Whether the bar is on an output, learnt from `geometry` (the top
+    /// margin there is under the bar).
+    bar_on: RefCell<BTreeMap<String, bool>>,
+    /// The service's latest groups, in order.
+    state: State,
+}
+
+impl Overlay for Toasts {
+    type Msg = Msg;
+    const NAMESPACE: &'static str = "lume_notification_popup";
+    const PIECE: Option<&'static str> = Some("notifications");
+    /// Same corner as the centre and the CC, which list them anyway.
+    const HIDE_UNDER: &'static [&'static str] = &["notifications", "cc"];
+
+    /// Mapped on every monitor for good (a map swallowed an entrance's first
+    /// frames in the QML); an empty layer with no input costs nothing.
+    fn outputs(&self) -> Vec<String> {
+        self.monitors.clone()
+    }
+
+    /// Card-sized and FIXED: the stack's height animates, and a layer
+    /// resized every frame stutters and blinks.
+    fn geometry(&self, screen: &Screen) -> Geometry {
+        self.bar_on.borrow_mut().insert(screen.name.clone(), screen.bar);
+        let top_margin = if screen.bar { BAR_H as i32 } else { 0 };
+        Geometry {
+            anchor: Anchor::TOP | Anchor::RIGHT,
+            margin: (top_margin, 0, 0, 0),
+            size: ((WIDTH + SIDE + BLEED) as u32, (screen.height * 0.85).round().max(PILL_H) as u32),
+        }
+    }
+
+    fn input(&self, output: &str) -> Vec<Rectangle> {
+        let now = Instant::now();
+        let mut y = self.top(output);
+        let mut out = Vec::new();
+        for key in self.keys_on(output) {
+            let Some((t, _)) = self.toast_of(&key) else { continue };
+            let reveal = self.reveal(t, now);
+            let body = self.body_h(&key, t, now);
+            if reveal > 0.01 {
+                out.push(Rectangle::new(Point::new(BLEED, y), Size::new(WIDTH, body * reveal)));
+            }
+            y += (body + 2.0 + GAP) * reveal;
+        }
+        out
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut OverlayCx) -> Task<Msg> {
+        let now = Instant::now();
+        self.animations = cx.shared.animations;
+        match msg {
+            Msg::State(state) => {
+                self.monitors = cx.shared.sv.hypr.monitors.iter().map(|m| m.name.clone()).collect();
+                self.focused = cx.shared.sv.hypr.monitors.iter().find(|m| m.focused).map(|m| m.name.clone()).unwrap_or_default();
+                self.state = *state;
+                self.sync(now);
+            }
+            Msg::Tick => {}
+            Msg::Hover { key, output, on } => {
+                if let Some(t) = self.toasts.get_mut(&key) {
+                    if on {
+                        t.hovered.insert(output);
+                    } else {
+                        t.hovered.remove(&output);
+                    }
+                }
+                self.send_holds(&key);
+            }
+            Msg::Activate { key, id } => {
+                if let Some(t) = self.toasts.get_mut(&key) {
+                    t.pending_activate = Some(id);
+                }
+                self.start_exit(&key, now);
+            }
+            Msg::Dismiss(key) => self.start_exit(&key, now),
+            Msg::DropMember { key, id } => notifications::send(Command::DropPopupMember(key, id)),
+            Msg::ToggleExpand { key, output } => {
+                let value = self.toasts.get(&key).map(|t| self.expand_t(t, now));
+                if let Some(t) = self.toasts.get_mut(&key) {
+                    t.expand_from = value.unwrap_or(0.0);
+                    t.expanded = !t.expanded;
+                    t.expand_at = now;
+                    t.expanded_on = output;
+                }
+                self.send_holds(&key);
+            }
+            Msg::CopyColor { key, id, fmt, text } => {
+                pill::copy_text(&text);
+                if let Some(t) = self.toasts.get_mut(&key) {
+                    t.color_copied = Some((id, fmt));
+                }
+            }
+            Msg::ShotAction { key, id, action } => self.shot_action(&key, id, action, now),
+            Msg::Nothing => {}
+        }
+        self.reap(now);
+        Task::none()
+    }
+
+    fn view<'a>(&'a self, output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
+        let now = Instant::now();
+        let look = &shared.look;
+        let t = Tokens::new(look);
+        let mut col: Vec<Element<'a, Msg>> = Vec::new();
+        for key in self.keys_on(output) {
+            let Some((toast, latest)) = self.toast_of(&key) else { continue };
+            let Some(popup) = self.state.popups.iter().find(|p| p.key == key) else { continue };
+            let reveal = self.reveal(toast, now);
+            let expand = self.expand_t(toast, now);
+            let peek = self.peek_h(toast, now) * (1.0 - expand);
+            let count = (popup.count as usize).max(popup.members.len());
+
+            let front = pill::pill(
+                latest,
+                look,
+                &t,
+                Opts { count, expanded: false, can_expand: false, bg: t.toast_bg, hovered: false, hover_veil: false, color_copied: copied(toast, latest.id) },
+                Msgs {
+                    activate: Msg::Activate { key: key.clone(), id: latest.id },
+                    dismiss: Msg::Dismiss(key.clone()),
+                    slot: (count > 1).then(|| Msg::ToggleExpand { key: key.clone(), output: output.to_string() }),
+                    enter: Msg::Nothing,
+                    exit: Msg::Nothing,
+                    copy: Some(copy_msg(&key, latest.id)),
+                    shot: Some(shot_msg(&key, latest.id)),
+                },
+            );
+            let shadow = look.card.shadow;
+            let front = container(front).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                border: Border { radius: pill::RADIUS.into(), ..Default::default() },
+                shadow: Shadow { color: shadow, offset: Vector::new(0.0, 3.0), blur_radius: 12.0 },
+                ..Default::default()
+            })));
+            let mut stack: Vec<Element<'a, Msg>> = vec![pill::with_peek(front.into(), &t, look, peek)];
+            if expand > 0.0 {
+                for older in popup.members.iter().skip(1).take(2) {
+                    let card = pill::pill(
+                        older,
+                        look,
+                        &t,
+                        Opts {
+                            count: 1,
+                            expanded: false,
+                            can_expand: false,
+                            bg: t.toast_bg,
+                            hovered: false,
+                            hover_veil: false,
+                            color_copied: copied(toast, older.id),
+                        },
+                        Msgs {
+                            activate: Msg::Activate { key: key.clone(), id: older.id },
+                            dismiss: Msg::DropMember { key: key.clone(), id: older.id },
+                            slot: None,
+                            enter: Msg::Nothing,
+                            exit: Msg::Nothing,
+                            copy: Some(copy_msg(&key, older.id)),
+                            shot: Some(shot_msg(&key, older.id)),
+                        },
+                    );
+                    stack.push(widget::Space::new().height(OLDER_GAP * expand).into());
+                    stack.push(
+                        container(widget::motion(card).opacity(expand))
+                            .height(PILL_H * expand)
+                            .clip(true)
+                            .into(),
+                    );
+                }
+            }
+            let body = self.body_h(&key, toast, now);
+            let group = widget::column::with_children(stack).width(Length::Fill);
+            // Unclipped: the cards' shadows spill into the gap (each older
+            // card clips its own slide).
+            let group = mouse_area(container(group).height(body))
+                .on_enter(Msg::Hover { key: key.clone(), output: output.to_string(), on: true })
+                .on_exit(Msg::Hover { key: key.clone(), output: output.to_string(), on: false });
+            let group = widget::motion(group).opacity(reveal).offset(Vector::new(0.0, -(1.0 - reveal) * 4.0));
+            col.push(
+                container(group)
+                    .padding(Padding { top: 1.0, ..Padding::ZERO })
+                    .height((body + 2.0 + GAP) * reveal)
+                    // Clipped only while it grows or shrinks; at rest the
+                    // shadow is whole.
+                    .clip(reveal < 0.999)
+                    .into(),
+            );
+        }
+        container(widget::column::with_children(col).width(WIDTH))
+            .padding(Padding { top: self.top(output), right: SIDE, left: BLEED, bottom: 0.0 })
+            .width(Length::Fill)
+            .align_x(Alignment::End)
+            .into()
+    }
+
+    fn subscription(&self) -> Subscription<Msg> {
+        let state = Subscription::run(state_stream);
+        let tick = if self.toasts.values().any(|t| t.exit_at.is_some()) || self.animating() {
+            cosmic::iced::time::every(Duration::from_millis(30)).map(|_| Msg::Tick)
+        } else if !self.toasts.is_empty() {
+            cosmic::iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([state, tick])
+    }
+
+    fn animating(&self) -> bool {
+        let now = Instant::now();
+        let base = Duration::from_millis(anim::BASE);
+        self.toasts.values().any(|t| {
+            now.duration_since(t.born) < base
+                || t.exit_at.is_some()
+                || now.duration_since(t.expand_at) < base
+                || t.peek_at.is_some_and(|p| now.duration_since(p) < Duration::from_millis(anim::QUICK))
+        })
+    }
+}
+
+impl Toasts {
+    /// The groups shown on `output`, newest app first. A monitor that is gone
+    /// falls to the focused one (a group with no screen would never expire).
+    /// An output that is no monitor shows them all (the preview window).
+    fn keys_on(&self, output: &str) -> Vec<String> {
+        // Not a monitor (`lume-bar --preview` draws on "preview"): all of them.
+        let anywhere = !self.monitors.iter().any(|m| m == output);
+        self.state
+            .popups
+            .iter()
+            .filter(|p| {
+                let screen = if self.monitors.contains(&p.screen) { p.screen.as_str() } else { self.focused.as_str() };
+                (anywhere || screen == output) && self.toasts.contains_key(&p.key)
+            })
+            .map(|p| p.key.clone())
+            .collect()
+    }
+
+    fn toast_of(&self, key: &str) -> Option<(&Toast, &Notification)> {
+        let t = self.toasts.get(key)?;
+        let p = self.state.popups.iter().find(|p| p.key == key)?;
+        Some((t, p.members.first()?.as_ref()))
+    }
+
+    fn top(&self, _output: &str) -> f32 {
+        SIDE
+    }
+
+    fn reveal(&self, t: &Toast, now: Instant) -> f32 {
+        if let Some(at) = t.exit_at {
+            let p = now.duration_since(at).as_secs_f32() * 1000.0 / anim::EXIT as f32;
+            return 1.0 - ease::in_quad(p.clamp(0.0, 1.0));
+        }
+        let ms = anim::open_ms(anim::BASE, self.animations) as f32;
+        let p = now.duration_since(t.born).as_secs_f32() * 1000.0 / ms.max(1.0);
+        ease::out_quint(p.clamp(0.0, 1.0))
+    }
+
+    fn expand_t(&self, t: &Toast, now: Instant) -> f32 {
+        let target = if t.expanded { 1.0 } else { 0.0 };
+        if !self.animations {
+            return target;
+        }
+        let p = (now.duration_since(t.expand_at).as_secs_f32() * 1000.0 / anim::BASE as f32).clamp(0.0, 1.0);
+        t.expand_from + (target - t.expand_from) * ease::out_quint(p)
+    }
+
+    fn peek_h(&self, t: &Toast, now: Instant) -> f32 {
+        let Some(at) = t.peek_at else { return 0.0 };
+        if !self.animations {
+            return PEEK_H;
+        }
+        let p = (now.duration_since(at).as_secs_f32() * 1000.0 / anim::QUICK as f32).clamp(0.0, 1.0);
+        PEEK_H * ease::out_cubic(p)
+    }
+
+    /// The group's height without its gap: the front card, the older ones
+    /// sliding out while expanded, the peek.
+    fn body_h(&self, key: &str, t: &Toast, now: Instant) -> f32 {
+        let popup = self.state.popups.iter().find(|p| p.key == key);
+        let older = popup.map_or(0, |p| p.members.len().min(3).saturating_sub(1)) as f32;
+        let expand = self.expand_t(t, now);
+        PILL_H + older * (PILL_H + OLDER_GAP) * expand + self.peek_h(t, now) * (1.0 - expand)
+    }
+
+    /// Brings the toasts in line with the service's groups.
+    fn sync(&mut self, now: Instant) {
+        let keys: HashSet<&str> = self.state.popups.iter().map(|p| p.key.as_str()).collect();
+        // Gone from the service (closed by the app, cleared): instantly, as
+        // every removal that does not come from a toast.
+        self.toasts.retain(|k, _| keys.contains(k.as_str()));
+        for p in &self.state.popups {
+            let life = p
+                .members
+                .first()
+                .map(|n| n.expire_timeout)
+                .filter(|ms| *ms > 0)
+                .map_or(DEFAULT_LIFE, |ms| Duration::from_millis(ms as u64));
+            let count = (p.count as usize).max(p.members.len());
+            let held = self.state.is_held(&p.key);
+            let t = self.toasts.entry(p.key.clone()).or_insert_with(|| Toast {
+                born: now,
+                exit_at: None,
+                pending_activate: None,
+                pending_dismiss: None,
+                color_copied: None,
+                expanded: false,
+                expand_from: 0.0,
+                expand_at: now - Duration::from_secs(1),
+                peek_at: None,
+                touched: p.touched,
+                deadline: Some(now + life),
+                life,
+                hovered: HashSet::new(),
+                expanded_on: String::new(),
+                held_sent: HashSet::new(),
+            });
+            t.life = life;
+            if t.touched != p.touched {
+                t.touched = p.touched;
+                // Activity during the exit: cancel it instead of taking the
+                // newcomer down with the group.
+                if t.exit_at.is_some() && t.pending_activate.is_none() && t.pending_dismiss.is_none() {
+                    t.exit_at = None;
+                    t.born = now;
+                }
+                // Restarts only a RUNNING timer: a group being read must not
+                // expire under the pointer.
+                if t.deadline.is_some() {
+                    t.deadline = Some(now + life);
+                }
+            }
+            if count > 1 {
+                t.peek_at.get_or_insert(now);
+            } else {
+                t.peek_at = None;
+                t.expanded = false;
+            }
+            // Held on any screen = paused everywhere; let go = a full life again.
+            if held {
+                t.deadline = None;
+            } else if t.deadline.is_none() && t.exit_at.is_none() {
+                t.deadline = Some(now + life);
+            }
+        }
+    }
+
+    fn start_exit(&mut self, key: &str, now: Instant) {
+        let Some(t) = self.toasts.get_mut(key) else { return };
+        if t.exit_at.is_some() {
+            return;
+        }
+        t.deadline = None;
+        t.exit_at = Some(now);
+        if !self.animations {
+            // No exit to play: done at the next reap.
+            t.exit_at = Some(now - Duration::from_secs(1));
+        }
+    }
+
+    /// Life timers that ran out start their exit; exits that played finish:
+    /// the group leaves the service's toasts, then the app opens.
+    fn reap(&mut self, now: Instant) {
+        let expired: Vec<String> =
+            self.toasts.iter().filter(|(_, t)| t.deadline.is_some_and(|d| now >= d) && t.exit_at.is_none()).map(|(k, _)| k.clone()).collect();
+        for k in expired {
+            self.start_exit(&k, now);
+        }
+        let done = Duration::from_millis(anim::EXIT + 20);
+        let finished: Vec<String> =
+            self.toasts.iter().filter(|(_, t)| t.exit_at.is_some_and(|at| now.duration_since(at) >= done)).map(|(k, _)| k.clone()).collect();
+        for k in finished {
+            let Some(t) = self.toasts.remove(&k) else { continue };
+            for output in &t.held_sent {
+                notifications::send(Command::HoldPopup { key: k.clone(), screen: output.clone(), held: false });
+            }
+            notifications::send(Command::DismissPopup(k));
+            if let Some(id) = t.pending_activate {
+                notifications::send(Command::Activate(id));
+            }
+            if let Some(id) = t.pending_dismiss {
+                notifications::send(Command::Dismiss(id));
+            }
+        }
+    }
+
+    /// A screenshot card's button (NotificationPill `shotAct`): every action
+    /// is on its way somewhere else, so the group steps aside; a trashed file
+    /// takes its notification with it.
+    fn shot_action(&mut self, key: &str, id: Id, action: &'static str, now: Instant) {
+        let Some(popup) = self.state.popups.iter().find(|p| p.key == key) else { return };
+        let Some(n) = popup.members.iter().find(|n| n.id == id) else { return };
+        let path = pill::shot_file_path(n);
+        let alone = (popup.count as usize).max(popup.members.len()) <= 1;
+        match action {
+            "open" => {
+                if let Some(t) = self.toasts.get_mut(key) {
+                    t.pending_activate = Some(id);
+                }
+            }
+            "folder" => {
+                if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    pill::spawn_detached("xdg-open", [dir.as_os_str()]);
+                }
+            }
+            "trash" => {
+                pill::spawn_detached("gio", [std::ffi::OsStr::new("trash"), path.as_os_str()]);
+                if !alone {
+                    notifications::send(Command::Dismiss(id));
+                    return;
+                }
+                if let Some(t) = self.toasts.get_mut(key) {
+                    t.pending_dismiss = Some(id);
+                }
+            }
+            _ => log::info!("notifications: screenshot {action} is not ported yet ({})", path.display()),
+        }
+        self.start_exit(key, now);
+    }
+
+    /// Tells the service which screens are reading the group (hovered or
+    /// expanded), only what changed.
+    fn send_holds(&mut self, key: &str) {
+        let Some(t) = self.toasts.get_mut(key) else { return };
+        let mut want: HashSet<String> = t.hovered.clone();
+        if t.expanded {
+            want.insert(t.expanded_on.clone());
+        }
+        if t.exit_at.is_some() {
+            want.clear();
+        }
+        for o in want.difference(&t.held_sent) {
+            notifications::send(Command::HoldPopup { key: key.to_string(), screen: o.clone(), held: true });
+        }
+        for o in t.held_sent.difference(&want) {
+            notifications::send(Command::HoldPopup { key: key.to_string(), screen: o.clone(), held: false });
+        }
+        t.held_sent = want;
+    }
+}
+
+fn copied(t: &Toast, id: Id) -> Option<&'static str> {
+    t.color_copied.and_then(|(cid, fmt)| (cid == id).then_some(fmt))
+}
+
+fn copy_msg(key: &str, id: Id) -> Box<dyn Fn(&'static str, String) -> Msg> {
+    let key = key.to_string();
+    Box::new(move |fmt, text| Msg::CopyColor { key: key.clone(), id, fmt, text })
+}
+
+fn shot_msg(key: &str, id: Id) -> Box<dyn Fn(&'static str) -> Msg> {
+    let key = key.to_string();
+    Box::new(move |action| Msg::ShotAction { key: key.clone(), id, action })
+}
+
+/// The service's state as messages. The service starts with the bar's
+/// subscriptions; give it a few seconds, then stop asking (without the
+/// service — the QML still owns notifications — nothing ever comes).
+fn state_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
+    cosmic::iced::stream::channel(4, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut rx = None;
+        for _ in 0..20 {
+            rx = notifications::watch();
+            if rx.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let Some(mut rx) = rx else { return };
+        loop {
+            let state = rx.borrow_and_update().clone();
+            if out.send(Msg::State(Box::new(state))).await.is_err() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use lume_shell_core::notifications::{AppInfo, Popup};
+
+    use super::*;
+
+    fn popup(key: &str, count: u32, touched: i64, expire: i32) -> Popup {
+        let n = Notification {
+            id: 1,
+            expire_timeout: expire,
+            app: AppInfo { key: key.into(), ..AppInfo::default() },
+            ..Notification::default()
+        };
+        Popup { key: key.into(), screen: "DP-1".into(), members: vec![Arc::new(n)], count, touched }
+    }
+
+    fn with(popups: Vec<Popup>) -> Toasts {
+        let mut t = Toasts { animations: true, monitors: vec!["DP-1".into()], ..Toasts::default() };
+        t.state.popups = popups;
+        t
+    }
+
+    #[test]
+    fn life_runs_out_then_the_exit_plays_then_it_goes() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("a", 1, 1, 0)]);
+        t.sync(now);
+        assert_eq!(t.toasts["a"].life, DEFAULT_LIFE);
+        t.reap(now + Duration::from_millis(4900));
+        assert!(t.toasts["a"].exit_at.is_none());
+        t.reap(now + Duration::from_millis(5000));
+        assert!(t.toasts["a"].exit_at.is_some());
+        t.reap(now + Duration::from_millis(5000 + anim::EXIT + 25));
+        assert!(t.toasts.is_empty());
+    }
+
+    #[test]
+    fn the_apps_timeout_and_activity_restart_only_a_running_timer() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("sys", 1, 1, 30_000)]);
+        t.sync(now);
+        assert_eq!(t.toasts["sys"].life, Duration::from_secs(30));
+        // Held: paused, activity does not restart it.
+        t.state.holds.insert("sys".into(), BTreeSet::from(["DP-1".to_string()]));
+        t.sync(now);
+        assert!(t.toasts["sys"].deadline.is_none());
+        t.state.popups = vec![popup("sys", 2, 2, 30_000)];
+        t.sync(now + Duration::from_secs(1));
+        assert!(t.toasts["sys"].deadline.is_none());
+        assert!(t.toasts["sys"].peek_at.is_some());
+        // Let go: a full life again.
+        t.state.holds.clear();
+        let later = now + Duration::from_secs(40);
+        t.sync(later);
+        assert_eq!(t.toasts["sys"].deadline, Some(later + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn activity_during_the_exit_cancels_it_unless_a_click_started_it() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("a", 1, 1, 0), popup("b", 1, 1, 0)]);
+        t.sync(now);
+        t.start_exit("a", now);
+        t.start_exit("b", now);
+        t.toasts.get_mut("b").unwrap().pending_activate = Some(1);
+        t.state.popups = vec![popup("a", 2, 2, 0), popup("b", 2, 2, 0)];
+        t.sync(now + Duration::from_millis(50));
+        assert!(t.toasts["a"].exit_at.is_none());
+        assert!(t.toasts["b"].exit_at.is_some());
+    }
+
+    #[test]
+    fn a_group_gone_from_the_service_goes_at_once() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("a", 1, 1, 0)]);
+        t.sync(now);
+        t.state.popups.clear();
+        t.sync(now);
+        assert!(t.toasts.is_empty());
+    }
+}

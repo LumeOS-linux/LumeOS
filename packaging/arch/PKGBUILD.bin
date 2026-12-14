@@ -1,0 +1,185 @@
+# Maintainer: LumeOS Contributors <https://github.com/gabrielrieger8-cmyk/LumeOS>
+pkgname=lumeos-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Modern Wayland desktop shell and native application suite for Hyprland (prebuilt binary)"
+arch=('x86_64')
+_repo="${LUMEOS_REPO:-gabrielrieger8-cmyk/LumeOS}"
+url="https://github.com/${_repo}"
+license=('GPL-3.0-only')
+provides=('lumeos')
+conflicts=('lumeos' 'lumeos-git')
+options=('!strip' '!debug')
+depends=(
+  'hyprland'
+  'networkmanager'
+  'bluez'
+  'bluez-utils'
+  'pipewire'
+  'wireplumber'
+  'wl-clipboard'
+  'cliphist'
+  'grim'
+  'slurp'
+  'gstreamer'
+  'gst-plugins-base'
+  'gst-plugins-good'
+  'libqalculate'
+  'libheif'
+  'fd'
+  'fzf'
+  'xdg-desktop-portal'
+  'xdg-desktop-portal-hyprland'
+  'wayland'
+  'libxkbcommon'
+  'vulkan-icd-loader'
+  'fontconfig'
+  'python'
+)
+optdepends=(
+  'hyprpaper: wallpaper management for the Hyprland preset'
+  'hyprlock: lock screen integration'
+  'hypridle: automatic idle lock and suspend'
+  'brightnessctl: laptop display backlight controls'
+  'playerctl: MPRIS media player controls'
+  'ttf-material-symbols-variable: shell icon glyphs'
+  'adwaita-fonts: recommended UI typography'
+  'ttf-jetbrains-mono-nerd: monospace and tray glyphs'
+  'noto-fonts-emoji: emoji picker rendering'
+  'kvantum: Qt/Kvantum theme integration'
+  'qt6ct: Qt6 style configuration'
+  'xsettingsd: XWayland GTK theme sync'
+  'python-pillow: icon overlay generator'
+  'librsvg: SVG rendering for icon theme overlay'
+)
+source=("lumeos-${pkgver}-x86_64-linux.tar.zst::https://github.com/${_repo}/releases/download/v${pkgver}/lumeos-x86_64-linux.tar.zst")
+# Update via `updpkgsums` (or CI release workflow) when cutting a release
+sha256sums=('SKIP')
+
+_binaries=(
+  lume-bar
+  lume-launcher-ui
+  lume-launcherd
+  lume-settings
+  lume-monitor
+  lume-files
+  lume-term
+  lume-edit
+  lume-player
+  lume-viewer
+  lume-calc
+  lume-cosmic-theme
+)
+
+package() {
+  local root="$srcdir"
+  if [[ ! -d "$root/bin" ]]; then
+    local sub
+    sub="$(find "$srcdir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | head -n 1 || true)"
+    if [[ -n "$sub" && -d "$sub/bin" ]]; then
+      root="$sub"
+    fi
+  fi
+
+  cd "$root"
+  shopt -s nullglob
+
+  # Binaries
+  install -dm755 "$pkgdir/usr/bin"
+  for bin in "${_binaries[@]}"; do
+    if [[ -f "bin/$bin" ]]; then
+      install -Dm755 "bin/$bin" "$pkgdir/usr/bin/$bin"
+    elif [[ -f "$bin" ]]; then
+      install -Dm755 "$bin" "$pkgdir/usr/bin/$bin"
+    fi
+  done
+
+  # Desktop entries
+  install -dm755 "$pkgdir/usr/share/applications"
+  for f in share/applications/org.lumeos.*.desktop apps/lume-*/data/org.lumeos.*.desktop; do
+    sed -E \
+      -e 's|@BINDIR@|/usr/bin|g' \
+      -e 's|%h/\.local/bin/|/usr/bin/|g' \
+      -e 's|/home/[^/]+/\.local/bin/|/usr/bin/|g' \
+      "$f" > "$pkgdir/usr/share/applications/$(basename "$f")"
+    chmod 644 "$pkgdir/usr/share/applications/$(basename "$f")"
+  done
+
+  # D-Bus services and portal systemd unit
+  install -dm755 "$pkgdir/usr/share/dbus-1/services" "$pkgdir/usr/lib/systemd/user"
+  for f in share/dbus-1/services/*.service apps/lume-*/data/*.service; do
+    local base
+    base="$(basename "$f")"
+    if [[ "$base" == xdg-desktop-portal-*.service ]]; then
+      sed -E \
+        -e 's|@BINDIR@|/usr/bin|g' \
+        -e 's|%h/\.local/bin/|/usr/bin/|g' \
+        -e 's|/home/[^/]+/\.local/bin/|/usr/bin/|g' \
+        "$f" > "$pkgdir/usr/lib/systemd/user/$base"
+      chmod 644 "$pkgdir/usr/lib/systemd/user/$base"
+    else
+      sed -E \
+        -e 's|@BINDIR@|/usr/bin|g' \
+        -e 's|%h/\.local/bin/|/usr/bin/|g' \
+        -e 's|/home/[^/]+/\.local/bin/|/usr/bin/|g' \
+        "$f" > "$pkgdir/usr/share/dbus-1/services/$base"
+      chmod 644 "$pkgdir/usr/share/dbus-1/services/$base"
+    fi
+  done
+
+  # XDG Desktop Portal registration
+  for portal in share/xdg-desktop-portal/portals/lume-files.portal apps/lume-files/data/lume-files.portal; do
+    if [[ -f "$portal" ]]; then
+      install -Dm644 "$portal" "$pkgdir/usr/share/xdg-desktop-portal/portals/lume-files.portal"
+      break
+    fi
+  done
+
+  # Systemd user units
+  for f in systemd/*.service systemd/*.path lib/systemd/user/*.service lib/systemd/user/*.path; do
+    local base
+    base="$(basename "$f")"
+    sed -E \
+      -e 's|@BINDIR@|/usr/bin|g' \
+      -e 's|@SCRIPTDIR@|/usr/share/lumeos/scripts|g' \
+      -e 's|%h/\.local/bin/|/usr/bin/|g' \
+      -e 's|/home/[^/]+/\.local/bin/|/usr/bin/|g' \
+      -e 's|%h/\.local/share/lumeos/scripts/|/usr/share/lumeos/scripts/|g' \
+      "$f" > "$pkgdir/usr/lib/systemd/user/$base"
+    chmod 644 "$pkgdir/usr/lib/systemd/user/$base"
+  done
+
+  # Helper scripts
+  install -dm755 "$pkgdir/usr/share/lumeos/scripts"
+  for f in scripts/* share/lumeos/scripts/*; do
+    [[ -f "$f" ]] || continue
+    install -Dm755 "$f" "$pkgdir/usr/share/lumeos/scripts/$(basename "$f")"
+  done
+  for cli in lume-doctor toggle-theme lume-accent-sync; do
+    if [[ -f "$pkgdir/usr/share/lumeos/scripts/$cli" ]]; then
+      ln -sf "/usr/share/lumeos/scripts/$cli" "$pkgdir/usr/bin/$cli"
+    fi
+  done
+
+  # Theme & Hyprland presets
+  for d in themes share/lumeos/themes; do
+    if [[ -d "$d" ]]; then
+      install -dm755 "$pkgdir/usr/share/lumeos/themes"
+      cp -a "$d/." "$pkgdir/usr/share/lumeos/themes/"
+      break
+    fi
+  done
+  for d in hypr share/lumeos/hypr; do
+    if [[ -d "$d" ]]; then
+      install -dm755 "$pkgdir/usr/share/lumeos/hypr"
+      cp -a "$d/." "$pkgdir/usr/share/lumeos/hypr/"
+      break
+    fi
+  done
+  shopt -u nullglob
+
+  # License
+  if [[ -f LICENSE ]]; then
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+}

@@ -1,0 +1,648 @@
+//! Native LumeOS Inline Pop-Up Dropdown backed by a real Wayland `xdg_popup`:
+//! - Closed: borderless inline option label + 22 px soft circular `⌃⌄` button.
+//! - Open: dedicated Wayland `xdg_popup` (`grab: true`) with fixed 224 px width,
+//!   16 px rounded corners, crisp macOS 1 px outer border, frosted translucent
+//!   glass blurred live by Hyprland (`decoration:blur:popups = true`), leading
+//!   `✓` checkmark column, smooth wheel scrolling, and full keyboard navigation.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use cosmic::Element;
+use cosmic::iced::advanced::layout::{self, Layout};
+use cosmic::iced::advanced::renderer::{self, Renderer as _};
+use cosmic::iced::advanced::widget::{Tree, Widget, tree};
+use cosmic::iced::advanced::{Clipboard, Shell};
+use cosmic::iced::font::Weight;
+use cosmic::iced::mouse;
+use cosmic::iced::platform_specific::runtime::wayland::popup::{SctkPopupSettings, SctkPositioner};
+use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::{
+    Alignment, Background, Border, Color, Event, Length, Limits, Padding, Rectangle, Size, window,
+};
+use cosmic::widget;
+use lume_ui::shell::fast_wheel::fast_wheel;
+use tokio::sync::mpsc;
+
+use crate::look::Look;
+use crate::widgets::{plain, text as styled_text};
+
+const MENU_PAD: f32 = 5.0;
+const ROW_H: f32 = 30.0;
+const ROW_GAP: f32 = 1.0;
+const MENU_RADIUS: f32 = 13.0;
+const ROW_RADIUS: f32 = 8.0;
+const CHECK_COL_W: f32 = 14.0;
+/// Uniform fixed width for every dropdown popup regardless of option text.
+const MENU_W: f32 = 224.0;
+const MAX_MENU_H: f32 = 320.0;
+const TRIGGER_FONT_SIZE: f32 = 13.5;
+const FONT_SIZE: f32 = 13.0;
+const TYPEAHEAD_TIMEOUT: Duration = Duration::from_millis(700);
+
+const CHEVRON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="12" viewBox="0 0 12 14" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 5.2L6 2.4L8.8 5.2"/><path d="M3.2 8.8L6 11.6L8.8 8.8"/></svg>"##;
+const CHECK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.4L4.7 9L10 3.2"/></svg>"##;
+
+static NEXT_SELECT_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_SELECT_ID: AtomicU64 = AtomicU64::new(0);
+static OPEN_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<OpenRequest>>>> = OnceLock::new();
+static RESULTS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+
+/// Marks which `LumeSelect` trigger currently owns the open popup (0 = none),
+/// so its circular chevron well highlights in accent blue matching `.lume-select.open`.
+pub fn set_active_select(select_id: Option<u64>) {
+    ACTIVE_SELECT_ID.store(select_id.unwrap_or(0), Ordering::Relaxed);
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenRequest {
+    pub select_id: u64,
+    pub trigger: Rectangle,
+    pub labels: Vec<String>,
+    pub selected: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PopupState {
+    pub id: window::Id,
+    pub scroll_id: widget::Id,
+    pub select_id: u64,
+    pub labels: Vec<String>,
+    pub selected: Option<usize>,
+    pub hovered: Option<usize>,
+    pub typeahead: String,
+    pub typeahead_at: Option<Instant>,
+}
+
+impl PopupState {
+    pub fn new(id: window::Id, req: OpenRequest) -> Self {
+        Self {
+            id,
+            scroll_id: widget::Id::unique(),
+            select_id: req.select_id,
+            labels: req.labels,
+            selected: req.selected,
+            hovered: req.selected,
+            typeahead: String::new(),
+            typeahead_at: None,
+        }
+    }
+
+    /// Computes the vertical scroll offset that brings `index` cleanly into the
+    /// visible popup viewport (centered when possible).
+    pub fn scroll_offset_for(&self, index: usize) -> f32 {
+        scroll_offset_for(index, self.labels.len())
+    }
+
+    /// macOS-style type-ahead jump: typing a prefix matches the first option
+    /// starting with that prefix (case-insensitive); repeating the same single
+    /// letter cycles through every option starting with that letter.
+    pub fn type_char(&mut self, text: &str, now: Instant) -> Option<usize> {
+        let lower = text.to_lowercase();
+        if lower.is_empty() || self.labels.is_empty() {
+            return None;
+        }
+        let expired = self.typeahead_at.is_none_or(|t| now.saturating_duration_since(t) > TYPEAHEAD_TIMEOUT);
+        if expired {
+            self.typeahead.clear();
+        }
+        self.typeahead_at = Some(now);
+
+        let n = self.labels.len();
+        let current = self.hovered.or(self.selected);
+        let matches_prefix = |idx: usize, prefix: &str| self.labels[idx].to_lowercase().starts_with(prefix);
+
+        // Repeating the same single character cycles through all items with that initial.
+        if self.typeahead == lower && lower.chars().count() == 1 {
+            let start = current.map_or(0, |i| (i + 1) % n);
+            for step in 0..n {
+                let idx = (start + step) % n;
+                if matches_prefix(idx, &lower) {
+                    self.hovered = Some(idx);
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
+
+        // Try extending the multi-character prefix first.
+        let mut candidate = self.typeahead.clone();
+        candidate.push_str(&lower);
+        if let Some(idx) = (0..n).find(|&i| matches_prefix(i, &candidate)) {
+            self.typeahead = candidate;
+            self.hovered = Some(idx);
+            return Some(idx);
+        }
+
+        // Fall back to starting a fresh prefix with the newly typed character.
+        self.typeahead = lower;
+        let start = current.map_or(0, |i| (i + 1) % n);
+        for step in 0..n {
+            let idx = (start + step) % n;
+            if matches_prefix(idx, &self.typeahead) {
+                self.hovered = Some(idx);
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn backspace_typeahead(&mut self) {
+        self.typeahead.pop();
+        if self.typeahead.is_empty() {
+            self.typeahead_at = None;
+        }
+    }
+}
+
+/// Vertical scroll offset that centers `index` inside the scrollable menu.
+pub fn scroll_offset_for(index: usize, count: usize) -> f32 {
+    let step = ROW_H + ROW_GAP;
+    let total = if count == 0 { 0.0 } else { count as f32 * step - ROW_GAP };
+    let inner_h = (MAX_MENU_H - 2.0 * MENU_PAD).max(ROW_H);
+    let max_scroll = (total - inner_h).max(0.0);
+    let row_y = index as f32 * step;
+    (row_y - inner_h / 2.0 + ROW_H / 2.0).clamp(0.0, max_scroll)
+}
+
+/// Subscription stream delivering dropdown open requests to the app root.
+pub fn requests() -> impl cosmic::iced::futures::Stream<Item = OpenRequest> {
+    cosmic::iced::stream::channel(8, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let slot = OPEN_TX.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap() = Some(tx);
+        }
+        while let Some(req) = rx.recv().await {
+            if out.send(req).await.is_err() {
+                break;
+            }
+        }
+        std::future::pending().await
+    })
+}
+
+fn send_open(req: OpenRequest) {
+    if let Some(slot) = OPEN_TX.get()
+        && let Ok(guard) = slot.lock()
+        && let Some(tx) = guard.as_ref()
+    {
+        let _ = tx.send(req);
+    }
+}
+
+/// Records the chosen option index for `select_id` so its trigger widget
+/// publishes the page's typed message on the next update cycle.
+pub fn put_result(select_id: u64, index: usize) {
+    let map = RESULTS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap().insert(select_id, index);
+}
+
+fn take_result(select_id: u64) -> Option<usize> {
+    let map = RESULTS.get()?;
+    map.lock().ok()?.remove(&select_id)
+}
+
+/// Builds Wayland `SctkPopupSettings` anchoring the blurred `xdg_popup` cleanly
+/// 6 px below and right-aligned with the trigger (`docs/dropdown-lume.html`).
+pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenRequest) -> SctkPopupSettings {
+    let step = ROW_H + ROW_GAP;
+    let content_h = if req.labels.is_empty() { ROW_H } else { req.labels.len() as f32 * step - ROW_GAP };
+    let total_h = content_h + 2.0 * MENU_PAD;
+    let h = total_h.clamp(ROW_H + 2.0 * MENU_PAD, MAX_MENU_H).round();
+    let w = MENU_W.round();
+
+    let x = req.trigger.x.round() as i32;
+    let y = req.trigger.y.round() as i32;
+    let tw = req.trigger.width.max(1.0).round() as i32;
+    let th = req.trigger.height.max(1.0).round() as i32;
+
+    use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{
+        Anchor, Gravity,
+    };
+    let positioner = SctkPositioner {
+        size: Some((w as u32, h as u32)),
+        size_limits: Limits::NONE.min_width(w).max_width(w).min_height(h).max_height(h),
+        anchor_rect: Rectangle { x, y, width: tw, height: th },
+        anchor: Anchor::BottomRight,
+        gravity: Gravity::BottomLeft,
+        offset: (0, 6),
+        // Slide X/Y + Flip X/Y (xdg_positioner::ConstraintAdjustment bitmask = 15).
+        constraint_adjustment: 15,
+        reactive: true,
+    };
+
+    SctkPopupSettings {
+        parent,
+        id: popup_id,
+        positioner,
+        parent_size: None,
+        grab: true,
+        close_with_children: false,
+        input_zone: None,
+    }
+}
+
+/// Renders the dedicated Wayland `xdg_popup` surface matching `docs/dropdown-lume.html`
+/// (`Circular` chevron well + `Hover Sutil` soft frosted veil, 13 px menu radius,
+/// 5 px padding, 30 px rows, 8 px radius, unified frosted glass transparency).
+pub fn popup_view<'a, M: Clone + 'static>(
+    state: &'a PopupState,
+    look: &Look,
+    shell_opacity: f32,
+    blur_enabled: bool,
+    on_hover: impl Fn(Option<usize>) -> M + 'a,
+    on_pick: impl Fn(usize) -> M + 'a,
+) -> Element<'a, M> {
+    let dark = look.dark;
+    let surface = lume_ui::palette::PopupSurface::new(dark, shell_opacity, blur_enabled);
+    let menu_bg = surface.bg;
+    let menu_edge = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.14)
+    };
+    // Hover Sutil (`html[data-hover="soft"] .lume-opt:hover` in dropdown-lume.html).
+    let row_hover_bg = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.06)
+    };
+    let fg = look.fg;
+
+    let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(state.labels.len());
+    for (i, label) in state.labels.iter().enumerate() {
+        let is_hovered = state.hovered == Some(i);
+        let is_selected = state.selected == Some(i);
+
+        let check: Element<'a, M> = if is_selected {
+            widget::svg(widget::svg::Handle::from_memory(CHECK_SVG))
+                .width(11)
+                .height(11)
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |_| {
+                    cosmic::iced::widget::svg::Style { color: Some(fg) }
+                })))
+                .into()
+        } else {
+            widget::Space::new().width(0).height(0).into()
+        };
+
+        let label_el = styled_text::<M>(
+            label.as_str(),
+            FONT_SIZE,
+            fg,
+            if is_selected { Weight::Medium } else { Weight::Normal },
+        )
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+
+        let line = widget::row::with_children(vec![
+            widget::container(check).width(CHECK_COL_W).center_x(CHECK_COL_W).into(),
+            widget::container(label_el).width(Length::Fill).clip(true).into(),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let plate = widget::container(line)
+            .width(Length::Fill)
+            .height(ROW_H)
+            .padding(Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 8.0 })
+            .align_y(Alignment::Center)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                cosmic::iced::widget::container::Style {
+                    background: is_hovered.then_some(Background::Color(row_hover_bg)),
+                    border: Border { radius: ROW_RADIUS.into(), ..Default::default() },
+                    ..Default::default()
+                }
+            })));
+
+        rows.push(
+            widget::mouse_area(plate)
+                .interaction(mouse::Interaction::Pointer)
+                .on_enter(on_hover(Some(i)))
+                .on_press(on_pick(i))
+                .into(),
+        );
+    }
+
+    let list_col: Element<'a, M> = widget::column::with_children(rows)
+        .spacing(ROW_GAP)
+        .width(Length::Fill)
+        .into();
+    let step = ROW_H + ROW_GAP;
+    let content_h = if state.labels.is_empty() { 0.0 } else { state.labels.len() as f32 * step - ROW_GAP };
+    let total_h = content_h + 2.0 * MENU_PAD;
+    let body: Element<'a, M> = if total_h > MAX_MENU_H {
+        fast_wheel(list_col).id(state.scroll_id.clone()).height(Length::Fill).into()
+    } else {
+        list_col
+    };
+
+    let inner = widget::container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(MENU_PAD)
+        .clip(true);
+
+    widget::mouse_area(
+        widget::container(inner)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(menu_bg)),
+                    text_color: Some(fg),
+                    border: Border { radius: MENU_RADIUS.into(), width: 1.0, color: menu_edge },
+                    ..Default::default()
+                }
+            }))),
+    )
+    .on_exit(on_hover(None))
+    .into()
+}
+
+pub fn lume_select<'a, S, M>(
+    options: &'a [S],
+    icons: Option<&'a [widget::icon::Handle]>,
+    selected: Option<usize>,
+    on_select: impl Fn(usize) -> M + 'static,
+    look: &Look,
+) -> Element<'a, M>
+where
+    S: AsRef<str> + 'a,
+    M: Clone + 'static,
+{
+    let labels: Vec<String> = options.iter().map(|s| s.as_ref().to_string()).collect();
+    let current_label = selected
+        .and_then(|i| labels.get(i))
+        .map(String::as_str)
+        .unwrap_or(if icons.is_some() { "" } else { "—" });
+
+    let mut trigger_parts: Vec<Element<'a, M>> = Vec::with_capacity(3);
+    if let Some(ic_slice) = icons {
+        let icon_handle = selected
+            .and_then(|i| ic_slice.get(i).cloned())
+            .unwrap_or_else(|| crate::icons::app_icon("application-x-executable"));
+        trigger_parts.push(widget::icon(icon_handle).size(18).into());
+    }
+    if !current_label.is_empty() {
+        trigger_parts.push(
+            styled_text::<M>(current_label.to_string(), TRIGGER_FONT_SIZE, look.fg, Weight::Medium)
+                .wrapping(Wrapping::None)
+                .into(),
+        );
+    }
+    trigger_parts.push(caret(look, 1.0));
+
+    let trigger: Element<'a, M> = widget::container(
+        widget::row::with_children(trigger_parts)
+            .spacing(8)
+            .align_y(Alignment::Center),
+    )
+    .height(30)
+    .padding(Padding { top: 4.0, right: 4.0, bottom: 4.0, left: 10.0 })
+    .align_y(Alignment::Center)
+    .into();
+
+    Element::new(LumeSelect {
+        trigger,
+        labels,
+        selected,
+        on_select: Box::new(on_select),
+        look: *look,
+    })
+}
+
+/// The LumeOS inline pop-up badge (`docs/dropdown-lume.html` Circular variant):
+/// 22×22 circular well with subtle 1 px border and crisp `⌃⌄` SVG.
+pub fn caret<'a, M: 'a>(look: &Look, alpha: f32) -> Element<'a, M> {
+    let (badge, edge) = if look.dark {
+        (Color::from_rgba(1.0, 1.0, 1.0, 0.09), Color::from_rgba(1.0, 1.0, 1.0, 0.11))
+    } else {
+        (Color::from_rgba(0.059, 0.090, 0.165, 0.06), Color::from_rgba(0.059, 0.090, 0.165, 0.09))
+    };
+    let badge = Color { a: badge.a * alpha, ..badge };
+    let edge = Color { a: edge.a * alpha, ..edge };
+    let ink = Color { a: alpha, ..look.fg };
+    let glyph = widget::svg(widget::svg::Handle::from_memory(CHEVRON_SVG))
+        .width(11)
+        .height(12)
+        .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |_| cosmic::iced::widget::svg::Style {
+            color: Some(ink),
+        })));
+    plain(
+        widget::container(glyph).center(22),
+        badge,
+        Border { radius: 11.0.into(), width: 1.0, color: edge },
+    )
+    .width(22)
+    .height(22)
+    .into()
+}
+
+struct State {
+    id: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { id: NEXT_SELECT_ID.fetch_add(1, Ordering::Relaxed) }
+    }
+}
+
+struct LumeSelect<'a, M> {
+    trigger: Element<'a, M>,
+    labels: Vec<String>,
+    selected: Option<usize>,
+    on_select: Box<dyn Fn(usize) -> M>,
+    look: Look,
+}
+
+impl<'a, M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for LumeSelect<'a, M> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Fixed(30.0))
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.trigger)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.trigger));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.trigger.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_ref::<State>();
+        let is_open = ACTIVE_SELECT_ID.load(Ordering::Relaxed) == state.id;
+        let bounds = layout.bounds();
+        if cursor.is_over(bounds) || is_open {
+            let hover_bg = if self.look.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.045)
+            };
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: Border { radius: 9.0.into(), ..Default::default() },
+                    ..Default::default()
+                },
+                Background::Color(hover_bg),
+            );
+        }
+        self.trigger.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        if is_open {
+            // Paint the open accent circle over the 22×22 circular well (matching `.lume-select.open .lume-chev-well`).
+            let well = Rectangle {
+                x: bounds.x + bounds.width - 4.0 - 22.0,
+                y: bounds.y + (bounds.height - 22.0) * 0.5,
+                width: 22.0,
+                height: 22.0,
+            };
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: well,
+                    border: Border { radius: 11.0.into(), ..Default::default() },
+                    ..Default::default()
+                },
+                Background::Color(self.look.accent),
+            );
+            // Re-draw white chevron glyph centered in the accent circle.
+            let icon_bounds = Rectangle {
+                x: well.x + (22.0 - 11.0) * 0.5,
+                y: well.y + (22.0 - 12.0) * 0.5,
+                width: 11.0,
+                height: 12.0,
+            };
+            use cosmic::iced::advanced::svg::Renderer as _;
+            renderer.draw_svg(
+                cosmic::iced::advanced::svg::Svg {
+                    handle: widget::svg::Handle::from_memory(CHEVRON_SVG),
+                    color: Some(Color::WHITE),
+                    rotation: cosmic::iced::Radians(0.0),
+                    opacity: 1.0,
+                    border_radius: [0.0; 4],
+                },
+                icon_bounds,
+                well,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &cosmic::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        _viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<State>();
+        // Deliver any selection picked in the Wayland `xdg_popup` immediately.
+        if let Some(chosen) = take_result(state.id) {
+            shell.publish((self.on_select)(chosen));
+            shell.request_redraw();
+        }
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
+            if cursor.is_over(layout.bounds()) && !self.labels.is_empty() {
+                // Convert virtual (unscrolled FastWheel) layout bounds into
+                // true window-relative coordinates for Wayland xdg_positioner.
+                let b = layout.bounds();
+                let v = layout.virtual_offset();
+                let trigger = Rectangle { x: b.x - v.x, y: b.y - v.y, width: b.width, height: b.height };
+                send_open(OpenRequest {
+                    select_id: state.id,
+                    trigger,
+                    labels: self.labels.clone(),
+                    selected: self.selected,
+                });
+                shell.capture_event();
+                shell.request_redraw();
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        if cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_popup() -> PopupState {
+        PopupState::new(
+            window::Id::unique(),
+            OpenRequest {
+                select_id: 1,
+                trigger: Rectangle::default(),
+                labels: vec![
+                    "Adwaita Sans".into(),
+                    "Geist Mono".into(),
+                    "Inter".into(),
+                    "Noto Sans".into(),
+                    "Noto Serif".into(),
+                    "SF Mono".into(),
+                    "SF Pro Text".into(),
+                ],
+                selected: Some(0),
+            },
+        )
+    }
+
+    #[test]
+    fn typeahead_jumps_prefixes_and_cycles_single_letter() {
+        let mut pop = sample_popup();
+        let t0 = Instant::now();
+        // Single letter jumps to first match ("Noto Sans").
+        assert_eq!(pop.type_char("n", t0), Some(3));
+        // Repeating same single letter cycles to next match ("Noto Serif").
+        assert_eq!(pop.type_char("n", t0 + Duration::from_millis(120)), Some(4));
+        // Multi-character prefix ("sf p") jumps straight to "SF Pro Text".
+        let t1 = t0 + Duration::from_millis(1000);
+        assert_eq!(pop.type_char("s", t1), Some(5));
+        assert_eq!(pop.type_char("f", t1 + Duration::from_millis(80)), Some(5));
+        assert_eq!(pop.type_char(" ", t1 + Duration::from_millis(160)), Some(5));
+        assert_eq!(pop.type_char("p", t1 + Duration::from_millis(240)), Some(6));
+    }
+}

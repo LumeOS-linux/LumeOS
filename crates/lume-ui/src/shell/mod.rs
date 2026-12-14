@@ -1,0 +1,13 @@
+//! The shell's common widgets (lumeos's components/*.qml and the
+//! Settings controls), drawn with [`crate::palette::Palette`] and timed by
+//! [`crate::anim`]. Each file is one widget family.
+
+pub mod card;
+pub mod edge_fade;
+pub mod fast_wheel;
+pub mod menu_plate;
+pub mod row;
+pub mod select;
+pub mod slider;
+pub mod stepper;
+pub mod switch;

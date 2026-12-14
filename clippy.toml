@@ -1,0 +1,9 @@
+# Every scrollable scrolls as the shell's FastWheel: build them with
+# lume_ui::scroll (crates/lume-ui/src/scroll.rs), never with these directly.
+disallowed-methods = [
+    { path = "cosmic::widget::scrollable::vertical", reason = "use lume_ui::scroll (FastWheel)" },
+    { path = "cosmic::widget::scrollable::horizontal", reason = "use lume_ui::scroll (FastWheel)" },
+    { path = "iced_widget::helpers::scrollable", reason = "use lume_ui::scroll (FastWheel)" },
+    { path = "iced_widget::scrollable::Scrollable::new", reason = "use lume_ui::scroll (FastWheel)" },
+    { path = "iced_widget::scrollable::Scrollable::with_direction", reason = "use lume_ui::scroll (FastWheel)" },
+]

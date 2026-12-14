@@ -1,0 +1,862 @@
+/* gtk.css ESCRITO À MÃO (23/11/2026): ajustes pequenos sobre o Adwaita padrão. Nada de tema
+   inteiro aqui: o tema macOS gerado (622 KB) deixava os apps 2-3x mais lentos. Não citar neste
+   arquivo a marca do gerador do toggle-theme, senão ele aposenta o arquivo. */
+
+/* Switch menor (pedido: "os toggles são grandes demais"). Padrão do libadwaita: 46x26 px. */
+switch {
+  padding: 2px;
+  border-radius: 999px;
+  /* Sistema de design (27/11): interruptor 36x20 (pino de 16 + 2 de cada lado) e linha fina,
+     como tudo que tem superfície própria. */
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-color);
+}
+switch > slider {
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  border-radius: 999px;
+}
+switch > image {
+  -gtk-icon-size: 10px;
+}
+
+
+/* Botões dos diálogos de alerta (AdwAlertDialog: "Change Tab Title" do Ghostty, confirmações)
+   menores (pedido: "exageradamente grandes"). Padrão do libadwaita 1.10: 100x44 px. */
+dialog.alert .response-area > button {
+  min-height: 18px;
+  min-width: 48px;
+  /* 5 px em cima e embaixo (27/11, pedido: "um pouquinho mais altos"; era 3). */
+  padding: 5px 10px;
+  /* Vão entre os botões 12 -> 8 px (27/11, pedido: "diminua um pouco o gap"). O vão é FIXO no código
+     (AdwAlertDialog: BUTTON_SPACING = 12), sem CSS: a margem negativa faz o libadwaita reservar 4 px a
+     menos por botão e a caixa desenhada avança 2 px em cada vão, no mesmo tamanho. */
+  margin-top: -2px;
+  margin-bottom: -2px;
+  /* Slightly smaller button text (~0.9em of UI font). */
+  font-size: 0.9em;
+  border-radius: 7px;   /* 7 = canto de todo controle (sistema de design, 27/11); era 6 */
+}
+/* Laterais largas = botões mais estreitos (24/11, pedido: "diminua a largura desses botões"): os
+   botões dividem a área toda entre si, então o padding lateral é o que define a largura.
+   Medido num diálogo de 2 botões: 12 px -> 140 px cada; 56 px -> ~88 px. */
+dialog.alert .response-area {
+  /* 20 nas laterais desde 27/11 (era 40): o cartão encolheu 20 de cada lado, os botões mantêm a largura. */
+  /* embaixo 14 (era 12): o último botão invade 2 px dela pela margem negativa. */
+  padding: 8px 20px 14px 20px;
+}
+
+/* Itens das barras laterais em lista (Files: Home, Recent...; Configurações e outros) mais baixos
+   (27/11, pedido: "a altura dessa seleção aqui também quero menor", apontando o Home selecionado do
+   Files). A lateral do Files não é AdwSidebar (regra "Itens da barra lateral", mais abaixo): é a placessidebar, com linhas de lista
+   `.navigation-sidebar`. Padrão do libadwaita: 36 px (+2 de margem embaixo); fica 28, como a do AdwSidebar.
+   Linha com conteúdo maior (duas linhas de texto) cresce sozinha: é só altura MÍNIMA. */
+.navigation-sidebar > row {
+  min-height: 28px;
+}
+/* Botão de ejetar das unidades montadas no Files (padrão 34): senão ele segura a linha alta. */
+/* Spacing between sidebar items matching LumeOS Settings sidebar. */
+placessidebar .navigation-sidebar > row {
+  margin-bottom: 6px;
+  /* Sidebar font size matching LumeOS Settings sidebar (9.375pt). */
+  font-size: 9.375pt;
+}
+placessidebar .navigation-sidebar > separator {
+  margin-top: 3px;
+  margin-bottom: 9px;
+}
+placessidebar .navigation-sidebar > row button.sidebar-button {
+  min-height: 22px;
+  min-width: 22px;
+  padding: 0;
+}
+
+/* Barra de caminho do Nautilus um pouco mais baixa (pedido: "diminua levemente a altura").
+   Padrão: ~34 px (botão ⋯ de 34 e botões de pasta com margem 3). */
+.nautilus-pathbar > menubutton > button {
+  min-height: 22px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+.nautilus-path-button {
+  min-height: 22px;
+  margin-top: 3px;
+  margin-bottom: 3px;
+}
+
+/* Abas (AdwTabBar: abas do Nautilus e a barra do topo do Ghostty) mais baixas
+   (pedido: "diminua a altura"). Padrão do libadwaita: barra de 47 px, aba de 34. */
+tabbar tabbox {
+  min-height: 24px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+tabbar tab {
+  min-height: 24px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+tabbar tab .tab-close-button {
+  min-height: 18px;
+  min-width: 18px;
+  padding: 1px;
+}
+
+/* Itens da barra lateral (AdwSidebar: Nautilus e outros) mais baixos. Padrão: linha de 36 px
+   (caixa de 36 + 3 de cada lado). */
+sidebar .navigation-sidebar > row {
+  min-height: 28px;
+}
+sidebar .navigation-sidebar > row > box {
+  min-height: 26px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+/* Borda dos popups (menus, popovers) levemente mais visível e OPACA (pedido: "só mudamos a cor").
+   Padrão do libadwaita: linha preta a 5%, que some no escuro. Aqui é o fundo do popup misturado com
+   preto (claro) ou branco (escuro), sem transparência: o que está atrás não aparece na linha.
+   As sombras são as do padrão. */
+popover:not(.touch-selection):not(.magnifier) > contents {
+  box-shadow: 0 0 0 var(--hairline) color-mix(in srgb, var(--popover-bg-color) 84%, black),
+              0 1px 5px 1px RGB(0 0 0 / 9%),
+              0 2px 14px 3px RGB(0 0 0 / 5%);
+}
+popover:not(.touch-selection):not(.magnifier) > arrow {
+  border-color: color-mix(in srgb, var(--popover-bg-color) 84%, black);
+}
+@media (prefers-color-scheme: dark) {
+  popover:not(.touch-selection):not(.magnifier) > contents {
+    box-shadow: 0 0 0 var(--hairline) color-mix(in srgb, var(--popover-bg-color) 84%, white),
+                0 1px 5px 1px RGB(0 0 0 / 9%),
+                0 2px 14px 3px RGB(0 0 0 / 5%);
+  }
+  popover:not(.touch-selection):not(.magnifier) > arrow {
+    border-color: color-mix(in srgb, var(--popover-bg-color) 84%, white);
+  }
+}
+
+/* Avisos flutuantes (AdwToast: "Reloaded the configuration" do Ghostty, "arquivo apagado" do
+   Nautilus) um pouco mais baixos (pedido). Padrão: 46 px (botão de 34 + 6 de cada lado). */
+toast {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+toast > button.circular {
+  min-height: 24px;
+  min-width: 24px;
+  padding: 0;
+}
+toast > button.text-button {
+  min-height: 24px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+/* Cartão dos diálogos de alerta mais estreito (24/11, pedido: "a largura do popup pode diminuir").
+   A largura NÃO é CSS: o libadwaita prende o diálogo entre 300 e 372 px no código (AdwAlertDialog,
+   DIALOG_MIN_WIDTH/DIALOG_MAX_WIDTH). Então o fundo sai da `sheet` (que tem essa largura presa) e vai
+   para a peça de dentro, com margem lateral: o cartão visível fica 72 px mais estreito
+   (372 -> 300, 300 -> 228). Sombras copiadas da `floating-sheet > sheet` do libadwaita 1.10. */
+dialog.alert.floating sheet {
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+dialog.alert.floating sheet > widget > widget > windowhandle {
+  /* 56 desde 27/11 (era 36; pedido: "encurte mais o popup"): cartão de 300 -> 260 px. */
+  margin-left: 56px;
+  margin-right: 56px;
+  /* Largura FIXA de 260 (27/11, pedido: o "Empty Wastebasket?" ficou "muito curto e pequeno"). Diálogo
+     de texto curto o libadwaita abre com a largura mínima (300), e menos as margens dava 188 px. Com
+     a peça pedindo 260 o diálogo abre no máximo (372) e o cartão fica igual ao do "Save Changes?". */
+  min-width: 260px;
+  background-color: var(--dialog-bg-color);
+  border-radius: 18px;
+  box-shadow: 0 0 14px 2px RGB(0 0 6 / 3%), 0 0 5px 2px RGB(0 0 6 / 10%), 0 0 0 1px RGB(0 0 0 / 5%),
+              inset 0 0 0 var(--hairline) var(--border-color);
+}
+@media (prefers-color-scheme: dark) {
+  dialog.alert.floating sheet > widget > widget > windowhandle {
+    box-shadow: 0 0 14px 2px RGB(0 0 6 / 3%), 0 0 5px 2px RGB(0 0 6 / 10%), 0 0 0 1px RGB(0 0 0 / 80%),
+                inset 0 0 0 var(--hairline) var(--border-color);
+  }
+}
+
+/* Conteúdo extra do diálogo de alerta (a lista de arquivos do "Save Changes?" do Text Editor) na mesma
+   largura dos botões (27/11, pedido). Padrão: 24 px de cada lado (18 no modo .short); os botões têm
+   20 px pela regra da `.response-area` acima. Mudou um, mude o outro. */
+dialog.alert .message-area > .child {
+  padding-left: 20px;
+  padding-right: 20px;
+}
+/* Título e texto com 16 px de folga (padrão 24; 27/11): o cartão ficou estreito e 24 apertava o texto. */
+dialog.alert .message-area > .heading-bin,
+dialog.alert .message-area > .body {
+  padding-left: 16px;
+  padding-right: 16px;
+}
+/* Fonte menor na lista do diálogo de alerta (27/11, pedido: "diminua a fonte do untitled"). Na caixa do
+   título: o subtítulo é `smaller` em relação a ela no libadwaita, então encolhe junto. A altura da linha
+   está na seção "Linhas de lista mais baixas", que vale para todos os apps. */
+dialog.alert .boxed-list > row > box.header > box.title {
+  font-size: 0.88em;
+}
+
+/* (26/11, pedido: "esse popup deve ter linha, esses botões aqui também") A linha fina do cartão é o
+   `inset ... var(--hairline)` acima: por dentro, sobre o fundo opaco do cartão, então o que está atrás
+   não aparece nela. A variável `--hairline` é definida no bloco das bordas finas, mais abaixo. */
+
+/* Título e texto dos diálogos de alerta mais para cima (24/11, pedido: "mova o texto aqui mais para
+   cima"). Padrão do libadwaita: 32 px acima do título (24 no modo .short). */
+dialog.alert .message-area,
+dialog.alert.short .message-area {
+  padding-top: 16px;
+}
+
+/* Bordas finas ao redor dos elementos (26/11, pedido: "adicionar bordas finas ao redor dos elementos
+   gnome", apontando a divisa da lateral, a barra de caminho e o botão de fechar do Files). A cor é a
+   `--border-color` do próprio libadwaita (cor do texto a 15%), a mesma que ele usa no modo de alto
+   contraste para estas peças. Sempre `inset`: a barra de caminho mora num GtkStack, que recorta o
+   que é desenhado por fora.
+   Espessura em `--hairline` (pedido seguinte: "quero as bordas mais finas"): 0.5 px. Menos de 1 px o
+   GTK desenha por cobertura parcial do pixel; no monitor a 150% dá 0,75 pixel físico. */
+:root {
+  --hairline: 0.5px;
+  --sidebar-border-color: var(--border-color);
+  --secondary-sidebar-border-color: var(--border-color);
+}
+
+/* Divisa entre a lateral e o conteúdo. Padrão: 1 px de preto a 36% (escuro) ou 7% (claro), que some.
+   Mesmos seletores do libadwaita 1.10, só com a espessura e a cor trocadas. */
+.sidebar-pane:dir(ltr),
+.sidebar-pane:dir(ltr) banner > revealer > widget,
+.sidebar-pane.end:dir(rtl),
+.sidebar-pane.end:dir(rtl) banner > revealer > widget,
+:not(.isolated) > .sidebar-pane :not(.isolated) > .content-pane:dir(ltr),
+:not(.isolated) > .sidebar-pane :not(.isolated) > .content-pane.end:dir(rtl) {
+  box-shadow: inset calc(-1 * var(--hairline)) 0 var(--border-color);
+}
+.sidebar-pane:dir(rtl),
+.sidebar-pane:dir(rtl) banner > revealer > widget,
+.sidebar-pane.end:dir(ltr),
+.sidebar-pane.end:dir(ltr) banner > revealer > widget,
+:not(.isolated) > .sidebar-pane :not(.isolated) > .content-pane:dir(rtl),
+:not(.isolated) > .sidebar-pane :not(.isolated) > .content-pane.end:dir(ltr) {
+  box-shadow: inset var(--hairline) 0 var(--border-color);
+}
+
+/* Barra de caminho do Files e campos de texto (o campo de busca troca de lugar com ela). */
+.nautilus-pathbar,
+entry:not(.flat):not(:drop(active)),
+spinbutton:not(.flat):not(:drop(active)) {
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-color);
+}
+row.spin spinbutton:not(.flat):not(:drop(active)) {
+  box-shadow: none;
+}
+
+/* Botões com fundo e cartões/listas em caixa (pedido seguinte: "aplicar para todos os gnome"). As
+   listas de seletores são as do próprio libadwaita, por isso ficam num arquivo gerado: rodar
+   `python3 ~/.config/gtk-4.0/gerar-bordas-libadwaita.py` depois de atualizar o libadwaita. Cobre também
+   o "X" colado no campo de endereço do Files (Ctrl+L). */
+@import url("bordas-libadwaita.css");
+
+/* Botões de app que o gerador não conhece (fundo tirado pelo CSS do Files, não pelo libadwaita). */
+.nautilus-path-button,
+.nautilus-query-editor > menubutton > button,
+.nautilus-file-chooser dropdown.flat-dropdown > button,
+button.star {
+  box-shadow: none;
+}
+
+/* Botões de cor cheia (azul "sugerido": Open, Save, Apply...) também levam a linha (27/11, pedido:
+   "coloque bordas nele", apontando o Open do seletor de arquivos). O gerador os deixa sem borda. Por
+   dentro, sobre o azul: beirada mais escura no tema claro (senão some contra o fundo branco) e mais
+   clara no escuro. */
+/* 05/12 (pedido: "tirar as bordas ao redor dos botões do gnome de todos"): saiu também daqui. Era
+   inset 0 0 0 var(--hairline) RGB(0 0 6 / 30%) no claro e currentColor 35% no escuro. */
+button.suggested-action:not(.flat),
+menubutton.suggested-action:not(.flat) > button {
+  box-shadow: none;
+}
+
+/* Botão Open/Select/Save do seletor de arquivos do Files menor (27/11, pedido: "diminua esse botão de
+   abrir"). Padrão: pílula de 44 px de altura (padding 10px 32px); fica com os 34 px dos outros botões. */
+.nautilus-file-chooser button.pill.suggested-action {
+  padding: 5px 22px;
+}
+
+/* Item selecionado das barras laterais (Home no Files, página no Settings). */
+.navigation-sidebar > row:selected,
+.navigation-sidebar > child:selected,
+.navigation-sidebar > flowboxchild:selected {
+  /* Sem borda (28/11, pedido: "remover a borda ao redor desses aqui em ambos"; era 13%, antes 15%). */
+  box-shadow: none;
+}
+placessidebar .navigation-sidebar > row:selected:active {
+  box-shadow: none;
+}
+placessidebar .navigation-sidebar > row:drop(active):not(:disabled) {
+  box-shadow: inset 0 0 0 1px var(--accent-bg-color);
+}
+
+/* Grupo de alternância (AdwToggleGroup: seletor de visão, opções lado a lado) e aba selecionada. */
+toggle-group {
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-color);
+}
+toggle-group.flat {
+  box-shadow: none;
+}
+tabbar tab:selected {
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-color);
+}
+tabbar tabbox.single-tab tab:selected {
+  box-shadow: none;
+}
+
+/* Caixa de seleção e botão de rádio desmarcados. Passar o mouse e clicar seguem o padrão. */
+check:not(:checked):not(:indeterminate),
+radio:not(:checked):not(:indeterminate) {
+  box-shadow: inset 0 0 0 var(--hairline) var(--border-color);
+}
+check:not(:checked):not(:indeterminate):hover,
+radio:not(:checked):not(:indeterminate):hover {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, currentColor 20%, transparent);
+}
+check:not(:checked):not(:indeterminate):active,
+radio:not(:checked):not(:indeterminate):active,
+popover.menu check:not(:checked):not(:indeterminate),
+popover.menu radio:not(:checked):not(:indeterminate) {
+  box-shadow: none;
+}
+
+/* Campo com foco: o anel azul do libadwaita tem 2 px a 50%. Fica fino como as outras bordas, na
+   cor de destaque cheia para não sumir. */
+entry:focus-within,
+spinbutton:focus-within {
+  outline-width: 1px;   /* foco = anel de 1 px no destaque (sistema de design, 27/11; era 0.5) */
+  outline-offset: -1px;
+  outline-color: var(--accent-color);
+}
+
+/* Diálogos flutuantes (AdwDialog: Preferências, Sobre...). Padrão: contorno de 1 px, branco a 7%. O
+   diálogo de alerta tem cartão próprio (seção dos diálogos de alerta, acima). */
+floating-sheet > sheet {
+  border-radius: 18px;   /* diálogos e modais = 18 (sistema de design, 27/11; libadwaita usa 15) */
+  outline: var(--hairline) solid var(--border-color);
+  outline-offset: calc(-1 * var(--hairline));
+}
+
+/* Botão em foco no diálogo de alerta (o "Cancel" já abre em foco): anel fino, como nos campos. */
+dialog.alert .response-area > button:focus:focus-visible {
+  outline-width: 1px;
+  outline-offset: -1px;
+  outline-color: var(--accent-color);
+}
+
+/* Botões da janela (fechar, minimizar, maximizar): o círculo é a imagem, não o botão.
+   05/12 (pedido: "remova a borda ao redor dos botões de fechar no gnome inteiro"): sem borda, só o círculo
+   cinza. Antes: box-shadow: inset 0 0 0 var(--hairline) var(--border-color). */
+windowcontrols > button > image {
+  box-shadow: none;
+}
+
+/* Linhas de lista mais baixas em TODOS os apps (27/11). Começou no "Save Changes?" do Text Editor e no
+   "Visible Columns" do Files; o pedido seguinte foi aplicar "para todos os apps gnome" (apontando as
+   propriedades do Loupe). Vale para as listas em caixa do libadwaita (Preferências, propriedades, listas de
+   diálogos). Padrão: cabeçalho de 50 px e 6 px acima e abaixo do título; fica 36 e 3 (a linha com o
+   padding de 2 px de cada lado dá ~41). Linha de campo de texto (AdwEntryRow) fica de fora: o título dela
+   sobe para cima do texto e precisa da altura. */
+.boxed-list > row:not(.entry) > box.header,
+.boxed-list-separate > row:not(.entry) > box.header,
+.boxed-list > row.expander > box > list > row.header > box.header,
+.boxed-list-separate > row.expander > box > list > row.header > box.header,
+row.expander > box > revealer > list > row:not(.entry) > box.header {
+  /* Row minimum height matching LumeOS Settings rows. */
+  min-height: 40px;
+}
+.boxed-list > row:not(.entry) > box.header > box.title,
+.boxed-list-separate > row:not(.entry) > box.header > box.title,
+.boxed-list > row.expander > box > list > row.header > box.header > box.title,
+.boxed-list-separate > row.expander > box > list > row.header > box.header > box.title,
+row.expander > box > revealer > list > row:not(.entry) > box.header > box.title {
+  /* Vertical padding for two-line rows matching LumeOS Settings. */
+  margin-top: 12px;
+  margin-bottom: 12px;
+}
+/* Botões só de ícone no fim da linha (⋯ do Visible Columns, pasta do Loupe): 34 -> 24 px, senão seguram
+   a altura da linha. */
+row > box.header > box.suffixes button.image-button.flat,
+row > box.header > box.suffixes menubutton.flat > button {
+  min-height: 24px;
+  min-width: 24px;
+  padding: 0;
+}
+
+/* Botão das faixas de aviso (AdwBanner: "Empty Wastebasket…" na Lixeira do Files, "Revert" do Visible
+   Columns) menor (27/11, pedido: "dá para diminuir esse botão"). Padrão: 34 px (24 + 5 de cada lado);
+   fica com 26, a faixa baixa junto (padding de 6 px em volta). Vale para as faixas de todos os apps. */
+banner > revealer > widget > button {
+  min-height: 16px;   /* 24 de altura: controle do sistema de design (27/11; era 26) */
+  padding: 4px 12px;
+}
+
+/* Botões de texto na barra de título dos diálogos (AdwDialog: "Cancel" e "Open" do "Open File" do Files,
+   e os de outros apps) menores (27/11, pedido: "esses aqui podem ser menores também"). Padrão: 34 px
+   (24 + 5 de cada lado); fica com 26, como o botão das faixas de aviso. Vale para os diálogos de todos os
+   apps; os botões só de ícone da barra (fechar, voltar) ficam como estão. */
+dialog headerbar button.text-button {
+  min-height: 18px;
+  padding: 4px 12px;
+  /* A barra estica o botão na altura dela (30 px por dentro desde a barra mais baixa, seção "Barra de
+     título mais baixa"; eram 34 com margem 4): só a margem o deixa mais baixo, 30 - 2x2 = 26. */
+  margin-top: 3px;   /* 30 - 2x3 = 24, controle do sistema de design (27/11; era 2 = 26) */
+  margin-bottom: 3px;
+}
+
+/* Barra de título mais baixa em TODOS os apps (27/11, pedido: "diminuir a altura dessa topbar", apontando
+   a do Loupe). Padrão do libadwaita: 47 px (46 dentro de AdwToolbarView), 6 px em cima e 7 embaixo, botões
+   de 34. Fica 38: 4 px em cima e embaixo e tudo que mora nela com 30 de altura (botões, campos, botões da
+   janela). A barra só de controles da janela (.default-decoration, 37 px) fica como está. */
+headerbar:not(.default-decoration) {
+  min-height: 38px;
+}
+headerbar:not(.default-decoration) > windowhandle > box {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+headerbar:not(.default-decoration) button {
+  min-height: 16px;   /* 16 + 4x2 de padding = 24; com a margem de 3, os 30 da barra (era 20, 27/11) */
+  /* A barra estica o botão na altura dela (30): a margem o deixa com os 24 do sistema de design. */
+  margin-top: 3px;
+  margin-bottom: 3px;
+}
+headerbar:not(.default-decoration) windowcontrols > button {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+/* Botão dividido da barra (o de grade/lista + seta do Files) com o hover do tamanho dos botões (05/12, pedido:
+   "quando eu tenho o hover aqui fica meio feio"). A margem de 3 da regra de cima caía nas DUAS metades, e o
+   splitbutton em volta, que também pinta fundo no hover, ficava com os 30 da barra: uma caixa maior e mais
+   redonda (9) em volta das metades de 24. A margem passa para o conjunto e o canto fica o 7 dos controles. */
+headerbar:not(.default-decoration) splitbutton {
+  margin-top: 3px;
+  margin-bottom: 3px;
+  border-radius: 7px;
+}
+headerbar:not(.default-decoration) splitbutton > button,
+headerbar:not(.default-decoration) splitbutton > menubutton > button {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+headerbar:not(.default-decoration) windowcontrols > button {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+headerbar:not(.default-decoration) entry,
+headerbar:not(.default-decoration) spinbutton {
+  min-height: 24px;   /* era 30; controle de 24 (sistema de design, 27/11) */
+}
+
+/* Campos de busca mais baixos em TODOS os apps (27/11, pedido: "diminuir a altura das searchbars",
+   apontando a busca do "Open Folder" do Files). Padrão: 34 px; fica 28. Na barra de título a regra de lá
+   (30 px, igual aos botões dela) tem seletor mais específico e continua valendo. */
+entry,
+spinbutton {
+  min-height: 24px;   /* todo campo com 24, a busca inclusive (sistema de design, 27/11; a busca era 28) */
+}
+
+/* Itens dos menus (clique direito, menus ☰ e ⋯) mais baixos em TODOS os apps (27/11, pedido: "a mesma
+   coisa nesses popups", depois da lateral do Files). Padrão do libadwaita: 32 px; fica 26. */
+popover.menu modelbutton,
+/* E as listas de escolha (27/11, pedido: "os popups não tão com a altura menor", apontando o seletor
+   de acesso das Permissões do Files): AdwComboRow e GtkDropDown abrem uma lista, não modelbutton. */
+popover.menu list > row {
+  min-height: 24px;   /* 24 com a fonte de 13 px, proporção do macOS (27/11; era 26) */
+}
+/* A lista do GtkDropDown/AdwComboRow é um GtkListView: nela `min-height: 26px` fazia a lista reservar
+   44 px por item, e a margem negativa deixava o destaque do mouse com 34 sobre um passo de 28 (pedido:
+   "diminua a altura aqui também"). O que dá 26 de caixa e 26 de passo (medido): zerar a altura mínima
+   e pôr 5 px de padding em cima e embaixo do texto. */
+popover.menu listview > row {
+  min-height: 0;
+  padding-top: 4px;   /* 24 por item com a fonte de 13 px (27/11; era 5 = 26) */
+  padding-bottom: 4px;
+}
+
+/* Property row subtitle size (e.g. path/timestamps in Properties dialogs). */
+row.property > box.header > box.title > .subtitle,
+row.property.expander > box > list > row.header > box.header > box.title > .subtitle {
+  font-size: 0.9em;
+}
+
+/* Botão das listas de escolha (GtkDropDown: "None ▾") mais baixo em TODOS os apps (27/11, pedido: "o
+   próprio none deve ser mais baixo"). Padrão: 34 px; fica 26, como os botões das faixas e dos diálogos. */
+dropdown > button,
+combobox > button {
+  min-height: 16px;   /* 24 (sistema de design, 27/11; era 26) */
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+/* LumeOS surface palette for GTK4/libadwaita apps.
+   Accent color is synced automatically via accent.css (lume-accent-sync.path). */
+:root {
+  --window-bg-color: #ffffff;
+  --view-bg-color: #ffffff;
+  --headerbar-bg-color: #ffffff;
+  --sidebar-bg-color: #fcfcfc;
+  --secondary-sidebar-bg-color: #fcfcfc;
+  --card-bg-color: #fafafa;
+  --popover-bg-color: #ffffff;
+  --dialog-bg-color: #ffffff;
+}
+/* Accent color managed by ~/.local/bin/lume-accent-sync. */
+@import url("accent.css");
+@media (prefers-color-scheme: dark) {
+  :root {
+    --window-bg-color: #111113;
+    --view-bg-color: #111113;
+    --headerbar-bg-color: #111113;
+    --sidebar-bg-color: #1c1c1e;
+    --secondary-sidebar-bg-color: #1c1c1e;
+    --card-bg-color: #1f1f21;
+    --popover-bg-color: #2e2e33;
+    --dialog-bg-color: #2e2e33;
+  }
+}
+
+/* ==================================================================================================
+   LumeOS design tokens for GTK4 / libadwaita apps (radii, borders, control heights).
+   ================================================================================================== */
+button {
+  min-height: 16px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  border-radius: 7px;
+}
+button.image-button {
+  min-width: 16px;
+  padding-left: 4px;
+  padding-right: 4px;
+}
+button.circular {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 9999px;
+}
+button.pill,
+menubutton.pill > button,
+windowcontrols > button {
+  border-radius: 9999px;
+}
+button:focus:focus-visible {
+  outline-width: 1px;
+  outline-offset: -1px;
+}
+entry,
+spinbutton {
+  border-radius: 7px;
+}
+/* O canto de usuário vence o do libadwaita em qualquer especificidade: as peças grudadas (.linked,
+   botão dividido) precisam ter os cantos de dentro zerados de novo aqui. */
+.linked:not(.vertical) > button:not(:first-child),
+.linked:not(.vertical) > entry:not(:first-child),
+.linked:not(.vertical) > :not(:first-child) > button,
+splitbutton > menubutton > button {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+.linked:not(.vertical) > button:not(:last-child),
+.linked:not(.vertical) > entry:not(:last-child),
+.linked:not(.vertical) > :not(:last-child) > button,
+splitbutton > button {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.linked.vertical > button:not(:first-child),
+.linked.vertical > entry:not(:first-child),
+.linked.vertical > :not(:first-child) > button {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.linked.vertical > button:not(:last-child),
+.linked.vertical > entry:not(:last-child),
+.linked.vertical > :not(:last-child) > button {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+check {
+  border-radius: 4px;
+}
+toggle-group {
+  border-radius: 7px;
+  padding: 2px;   /* grupo com 24: botões de 20 + 2 de cada lado */
+}
+toggle-group > toggle {
+  border-radius: 5px;
+  min-height: 16px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+/* Setas do campo numérico (− +) na altura do campo (eram 27). */
+spinbutton > button {
+  min-height: 16px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+/* O texto do campo numérico tem 6 px em cima e embaixo no libadwaita: é ele que dava os 27. */
+spinbutton:not(.vertical) > text {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+tabbar tab,
+tabbar tabbox > tabboxchild {
+  /* 28/11: o tabboxchild (raio 9 no libadwaita) recorta a aba; sem ele junto, o raio da aba não aparece. */
+  border-radius: 7px;
+}
+/* Ghostty: aba menos arredondada (28/11, pedido "menos arredondado no ghostty"). A janela do Ghostty
+   tem a classe .window (window.ui dele); nenhum outro app usa. Fica aqui e não no compacto.css do Ghostty
+   porque este gtk.css tem prioridade maior que o gtk-custom-css dele: a regra de lá não valia. */
+window.window tabbar tab,
+window.window tabbar tabbox > tabboxchild {
+  border-radius: 6px;   /* 4 -> 5 -> 6 (28/11, "um pouquinho mais redondo", "um pouco mais") */
+}
+/* Borda da aba selecionada do Ghostty mais leve (28/11, "levemente mais finas"). A espessura já é a
+   mínima (0.5 px); o que afina na tela é a tinta: texto a 10% em vez dos 15% do --border-color. */
+/* 05/12 (pedido: "vamos tirar daqui do ghostty também", depois de tirar a borda dos botões): sem borda. */
+window.window tabbar tab:selected {
+  box-shadow: none;
+}
+/* Linha leve separando a barra de abas do terminal no Ghostty (28/11, "uma borda leve aqui
+   delimitadora"). Mesma espessura (0.5 px) e tinta (texto a 10%) da borda da aba. */
+window.window toolbarview > .top-bar {
+  box-shadow: inset 0 calc(-1 * var(--hairline)) color-mix(in srgb, currentColor 10%, transparent);
+}
+popover > contents {
+  border-radius: 12px;
+}
+/* Popover surfaces with compositor blur request via backdrop-filter. */
+popover:not(.touch-selection):not(.magnifier) > contents,
+popover:not(.touch-selection):not(.magnifier) > arrow {
+  /* 96% desde 05/12 (pedido: "aumente a opacidade dos popups"): com o blur desligado, os 85% deixavam ler o
+     que estava atrás do menu. Era 85%. */
+  /* 10/12, noite (pedido: "tirar todas as transparências hardcoded e fazer seguir"): sólido; translucidez só pela opacidade global das janelas do Hyprland. Backup: gtk.css.bak-20261210-sem-transparencia. Antes: color-mix(in srgb, var(--popover-bg-color) 96%, transparent). */
+  background-color: var(--popover-bg-color);
+}
+popover:not(.touch-selection):not(.magnifier) > contents {
+  backdrop-filter: blur(12px);
+}
+popover.menu modelbutton,
+popover.menu list > row,
+popover.menu listview > row {
+  border-radius: 7px;
+}
+.toolbar.osd {
+  border-radius: 12px;
+  padding: 6px;
+}
+/* Ícones das laterais (Files, Configurações) com 18 px, iguais aos da lateral do Settings do shell. */
+.navigation-sidebar image,
+placessidebar .navigation-sidebar > row image.sidebar-icon {
+  -gtk-icon-size: 18px;
+}
+
+/* Mais espaço entre o ícone e o texto nas laterais (27/11, pedido: "os ícones ficaram meio colados",
+   depois que os ícones passaram a 18 px). Files: a linha dá 8 px ao ícone pela propriedade margin-end
+   (nautilus-sidebar-row.ui), que o CSS não troca; a margem de CSS SOMA a ela: 8 + 4 = 12.
+   Outras laterais (AdwSidebar e listas .navigation-sidebar): espaço da caixa da linha 6 -> 10. */
+/* Ícone mais perto da borda da seleção, como nas Settings do shell (28/11, pedido: "deixe o gap em
+   relação ao início do ícone alinhado como temos nas settings"). Padrão: 14 px dos dois lados; à
+   esquerda fica 7 (o desenho começa ~7 px depois da seleção nos dois); à direita segue 14 (ejetar). */
+placessidebar .navigation-sidebar > row > revealer:dir(ltr) {
+  padding-left: 7px;
+}
+placessidebar .navigation-sidebar > row > revealer:dir(rtl) {
+  padding-right: 7px;
+}
+placessidebar .navigation-sidebar > row > revealer > box > image:first-child:dir(ltr) {
+  margin-right: 4px;
+}
+placessidebar .navigation-sidebar > row > revealer > box > image:first-child:dir(rtl) {
+  margin-left: 4px;
+}
+.navigation-sidebar > row > box {
+  border-spacing: 10px;
+}
+
+/* Lista de arquivos do Files mais junta (28/11, pedido: "diminuir o espaçamento dos arquivos"). Padrão
+   do Files no zoom médio: ícone de 32 + 6 px em cima e embaixo da célula + 8 entre as linhas = 52 por
+   arquivo. Fica 3 + 3 e 2 entre as linhas: 40 por arquivo, mantendo o tamanho do ícone. */
+.nautilus-list-view columnview > listview {
+  border-spacing: 2px;
+}
+.nautilus-list-view .nautilus-view-cell {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+/* Margem lateral da lista do Files menor (05/12, pedido: "diminuir esse gap aqui que se estende até o fim dos
+   files", a faixa entre a divisa da lateral e o cabeçalho/linhas). Padrão do Files (style.css dele): 24 px de
+   padding no columnview, compensados por -24 na listview e +24 nas linhas, para a seleção por arrasto cobrir a
+   margem. Fica 8, mexendo nos três juntos (senão as colunas desalinham do cabeçalho). */
+.nautilus-list-view columnview {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+.nautilus-list-view columnview > listview {
+  margin-left: -8px;
+  margin-right: -8px;
+  min-width: 16px;
+}
+.nautilus-list-view columnview > listview > row {
+  margin-left: 8px;
+  margin-right: 8px;
+}
+
+/* Linha-botão das listas (AdwButtonRow: "Change Permissions for Enclosed Files…" das Permissões do Files,
+   "Open in Disks"...) na altura das outras linhas de uma linha de texto (28/11, pedido: "esse botão tá
+   fora do padrão"). Padrão do libadwaita: caixa de 40 (linha de ~45); fica 32 + 2x2 = 36. */
+row.button > box {
+  min-height: 32px;
+}
+
+/* Seleção das laterais na cor de destaque, como no Settings do shell (28/11, pedido: "alguns elementos
+   ainda não estão com a mesma cor"). O shell pinta a seleção com o destaque a 32% no escuro e 22% no
+   claro (SettingsSidebarItem/_selBg); o libadwaita usava um cinza neutro. */
+.navigation-sidebar > row:selected,
+.navigation-sidebar > row:selected:hover {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 22%, transparent);
+}
+@media (prefers-color-scheme: dark) {
+  .navigation-sidebar > row:selected,
+  .navigation-sidebar > row:selected:hover {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 32%, transparent);
+  }
+}
+
+/* Janela sem foco NÃO muda a cor da lateral nem da barra de título (28/11, pedido: "não mudarem a cor de
+   certos elementos ao perderem o foco", apontando a lateral do Files, que clareava). O libadwaita troca o
+   fundo dessas peças pelas cores *-backdrop-color quando a janela perde o foco; aqui elas são as mesmas
+   do foco. O texto e os ícones da barra ainda ficam um pouco apagados, como no macOS. */
+:root {
+  --sidebar-backdrop-color: var(--sidebar-bg-color);
+  --secondary-sidebar-backdrop-color: var(--secondary-sidebar-bg-color);
+  --headerbar-backdrop-color: var(--headerbar-bg-color);
+}
+
+/* Borda entre a lateral e o conteúdo quando a lateral abre POR CIMA do conteúdo (janela estreita: Files,
+   Configurações), 28/11, pedido: "coloque uma borda aqui separando". O AdwOverlaySplitView tem um nó
+   `border` próprio para isso, que o libadwaita só mostra no modo de alto contraste; aqui ele aparece
+   sempre, na cor das outras divisas (--border-color). */
+overlay-split-view > border,
+navigation-view > border {
+  min-width: 1px;
+  min-height: 1px;
+  background: var(--border-color);
+}
+
+/* Barra de caminho do Files com fonte menor e um pouco mais baixa (28/11, pedido). Ela enche a altura
+   da barra de título (30 por dentro); a margem a deixa com 26. Fonte: 0.92 da interface (13 -> ~12). */
+.nautilus-pathbar {
+  margin-top: 2px;
+  margin-bottom: 2px;
+  font-size: 0.92em;
+}
+/* Sombra leve atrás da barra de caminho (28/11, pedido: "sombra leve atrás desse aqui do files"), a
+   mesma do Monitor do shell (busca, tiles): 1 px para baixo, desfoque 4, 7% (20% no escuro). A linha
+   fina de dentro foi de 15% (--border-color) para 10%, a tinta dos cards e das abas (28/11, pedido:
+   "diminua as bordas desse aqui, parece mais forte que as outras"). */
+.nautilus-pathbar {
+  box-shadow: inset 0 0 0 var(--hairline) color-mix(in srgb, currentColor 10%, transparent), 0 1px 4px rgb(0 0 6 / 7%);
+}
+@media (prefers-color-scheme: dark) {
+  .nautilus-pathbar {
+    box-shadow: inset 0 0 0 var(--hairline) color-mix(in srgb, currentColor 10%, transparent), 0 1px 4px rgb(0 0 6 / 20%);
+  }
+}
+/* Quem dava a altura eram os botões de dentro (pasta: 22 + 4x2 de padding + 3x2 de margem = 32). */
+.nautilus-path-button {
+  min-height: 16px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  margin-top: 1px;
+  margin-bottom: 1px;
+}
+.nautilus-pathbar > menubutton > button {
+  min-height: 16px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+/* Linha de campo de texto (AdwEntryRow: "Folder Name" do New Folder do Files, renomear etc.) menor
+   (28/11, "tá muito grande"). Padrão: 50 px e anel de foco de 2 px. O título sobe para cima do texto
+   quando há foco, então ela não desce aos 36 das outras linhas; o anel segue o sistema (1 px). */
+row.entry > box.header {
+  min-height: 40px;
+}
+row.entry.focused {
+  outline-width: 1px;
+  outline-offset: -1px;
+}
+
+/* Files em vidro (05/12, pedido: "todos os apps exceto o files estão com blur"). O GTK 4.24 fala o protocolo
+   ext-background-effect: cria o objeto de efeito para a janela e manda ao compositor a região de blur que o
+   CSS pede via `backdrop-filter`. Sem pedido, a região vai vazia e o Hyprland obedece ao app: nada de blur,
+   mesmo com a regra do Hyprland ligando (os apps não-GTK seguem só a regra, por isso só o Files ficava de
+   fora). Aqui a janela do Files pede blur na área inteira; a força é a do Hyprland (Settings > Blur intensity).
+   Medido com WAYLAND_DEBUG: get_background_effect sem nenhum set_blur_region. */
+/* 05/12, mais tarde (pedido: "o ghostty está sem blur"): o Ghostty, GTK4 também, tinha o mesmo problema, então
+   o pedido vale para TODA janela GTK4, não só o Files. Onde a janela é sólida (opacidade 1.0) não aparece nada. */
+window {
+  backdrop-filter: blur(12px);
+}
+
+/* Ícones da lateral do Files na cor de destaque, como o Finder do macOS (05/12, pedido: "adicionar cor para esses
+   ícones aqui como o macos faz"; antes disso, um círculo colorido que nunca pegou). No Nautilus 51 a linha é
+   NautilusSidebarRow: row > revealer > box > image (o 1º image é o ícone; o último, o de status), sem classe
+   própria. O ícone simbólico pinta com `color`; var(--accent-color) segue o destaque do shell (accent.css). */
+placessidebar .navigation-sidebar > row > revealer > box > image:first-child {
+  color: var(--accent-color);
+  /* 16 px (05/12, pedido: "diminua o tamanho dos ícones"); a regra geral das laterais, acima, dá 18. */
+  -gtk-icon-size: 16px;
+}
+
+/* Lateral do Files em vidro (09/12, pedido: "um blur fraco atrás do files só na lateral"). A janela fica
+   transparente e só o painel do CONTEÚDO repinta o fundo sólido; a lateral fica a 80%, e o blur do Hyprland
+   (regra `files-glass`, no_blur = false) aparece só por ela. O conteúdo é casado pela ESTRUTURA
+   (overlay-split-view > widget que não é a lateral), não pela classe .content-pane: medido num Nautilus
+   isolado (weston headless), com a janela estreita (split recolhido, abaixo de 682sp) a .content-pane deixava
+   a janela inteira transparente, o mesmo buraco da tentativa de 14/08. Com este seletor, larga e estreita
+   ficam certas. */
+window.nautilus-window.background {
+  background-color: transparent;
+}
+/* 10/12 (pedido: "um blur bem leve no meio do files"): o conteúdo a 95%, como o miolo das Settings do shell.
+   O que aparece é o wallpaper desfocado em cache (regra `files-glass` com xray = true), nunca a janela de
+   trás. As listas e a grade (.view) pintam o próprio fundo sólido por cima, então ficam transparentes
+   para o painel decidir. Antes: var(--view-bg-color) sólido. */
+window.nautilus-window overlay-split-view > widget:not(.sidebar-pane) {
+  /* 10/12, noite (pedido: "tirar todas as transparências hardcoded e fazer seguir"): sólido; translucidez só pela opacidade global das janelas do Hyprland. Backup: gtk.css.bak-20261210-sem-transparencia. Antes: 95% com transparent. */
+  background-color: var(--view-bg-color);
+}
+window.nautilus-window overlay-split-view > widget:not(.sidebar-pane) .view {
+  background-color: transparent;
+}
+/* 10/12 (pedido, num print do escuro: "mais escuro e mais opaco um pouco"): 80% -> 88%; no escuro, o tom da
+   lateral (#1c1c1e) passa a #161618, entre ele e o conteúdo (#111113). Antes: 80%, var(--sidebar-bg-color). */
+/* 10/12, noite (pedido: "tirar todas as transparências hardcoded e fazer seguir"): sólido; translucidez só pela opacidade global das janelas do Hyprland. Backup: gtk.css.bak-20261210-sem-transparencia. Antes: os três a 88% com transparent. */
+window.nautilus-window .sidebar-pane {
+  background-color: var(--sidebar-bg-color);
+}
+window.nautilus-window .sidebar-pane:backdrop {
+  background-color: var(--sidebar-backdrop-color);
+}
+@media (prefers-color-scheme: dark) {
+  window.nautilus-window .sidebar-pane,
+  window.nautilus-window .sidebar-pane:backdrop {
+    background-color: #161618;
+  }
+}

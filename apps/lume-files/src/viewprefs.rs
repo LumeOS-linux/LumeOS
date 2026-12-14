@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! View preferences: sorting, hidden files, the zoom of each view and the
+//! list's columns. They are Nautilus's own (`gsettings.rs`): read from its
+//! GSettings at startup and when they change, written back on every change
+//! (zoom, columns, hidden files), so both file managers agree. Sorting, like
+//! Nautilus's menu, changes only the session; its default comes from
+//! Nautilus's `default-sort-order`.
+
+use crate::gsettings::Settings;
+use crate::layout::{Layout, View};
+
+/// Sort key for folder, tree, search, and Starred listings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Name,
+    Modified,
+    Size,
+    Type,
+    Owner,
+    Group,
+    Permissions,
+    DetailedType,
+    Created,
+    Accessed,
+    Recency,
+    TrashedOn,
+    OriginalLocation,
+    Location,
+    /// Starred first (a folder's sort Nautilus may have kept).
+    Starred,
+}
+
+impl SortBy {
+    const ALL: [SortBy; 15] = [
+        Self::Name,
+        Self::Modified,
+        Self::Size,
+        Self::Type,
+        Self::Owner,
+        Self::Group,
+        Self::Permissions,
+        Self::DetailedType,
+        Self::Created,
+        Self::Accessed,
+        Self::Recency,
+        Self::TrashedOn,
+        Self::OriginalLocation,
+        Self::Location,
+        Self::Starred,
+    ];
+
+    /// Nautilus's attribute name, as a folder's sort metadata keeps it.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Modified => "date_modified",
+            Self::Size => "size",
+            Self::Type => "type",
+            Self::Owner => "owner",
+            Self::Group => "group",
+            Self::Permissions => "permissions",
+            Self::DetailedType => "detailed_type",
+            Self::Created => "date_created",
+            Self::Accessed => "date_accessed",
+            Self::Recency => "recency",
+            Self::TrashedOn => "trashed_on",
+            Self::OriginalLocation => "trash_orig_path",
+            Self::Location => "where",
+            Self::Starred => "starred",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.key() == s.trim())
+    }
+
+    /// Default direction when clicking a column header for the first time
+    /// (Nautilus's `default-sort-order` of each column).
+    pub const fn default_ascending(self) -> bool {
+        match self {
+            Self::Name
+            | Self::Type
+            | Self::Owner
+            | Self::Group
+            | Self::Permissions
+            | Self::DetailedType
+            | Self::OriginalLocation
+            | Self::Location => true,
+            Self::Modified
+            | Self::Size
+            | Self::Created
+            | Self::Accessed
+            | Self::Recency
+            | Self::TrashedOn
+            | Self::Starred => false,
+        }
+    }
+
+    /// From Nautilus's `default-sort-order` nick.
+    fn from_nautilus(nick: &str) -> Self {
+        match nick {
+            "size" => Self::Size,
+            "type" => Self::Type,
+            "mtime" => Self::Modified,
+            "atime" => Self::Accessed,
+            "btime" => Self::Created,
+            "starred" => Self::Starred,
+            _ => Self::Name,
+        }
+    }
+}
+
+/// Complete sort rule applied to every folder level, search, and Starred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortSpec {
+    pub by: SortBy,
+    pub ascending: bool,
+    pub folders_first: bool,
+}
+
+impl Default for SortSpec {
+    fn default() -> Self {
+        Self { by: SortBy::Name, ascending: true, folders_first: true }
+    }
+}
+
+impl SortSpec {
+    /// Click on a column header: invert if already active, else activate with
+    /// that column's natural default direction.
+    pub fn toggle_column(&mut self, col: SortBy) {
+        if self.by == col {
+            self.ascending = !self.ascending;
+        } else {
+            self.by = col;
+            self.ascending = col.default_ascending();
+        }
+    }
+}
+
+/// The list's columns besides Name (always first) and the star (always
+/// last where files can be starred), as Nautilus 51 has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Column {
+    Size,
+    Type,
+    Owner,
+    Group,
+    Permissions,
+    DetailedType,
+    Modified,
+    Accessed,
+    Created,
+    Recency,
+    TrashedOn,
+    OriginalLocation,
+    /// The folder of a search result (ours: Nautilus has none).
+    Location,
+}
+
+pub const COLUMN_COUNT: usize = 13;
+
+/// Where the list is, for the columns that only exist there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Folder,
+    Search,
+    Trash,
+    Recent,
+}
+
+impl Column {
+    pub const ALL: [Column; COLUMN_COUNT] = [
+        Column::Size,
+        Column::Type,
+        Column::Owner,
+        Column::Group,
+        Column::Permissions,
+        Column::DetailedType,
+        Column::Modified,
+        Column::Accessed,
+        Column::Created,
+        Column::Recency,
+        Column::TrashedOn,
+        Column::OriginalLocation,
+        Column::Location,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Size => "Size",
+            Self::Type => "Type",
+            Self::Owner => "Owner",
+            Self::Group => "Group",
+            Self::Permissions => "Permissions",
+            Self::DetailedType => "Detailed Type",
+            Self::Modified => "Modified",
+            Self::Accessed => "Accessed",
+            Self::Created => "Created",
+            Self::Recency => "Recency",
+            Self::TrashedOn => "Trashed On",
+            Self::OriginalLocation => "Original Location",
+            Self::Location => "Location",
+        }
+    }
+
+    /// Nautilus's name for it in GSettings.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Size => "size",
+            Self::Type => "type",
+            Self::Owner => "owner",
+            Self::Group => "group",
+            Self::Permissions => "permissions",
+            Self::DetailedType => "detailed_type",
+            Self::Modified => "date_modified",
+            Self::Accessed => "date_accessed",
+            Self::Created => "date_created",
+            Self::Recency => "recency",
+            Self::TrashedOn => "trashed_on",
+            Self::OriginalLocation => "trash_orig_path",
+            Self::Location => "where",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.key() == s.trim())
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn sort_by(self) -> SortBy {
+        match self {
+            Self::Size => SortBy::Size,
+            Self::Type => SortBy::Type,
+            Self::Owner => SortBy::Owner,
+            Self::Group => SortBy::Group,
+            Self::Permissions => SortBy::Permissions,
+            Self::DetailedType => SortBy::DetailedType,
+            Self::Modified => SortBy::Modified,
+            Self::Accessed => SortBy::Accessed,
+            Self::Created => SortBy::Created,
+            Self::Recency => SortBy::Recency,
+            Self::TrashedOn => SortBy::TrashedOn,
+            Self::OriginalLocation => SortBy::OriginalLocation,
+            Self::Location => SortBy::Location,
+        }
+    }
+
+    /// Dates and times sit at the right of their column (Nautilus's xalign 1).
+    pub const fn right_aligned(self) -> bool {
+        matches!(self, Self::Modified | Self::Accessed | Self::Created | Self::Recency | Self::TrashedOn)
+    }
+
+    /// The width a column opens with, px.
+    pub const fn default_width(self) -> f32 {
+        match self {
+            Self::Size => 96.0,
+            Self::Type => 140.0,
+            Self::Owner | Self::Group => 100.0,
+            Self::Permissions => 110.0,
+            Self::DetailedType => 180.0,
+            Self::Modified | Self::Accessed | Self::Created | Self::Recency | Self::TrashedOn => 150.0,
+            Self::OriginalLocation | Self::Location => 200.0,
+        }
+    }
+
+    /// Offered in the Visible Columns dialog (in the trash, also its two).
+    pub const fn configurable(self, place: Place) -> bool {
+        match self {
+            Self::TrashedOn | Self::OriginalLocation => matches!(place, Place::Trash),
+            Self::Location => false,
+            _ => true,
+        }
+    }
+}
+
+/// The narrowest a column can be dragged to, px.
+pub const MIN_COLUMN_W: f32 = 48.0;
+
+/// The list's columns: their order, which are shown, and their widths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Columns {
+    pub order: [Column; COLUMN_COUNT],
+    visible: u32,
+    widths: [f32; COLUMN_COUNT],
+    /// Columns dragged to a width of their own; the others take their
+    /// content's (GtkColumnView's natural width).
+    resized: u32,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        let s = Settings::default();
+        Self::from_names(&s.visible_columns, &s.column_order)
+    }
+}
+
+impl Columns {
+    /// From Nautilus's `default-visible-columns` and `default-column-order`
+    /// (columns the order leaves out follow, in their own order).
+    pub fn from_names(visible: &[String], order: &[String]) -> Self {
+        let mut list: Vec<Column> = order.iter().filter_map(|n| Column::from_key(n)).collect();
+        for c in Column::ALL {
+            if !list.contains(&c) {
+                list.push(c);
+            }
+        }
+        let mut cols = Self {
+            order: Column::ALL,
+            visible: 0,
+            widths: Column::ALL.map(Column::default_width),
+            resized: 0,
+        };
+        cols.order.copy_from_slice(&list[..COLUMN_COUNT]);
+        for n in visible {
+            if let Some(c) = Column::from_key(n) {
+                cols.set(c, true);
+            }
+        }
+        cols
+    }
+
+    /// Same visibility and order, keeping this one's widths.
+    pub fn with_widths_of(mut self, other: &Columns) -> Self {
+        self.widths = other.widths;
+        self.resized = other.resized;
+        self
+    }
+
+    pub const fn get(&self, col: Column) -> bool {
+        self.visible & (1 << col.index()) != 0
+    }
+
+    pub fn set(&mut self, col: Column, on: bool) {
+        if on {
+            self.visible |= 1 << col.index();
+        } else {
+            self.visible &= !(1 << col.index());
+        }
+    }
+
+    pub fn toggle(&mut self, col: Column) -> bool {
+        let next = !self.get(col);
+        self.set(col, next);
+        next
+    }
+
+    pub fn width(&self, col: Column) -> f32 {
+        self.widths[col.index()]
+    }
+
+    pub fn set_width(&mut self, col: Column, w: f32) {
+        self.widths[col.index()] = w.max(MIN_COLUMN_W);
+        self.resized |= 1 << col.index();
+    }
+
+    /// Whether `col` was dragged to a width of its own.
+    pub const fn resized(&self, col: Column) -> bool {
+        self.resized & (1 << col.index()) != 0
+    }
+
+    /// `col` at `w` without marking it dragged (a natural width).
+    pub fn with_natural(mut self, col: Column, w: f32) -> Self {
+        self.widths[col.index()] = w;
+        self
+    }
+
+    /// A key of the shown columns, for caches.
+    pub const fn visible_bits(&self) -> u32 {
+        self.visible
+    }
+
+    /// Moves `col` to `index` among the configurable columns of `place`.
+    pub fn move_to(&mut self, col: Column, index: usize, place: Place) {
+        let mut list: Vec<Column> = self.order.to_vec();
+        let Some(from) = list.iter().position(|c| *c == col) else { return };
+        list.remove(from);
+        // `index` counts the dialog's rows; map it to the full order.
+        let rows: Vec<usize> =
+            list.iter().enumerate().filter(|(_, c)| c.configurable(place)).map(|(i, _)| i).collect();
+        let at = rows.get(index).copied().unwrap_or(list.len());
+        list.insert(at, col);
+        self.order.copy_from_slice(&list);
+    }
+
+    /// The dialog's rows for `place`, in order.
+    pub fn configurable(&self, place: Place) -> impl Iterator<Item = Column> + '_ {
+        self.order.iter().copied().filter(move |c| c.configurable(place))
+    }
+
+    /// The columns the list shows in `place`, in order. The trash and Recent
+    /// keep Nautilus's fixed sets (Size and Trashed On; Size and Recency);
+    /// search adds each result's folder.
+    pub fn shown(&self, place: Place) -> Vec<Column> {
+        match place {
+            Place::Trash => vec![Column::Size, Column::TrashedOn],
+            Place::Recent => vec![Column::Size, Column::Recency],
+            Place::Folder | Place::Search => {
+                let mut v: Vec<Column> = self
+                    .order
+                    .iter()
+                    .copied()
+                    .filter(|&c| self.get(c) && c.configurable(Place::Folder))
+                    .collect();
+                if place == Place::Search {
+                    v.insert(0, Column::Location);
+                }
+                v
+            }
+        }
+    }
+
+    /// For `default-visible-columns` (Name first, as Nautilus writes it).
+    pub fn visible_names(&self) -> Vec<String> {
+        std::iter::once("name".to_string())
+            .chain(
+                self.order
+                    .iter()
+                    .filter(|&&c| self.get(c) && c.configurable(Place::Folder))
+                    .map(|c| c.key().to_string()),
+            )
+            .collect()
+    }
+
+    /// For `default-column-order`.
+    pub fn order_names(&self) -> Vec<String> {
+        std::iter::once("name".to_string())
+            .chain(self.order.iter().filter(|c| c.configurable(Place::Folder)).map(|c| c.key().to_string()))
+            .collect()
+    }
+}
+
+/// The view preferences in force.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewPrefs {
+    pub sort: SortSpec,
+    pub show_hidden: bool,
+    pub zoom_list: u8,
+    pub zoom_grid: u8,
+    pub columns: Columns,
+    /// The list shows folders as an expandable tree.
+    pub tree: bool,
+    /// The view new windows and tabs open with.
+    pub default_view: View,
+    /// The Finder's Group By of new tabs; the last one chosen, for Use
+    /// Groups. This session's only, as the sort.
+    pub group: crate::groups::GroupBy,
+    pub last_group: crate::groups::GroupBy,
+}
+
+impl Default for ViewPrefs {
+    fn default() -> Self {
+        Self::from_settings(&Settings::default())
+    }
+}
+
+impl ViewPrefs {
+    pub fn from_settings(s: &Settings) -> Self {
+        Self {
+            sort: SortSpec {
+                by: SortBy::from_nautilus(&s.sort_order),
+                ascending: !s.sort_reversed,
+                folders_first: s.folders_first,
+            },
+            show_hidden: s.show_hidden,
+            zoom_list: s.list_zoom.min(Layout::max_zoom(View::List)),
+            zoom_grid: s.grid_zoom.min(Layout::max_zoom(View::Grid)),
+            columns: Columns::from_names(&s.visible_columns, &s.column_order),
+            tree: s.use_tree_view,
+            default_view: if s.grid_view { View::Grid } else { View::List },
+            group: crate::groups::GroupBy::None,
+            last_group: crate::groups::GroupBy::Kind,
+        }
+    }
+
+    /// Nautilus's settings changed: take them, keeping this session's sort
+    /// and column widths.
+    pub fn update(&mut self, s: &Settings) {
+        let next = Self::from_settings(s);
+        let mut sort = self.sort;
+        sort.folders_first = next.sort.folders_first;
+        *self = Self {
+            sort,
+            columns: next.columns.with_widths_of(&self.columns),
+            group: self.group,
+            last_group: self.last_group,
+            ..next
+        };
+    }
+
+    pub fn zoom(&self, view: View) -> u8 {
+        match view {
+            View::List => self.zoom_list,
+            View::Grid => self.zoom_grid,
+        }
+    }
+
+    pub fn set_zoom(&mut self, view: View, level: u8) {
+        let level = level.min(Layout::max_zoom(view));
+        match view {
+            View::List => self.zoom_list = level,
+            View::Grid => self.zoom_grid = level,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn columns_follow_nautilus_settings() {
+        let cols = Columns::from_names(
+            &names(&["name", "size", "date_modified"]),
+            &names(&["name", "size", "type", "owner", "group", "permissions", "date_modified"]),
+        );
+        assert_eq!(cols.shown(Place::Folder), [Column::Size, Column::Modified]);
+        assert_eq!(cols.shown(Place::Search), [Column::Location, Column::Size, Column::Modified]);
+        assert_eq!(cols.shown(Place::Trash), [Column::Size, Column::TrashedOn]);
+        assert_eq!(cols.visible_names(), names(&["name", "size", "date_modified"]));
+        assert_eq!(cols.order_names()[..4], names(&["name", "size", "type", "owner"])[..]);
+    }
+
+    #[test]
+    fn columns_reorder_within_the_dialog() {
+        let mut cols = Columns::default();
+        cols.move_to(Column::Modified, 0, Place::Folder);
+        assert_eq!(cols.configurable(Place::Folder).next(), Some(Column::Modified));
+        cols.set(Column::Type, true);
+        assert_eq!(cols.shown(Place::Folder)[..2], [Column::Modified, Column::Size]);
+    }
+
+    #[test]
+    fn sort_and_zoom_from_settings() {
+        let mut s = Settings::default();
+        s.sort_order = "mtime".into();
+        s.sort_reversed = true;
+        s.list_zoom = 2;
+        let p = ViewPrefs::from_settings(&s);
+        assert_eq!((p.sort.by, p.sort.ascending, p.zoom_list), (SortBy::Modified, false, 2));
+    }
+}

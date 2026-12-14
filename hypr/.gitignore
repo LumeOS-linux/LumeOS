@@ -1,0 +1,6 @@
+# Local backups
+*.bak
+*.bak-*
+*.bak.*
+*.orig
+*.pre-*.bak

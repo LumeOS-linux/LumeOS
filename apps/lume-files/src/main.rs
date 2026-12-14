@@ -1,0 +1,4212 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! lume-files: the lume file manager.
+//!
+//! The backend is COSMIC Files', used as a library (fork
+//! third_party/cosmic-files, branch lume-lib): scanning folders (local and
+//! gvfs), recents and trash, mime types and icons, the default apps, mounts.
+//! Everything on screen is ours, in the lume look: a header bar with
+//! back/forward and the breadcrumb, a sidebar (places, GTK bookmarks,
+//! devices), the folder as a list or a grid, tabs.
+//!
+//! Keys: arrows or IJKL move (i up, k down, j left, l right; in the list
+//! j/l collapse / expand folders), Shift extends, Enter opens, Backspace or
+//! Alt+Up goes up, Alt+Left/Right back/forward, Ctrl+L types a path, Ctrl+H
+//! hidden files, Ctrl+1/2 list/grid, Ctrl+−/=/0 zoom, Ctrl+T/W tabs.
+//!
+//!   lume-files [--layout nautilus|finder] [PATH...]
+
+mod anim;
+mod chooser;
+mod chrome;
+mod columns_dialog;
+mod dates;
+mod dbus;
+mod float;
+mod fold_table;
+mod groups;
+mod gsettings;
+mod gtk_icons;
+mod icons;
+mod layout;
+mod motion;
+mod menu;
+mod menu_ui;
+mod open;
+mod ops;
+mod other;
+mod pathbar;
+mod phone;
+mod places;
+mod portal;
+mod properties;
+mod quicklook;
+mod rows;
+mod search;
+mod starred;
+mod tab;
+mod target;
+mod thumbs;
+mod units;
+mod view;
+mod viewprefs;
+mod watch;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use cosmic::app::{Core, Settings, Task};
+use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
+use cosmic::iced::runtime::clipboard;
+use cosmic::iced::{self, Alignment, Color, Event, Length, Limits, Point, Size, Subscription, event, window};
+use cosmic::widget;
+use cosmic::{Application, ApplicationExt, Element, executor};
+use cosmic_files::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
+use cosmic_files::config::IconSizes;
+use cosmic_files::item::FsKind;
+use cosmic_files::location::Location;
+use cosmic_files::mime_app::MimeAppCache;
+use cosmic_files::mounter::{MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage};
+use cosmic_files::operation::Operation;
+
+use crate::layout::{Layout, View};
+use crate::tab::{FolderScan, FolderScanReq, Scan, ScanTarget, Tab, ToggleExpandOutcome};
+use crate::viewprefs::{Column, SortBy, ViewPrefs};
+
+/// Two clicks on the same item this close make a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// How `lume-files` was launched on the command line.
+enum CliMode {
+    Normal {
+        layout: Option<Layout>,
+        paths: Vec<target::Target>,
+    },
+    Portal,
+    Chooser {
+        layout: Option<Layout>,
+        in_path: Option<PathBuf>,
+        out_path: Option<PathBuf>,
+    },
+}
+
+fn main() -> cosmic::iced::Result {
+    match parse_cli() {
+        CliMode::Portal => {
+            if let Err(err) = portal::run() {
+                eprintln!("lume-files --portal: {err}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        CliMode::Chooser { layout, in_path, out_path } => {
+            let req = match chooser::load_request(in_path.as_deref()) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("lume-files --chooser: {err}");
+                    std::process::exit(2);
+                }
+            };
+            let nautilus = std::thread::spawn(gsettings::read);
+            cosmic_files::localize::localize();
+            let nautilus = nautilus.join().unwrap_or_default();
+            let settings = Settings::default()
+                .size_limits(Limits::NONE.min_width(600.0).min_height(400.0))
+                .size(cosmic::iced::Size::new(980.0, 640.0));
+            let settings = lume_ui::settings(settings);
+            let layout_from_settings = layout.is_none();
+            let layout = layout.unwrap_or_default();
+            cosmic::app::run::<ChooserApp>(
+                settings,
+                Flags {
+                    layout,
+                    layout_from_settings,
+                    paths: Vec::new(),
+                    settings: nautilus,
+                    chooser: Some((req, out_path)),
+                },
+            )
+        }
+        CliMode::Normal { layout, paths } => {
+            if dbus::start_or_forward(&paths) {
+                return Ok(());
+            }
+            // Nautilus's settings, read while the rest starts.
+            let nautilus = std::thread::spawn(gsettings::read);
+            cosmic_files::localize::localize();
+            let nautilus = nautilus.join().unwrap_or_default();
+            let (w, h) = nautilus.initial_size;
+            let settings = Settings::default()
+                .size_limits(Limits::NONE.min_width(520.0).min_height(320.0))
+                .size(cosmic::iced::Size::new(w.max(520.0), h.max(520.0)));
+            let settings = lume_ui::settings(settings);
+            let layout_from_settings = layout.is_none();
+            let layout = layout.unwrap_or_default();
+            cosmic::app::run::<App>(
+                settings,
+                Flags { layout, layout_from_settings, paths, settings: nautilus, chooser: None },
+            )
+        }
+    }
+}
+
+fn parse_cli() -> CliMode {
+    let env_layout = std::env::var("LUME_FILES_LAYOUT").ok().and_then(|n| Layout::from_name(&n));
+    let mut args = std::env::args().skip(1).peekable();
+    let mut portal = false;
+    let mut chooser = false;
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut rest = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--portal" => portal = true,
+            "--chooser" => chooser = true,
+            "--chooser-in" => in_path = args.next().map(PathBuf::from),
+            "--chooser-out" => out_path = args.next().map(PathBuf::from),
+            _ => rest.push(arg),
+        }
+    }
+    if portal {
+        return CliMode::Portal;
+    }
+    let (layout, paths) = parse_args_from(env_layout, rest.into_iter());
+    if chooser {
+        return CliMode::Chooser { layout, in_path, out_path };
+    }
+    CliMode::Normal { layout, paths }
+}
+
+/// The command line: `--layout NAME`, then paths and URIs (the desktop
+/// entry's `%U`, any number of them; `target::Target` says which).
+fn parse_args_from(mut layout: Option<Layout>, mut args: impl Iterator<Item = String>) -> (Option<Layout>, Vec<target::Target>) {
+    let mut targets = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--layout" => layout = args.next().and_then(|n| Layout::from_name(&n)).or(layout),
+            _ => match target::Target::parse(&arg) {
+                Some(t) => targets.push(t),
+                None => log::warn!("ignored argument {arg:?}"),
+            },
+        }
+    }
+    (layout, targets)
+}
+
+
+/// Draws icons from GNOME's icon theme, as Nautilus does (its folder, file
+/// and symbolic icons alike); libcosmic falls back to its own theme for a
+/// name the theme lacks. Did the theme change?
+fn follow_icon_theme(s: &gsettings::Settings) -> bool {
+    let Some(theme) = s.icon_theme.clone() else { return false };
+    if cosmic::icon_theme::default() == theme {
+        return false;
+    }
+    cosmic::icon_theme::set_default(theme);
+    true
+}
+
+/// A message shortly after libcosmic's own window actions (a state change,
+/// the maximized query a resize starts): `update` then drops the 1 px frame
+/// they bring back.
+fn unframe_later() -> Task<Message> {
+    cosmic::task::future(async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Message::None
+    })
+}
+
+/// Reads a folder's subfolders for the path field, off the UI thread.
+fn list_task((listing_gen, dir): pathbar::ListRequest) -> Task<Message> {
+    cosmic::task::future(async move {
+        let (listing_gen, dir, names) = pathbar::list(listing_gen, dir).await;
+        Message::PathListed(listing_gen, dir, names)
+    })
+}
+
+/// Locates `lume-term` in `PATH`, falling back to `~/.local/bin/lume-term`.
+fn find_terminal_bin() -> Option<PathBuf> {
+    #[cfg(unix)]
+    let is_exec = |p: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    };
+    #[cfg(not(unix))]
+    let is_exec = |p: &Path| p.is_file();
+
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("lume-term");
+            if is_exec(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let fallback = cosmic_files::home_dir().join(".local/bin/lume-term");
+    if is_exec(&fallback) {
+        return Some(fallback);
+    }
+    None
+}
+
+/// Launches `lume-term -w <dir>` detached in a new session (`setsid -f`).
+fn unique_new_folder_path(parent: &Path) -> PathBuf {
+    let first = parent.join("Untitled Folder");
+    if first.symlink_metadata().is_err() {
+        return first;
+    }
+    for n in 2u32..10_000 {
+        let candidate = parent.join(format!("Untitled Folder {n}"));
+        if candidate.symlink_metadata().is_err() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn open_in_terminal(dir: &Path) -> Result<(), String> {
+    let bin = find_terminal_bin()
+        .ok_or_else(|| "lume-term not found in PATH or ~/.local/bin".to_string())?;
+    std::process::Command::new("setsid")
+        .arg("-f")
+        .arg(&bin)
+        .arg("-w")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|err| format!("Failed to open terminal: {err}"))?;
+    Ok(())
+}
+
+/// Physical-pixel icon sizes for backend scans at the current window `scale`.
+fn icon_sizes(layout: &Layout, scale: f32) -> IconSizes {
+    let scale = scale.max(1.0);
+    let max_pct = u32::from(cosmic_files::config::ICON_SCALE_MAX) * 100;
+    let percent = |px: u16, base: u16| {
+        let phys = (f32::from(px) * scale).ceil().clamp(1.0, f32::from(u16::MAX)) as u32;
+        let pct = (phys * 100).div_ceil(u32::from(base)).clamp(1, max_pct) as u16;
+        std::num::NonZeroU16::new(pct).unwrap_or(std::num::NonZeroU16::MIN)
+    };
+    IconSizes {
+        list: percent(layout.list_icon, cosmic_files::config::ICON_SIZE_LIST),
+        grid: percent(layout.grid_icon, cosmic_files::config::ICON_SIZE_GRID),
+    }
+}
+
+pub struct Flags {
+    layout: Layout,
+    /// No `--layout`: Nautilus's settings pick the default view.
+    layout_from_settings: bool,
+    paths: Vec<target::Target>,
+    /// Nautilus's settings at startup.
+    settings: gsettings::Settings,
+    /// File chooser mode (`--chooser`): request and optional response file path.
+    chooser: Option<(chooser::ChooserRequest, Option<PathBuf>)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Go(Location),
+    GoStarred,
+    GoOtherLocations,
+    OtherRefreshed(u64, other::Snapshot),
+    MountUsage(HashMap<PathBuf, other::FsUsage>),
+    BookmarksChanged,
+    ContextBookmark(PathBuf, String, Option<Point>),
+    BookmarkOpenNewTab(PathBuf),
+    BookmarkRenameStart(PathBuf, String),
+    BookmarkRenameInput(String),
+    BookmarkRenameSubmit,
+    BookmarkRemove(PathBuf),
+    ConnectServerInput(String),
+    ConnectServerSubmit,
+    /// A network place asks who connects; the answer goes back on the sender.
+    NetworkAuthRequired(MounterKey, String, cosmic_files::mounter::MounterAuth, tokio::sync::mpsc::Sender<cosmic_files::mounter::MounterAuth>),
+    NetworkResult(MounterKey, String, Result<bool, String>),
+    Back,
+    Forward,
+    Up,
+    Reload,
+    Scanned(Scan),
+    ToggleExpand(PathBuf),
+    FolderScanned(FolderScan),
+    Click(usize),
+    Key(Modifiers, Key),
+    Modifiers(Modifiers),
+    Scrolled(u64, f32, f32),
+    WindowOpened(window::Id),
+    WindowSize(window::Id, f32, f32),
+    WindowScale(window::Id, f32),
+    WindowFocus(window::Id, bool),
+    PopupClosed(window::Id),
+    SetView(View),
+    ViewMenuToggle,
+    SortBy(SortBy, bool),
+    /// The Finder's Use Groups: on (the last Group By) or off.
+    UseGroups(bool),
+    /// The Finder's Group By.
+    GroupBy(groups::GroupBy),
+    SortColumn(SortBy),
+    /// Nautilus's settings changed (dconf): read them again.
+    SettingsChanged,
+    SettingsRead(gsettings::Settings),
+    /// A folder's sort and columns from its metadata: tab, scan, meta.
+    FolderMeta(u64, u64, gsettings::FolderMeta),
+    ColumnsDialog(bool),
+    ColumnsDialogEvent(columns_dialog::Event),
+    ColumnResizeStart(Column),
+    ColumnResizeMove(f32),
+    ColumnResizeEnd,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ZoomWheel(iced::mouse::ScrollDelta),
+    Thumbnail(thumbs::Ready),
+    SearchOpen,
+    SearchToggle,
+    SearchClose,
+    SearchInput(String),
+    SearchDebounced(u64, u64),
+    SearchSubmit,
+    SearchEvent(search::Event),
+    TabNew,
+    TabClose(usize),
+    TabActivate(usize),
+    EditLocation(bool),
+    /// `/` or `~` typed over the folder: a path field starting with it.
+    PathTyped(String),
+    PathInput(String),
+    PathComplete,
+    PathPick(usize),
+    PathSubmit,
+    PathListed(u64, PathBuf, Vec<String>),
+    Mount(MounterKey, MounterItem),
+    Unmount(MounterKey, MounterItem),
+    MounterItems(MounterKey, MounterItems),
+    MountResult(MounterKey, MounterItem, Result<bool, String>),
+    TrashChanged,
+    Dbus(dbus::Event),
+    SendToPhone,
+    StarToggle(Vec<PathBuf>),
+    StarToggleSelected,
+    Starred(starred::Event),
+    Hover(usize),
+    HoverExit(usize),
+    HoverClear,
+    Open,
+    OpenInNewTab,
+    ToggleHidden,
+    Copy,
+    Cut,
+    CopyPath,
+    Paste,
+    /// The clipboard's items into a folder; moved when true (Move Item Here).
+    PasteContents(PathBuf, ClipboardPaste, bool),
+    /// The Finder's Move Item Here (⌥⌃V): the clipboard's items moved.
+    PasteMove,
+    /// The Finder's Quick Look of the item at the cursor: open or closed.
+    QuickLook,
+    /// Quick Look of this folder (the ⋯ menu's).
+    QuickLookPath(PathBuf),
+    /// A Quick Look preview made.
+    QuickLookReady(PathBuf, quicklook::Preview),
+    /// A frame asked for while Quick Look's image is being allocated.
+    QuickLookFrame,
+    /// Its image on the GPU: drawn from the next frame on.
+    QuickLookAllocated(PathBuf, Option<cosmic::iced::runtime::image::Allocation>),
+    /// Quick Look's "Open with …".
+    QuickLookOpen,
+    /// The Finder's Share › Mail: the selected files attached to a new
+    /// message in the default mail app.
+    ShareMail,
+    /// The Finder's Make Alias: a link to each selected item beside it.
+    MakeAlias,
+    /// The desktop picture set to this image (lume-settings' Wallpapers way).
+    SetDesktopPicture(PathBuf),
+    /// Setting it failed.
+    DesktopPictureFailed(String),
+    Delete,
+    PermanentlyDelete,
+    Restore,
+    DeleteTrash,
+    EmptyTrashPrompt,
+    NewFolderOpen,
+    NewFromTemplate(PathBuf),
+    ToggleBookmark,
+    OpenInTerminal(PathBuf),
+    CopyLocation,
+    Properties,
+    PropertiesFolder,
+    PropertiesSelected,
+    PropertiesEvent(properties::Event),
+    RenameStart,
+    RenameInput(String),
+    RenameSubmit,
+    ContextItem(usize, Option<Point>),
+    ContextEmpty(Option<Point>),
+    FolderMenuToggle,
+    FolderMenuReady(u64, Vec<menu::Template>),
+    /// The template list, read again for a menu already open.
+    TemplatesLoaded(Vec<menu::Template>),
+    /// The pointer over a menu's card or its submenu's.
+    MenuHover(menu::Pane, menu_ui::Hover),
+    /// Clicking a submenu row toggles that submenu open or closed.
+    MenuSubToggle(menu_ui::Sub),
+    /// A double-click on the toolbar's empty part.
+    ToggleMaximize,
+    /// The window's traffic lights (lume_ui::lights): pressed, hovered,
+    /// the window's focus.
+    Lights(lume_ui::lights::Event),
+    WindowMenu,
+    /// Open the selection with the app of this desktop id.
+    OpenWith(String),
+    /// The Finder's Duplicate and Compress, on the selection.
+    Duplicate,
+    Compress,
+    /// A menu choice made in place: the menu stays open.
+    MenuStay(Box<Message>),
+    BookmarkMenuHover(menu_ui::Hover),
+    MenuAction(Box<Message>),
+    MenuClose,
+    EmptyClick,
+    Op(ops::Event),
+    Watch(watch::Event),
+    Drag,
+    /// A window frame while something animates (see `anim`).
+    Frame,
+    None,
+    /// The window's state changed (or its size): libcosmic has just set
+    /// its framed look back; take it away again once that has landed.
+    Reframe,
+    /// File chooser sheet actions (`--chooser`).
+    Chooser(chooser::Event),
+}
+
+pub struct App {
+    core: Core,
+    layout: Layout,
+    /// The traffic lights' state (the window's focus, the pointer on them).
+    lights: lume_ui::lights::State,
+    sizes: IconSizes,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab_id: u64,
+    mime_apps: MimeAppCache,
+    /// The Finder's Quick Look, when open.
+    quick_look: Option<quicklook::QuickLook>,
+    /// The listing (tab, scan, size) whose apps the groups last learned.
+    apps_learned: Option<(u64, u64, usize)>,
+    bookmarks: Vec<(PathBuf, String)>,
+    mounts: BTreeMap<MounterKey, MounterItems>,
+    mount_usage: HashMap<PathBuf, other::FsUsage>,
+    sections: Vec<places::Section>,
+    other: other::OtherLocations,
+    bookmark_menu: Option<places::BookmarkMenu>,
+    bookmark_rename: Option<places::BookmarkRename>,
+    modifiers: Modifiers,
+    window_w: f32,
+    window_h: f32,
+    scale: f32,
+    last_click: Option<(u64, usize, Instant)>,
+    /// Ctrl+L: the path being typed.
+    path_edit: Option<pathbar::PathEdit>,
+    search_id: widget::Id,
+    /// Mounting this device: go there when it is mounted.
+    pending_mount: Option<String>,
+    /// Started with no path (D-Bus activation does that): the home tab it
+    /// opened gives way to the first D-Bus request, if still untouched.
+    placeholder_tab: bool,
+    /// The tab whose items' Properties open once it is scanned
+    /// (`FileManager1.ShowItemProperties`).
+    properties_after_scan: Option<u64>,
+    ops: ops::Ops,
+    menu: Option<menu::ContextMenu>,
+    templates: Vec<menu::Template>,
+    /// The apps for the item menu's Open With, read when it opens.
+    open_with: Vec<menu::AppChoice>,
+    folder_menu_gen: u64,
+    pending_rename: Option<(u64, PathBuf)>,
+    prefs: ViewPrefs,
+    wheel_zoom_acc: f32,
+    /// The layout a zoom grows from, and when it started.
+    zoom_from: Option<(Layout, Instant)>,
+    /// The Visible Columns dialog.
+    columns_dialog: Option<columns_dialog::ColumnsDialog>,
+    /// Its opening, and the closed one fading out.
+    columns_pop: Option<anim::Pop>,
+    columns_leaving: Option<(columns_dialog::ColumnsDialog, anim::Pop)>,
+    /// Active native Wayland `xdg_popup` IDs for the main menu and its
+    /// optional nested cascade submenu (so menus can freely overflow outside
+    /// the app window over nearby apps, just like macOS).
+    menu_popup: Option<window::Id>,
+    submenu_popup: Option<(menu_ui::Sub, window::Id)>,
+    /// The open menu's and the sidebar bookmark menu's opening, and the
+    /// closed one fading out.
+    #[allow(dead_code)]
+    menu_reveal: Option<lume_ui::anim::Reveal>,
+    #[allow(dead_code)]
+    menu_leaving: Option<(menu::ContextMenu, lume_ui::anim::Reveal)>,
+    #[allow(dead_code)]
+    bookmark_menu_reveal: Option<lume_ui::anim::Reveal>,
+    #[allow(dead_code)]
+    bookmark_menu_leaving: Option<(places::BookmarkMenu, lume_ui::anim::Reveal)>,
+    /// A column being resized: which, its width then, the pointer's x then.
+    col_resize: Option<(Column, f32, Option<f32>)>,
+    /// The sidebar's selection plate.
+    plate: motion::PlateMotion,
+    /// A tab switch's motion: the pill, the names, the folder's entrance.
+    tab_motion: lume_ui::TabMotion,
+    watcher: watch::Watcher,
+    starred: starred::Starred,
+    /// Active when running as an XDG FileChooser dialog (`--chooser`).
+    chooser: Option<chooser::ChooserState>,
+}
+
+impl App {
+    fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    fn popup_open(&self) -> bool {
+        self.menu.is_some()
+            || self.bookmark_menu.is_some()
+            || self.columns_dialog.is_some()
+            || self.ops.dialog().is_some()
+            || self.chooser.as_ref().is_some_and(|c| c.filter_menu_open || c.overwrite_confirm.is_some())
+    }
+
+    /// Is anything moving? Window frames are asked for only then. Each
+    /// animation adds its own test here.
+    fn animating(&self) -> bool {
+        let now = Instant::now();
+        self.ops.animating(now)
+            || self.columns_pop.is_some_and(|p| p.running(now))
+            || self.columns_leaving.is_some()
+            || self.menu_reveal.is_some_and(|r| r.running())
+            || self.menu_leaving.is_some()
+            || self.bookmark_menu_reveal.is_some_and(|r| r.running())
+            || self.bookmark_menu_leaving.is_some()
+            || self.columns_dialog.as_ref().is_some_and(columns_dialog::ColumnsDialog::animating)
+            || self.plate.running(now)
+            || self.tab_motion.running(now)
+            || self.zoom_from.is_some()
+            || self.tabs.iter().any(Tab::animating)
+    }
+
+    /// After a frame: drop the animations that finished (each animation
+    /// adds its own cleanup here).
+    fn prune(&mut self, now: Instant) {
+        self.ops.prune(now);
+        if self.columns_leaving.as_ref().is_some_and(|(_, p)| p.gone(now)) {
+            self.columns_leaving = None;
+        }
+        if self.menu_leaving.as_ref().is_some_and(|(_, r)| r.done_closing()) {
+            self.menu_leaving = None;
+        }
+        if self.bookmark_menu_leaving.as_ref().is_some_and(|(_, r)| r.done_closing()) {
+            self.bookmark_menu_leaving = None;
+        }
+        if let Some(d) = &mut self.columns_dialog {
+            d.prune();
+        }
+        self.plate.prune(now);
+        if let Some((_, start)) = self.zoom_from
+            && anim::Tween::at(start, 0.0, 1.0, anim::BASE, anim::ease::out_cubic).done(now)
+        {
+            self.zoom_from = None;
+        }
+        for tab in &mut self.tabs {
+            tab.prune(now);
+        }
+    }
+
+    /// Points the sidebar's selection plate at the current place's row.
+    fn sync_plate(&mut self) {
+        let tab = &self.tabs[self.active];
+        let row = places::active_row(&self.sections, &tab.location, tab.listing, &self.layout);
+        self.plate.sync(row);
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Go(location) => {
+                let scan = self.tab_mut().go(location);
+                return self.after_nav(scan);
+            }
+            Message::GoStarred => {
+                let scan = self.tab_mut().go_starred();
+                return self.after_nav(scan);
+            }
+            Message::GoOtherLocations => {
+                let scan = self.tab_mut().go_other_locations();
+                return self.after_nav(scan);
+            }
+            Message::OtherRefreshed(refresh_gen, snapshot) => {
+                self.other.apply(refresh_gen, snapshot);
+            }
+            Message::MountUsage(usage) => {
+                self.mount_usage = usage;
+                self.refresh_places();
+            }
+            Message::BookmarksChanged => {
+                self.bookmarks = places::bookmarks();
+                if let Some(rename) = &self.bookmark_rename
+                    && !self.bookmarks.iter().any(|(p, _)| places::same_dir(p, &rename.path))
+                {
+                    self.bookmark_rename = None;
+                }
+                self.refresh_places();
+            }
+            Message::ContextBookmark(path, label, point) => {
+                self.menu = None;
+                self.bookmark_rename = None;
+                self.tab_mut().rename = None;
+                self.tab_mut().hovered = None;
+                self.tab_mut().motion.hover_clear();
+                self.bookmark_menu = Some(places::BookmarkMenu {
+                    path,
+                    label,
+                    point: point.unwrap_or_default(),
+                    hover: None,
+                });
+            }
+            Message::BookmarkOpenNewTab(path) => {
+                return self.new_tab(Location::Path(path), Vec::new());
+            }
+            Message::BookmarkRenameStart(path, label) => {
+                self.menu = None;
+                self.bookmark_menu = None;
+                self.tab_mut().rename = None;
+                let id = widget::Id::unique();
+                self.bookmark_rename =
+                    Some(places::BookmarkRename { path, text: label, id: id.clone() });
+                return Task::batch([
+                    widget::text_input::focus(id.clone()),
+                    widget::text_input::select_all(id),
+                ]);
+            }
+            Message::BookmarkRenameInput(text) => {
+                if let Some(rename) = &mut self.bookmark_rename {
+                    rename.text = text;
+                }
+            }
+            Message::BookmarkRenameSubmit => {
+                let Some(rename) = self.bookmark_rename.take() else {
+                    return Task::none();
+                };
+                let name = rename.text.trim();
+                if name.is_empty() {
+                    return Task::none();
+                }
+                match places::rename_bookmark(&rename.path, name) {
+                    Ok(()) => {
+                        self.bookmarks = places::bookmarks();
+                        self.refresh_places();
+                    }
+                    Err(err) => {
+                        log::warn!("failed to rename bookmark {}: {err}", rename.path.display());
+                        return self.ops.show_error(format!("Could not rename bookmark: {err}"));
+                    }
+                }
+            }
+            Message::BookmarkRemove(path) => {
+                if self.bookmark_rename.as_ref().is_some_and(|r| places::same_dir(&r.path, &path)) {
+                    self.bookmark_rename = None;
+                }
+                match places::remove_bookmark(&path) {
+                    Ok(()) => {
+                        self.bookmarks = places::bookmarks();
+                        self.refresh_places();
+                    }
+                    Err(err) => {
+                        log::warn!("failed to remove bookmark {}: {err}", path.display());
+                        return self.ops.show_error(format!("Could not remove bookmark: {err}"));
+                    }
+                }
+            }
+            Message::ConnectServerInput(text) => {
+                self.other.server_input = text;
+            }
+            Message::ConnectServerSubmit => {
+                let uri = self.other.server_input.trim().to_string();
+                if uri.is_empty() || self.other.connecting.is_some() {
+                    return Task::none();
+                }
+                if let Some((mounter_key, mounter)) = MOUNTERS.iter().next() {
+                    self.other.connecting = Some((*mounter_key, uri.clone()));
+                    self.pending_mount = Some(uri.clone());
+                    return mounter.network_drive(uri).map(|_| cosmic::Action::App(Message::None));
+                }
+                log::warn!("no mounter found for connecting to {uri:?}");
+                return self.ops.show_error("No network mounter available".into());
+            }
+            Message::NetworkAuthRequired(_key, uri, auth, tx) => {
+                // The connection waits on the answer: Connect sends it,
+                // Cancel drops the sender and gvfs gives up (NetworkResult
+                // then says cancelled).
+                return self.ops.open_network_auth(uri, auth, tx);
+            }
+            Message::NetworkResult(key, uri, res) => {
+                if self.other.connecting.as_ref().is_some_and(|(m, u)| {
+                    *m == key && other::normalize_uri(u) == other::normalize_uri(&uri)
+                }) {
+                    self.other.connecting = None;
+                }
+                match res {
+                    Ok(true) => {
+                        log::info!("connected to {uri:?}");
+                        if other::normalize_uri(self.other.server_input.trim())
+                            == other::normalize_uri(&uri)
+                        {
+                            self.other.server_input.clear();
+                        }
+                        let norm = other::normalize_uri(&uri);
+                        let mounted = self
+                            .mounts
+                            .values()
+                            .flat_map(|items| items.iter())
+                            .find(|item| {
+                                item.is_mounted() && other::normalize_uri(&item.uri()) == norm
+                            })
+                            .cloned();
+                        if let Some(item) = mounted {
+                            self.pending_mount = None;
+                            let loc = match item.path() {
+                                Some(path) => Location::Path(path),
+                                None => Location::Network(item.uri(), item.name(), None),
+                            };
+                            return self.update(Message::Go(loc));
+                        }
+                    }
+                    Ok(false) => {
+                        log::info!("cancelled connection to {uri:?}");
+                        if self
+                            .pending_mount
+                            .as_deref()
+                            .is_some_and(|p| other::normalize_uri(p) == other::normalize_uri(&uri))
+                        {
+                            self.pending_mount = None;
+                        }
+                    }
+                    Err(err) => {
+                        if self
+                            .pending_mount
+                            .as_deref()
+                            .is_some_and(|p| other::normalize_uri(p) == other::normalize_uri(&uri))
+                        {
+                            self.pending_mount = None;
+                        }
+                        log::warn!("failed to connect to {uri:?}: {err}");
+                        return self.ops.show_error(format!("Could not connect to {uri}: {err}"));
+                    }
+                }
+            }
+            Message::Back => {
+                if let Some(scan) = self.tab_mut().back() {
+                    return self.after_nav(scan);
+                }
+            }
+            Message::Forward => {
+                if let Some(scan) = self.tab_mut().forward() {
+                    return self.after_nav(scan);
+                }
+            }
+            Message::Up => {
+                if let Some(scan) = self.tab_mut().up() {
+                    return self.after_nav(scan);
+                }
+            }
+            Message::Reload => {
+                if self.tab().showing_search()
+                    && let Some(query) =
+                        self.tab().search_query().map(|q| q.trim().to_string()).filter(|q| !q.is_empty())
+                {
+                    let sizes = self.sizes;
+                    self.tab_mut().start_search(query, sizes);
+                    return self.update_title();
+                }
+                let is_starred = self.tab().is_starred();
+                let scan = self.tab_mut().rescan();
+                let task = self.scan_task(scan);
+                if is_starred {
+                    return Task::batch([task, self.starred.load()]);
+                }
+                return task;
+            }
+            Message::Scanned(scan) => {
+                let id = scan.tab;
+                let cols = self.tabs.iter().find(|t| t.id == id).map_or(self.prefs.columns, |t| self.columns_for(t));
+                let restore = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == id)
+                    .map(|tab| tab.scanned(scan, cols))
+                    .unwrap_or_default();
+                self.sync_watcher();
+                let mut tasks = Vec::new();
+                if !restore.is_empty() {
+                    tasks.push(self.folder_scan_tasks(restore));
+                }
+                if self.tab().id == id {
+                    if let Some((tab_id, ref target)) = self.pending_rename
+                        && tab_id == id
+                        && let Some(pos) = (0..self.tab().visible.len())
+                            .find(|&p| self.tab().path_at(p).as_deref() == Some(target.as_path()))
+                    {
+                        self.pending_rename = None;
+                        self.tab_mut().click(pos, false, false);
+                        tasks.push(self.start_rename_selected());
+                    }
+                    tasks.push(self.reveal_cursor());
+                    tasks.push(self.request_thumbs());
+                    if self.properties_after_scan == Some(id) {
+                        self.properties_after_scan = None;
+                        tasks.push(if self.tab().selected_items().next().is_some() {
+                            self.open_selected_properties()
+                        } else {
+                            self.open_folder_properties()
+                        });
+                    }
+                }
+                return Task::batch(tasks);
+            }
+            Message::ToggleExpand(folder) => return self.toggle_expand(folder),
+            Message::FolderScanned(scan) => {
+                let id = scan.tab;
+                let cols = self.tabs.iter().find(|t| t.id == id).map_or(self.prefs.columns, |t| self.columns_for(t));
+                let outcome = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == id)
+                    .and_then(|tab| tab.folder_scanned(scan, cols));
+                let Some(outcome) = outcome else {
+                    return Task::none();
+                };
+                if outcome.pruned_expanded || !outcome.restore_reqs.is_empty() {
+                    self.sync_watcher();
+                }
+                let mut tasks = Vec::new();
+                if !outcome.restore_reqs.is_empty() {
+                    tasks.push(self.folder_scan_tasks(outcome.restore_reqs));
+                }
+                if self.tab().id == id {
+                    if outcome.revealed_selection {
+                        tasks.push(self.reveal_cursor());
+                    }
+                    tasks.push(self.request_thumbs());
+                }
+                return Task::batch(tasks);
+            }
+            Message::Click(pos) => {
+                self.menu = None;
+                self.bookmark_menu = None;
+                self.bookmark_rename = None;
+                if let Some(ch) = &mut self.chooser {
+                    ch.filter_menu_open = false;
+                }
+                self.tab_mut().rename = None;
+                let id = self.tab().id;
+                let now = Instant::now();
+                let double = matches!(self.last_click, Some((t, p, at)) if t == id && p == pos && now - at < DOUBLE_CLICK);
+                let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
+                let (ctrl, shift) = if allow_multi {
+                    (self.modifiers.control(), self.modifiers.shift())
+                } else {
+                    (false, false)
+                };
+                if double {
+                    self.last_click = None;
+                    return self.activate();
+                }
+                self.last_click = Some((id, pos, now));
+                self.tab_mut().click(pos, ctrl, shift);
+                if let Some(ch) = &mut self.chooser
+                    && ch.is_save_file()
+                    && let Some(item) = self.tabs[self.active].item_at(pos)
+                    && !item.metadata.is_dir()
+                {
+                    ch.save_name = item.name.clone();
+                }
+            }
+            Message::Key(mods, key) => return self.on_key(mods, key),
+            Message::Modifiers(mods) => {
+                if !mods.control() {
+                    self.wheel_zoom_acc = 0.0;
+                }
+                self.modifiers = mods;
+            }
+            Message::Scrolled(id, y, h) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.scroll_y = y;
+                    tab.viewport_h = h;
+                }
+                if self.tab().id == id {
+                    return self.request_thumbs();
+                }
+            }
+            Message::WindowOpened(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    return window::scale_factor(id).map(move |s| cosmic::Action::App(Message::WindowScale(id, s)));
+                }
+            }
+            Message::WindowSize(id, w, h) => {
+                if self.core.main_window_id() == Some(id) {
+                    self.window_w = w;
+                    self.window_h = h;
+                    return Task::batch([self.request_thumbs(), unframe_later()]);
+                }
+            }
+            Message::WindowFocus(id, focused) => {
+                if self.core.main_window_id() == Some(id) {
+                    self.lights.update(lume_ui::lights::Event::Focus(focused));
+                }
+            }
+            Message::PopupClosed(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    if let Some(ch) = &mut self.chooser {
+                        ch.finish_cancel();
+                    }
+                    return Task::none();
+                }
+                if self.submenu_popup.is_some_and(|(_, sid)| sid == id) {
+                    self.submenu_popup = None;
+                    if let Some(m) = &mut self.menu {
+                        m.sub = None;
+                        m.sub_hover = None;
+                    }
+                } else if self.menu_popup == Some(id) {
+                    self.menu_popup = None;
+                    let sub_close = self
+                        .submenu_popup
+                        .take()
+                        .map(|(_, sid)| cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(sid))
+                        .unwrap_or_else(Task::none);
+                    self.menu = None;
+                    self.bookmark_menu = None;
+                    self.folder_menu_gen += 1;
+                    return sub_close;
+                }
+            }
+            Message::Reframe => return unframe_later(),
+            Message::WindowScale(id, scale) => {
+                if self.core.main_window_id() != Some(id) {
+                    return Task::none();
+                }
+                lume_ui::scroll::set_display_scale(scale);
+                if scale.is_finite() && scale > 0.0 && (self.scale - scale).abs() > 1e-4 {
+                    self.scale = scale;
+                    let eff = self.effective_layout();
+                    self.sizes = icon_sizes(&eff, self.scale);
+                    return self.request_thumbs();
+                }
+            }
+            Message::SetView(view) => {
+                let tab = self.tab_mut();
+                if tab.view != view {
+                    let scroll_y = tab.scroll_y;
+                    tab.motion.switched(tab.view, scroll_y);
+                }
+                tab.view = view;
+                if view == View::Grid {
+                    tab.finish_tree_anims();
+                }
+                let restore = tab.sync_restored_expanded();
+                tab.refilter();
+                self.sync_watcher();
+                return Task::batch([
+                    self.folder_scan_tasks(restore),
+                    self.reveal_cursor(),
+                    self.request_thumbs(),
+                ]);
+            }
+            Message::ViewMenuToggle => {
+                if matches!(self.menu, Some(menu::ContextMenu { kind: menu::Kind::View, .. })) {
+                    self.menu = None;
+                } else {
+                    self.tab_mut().rename = None;
+                    self.tab_mut().hovered = None;
+                    self.tab_mut().motion.hover_clear();
+                    self.path_edit = None;
+                    self.menu = Some(menu::ContextMenu::new(menu::Kind::View, Point::ORIGIN));
+                }
+            }
+            Message::SortBy(by, ascending) => {
+                let tab = self.tab();
+                if tab.sort.by != by || tab.sort.ascending != ascending {
+                    let mut sort = tab.sort;
+                    sort.by = by;
+                    sort.ascending = ascending;
+                    return self.apply_sort(sort);
+                }
+            }
+            Message::UseGroups(on) => {
+                let by = if on { self.prefs.last_group } else { groups::GroupBy::None };
+                return self.update(Message::GroupBy(by));
+            }
+            Message::GroupBy(by) => {
+                self.prefs.group = by;
+                if by != groups::GroupBy::None {
+                    self.prefs.last_group = by;
+                }
+                self.tab_mut().set_group(by);
+                self.learn_default_apps();
+                return Task::batch([self.reveal_cursor(), self.request_thumbs()]);
+            }
+            Message::SortColumn(col) => {
+                let mut sort = self.tab().sort;
+                sort.toggle_column(col);
+                return self.apply_sort(sort);
+            }
+            Message::SettingsChanged => {
+                return cosmic::task::future(async {
+                    let s = tokio::task::spawn_blocking(gsettings::read).await.unwrap_or_default();
+                    Message::SettingsRead(s)
+                });
+            }
+            Message::SettingsRead(s) => return self.apply_settings(&s),
+            Message::FolderMeta(tab_id, scan_gen, meta) => return self.apply_folder_meta(tab_id, scan_gen, meta),
+            Message::ColumnsDialog(open) => {
+                self.menu = None;
+                if open {
+                    let tab = self.tab();
+                    let place = view::place_of(tab);
+                    let folder = (place == viewprefs::Place::Folder).then(|| tab.location.path_opt().cloned()).flatten();
+                    self.columns_dialog = Some(columns_dialog::ColumnsDialog::new(
+                        self.columns_for(tab),
+                        place,
+                        folder,
+                        tab.folder_columns.is_some(),
+                    ));
+                    self.columns_pop = Some(anim::Pop::open());
+                    self.columns_leaving = None;
+                } else {
+                    return self.update(Message::ColumnsDialogEvent(columns_dialog::Event::Close));
+                }
+            }
+            Message::ColumnsDialogEvent(event) => {
+                let defaults = self.prefs.columns;
+                let outcome = self.columns_dialog.as_mut().and_then(|d| d.update(event, defaults));
+                if let Some(outcome) = outcome {
+                    if let Some(dialog) = self.columns_dialog.take() {
+                        let mut pop = self.columns_pop.take().unwrap_or_else(anim::Pop::open);
+                        pop.close(Instant::now());
+                        self.columns_leaving = Some((dialog, pop));
+                    }
+                    return self.apply_columns(outcome);
+                }
+            }
+            Message::ColumnResizeStart(col) => {
+                let w = view::sized_columns(self.tab(), self.columns_for(self.tab()), self.prefs.sort).width(col);
+                self.col_resize = Some((col, w, None));
+            }
+            Message::ColumnResizeMove(x) => {
+                if let Some((col, start_w, origin)) = &mut self.col_resize {
+                    match origin {
+                        None => *origin = Some(x),
+                        Some(origin) => {
+                            // The grip is the column's left edge: left widens.
+                            let w = *start_w - (x - *origin);
+                            let col = *col;
+                            self.prefs.columns.set_width(col, w);
+                        }
+                    }
+                }
+            }
+            Message::ColumnResizeEnd => self.col_resize = None,
+            Message::ZoomIn => {
+                let view = self.tab().view;
+                let cur = self.prefs.zoom(view);
+                return self.apply_zoom(view, cur.saturating_add(1));
+            }
+            Message::ZoomOut => {
+                let view = self.tab().view;
+                let cur = self.prefs.zoom(view);
+                return self.apply_zoom(view, cur.saturating_sub(1));
+            }
+            Message::ZoomReset => {
+                let view = self.tab().view;
+                return self.apply_zoom(view, Layout::standard_zoom(view));
+            }
+            Message::ZoomWheel(delta) => {
+                const PIXEL_THRESHOLD: f32 = 40.0;
+                match delta {
+                    iced::mouse::ScrollDelta::Lines { y, .. } => {
+                        self.wheel_zoom_acc = 0.0;
+                        if y > 0.0 {
+                            return self.update(Message::ZoomIn);
+                        } else if y < 0.0 {
+                            return self.update(Message::ZoomOut);
+                        }
+                    }
+                    iced::mouse::ScrollDelta::Pixels { y, .. } => {
+                        self.wheel_zoom_acc += y;
+                        if self.wheel_zoom_acc >= PIXEL_THRESHOLD {
+                            self.wheel_zoom_acc = 0.0;
+                            return self.update(Message::ZoomIn);
+                        } else if self.wheel_zoom_acc <= -PIXEL_THRESHOLD {
+                            self.wheel_zoom_acc = 0.0;
+                            return self.update(Message::ZoomOut);
+                        }
+                    }
+                }
+            }
+            Message::Thumbnail(ready) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == ready.tab) {
+                    tab.set_thumbnail(ready);
+                }
+            }
+            Message::SearchOpen => {
+                self.path_edit = None;
+                self.menu = None;
+                let tab = self.tab_mut();
+                if tab.search.is_none() {
+                    tab.search = Some(search::Search::new());
+                    tab.finish_tree_anims();
+                    tab.refilter();
+                    self.sync_watcher();
+                }
+                return widget::text_input::focus(self.search_id.clone());
+            }
+            Message::SearchToggle => {
+                if self.tab().search.is_some() {
+                    return self.update(Message::SearchClose);
+                }
+                return self.update(Message::SearchOpen);
+            }
+            Message::SearchClose => {
+                let scan = self.tab_mut().close_search();
+                let mut tasks = vec![self.update_title()];
+                if let Some(scan) = scan {
+                    self.sync_watcher();
+                    tasks.push(self.scan_task(scan));
+                } else {
+                    let restore = self.tab_mut().sync_restored_expanded();
+                    self.tab_mut().refilter();
+                    self.sync_watcher();
+                    tasks.push(self.folder_scan_tasks(restore));
+                    tasks.push(self.request_thumbs());
+                }
+                return Task::batch(tasks);
+            }
+            Message::SearchInput(text) => {
+                let tab = self.tab_mut();
+                let s = tab.search.get_or_insert_with(search::Search::new);
+                s.query = text;
+                s.debounce_gen += 1;
+                let debounce_gen = s.debounce_gen;
+                // Cancel any running search immediately on every keystroke.
+                s.active = None;
+                let empty = s.query.trim().is_empty();
+                let tab_id = tab.id;
+                if empty {
+                    if tab.showing_search() {
+                        let scan = tab.restore_folder();
+                        let task = self.scan_task(scan);
+                        return Task::batch([task, self.update_title()]);
+                    }
+                    return Task::none();
+                }
+                return search::debounce(tab_id, debounce_gen);
+            }
+            Message::SearchDebounced(tab_id, debounce_gen) => {
+                let sizes = self.sizes;
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return Task::none();
+                };
+                let Some(query) = tab
+                    .search
+                    .as_ref()
+                    .filter(|s| s.debounce_gen == debounce_gen)
+                    .map(|s| s.query.trim().to_string())
+                    .filter(|q| !q.is_empty())
+                else {
+                    return Task::none();
+                };
+                if tab.start_search(query, sizes) {
+                    let scroll = view::scroll_task(tab, 0.0);
+                    if self.tab().id == tab_id {
+                        return Task::batch([self.update_title(), scroll]);
+                    }
+                    return scroll;
+                }
+            }
+            Message::SearchSubmit => {
+                let pending_query = self
+                    .tab()
+                    .search
+                    .as_ref()
+                    .filter(|s| s.started_gen != s.debounce_gen)
+                    .map(|s| s.query.trim().to_string())
+                    .filter(|q| !q.is_empty());
+                if let Some(query) = pending_query {
+                    let sizes = self.sizes;
+                    if self.tab_mut().start_search(query, sizes) {
+                        let scroll = view::scroll_task(self.tab(), 0.0);
+                        return Task::batch([self.update_title(), scroll]);
+                    }
+                    return Task::none();
+                }
+                if self.tab().selected.is_empty() && !self.tab().visible.is_empty() {
+                    self.tab_mut().click(0, false, false);
+                }
+                if !self.tab().selected.is_empty() {
+                    return self.activate();
+                }
+            }
+            Message::SearchEvent(event) => match event {
+                search::Event::Batch { tab: tab_id, scan_gen, items } => {
+                    let cols = self.prefs.columns;
+                    let added = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id)
+                        .is_some_and(|t| t.append_search_items(scan_gen, items, cols));
+                    if added && self.tab().id == tab_id {
+                        return self.request_thumbs();
+                    }
+                }
+                search::Event::Finished { tab: tab_id, scan_gen } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.finish_search(scan_gen);
+                    }
+                }
+            },
+            Message::TabNew => {
+                if self.tab().is_starred() {
+                    return self.new_starred_tab();
+                }
+                if self.tab().is_other_locations() {
+                    return self.new_other_locations_tab();
+                }
+                let location = self.tab().location.clone();
+                return self.new_tab(location, Vec::new());
+            }
+            Message::TabClose(i) => {
+                if self.tabs.len() == 1 {
+                    return match self.core.main_window_id() {
+                        Some(id) => window::close(id),
+                        None => iced::exit(),
+                    };
+                }
+                if i < self.tabs.len() {
+                    self.tabs.remove(i);
+                    if self.active >= self.tabs.len() || self.active > i {
+                        self.active = self.active.saturating_sub(1);
+                    }
+                    self.menu = None;
+                    self.bookmark_menu = None;
+                    self.bookmark_rename = None;
+                    self.sync_watcher();
+                    return Task::batch([self.update_title(), self.request_thumbs()]);
+                }
+            }
+            Message::TabActivate(i) => {
+                if i < self.tabs.len() {
+                    self.tab_mut().hovered = None;
+                    self.active = i;
+                    self.menu = None;
+                    self.bookmark_menu = None;
+                    self.bookmark_rename = None;
+                    return Task::batch([self.update_title(), self.request_thumbs()]);
+                }
+            }
+            Message::EditLocation(on) => {
+                if !on {
+                    self.path_edit = None;
+                    return Task::none();
+                }
+                // The current folder, selected, ending in `/` so its
+                // subfolders are suggested right away.
+                let text = if self.tab().is_virtual() {
+                    String::new()
+                } else {
+                    match self.tab().location.path_opt() {
+                        Some(path) => {
+                            let text = path.display().to_string();
+                            if text.ends_with('/') { text } else { format!("{text}/") }
+                        }
+                        None => String::new(),
+                    }
+                };
+                return self.open_path_edit(text, true);
+            }
+            Message::PathTyped(text) => return self.open_path_edit(text, false),
+            Message::PathInput(text) => {
+                let cwd = self.cwd();
+                if let Some(request) = self.path_edit.as_mut().and_then(|edit| edit.input(text, &cwd)) {
+                    return list_task(request);
+                }
+            }
+            Message::PathComplete => {
+                let cwd = self.cwd();
+                if let Some(edit) = &mut self.path_edit {
+                    let request = edit.complete(&cwd);
+                    let id = edit.id.clone();
+                    let mut tasks =
+                        vec![widget::text_input::focus(id.clone()), widget::text_input::move_cursor_to_end(id)];
+                    tasks.extend(request.map(list_task));
+                    return Task::batch(tasks);
+                }
+            }
+            Message::PathPick(i) => {
+                if let Some(edit) = &mut self.path_edit {
+                    edit.selected = Some(i);
+                }
+                return self.update(Message::PathSubmit);
+            }
+            Message::PathSubmit => {
+                let cwd = self.cwd();
+                let Some(edit) = &mut self.path_edit else { return Task::none() };
+                let target = edit.target(&cwd);
+                let target = std::fs::canonicalize(&target).unwrap_or(target);
+                if target.is_dir() {
+                    self.path_edit = None;
+                    return self.update(Message::Go(Location::Path(target)));
+                }
+                if target.exists() {
+                    // A file: open it with its default app, as a double click does.
+                    self.path_edit = None;
+                    open::open(&self.mime_apps, &[target]);
+                    return Task::none();
+                }
+                // Nothing there: the field stays, with an error border.
+                edit.error = true;
+            }
+            Message::PathListed(listing_gen, dir, names) => {
+                let cwd = self.cwd();
+                if let Some(edit) = &mut self.path_edit {
+                    edit.listed(listing_gen, dir, names, &cwd);
+                }
+            }
+            Message::Mount(key, item) => {
+                if let Some(mounter) = MOUNTERS.get(&key) {
+                    self.pending_mount = Some(item.uri());
+                    return mounter.mount(item).map(|()| cosmic::Action::App(Message::None));
+                }
+            }
+            Message::Unmount(key, item) => {
+                if let Some(mounter) = MOUNTERS.get(&key) {
+                    return mounter.unmount(item).map(|()| cosmic::Action::App(Message::None));
+                }
+            }
+            Message::MounterItems(key, items) => {
+                // A device just mounted on request: go there.
+                let pending = self.pending_mount.clone();
+                let target = pending.and_then(|uri| {
+                    let norm = other::normalize_uri(&uri);
+                    items
+                        .iter()
+                        .find(|i| i.is_mounted() && other::normalize_uri(&i.uri()) == norm)
+                        .map(|i| match i.path() {
+                            Some(path) => Location::Path(path),
+                            None => Location::Network(i.uri(), i.name(), None),
+                        })
+                });
+                self.mounts.insert(key, items);
+                let mounted_paths: Vec<PathBuf> = self
+                    .mounts
+                    .values()
+                    .flat_map(|list| list.iter())
+                    .filter(|item| item.is_mounted())
+                    .filter_map(MounterItem::path)
+                    .collect();
+                self.mount_usage.retain(|p, _| mounted_paths.contains(p));
+                self.refresh_places();
+                let mut tasks = vec![self.refresh_mount_usage()];
+                if self.tabs.iter().any(Tab::is_other_locations) {
+                    tasks.push(self.refresh_other());
+                }
+                if let Some(location) = target {
+                    self.pending_mount = None;
+                    tasks.push(self.update(Message::Go(location)));
+                }
+                return Task::batch(tasks);
+            }
+            Message::MountResult(_key, item, result) => match result {
+                Ok(true) => {
+                    if let Some(path) = item.path() {
+                        self.pending_mount = None;
+                        return self.update(Message::Go(Location::Path(path)));
+                    }
+                }
+                Ok(false) => self.pending_mount = None,
+                Err(err) => {
+                    self.pending_mount = None;
+                    log::warn!("failed to mount {}: {err}", item.name());
+                }
+            },
+            Message::TrashChanged => {
+                self.refresh_places();
+                let affected = ops::Affected { trash: true, ..Default::default() };
+                return self.rescan_affected(&affected, &[]);
+            }
+            Message::Open => return self.activate(),
+            Message::OpenInNewTab => {
+                let folders: Vec<Location> = self
+                    .tab()
+                    .selected_items()
+                    .filter(|i| i.metadata.is_dir())
+                    .filter_map(|i| i.location_opt.clone())
+                    .collect();
+                return Task::batch(
+                    folders.into_iter().map(|l| self.new_tab(l, Vec::new())).collect::<Vec<_>>(),
+                );
+            }
+            Message::ToggleHidden => {
+                let sizes = self.sizes;
+                let next = !self.tab().show_hidden;
+                self.prefs.show_hidden = next;
+                gsettings::set_show_hidden(next);
+                let active_id = self.tab().id;
+                let mut tasks = Vec::new();
+                let mut all_restore = Vec::new();
+                let mut active_search_restarted = false;
+                for tab in &mut self.tabs {
+                    tab.show_hidden = next;
+                    // Search results come from a walk that skipped (or not) the
+                    // hidden files: walk again.
+                    if tab.showing_search()
+                        && let Some(query) =
+                            tab.search_query().map(|q| q.trim().to_string()).filter(|q| !q.is_empty())
+                    {
+                        tab.start_search(query, sizes);
+                        tasks.push(view::scroll_task(tab, 0.0));
+                        if tab.id == active_id {
+                            active_search_restarted = true;
+                        }
+                        continue;
+                    }
+                    all_restore.extend(tab.sync_restored_expanded());
+                    tab.refilter();
+                }
+                self.sync_watcher();
+                if active_search_restarted {
+                    tasks.push(self.update_title());
+                }
+                if !all_restore.is_empty() {
+                    tasks.push(self.folder_scan_tasks(all_restore));
+                }
+                if !active_search_restarted {
+                    tasks.push(self.request_thumbs());
+                }
+                return Task::batch(tasks);
+            }
+            Message::Copy => {
+                if !self.tab().is_other_locations() && !self.tab().location.is_trash() {
+                    let paths = self.tab().selected_paths();
+                    if !paths.is_empty() {
+                        return clipboard::write_data(ClipboardCopy::new(ClipboardKind::Copy, &paths));
+                    }
+                }
+            }
+            Message::Cut => {
+                if !self.tab().is_other_locations() && !self.tab().location.is_trash() {
+                    let paths = self.tab().selected_paths();
+                    if !paths.is_empty() {
+                        return clipboard::write_data(ClipboardCopy::new(
+                            ClipboardKind::Cut { is_dnd: false },
+                            &paths,
+                        ));
+                    }
+                }
+            }
+            Message::CopyPath => {
+                if self.tab().is_other_locations() && !self.tab().showing_search() {
+                    return Task::none();
+                }
+                let paths = self.tab().selected_paths();
+                if !paths.is_empty() {
+                    let text = paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return clipboard::write(text);
+                }
+            }
+            Message::Paste | Message::PasteMove => {
+                let force_move = matches!(message, Message::PasteMove);
+                if !self.tab().is_virtual()
+                    && !self.tab().location.is_trash()
+                    && let Some(to) = self.tab().location.path_opt().cloned()
+                {
+                    return clipboard::read_data::<ClipboardPaste>().map(move |contents| match contents {
+                        Some(paste) => cosmic::Action::App(Message::PasteContents(to.clone(), paste, force_move)),
+                        None => cosmic::Action::None,
+                    });
+                }
+            }
+            Message::PasteContents(to, mut contents, force_move) => {
+                contents.paths.retain(|p| *p != to);
+                if !contents.paths.is_empty() {
+                    let op = match contents.kind {
+                        ClipboardKind::Copy if force_move => {
+                            Operation::Move { paths: contents.paths, to, cross_device_copy: true }
+                        }
+                        ClipboardKind::Copy => Operation::Copy { paths: contents.paths, to },
+                        ClipboardKind::Cut { is_dnd } => Operation::Move {
+                            paths: contents.paths,
+                            to,
+                            cross_device_copy: is_dnd,
+                        },
+                    };
+                    return self.ops.start(op);
+                }
+            }
+            Message::Delete => {
+                if self.tab().location.is_trash() {
+                    let items = self.tab().selected_trash_items();
+                    self.ops.open_delete_trash(items);
+                } else {
+                    let paths = self.tab().selected_paths();
+                    let mut trash = Vec::new();
+                    let mut permanent = Vec::new();
+                    for path in paths {
+                        let local = std::fs::symlink_metadata(&path)
+                            .is_ok_and(|meta| matches!(FsKind::new(&meta), FsKind::Local));
+                        if local {
+                            trash.push(path);
+                        } else {
+                            permanent.push(path);
+                        }
+                    }
+                    if !permanent.is_empty() {
+                        self.ops.open_permanently_delete(permanent.into_boxed_slice());
+                    }
+                    if !trash.is_empty() {
+                        return self.ops.start(Operation::Delete { paths: trash });
+                    }
+                }
+            }
+            Message::PermanentlyDelete => {
+                if self.tab().location.is_trash() {
+                    let items = self.tab().selected_trash_items();
+                    self.ops.open_delete_trash(items);
+                } else {
+                    let paths = self.tab().selected_paths();
+                    if !paths.is_empty() {
+                        self.ops.open_permanently_delete(paths.into_boxed_slice());
+                    }
+                }
+            }
+            Message::Restore => {
+                if self.tab().location.is_trash() {
+                    let items = self.tab().selected_trash_items();
+                    if !items.is_empty() {
+                        return self.ops.start(Operation::Restore { items });
+                    }
+                }
+            }
+            Message::DeleteTrash => {
+                if self.tab().location.is_trash() {
+                    let items = self.tab().selected_trash_items();
+                    self.ops.open_delete_trash(items);
+                }
+            }
+            Message::EmptyTrashPrompt => {
+                if self.tab().location.is_trash() && !self.tab().items.is_empty() {
+                    self.ops.open_empty_trash();
+                }
+            }
+            Message::NewFolderOpen => {
+                if !self.tab().is_virtual()
+                    && !self.tab().location.is_trash()
+                    && let Some(parent) = self.tab().location.path_opt().cloned()
+                {
+                    let dest = unique_new_folder_path(&parent);
+                    self.pending_rename = Some((self.tab().id, dest.clone()));
+                    return self.ops.start(Operation::NewFolder { path: dest });
+                }
+            }
+            Message::NewFromTemplate(template) => {
+                if !self.tab().is_starred()
+                    && !self.tab().is_other_locations()
+                    && !self.tab().showing_search()
+                    && !self.tab().location.is_trash()
+                    && let Some(dir) = self.tab().location.path_opt().cloned()
+                    && let Some((dest, task)) = self.ops.start_template_copy(template, dir)
+                {
+                    self.pending_rename = Some((self.tab().id, dest));
+                    return task;
+                }
+            }
+            Message::ToggleBookmark => {
+                if !self.tab().is_starred()
+                    && !self.tab().is_other_locations()
+                    && !self.tab().showing_search()
+                    && let Some(dir) = self.tab().location.path_opt().cloned()
+                {
+                    match places::toggle_bookmark(&dir) {
+                        Ok(_) => {
+                            self.bookmarks = places::bookmarks();
+                            self.refresh_places();
+                        }
+                        Err(err) => {
+                            return self.ops.show_error(format!("Failed to update bookmarks: {err}"));
+                        }
+                    }
+                }
+            }
+            Message::OpenInTerminal(dir) => {
+                if let Err(err) = open_in_terminal(&dir) {
+                    return self.ops.show_error(err);
+                }
+            }
+            Message::CopyLocation => {
+                if !self.tab().is_starred()
+                    && !self.tab().is_other_locations()
+                    && !self.tab().showing_search()
+                    && let Some(path) = self.tab().location.path_opt()
+                {
+                    return clipboard::write(path.display().to_string());
+                }
+            }
+            Message::Properties => {
+                if self.tab().selected.is_empty() {
+                    return self.open_folder_properties();
+                }
+                return self.open_selected_properties();
+            }
+            Message::PropertiesFolder => return self.open_folder_properties(),
+            Message::PropertiesSelected => return self.open_selected_properties(),
+            Message::PropertiesEvent(event) => {
+                if let Some(props) = self.ops.properties_mut() {
+                    props.update(event);
+                }
+            }
+            Message::RenameStart => return self.start_rename_selected(),
+            Message::RenameInput(text) => {
+                if let Some(rename) = &mut self.tab_mut().rename {
+                    rename.text = text;
+                }
+            }
+            Message::RenameSubmit => {
+                let Some(rename) = self.tab().rename.clone() else {
+                    return Task::none();
+                };
+                let name = rename.text.as_str();
+                if name.is_empty() {
+                    self.tab_mut().rename = None;
+                    return Task::none();
+                }
+                if name == "." || name == ".." || name.contains('/') {
+                    return self.ops.show_error("Invalid file name".into());
+                }
+                let Some(parent) = rename.from.parent() else {
+                    self.tab_mut().rename = None;
+                    return Task::none();
+                };
+                let to = parent.join(name);
+                if to == rename.from {
+                    self.tab_mut().rename = None;
+                    return Task::none();
+                }
+                if to.symlink_metadata().is_ok() {
+                    return self.ops.show_error("An item with that name already exists".into());
+                }
+                self.tab_mut().rename = None;
+                return self.ops.start(Operation::Rename { from: rename.from, to });
+            }
+            Message::ContextItem(pos, point) => {
+                self.bookmark_menu = None;
+                self.bookmark_rename = None;
+                self.tab_mut().rename = None;
+                self.tab_mut().hovered = None;
+                self.tab_mut().motion.hover_clear();
+                if !self.tab().selected.contains(&pos) {
+                    self.tab_mut().click(pos, false, false);
+                }
+                self.open_with = open::apps_for(&self.mime_apps, &self.tab().selected_paths());
+                self.menu = Some(menu::ContextMenu::new(menu::Kind::Item, point.unwrap_or_default()));
+            }
+            Message::ContextEmpty(point) => {
+                self.bookmark_menu = None;
+                self.bookmark_rename = None;
+                self.tab_mut().rename = None;
+                self.tab_mut().hovered = None;
+                self.tab_mut().motion.hover_clear();
+                self.menu = Some(menu::ContextMenu::new(menu::Kind::Empty, point.unwrap_or_default()));
+                // Its New Document submenu lists the templates as they are now.
+                return cosmic::task::future(async move {
+                    let templates = tokio::task::spawn_blocking(menu::load_templates).await.unwrap_or_default();
+                    Message::TemplatesLoaded(templates)
+                });
+            }
+            Message::FolderMenuToggle => {
+                if self.menu.as_ref().is_some_and(|m| m.kind == menu::Kind::Folder) {
+                    self.menu = None;
+                    self.folder_menu_gen += 1;
+                    return Task::none();
+                }
+                self.tab_mut().rename = None;
+                self.folder_menu_gen += 1;
+                let menu_gen = self.folder_menu_gen;
+                return cosmic::task::future(async move {
+                    let templates = tokio::task::spawn_blocking(menu::load_templates)
+                        .await
+                        .unwrap_or_default();
+                    Message::FolderMenuReady(menu_gen, templates)
+                });
+            }
+            Message::FolderMenuReady(menu_gen, templates) => {
+                if menu_gen == self.folder_menu_gen {
+                    self.templates = templates;
+                    self.tab_mut().hovered = None;
+                    self.tab_mut().motion.hover_clear();
+                    self.menu = Some(menu::ContextMenu::new(menu::Kind::Folder, Point::ORIGIN));
+                }
+            }
+            Message::TemplatesLoaded(templates) => self.templates = templates,
+            Message::MenuHover(pane, hover) => {
+                if let Some(menu) = &mut self.menu {
+                    menu.hover(pane == menu::Pane::Sub, hover);
+                }
+            }
+            Message::MenuSubToggle(sub) => {
+                if let Some(menu) = &mut self.menu {
+                    menu.toggle_sub(sub);
+                }
+            }
+            Message::QuickLook => {
+                if self.quick_look.take().is_some() {
+                    return Task::none();
+                }
+                self.menu = None;
+                let tab = self.tab();
+                let at = tab.cursor.or_else(|| tab.selected.first().copied());
+                if let Some(item) = at.and_then(|p| tab.item_at(p)).cloned() {
+                    return self.quick_look_at(item);
+                }
+            }
+            Message::QuickLookPath(path) => {
+                self.menu = None;
+                if let Ok(item) = cosmic_files::item::item_from_path(path, self.sizes) {
+                    return self.quick_look_at(item);
+                }
+            }
+            Message::QuickLookReady(path, preview) => {
+                if let Some(ql) = &mut self.quick_look
+                    && ql.path() == Some(&path)
+                {
+                    let image = match &preview {
+                        quicklook::Preview::Image(handle) => Some(handle.clone()),
+                        _ => None,
+                    };
+                    ql.preview = preview;
+                    if let Some(handle) = image {
+                        // The renderer answers an allocation in a frame; with
+                        // nothing else asking for one, a few frames are asked
+                        // for (each a message), until it has answered.
+                        let frames = quicklook::FRAME_NUDGES.iter().map(|&ms| {
+                            cosmic::task::future(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                                Message::QuickLookFrame
+                            })
+                        });
+                        let allocate = cosmic::iced::runtime::image::allocate(handle).map(move |a| {
+                            cosmic::Action::App(Message::QuickLookAllocated(path.clone(), a.ok()))
+                        });
+                        return Task::batch(std::iter::once(allocate).chain(frames));
+                    }
+                }
+            }
+            Message::QuickLookFrame => {}
+            Message::QuickLookAllocated(path, allocation) => {
+                if let Some(ql) = &mut self.quick_look
+                    && ql.path() == Some(&path)
+                {
+                    ql.allocation = allocation;
+                }
+            }
+            Message::QuickLookOpen => {
+                if let Some(path) = self.quick_look.take().and_then(|ql| ql.path().cloned()) {
+                    open::open(&self.mime_apps, &[path]);
+                }
+            }
+            Message::ShareMail => {
+                let files: Vec<PathBuf> = self.tab().selected_paths().into_iter().filter(|p| p.is_file()).collect();
+                if !files.is_empty() {
+                    let mut cmd = std::process::Command::new("xdg-email");
+                    for f in &files {
+                        cmd.arg("--attach").arg(f);
+                    }
+                    if let Err(err) = cosmic_files::spawn_detached::spawn_detached(&mut cmd) {
+                        return self.ops.show_error(format!("Could not open the mail app: {err}"));
+                    }
+                }
+            }
+            Message::MakeAlias => {
+                let tab = self.tab();
+                if tab.is_virtual() || tab.location.is_trash() {
+                    return Task::none();
+                }
+                for from in tab.selected_paths() {
+                    let Some(to) = ops::alias_path(&from, |p| p.symlink_metadata().is_ok()) else { continue };
+                    if let Err(err) = std::os::unix::fs::symlink(&from, &to) {
+                        return self.ops.show_error(format!("Could not make an alias of {}: {err}", from.display()));
+                    }
+                }
+            }
+            Message::SetDesktopPicture(path) => {
+                return cosmic::task::future(async move {
+                    let set = tokio::task::spawn_blocking(move || {
+                        use lume_settings_core::wallpapers;
+                        let mode = wallpapers::read_status().mode;
+                        wallpapers::save_wallpaper(&path.to_string_lossy(), mode)
+                    })
+                    .await;
+                    match set {
+                        Ok(Ok(())) => Message::None,
+                        Ok(Err(err)) => Message::DesktopPictureFailed(err),
+                        Err(err) => Message::DesktopPictureFailed(err.to_string()),
+                    }
+                });
+            }
+            Message::DesktopPictureFailed(err) => {
+                return self.ops.show_error(format!("Could not set the desktop picture: {err}"));
+            }
+            Message::OpenWith(id) => {
+                let paths = self.tab().selected_paths();
+                open::open_with(&self.mime_apps, &id, &paths);
+            }
+            Message::Duplicate => {
+                let tab = self.tab();
+                if tab.location.is_trash() {
+                    return Task::none();
+                }
+                let paths = tab.selected_paths();
+                let pairs: Vec<(PathBuf, PathBuf)> = paths
+                    .iter()
+                    .filter_map(|from| {
+                        ops::duplicate_path(from, |p| p.symlink_metadata().is_ok()).map(|to| (from.clone(), to))
+                    })
+                    .collect();
+                if pairs.is_empty() {
+                    return Task::none();
+                }
+                let to = pairs[0].1.parent().map(Path::to_path_buf).unwrap_or_default();
+                return self.ops.copy_as(pairs, Operation::Copy { paths, to });
+            }
+            Message::Compress => {
+                let tab = self.tab();
+                let paths = tab.selected_paths();
+                if tab.location.is_trash() || paths.is_empty() {
+                    return Task::none();
+                }
+                let dir = match tab.location.path_opt() {
+                    Some(dir) if !tab.showing_search() => dir.clone(),
+                    _ => paths[0].parent().map(Path::to_path_buf).unwrap_or_default(),
+                };
+                if let Some(to) = ops::archive_path(&dir, &paths, |p| p.symlink_metadata().is_ok()) {
+                    return self.ops.start(Operation::Compress {
+                        paths,
+                        to,
+                        archive_type: cosmic_files::app::ArchiveType::Zip,
+                        password: None,
+                    });
+                }
+            }
+            Message::MenuStay(message) => return self.update(*message),
+            Message::BookmarkMenuHover(hover) => {
+                if let Some(menu) = &mut self.bookmark_menu {
+                    menu.hover = match hover {
+                        menu_ui::Hover::Enter(row, _) => Some(row),
+                        menu_ui::Hover::Exit => None,
+                    };
+                }
+            }
+            Message::MenuAction(action) => {
+                self.menu = None;
+                self.bookmark_menu = None;
+                self.folder_menu_gen += 1;
+                return self.update(*action);
+            }
+            Message::MenuClose => {
+                self.menu = None;
+                self.bookmark_menu = None;
+                self.folder_menu_gen += 1;
+            }
+            Message::EmptyClick => {
+                self.bookmark_menu = None;
+                self.bookmark_rename = None;
+                let commit = if self.tab().rename.is_some() {
+                    self.update(Message::RenameSubmit)
+                } else {
+                    Task::none()
+                };
+                self.tab_mut().clear_selection();
+                return commit;
+            }
+            Message::Op(event) => {
+                let op_failed = matches!(event, ops::Event::Error(..));
+                let (task, done) = self.ops.update(event);
+                if op_failed {
+                    self.pending_rename = None;
+                }
+                if let Some((affected, selection)) = done {
+                    return Task::batch([task, self.rescan_affected(&affected, &selection.selected)]);
+                }
+                return task;
+            }
+            Message::Dbus(event) => {
+                let placeholder = std::mem::take(&mut self.placeholder_tab)
+                    && self.tabs.len() == 1
+                    && !self.tabs[0].can_back()
+                    && !self.tabs[0].can_forward();
+                let mut tasks = Vec::new();
+                let startup_id = match event {
+                    dbus::Event::Open(paths) => {
+                        if paths.is_empty() {
+                            tasks.push(self.new_tab(Location::Path(cosmic_files::home_dir()), Vec::new()));
+                        } else {
+                            for target in paths {
+                                tasks.push(self.open_target(target));
+                            }
+                        }
+                        None
+                    }
+                    dbus::Event::ShowFolders { paths, startup_id } => {
+                        for path in paths {
+                            tasks.push(self.new_tab(Location::Path(path), Vec::new()));
+                        }
+                        Some(startup_id)
+                    }
+                    dbus::Event::ShowItems { paths, startup_id } => {
+                        tasks.extend(self.show_items(paths));
+                        Some(startup_id)
+                    }
+                    dbus::Event::ShowItemProperties { paths, startup_id } => {
+                        // The items' folder, them selected, then their
+                        // Properties once the folder is read (for items in
+                        // several folders, the last folder's).
+                        tasks.extend(self.show_items(paths));
+                        self.properties_after_scan = Some(self.tab().id);
+                        Some(startup_id)
+                    }
+                };
+                if placeholder && self.tabs.len() > 1 {
+                    self.tabs.remove(0);
+                    self.active = self.active.saturating_sub(1);
+                    tasks.push(self.update_title());
+                }
+                // Raise the window. When a non-empty startup_id / xdg-activation
+                // token is provided, libcosmic's Action::Activate unminimizes and
+                // activates via xdg_activation_v1 on Wayland (or gain_focus on X11).
+                // Without a token, Wayland compositors ignore window::gain_focus
+                // (a no-op in iced_winit's Wayland backend), so this only raises on X11.
+                if let Some(token) = startup_id.filter(|s| !s.is_empty()) {
+                    tasks.push(Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Activate(token))));
+                } else if let Some(id) = self.core.main_window_id() {
+                    tasks.push(window::minimize(id, false).chain(window::gain_focus(id)));
+                }
+                return Task::batch(tasks);
+            }
+            Message::SendToPhone => {
+                let files: Vec<PathBuf> = self
+                    .tab()
+                    .selected_items()
+                    .filter(|item| !item.metadata.is_dir())
+                    .filter_map(|item| item.path_opt().cloned())
+                    .filter(|path| path.is_file())
+                    .collect();
+                phone::send(&files);
+            }
+            Message::StarToggle(paths) => return self.toggle_starred(paths),
+            Message::StarToggleSelected => {
+                if !self.tab().is_other_locations() && (self.tab().is_starred() || !self.tab().location.is_trash()) {
+                    let paths = self.tab().selected_paths();
+                    return self.toggle_starred(paths);
+                }
+            }
+            Message::Starred(event) => {
+                let was_loaded = self.starred.is_loaded();
+                let (changed, follow_up) = self.starred.update(event);
+                if changed || !was_loaded {
+                    tab::set_starred_for_sort(self.starred.paths_vec().into_iter().collect());
+                }
+                let mut tasks = vec![follow_up];
+                if changed || !was_loaded {
+                    tasks.push(self.rescan_starred_tabs());
+                }
+                return Task::batch(tasks);
+            }
+            Message::Hover(pos) => {
+                if self.popup_open() {
+                    let tab = self.tab_mut();
+                    tab.hovered = None;
+                    tab.motion.hover_clear();
+                    return Task::none();
+                }
+                let tab = self.tab_mut();
+                tab.hovered = Some(pos);
+                tab.motion.hover(pos, true);
+            }
+            Message::HoverExit(pos) => {
+                let tab = self.tab_mut();
+                if tab.hovered == Some(pos) {
+                    tab.hovered = None;
+                }
+                tab.motion.hover(pos, false);
+            }
+            Message::HoverClear => {
+                let tab = self.tab_mut();
+                tab.hovered = None;
+                tab.motion.hover_clear();
+            }
+            Message::Watch(event) => match event {
+                watch::Event::Ready(handle) => {
+                    self.watcher.attach(handle, self.tabs.iter().flat_map(Tab::watched_dirs));
+                }
+                watch::Event::Changed(paths) => {
+                    let sizes = self.sizes;
+                    let mut tasks = Vec::new();
+                    for tab in &mut self.tabs {
+                        // A tab showing search results or a virtual view keeps its
+                        // state; folder changes do not rescan it.
+                        if tab.is_search_results || tab.is_virtual() {
+                            continue;
+                        }
+                        if tab.location.path_opt().is_some_and(|dir| watch::affects_dir(&paths, dir)) {
+                            let (scan_gen, target) = tab.rescan();
+                            tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, Vec::new()));
+                        } else if tab.use_tree() {
+                            let affected: Vec<PathBuf> = tab
+                                .expanded_dirs()
+                                .filter(|dir| watch::affects_dir(&paths, dir))
+                                .map(Path::to_path_buf)
+                                .collect();
+                            for dir in affected {
+                                if let Some(req) = tab.rescan_folder(&dir) {
+                                    tasks.push(cosmic::task::future(async move {
+                                        Message::FolderScanned(tab::scan_folder(req, sizes).await)
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    return Task::batch(tasks);
+                }
+            },
+            Message::Drag => return self.core.drag(None),
+            Message::Lights(event) => match self.lights.update(event) {
+                Some(lume_ui::lights::Light::Close) => {
+                    if let Some(ch) = &mut self.chooser {
+                        ch.finish_cancel();
+                    }
+                    return match self.core.main_window_id() {
+                        Some(id) => window::close(id),
+                        None => iced::exit(),
+                    };
+                }
+                Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
+                Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
+                None => {}
+            },
+            Message::Chooser(ev) => return self.handle_chooser(ev),
+            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::ToggleMaximize => {
+                if let Some(id) = self.core.main_window_id() {
+                    return window::toggle_maximize(id);
+                }
+            }
+            Message::Frame => self.prune(Instant::now()),
+            Message::None => {}
+        }
+        Task::none()
+    }
+
+    /// The folder a typed relative path starts from.
+    fn cwd(&self) -> PathBuf {
+        if self.tab().is_virtual() {
+            return cosmic_files::home_dir();
+        }
+        self.tab().location.path_opt().cloned().unwrap_or_else(cosmic_files::home_dir)
+    }
+
+    /// The path field in the header, holding `text`: all of it selected
+    /// (Ctrl+L, a click) or the cursor at its end (`/`, `~` typed).
+    fn open_path_edit(&mut self, text: String, select: bool) -> Task<Message> {
+        let cwd = self.cwd();
+        self.menu = None;
+        self.bookmark_menu = None;
+        self.bookmark_rename = None;
+        let mut edit = pathbar::PathEdit::new(String::new());
+        let request = edit.input(text, &cwd);
+        let id = edit.id.clone();
+        self.path_edit = Some(edit);
+        let mut tasks = vec![
+            widget::text_input::focus(id.clone()),
+            if select { widget::text_input::select_all(id) } else { widget::text_input::move_cursor_to_end(id) },
+        ];
+        tasks.extend(request.map(list_task));
+        Task::batch(tasks)
+    }
+
+    fn refresh_other(&mut self) -> Task<Message> {
+        let refresh_gen = self.other.next_gen();
+        let mounts = self.mounts.clone();
+        let sizes = self.sizes;
+        cosmic::task::future(async move {
+            Message::OtherRefreshed(refresh_gen, other::scan(mounts, sizes).await)
+        })
+    }
+
+    fn refresh_mount_usage(&self) -> Task<Message> {
+        let paths: Vec<PathBuf> = self
+            .mounts
+            .values()
+            .flat_map(|items| items.iter())
+            .filter(|item| item.is_mounted())
+            .filter_map(MounterItem::path)
+            .collect();
+        if paths.is_empty() {
+            return Task::none();
+        }
+        cosmic::task::future(async move { Message::MountUsage(other::stat_paths(paths).await) })
+    }
+
+    fn scan_target_task(
+        tab: u64,
+        scan_gen: u64,
+        target: ScanTarget,
+        sizes: IconSizes,
+        starred_paths: Vec<PathBuf>,
+    ) -> Task<Message> {
+        match target {
+            ScanTarget::Location(location) => {
+                cosmic::task::future(async move { Message::Scanned(tab::scan(tab, scan_gen, location, sizes).await) })
+            }
+            ScanTarget::Starred => cosmic::task::future(async move {
+                Message::Scanned(tab::scan_starred(tab, scan_gen, starred_paths, sizes).await)
+            }),
+            ScanTarget::OtherLocations => Task::none(),
+        }
+    }
+
+    fn scan_task(&mut self, (scan_gen, target): (u64, ScanTarget)) -> Task<Message> {
+        match target {
+            ScanTarget::OtherLocations => self.refresh_other(),
+            target => Self::scan_target_task(self.tab().id, scan_gen, target, self.sizes, self.starred.paths_vec()),
+        }
+    }
+
+    fn rescan_starred_tabs(&mut self) -> Task<Message> {
+        let sizes = self.sizes;
+        let paths = self.starred.paths_vec();
+        let mut tasks = Vec::new();
+        for tab in &mut self.tabs {
+            if tab.is_starred() && !tab.showing_search() {
+                let (scan_gen, target) = tab.rescan();
+                tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, paths.clone()));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn toggle_starred(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+        let Some((star, changed, task)) = self.starred.toggle(paths) else {
+            return Task::none();
+        };
+        let mut tasks = vec![task];
+        if star {
+            tasks.push(self.rescan_starred_tabs());
+        } else {
+            for tab in &mut self.tabs {
+                tab.remove_paths(&changed);
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn folder_scan_tasks(&self, reqs: Vec<FolderScanReq>) -> Task<Message> {
+        if reqs.is_empty() {
+            return Task::none();
+        }
+        let sizes = self.sizes;
+        Task::batch(
+            reqs.into_iter()
+                .map(|req| {
+                    cosmic::task::future(async move { Message::FolderScanned(tab::scan_folder(req, sizes).await) })
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn sync_watcher(&mut self) {
+        self.watcher.sync(self.tabs.iter().flat_map(Tab::watched_dirs));
+    }
+
+    fn toggle_expand(&mut self, folder: PathBuf) -> Task<Message> {
+        self.menu = None;
+        self.last_click = None;
+        self.tab_mut().rename = None;
+        match self.tab_mut().toggle_expand(&folder) {
+            ToggleExpandOutcome::Expanded(req) => {
+                self.sync_watcher();
+                self.folder_scan_tasks(vec![req])
+            }
+            ToggleExpandOutcome::Collapsed => {
+                self.sync_watcher();
+                Task::none()
+            }
+            ToggleExpandOutcome::None => Task::none(),
+        }
+    }
+
+    fn rescan_affected(&mut self, affected: &ops::Affected, selected: &[PathBuf]) -> Task<Message> {
+        let sizes = self.sizes;
+        let starred_paths = self.starred.paths_vec();
+        let mut tasks = Vec::new();
+        for tab in &mut self.tabs {
+            if tab.is_other_locations() {
+                continue;
+            }
+            if tab.is_starred() {
+                let touches_starred = !tab.showing_search()
+                    && (affected.trash
+                        || tab.items.iter().any(|item| {
+                            item.path_opt()
+                                .and_then(|p| p.parent())
+                                .is_some_and(|parent| affected.dirs.iter().any(|d| ops::same_dir(d, parent)))
+                        }));
+                if touches_starred {
+                    let (scan_gen, target) = tab.rescan();
+                    tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, starred_paths.clone()));
+                }
+                continue;
+            }
+            let root_hit = affected.matches(&tab.location);
+            let expanded_hits: Vec<PathBuf> = if !root_hit && tab.use_tree() {
+                tab.expanded_dirs()
+                    .filter(|dir| affected.dirs.iter().any(|d| ops::same_dir(d, dir)))
+                    .map(Path::to_path_buf)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !root_hit && expanded_hits.is_empty() {
+                continue;
+            }
+            if !selected.is_empty() {
+                let matching: Vec<PathBuf> = selected
+                    .iter()
+                    .filter(|p| {
+                        p.parent().is_some_and(|parent| {
+                            tab.location.path_opt().is_some_and(|dir| ops::same_dir(parent, dir))
+                                || tab.expanded_dirs().any(|dir| ops::same_dir(parent, dir))
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    tab.select_after_scan = matching;
+                }
+            }
+            if root_hit {
+                let (scan_gen, target) = tab.rescan();
+                tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, Vec::new()));
+            } else {
+                for dir in expanded_hits {
+                    if let Some(req) = tab.rescan_folder(&dir) {
+                        tasks.push(cosmic::task::future(async move {
+                            Message::FolderScanned(tab::scan_folder(req, sizes).await)
+                        }));
+                    }
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn refresh_places(&mut self) {
+        self.sections =
+            places::sections(places::trash_has_items(), &self.bookmarks, &self.mounts, &self.mount_usage);
+    }
+
+    fn update_title(&mut self) -> Task<Message> {
+        let title = match &self.chooser {
+            Some(ch) => ch.title(),
+            None => self.tab().title.clone(),
+        };
+        match self.core.main_window_id() {
+            Some(id) => self.set_window_title(title, id),
+            None => Task::none(),
+        }
+    }
+
+    fn active_chooser_filter(&self) -> Option<tab::ChooserFilter> {
+        let ch = self.chooser.as_ref()?;
+        Some(tab::ChooserFilter {
+            directory_only: ch.is_directory_mode(),
+            filter: ch.active_filter.and_then(|i| ch.req.filters.get(i).cloned()),
+        })
+    }
+
+    fn sync_chooser_filter(&mut self) -> Task<Message> {
+        let cf = self.active_chooser_filter();
+        for tab in &mut self.tabs {
+            tab.chooser_filter = cf.clone();
+            tab.refilter();
+        }
+        self.request_thumbs()
+    }
+
+    fn close_window(&self) -> Task<Message> {
+        match self.core.main_window_id() {
+            Some(id) => window::close(id),
+            None => iced::exit(),
+        }
+    }
+
+    fn chooser_can_confirm(&self) -> bool {
+        let Some(ch) = &self.chooser else {
+            return false;
+        };
+        let tab = self.tab();
+        match ch.req.kind {
+            chooser::ChooserKind::OpenFile if ch.req.directory => {
+                tab.selected_items().any(|i| i.metadata.is_dir() && i.path_opt().is_some())
+                    || tab.location.path_opt().is_some()
+            }
+            chooser::ChooserKind::OpenFile => {
+                tab.selected_items().any(|i| i.path_opt().is_some())
+            }
+            chooser::ChooserKind::SaveFiles => {
+                tab.selected_items().any(|i| i.metadata.is_dir() && i.path_opt().is_some())
+                    || tab.location.path_opt().is_some()
+            }
+            chooser::ChooserKind::SaveFile => {
+                let name = ch.save_name.trim();
+                !name.is_empty() && (Path::new(name).is_absolute() || tab.location.path_opt().is_some())
+            }
+        }
+    }
+
+    fn handle_chooser(&mut self, ev: chooser::Event) -> Task<Message> {
+        match ev {
+            chooser::Event::SaveNameInput(text) => {
+                if let Some(ch) = &mut self.chooser {
+                    ch.save_name = text;
+                }
+                Task::none()
+            }
+            chooser::Event::Cancel => {
+                if let Some(ch) = &mut self.chooser {
+                    ch.finish_cancel();
+                }
+                self.close_window()
+            }
+            chooser::Event::Confirm => self.chooser_confirm(),
+            chooser::Event::OverwriteCancel => {
+                if let Some(ch) = &mut self.chooser {
+                    ch.overwrite_confirm = None;
+                }
+                Task::none()
+            }
+            chooser::Event::OverwriteConfirm => {
+                let target = self.chooser.as_mut().and_then(|ch| ch.overwrite_confirm.take());
+                if let Some(path) = target
+                    && let Some(ch) = &mut self.chooser
+                {
+                    ch.finish_accept(vec![path]);
+                    return self.close_window();
+                }
+                Task::none()
+            }
+            chooser::Event::ToggleFilterMenu => {
+                if let Some(ch) = &mut self.chooser {
+                    ch.filter_menu_open = !ch.filter_menu_open;
+                }
+                Task::none()
+            }
+            chooser::Event::SelectFilter(idx) => {
+                if let Some(ch) = &mut self.chooser {
+                    ch.active_filter = idx;
+                    ch.filter_menu_open = false;
+                }
+                self.sync_chooser_filter()
+            }
+            chooser::Event::ToggleChoiceBool(idx, on) => {
+                if let Some(ch) = &mut self.chooser
+                    && let Some(choice) = ch.choices.get_mut(idx)
+                {
+                    choice.selected = if on { "true".into() } else { "false".into() };
+                }
+                Task::none()
+            }
+            chooser::Event::CycleChoice(idx) => {
+                if let Some(ch) = &mut self.chooser
+                    && let Some(choice) = ch.choices.get_mut(idx)
+                    && !choice.options.is_empty()
+                {
+                    let cur = choice
+                        .options
+                        .iter()
+                        .position(|(id, _)| *id == choice.selected)
+                        .unwrap_or(0);
+                    let next = (cur + 1) % choice.options.len();
+                    choice.selected = choice.options[next].0.clone();
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn chooser_confirm(&mut self) -> Task<Message> {
+        let Some(kind) = self.chooser.as_ref().map(|c| c.req.kind) else {
+            return Task::none();
+        };
+        let directory = self.chooser.as_ref().is_some_and(|c| c.req.directory);
+        let multiple = self.chooser.as_ref().is_some_and(chooser::ChooserState::allow_multiple);
+        if let Some(ch) = &mut self.chooser {
+            ch.filter_menu_open = false;
+        }
+
+        match kind {
+            chooser::ChooserKind::OpenFile if !directory => {
+                let mut files: Vec<PathBuf> = Vec::new();
+                let mut dirs: Vec<Location> = Vec::new();
+                for item in self.tab().selected_items() {
+                    if item.metadata.is_dir() {
+                        if let Some(loc) = item.location_opt.clone() {
+                            dirs.push(loc);
+                        }
+                    } else if let Some(path) = item.path_opt() {
+                        files.push(path.clone());
+                    }
+                }
+                if files.is_empty() && dirs.len() == 1 {
+                    let scan = self.tab_mut().go(dirs.remove(0));
+                    return self.after_nav(scan);
+                }
+                if !files.is_empty() {
+                    if !multiple {
+                        files.truncate(1);
+                    }
+                    if let Some(ch) = &mut self.chooser {
+                        ch.finish_accept(files);
+                    }
+                    return self.close_window();
+                }
+                Task::none()
+            }
+            chooser::ChooserKind::OpenFile => {
+                let mut dirs: Vec<PathBuf> = self
+                    .tab()
+                    .selected_items()
+                    .filter(|i| i.metadata.is_dir())
+                    .filter_map(|i| i.path_opt().cloned())
+                    .collect();
+                if dirs.is_empty() {
+                    if let Some(cur) = self.tab().location.path_opt().cloned() {
+                        dirs.push(cur);
+                    }
+                } else if !multiple {
+                    dirs.truncate(1);
+                }
+                if !dirs.is_empty() {
+                    if let Some(ch) = &mut self.chooser {
+                        ch.finish_accept(dirs);
+                    }
+                    return self.close_window();
+                }
+                Task::none()
+            }
+            chooser::ChooserKind::SaveFiles => {
+                let selected_dir = self
+                    .tab()
+                    .selected_items()
+                    .find(|i| i.metadata.is_dir())
+                    .and_then(|i| i.path_opt().cloned());
+                let target_dir = selected_dir.or_else(|| self.tab().location.path_opt().cloned());
+                if let Some(dir) = target_dir {
+                    if let Some(ch) = &mut self.chooser {
+                        let paths = ch.resolve_save_files_paths(&dir);
+                        ch.finish_accept(paths);
+                    }
+                    return self.close_window();
+                }
+                Task::none()
+            }
+            chooser::ChooserKind::SaveFile => {
+                let raw = self
+                    .chooser
+                    .as_ref()
+                    .map(|c| c.save_name.trim().to_string())
+                    .unwrap_or_default();
+                if raw.is_empty() {
+                    return Task::none();
+                }
+                let raw_path = PathBuf::from(&raw);
+                let target = if raw_path.is_absolute() {
+                    raw_path
+                } else if let Some(dir) = self.tab().location.path_opt() {
+                    dir.join(raw_path)
+                } else {
+                    return Task::none();
+                };
+                if target.is_dir() {
+                    let scan = self.tab_mut().go(Location::Path(target));
+                    return self.after_nav(scan);
+                }
+                if target.exists() {
+                    if let Some(ch) = &mut self.chooser {
+                        ch.overwrite_confirm = Some(target);
+                    }
+                    return Task::none();
+                }
+                if let Some(ch) = &mut self.chooser {
+                    ch.finish_accept(vec![target]);
+                }
+                self.close_window()
+            }
+        }
+    }
+
+    /// Navigation done: rescan, retitle, back to the top (the scrollable is
+    /// the tab's, it would keep the previous folder's offset).
+    fn after_nav(&mut self, scan: (u64, ScanTarget)) -> Task<Message> {
+        self.path_edit = None;
+        self.menu = None;
+        self.bookmark_menu = None;
+        self.bookmark_rename = None;
+        self.pending_rename = None;
+        self.sync_watcher();
+        let top = view::scroll_task(self.tab(), 0.0);
+        let scan_task = self.scan_task(scan);
+        let tab = self.tab_mut();
+        tab.folder_columns = None;
+        // Recent and the trash sort as Nautilus does there; a folder takes
+        // the default until its metadata says otherwise.
+        let default_sort = match view::place_of(tab) {
+            viewprefs::Place::Recent => viewprefs::SortSpec { by: viewprefs::SortBy::Recency, ascending: false, ..self.prefs.sort },
+            viewprefs::Place::Trash => viewprefs::SortSpec { by: viewprefs::SortBy::TrashedOn, ascending: false, ..self.prefs.sort },
+            _ => self.prefs.sort,
+        };
+        let tab = self.tab_mut();
+        if tab.sort != default_sort {
+            tab.set_sort(default_sort);
+        }
+        Task::batch([scan_task, self.update_title(), top, self.folder_meta_task()])
+    }
+
+    fn start_rename_selected(&mut self) -> Task<Message> {
+        if self.tab().is_other_locations() || self.tab().location.is_trash() || self.tab().selected.len() != 1 {
+            return Task::none();
+        }
+        let target = self.tab().selected_items().next().and_then(|item| {
+            Some((item.path_opt()?.clone(), item.name.clone(), item.metadata.is_dir()))
+        });
+        let Some((from, name, is_dir)) = target else {
+            return Task::none();
+        };
+        let id = widget::Id::unique();
+        let select = if !is_dir && name.rfind('.').is_some_and(|i| i > 0) {
+            widget::text_input::select_until_last(id.clone(), &name, '.')
+        } else {
+            widget::text_input::select_all(id.clone())
+        };
+        self.tab_mut().rename = Some(tab::Rename { from, text: name, id: id.clone(), opened: Instant::now() });
+        Task::batch([widget::text_input::focus(id), select])
+    }
+
+    fn open_folder_properties(&mut self) -> Task<Message> {
+        if self.tab().is_starred() || self.tab().is_other_locations() || self.tab().showing_search() {
+            return Task::none();
+        }
+        if self.tab().location.is_trash() {
+            let (props, task) = properties::Properties::for_trash(self.tab().items.len());
+            self.ops.open_properties(props);
+            return task;
+        }
+        let Some(dir) = self.tab().location.path_opt().cloned() else {
+            return Task::none();
+        };
+        let (props, task) = properties::Properties::for_folder(dir);
+        self.ops.open_properties(props);
+        task
+    }
+
+    /// One tab per folder of `paths`, each with its items selected (hidden
+    /// ones shown when asked for).
+    fn show_items(&mut self, paths: Vec<PathBuf>) -> Vec<Task<Message>> {
+        let mut tasks = Vec::new();
+        for (parent, select) in dbus::group_by_parent(paths) {
+            let has_hidden =
+                select.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')));
+            tasks.push(self.new_tab(Location::Path(parent), select));
+            if has_hidden {
+                self.tab_mut().show_hidden = true;
+            }
+        }
+        tasks
+    }
+
+    fn open_selected_properties(&mut self) -> Task<Message> {
+        let selected: Vec<&cosmic_files::item::Item> = self.tab().selected_items().collect();
+        let Some((props, task)) = properties::Properties::for_items(&selected) else {
+            return Task::none();
+        };
+        self.ops.open_properties(props);
+        task
+    }
+
+    fn new_tab(&mut self, location: Location, select: Vec<PathBuf>) -> Task<Message> {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut tab = Tab::new(id, location.clone(), self.layout.default_view);
+        tab.show_hidden = self.prefs.show_hidden;
+        tab.sort = self.prefs.sort;
+        tab.group = self.prefs.group;
+        tab.tree_pref = self.prefs.tree;
+        tab.chooser_filter = self.active_chooser_filter();
+        let scan = tab.go(location);
+        tab.select_after_scan = select;
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.after_nav(scan)
+    }
+
+    fn new_starred_tab(&mut self) -> Task<Message> {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut tab = Tab::new_starred(id, self.layout.default_view);
+        tab.show_hidden = self.prefs.show_hidden;
+        tab.sort = self.prefs.sort;
+        tab.group = self.prefs.group;
+        tab.tree_pref = self.prefs.tree;
+        tab.chooser_filter = self.active_chooser_filter();
+        let scan = tab.rescan();
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.after_nav(scan)
+    }
+
+    fn new_other_locations_tab(&mut self) -> Task<Message> {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut tab = Tab::new_other_locations(id, self.layout.default_view);
+        let scan = tab.rescan();
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.after_nav(scan)
+    }
+
+    /// Opens what the command line or another instance names: a path, a
+    /// place of Nautilus's, or a server (Other Locations, connecting).
+    fn open_target(&mut self, target: target::Target) -> Task<Message> {
+        use target::Target;
+        match target {
+            Target::Path(path) => self.open_path(path),
+            Target::Trash => self.new_tab(Location::Trash, Vec::new()),
+            Target::Recent => self.new_tab(Location::Recents, Vec::new()),
+            Target::Starred => self.new_starred_tab(),
+            Target::Network => self.new_other_locations_tab(),
+            Target::Server(uri) => {
+                let tab = self.new_other_locations_tab();
+                self.other.server_input = uri;
+                Task::batch([tab, self.update(Message::ConnectServerSubmit)])
+            }
+        }
+    }
+
+    /// Opens a path from outside (arguments, FileManager1): a folder in a
+    /// tab, a file in its folder, selected.
+    fn open_path(&mut self, path: PathBuf) -> Task<Message> {
+        if path.is_dir() {
+            self.new_tab(Location::Path(path), Vec::new())
+        } else {
+            let parent = path.parent().map(PathBuf::from).unwrap_or_else(cosmic_files::home_dir);
+            self.new_tab(Location::Path(parent), vec![path])
+        }
+    }
+
+    /// Effective layout with the per-view zoom levels applied. Every place that
+    /// depends on icon sizes or row heights reads this.
+    fn effective_layout(&self) -> Layout {
+        let target = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
+        match &self.zoom_from {
+            Some((from, start)) => {
+                let p = anim::Tween::at(*start, 0.0, 1.0, anim::BASE, anim::ease::out_cubic).value(Instant::now());
+                target.zooming_from(from, p)
+            }
+            None => target,
+        }
+    }
+
+    /// The columns `tab` shows: its folder's own, or the defaults (with
+    /// this session's widths either way).
+    fn columns_for(&self, tab: &Tab) -> viewprefs::Columns {
+        tab.folder_columns.map_or(self.prefs.columns, |c| c.with_widths_of(&self.prefs.columns))
+    }
+
+    /// Keeps the native Wayland `xdg_popup` surfaces (main menu + optional
+    /// nested cascade submenu) in sync with `self.menu` / `self.bookmark_menu`.
+    fn sync_menus(&mut self, before: Option<menu::ContextMenu>, bookmark_before: Option<places::BookmarkMenu>) -> Task<Message> {
+        use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
+        use cosmic::iced::platform_specific::runtime::wayland::popup::{SctkPopupSettings, SctkPositioner};
+        use cosmic::iced::platform_specific::shell::commands::popup::{destroy_popup, get_popup};
+
+        let mut tasks: Vec<Task<Message>> = Vec::new();
+        let main_same = match (before, self.menu) {
+            (Some(b), Some(a)) => b.kind == a.kind && b.point == a.point,
+            (None, None) => true,
+            _ => false,
+        };
+        let bm_same = match (&bookmark_before, &self.bookmark_menu) {
+            (Some(b), Some(a)) => b.path == a.path && b.point == a.point,
+            (None, None) => true,
+            _ => false,
+        };
+        let has_any = self.menu.is_some() || self.bookmark_menu.is_some();
+
+        if !main_same || !bm_same || (has_any && self.menu_popup.is_none()) || (!has_any && self.menu_popup.is_some()) {
+            if let Some((_, sid)) = self.submenu_popup.take() {
+                tasks.push(destroy_popup(sid));
+            }
+            if let Some(pid) = self.menu_popup.take() {
+                tasks.push(destroy_popup(pid));
+            }
+            if has_any
+                && let Some(parent) = self.core.main_window_id()
+            {
+                let (w, h, anchor_rect, anchor, gravity, offset) = if let Some(m) = self.menu {
+                    let built = menu::popup_main(
+                        &m,
+                        self.tab(),
+                        &self.starred,
+                        &self.bookmarks,
+                        &self.open_with,
+                        &self.prefs,
+                        self.modifiers.alt(),
+                    );
+                    let w = built.width.round();
+                    let h = built.height.round();
+                    match m.kind {
+                        menu::Kind::View => {
+                            let right = self.view_menu_right().round() as i32;
+                            let y = (lume_ui::unified::STRIP_H - 6.0).round() as i32;
+                            (w, h, iced::Rectangle { x: right, y, width: 1, height: 1 }, Anchor::BottomRight, Gravity::BottomLeft, (0, 6))
+                        }
+                        menu::Kind::Folder => {
+                            let right = self.folder_menu_right().round() as i32;
+                            let y = (lume_ui::unified::STRIP_H - 6.0).round() as i32;
+                            (w, h, iced::Rectangle { x: right, y, width: 1, height: 1 }, Anchor::BottomRight, Gravity::BottomLeft, (0, 6))
+                        }
+                        menu::Kind::Item | menu::Kind::Empty => {
+                            let x = m.point.x.round() as i32;
+                            let y = m.point.y.round() as i32;
+                            (w, h, iced::Rectangle { x, y, width: 1, height: 1 }, Anchor::BottomRight, Gravity::BottomRight, (0, 0))
+                        }
+                    }
+                } else if let Some(bm) = &self.bookmark_menu {
+                    let (_, w, h) = places::bookmark_menu(bm);
+                    let x = bm.point.x.round() as i32;
+                    let y = bm.point.y.round() as i32;
+                    (w.round(), h.round(), iced::Rectangle { x, y, width: 1, height: 1 }, Anchor::BottomRight, Gravity::BottomRight, (0, 0))
+                } else {
+                    return Task::batch(tasks);
+                };
+
+                let popup_id = window::Id::unique();
+                let positioner = SctkPositioner {
+                    size: Some((w as u32, h as u32)),
+                    size_limits: iced::Limits::NONE.min_width(w).max_width(w).min_height(h).max_height(h),
+                    anchor_rect,
+                    anchor,
+                    gravity,
+                    offset,
+                    // Slide X/Y + Flip X/Y at monitor edges ONLY (free to overflow outside app window).
+                    constraint_adjustment: 15,
+                    reactive: true,
+                };
+                tasks.push(get_popup(SctkPopupSettings {
+                    parent,
+                    id: popup_id,
+                    positioner,
+                    parent_size: None,
+                    grab: true,
+                    close_with_children: true,
+                    input_zone: None,
+                }));
+                self.menu_popup = Some(popup_id);
+            }
+        }
+
+        // Keep optional nested cascade submenu `xdg_popup` synced with `self.menu.sub`.
+        let desired_sub = self.menu.and_then(|m| m.sub);
+        if self.submenu_popup.map(|(s, _)| s) != desired_sub {
+            if let Some((_, old_sid)) = self.submenu_popup.take() {
+                tasks.push(destroy_popup(old_sid));
+            }
+            if let (Some(sub), Some(parent_popup), Some(m)) = (desired_sub, self.menu_popup, self.menu) {
+                let main_built = menu::popup_main(
+                    &m,
+                    self.tab(),
+                    &self.starred,
+                    &self.bookmarks,
+                    &self.open_with,
+                    &self.prefs,
+                    self.modifiers.alt(),
+                );
+                let row_y = main_built.sub_row_y.unwrap_or(0.0).round() as i32;
+                let main_w = main_built.width.round() as i32;
+                let (_, sub_w, sub_h) = menu::popup_sub(sub, m.sub_hover, self.tab(), &self.templates, &self.open_with);
+                let sub_w = sub_w.round();
+                let sub_h = sub_h.round();
+                let sub_id = window::Id::unique();
+                let positioner = SctkPositioner {
+                    size: Some((sub_w as u32, sub_h as u32)),
+                    size_limits: iced::Limits::NONE
+                        .min_width(sub_w)
+                        .max_width(sub_w)
+                        .min_height(sub_h)
+                        .max_height(sub_h),
+                    anchor_rect: iced::Rectangle {
+                        x: 0,
+                        y: row_y,
+                        width: main_w.max(1),
+                        height: menu_ui::metrics::ROW_H.round() as i32,
+                    },
+                    anchor: Anchor::TopRight,
+                    gravity: Gravity::BottomRight,
+                    offset: (4, 0),
+                    // Flip X automatically puts submenu on the left near the right monitor edge.
+                    constraint_adjustment: 15,
+                    reactive: true,
+                };
+                tasks.push(get_popup(SctkPopupSettings {
+                    parent: parent_popup,
+                    id: sub_id,
+                    positioner,
+                    parent_size: None,
+                    grab: false,
+                    close_with_children: false,
+                    input_zone: None,
+                }));
+                self.submenu_popup = Some((sub, sub_id));
+            }
+        }
+
+        Task::batch(tasks)
+    }
+
+    /// Sorts the current folder (and, like Nautilus, keeps the sort in the
+    /// folder's metadata).
+    fn apply_sort(&mut self, sort: viewprefs::SortSpec) -> Task<Message> {
+        let tab = self.tab_mut();
+        tab.set_sort(sort);
+        if view::place_of(tab) == viewprefs::Place::Folder
+            && let Some(dir) = tab.location.path_opt().cloned()
+        {
+            gsettings::set_folder_sort(dir, sort.by.key(), !sort.ascending);
+        }
+        self.request_thumbs()
+    }
+
+    /// Nautilus's settings, read again after a change in either app.
+    fn apply_settings(&mut self, s: &gsettings::Settings) -> Task<Message> {
+        if follow_icon_theme(s) {
+            self.refresh_places();
+        }
+        let before = self.prefs;
+        let old_layout = self.effective_layout();
+        self.prefs.update(s);
+        // Hidden files go through their own path (search restarts, etc.).
+        self.prefs.show_hidden = before.show_hidden;
+        let mut tasks = Vec::new();
+        if (self.prefs.zoom_list, self.prefs.zoom_grid) != (before.zoom_list, before.zoom_grid) {
+            self.zoom_from = Some((old_layout, Instant::now()));
+            let eff = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
+            self.sizes = icon_sizes(&eff, self.scale);
+            tasks.push(self.request_thumbs());
+        }
+        if self.prefs.tree != before.tree {
+            let tree = self.prefs.tree;
+            for tab in &mut self.tabs {
+                tab.tree_pref = tree;
+                if !tree {
+                    tab.finish_tree_anims();
+                }
+                tab.refilter();
+            }
+            self.sync_watcher();
+        }
+        if self.prefs.columns != before.columns {
+            let cols = self.prefs.columns;
+            for tab in &mut self.tabs {
+                let c = tab.folder_columns.unwrap_or(cols);
+                let (created, accessed) = tab.date_columns(c);
+                tab.populate_extra_dates(created, accessed);
+            }
+        }
+        if s.show_hidden != self.tab().show_hidden {
+            tasks.push(self.update(Message::ToggleHidden));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Reads the folder's metadata after it opens (its sort and columns).
+    fn folder_meta_task(&self) -> Task<Message> {
+        let tab = self.tab();
+        if view::place_of(tab) != viewprefs::Place::Folder {
+            return Task::none();
+        }
+        let Some(dir) = tab.location.path_opt().cloned() else {
+            return Task::none();
+        };
+        let (id, scan_gen) = (tab.id, tab.scan_gen);
+        cosmic::task::future(async move {
+            let meta = tokio::task::spawn_blocking(move || gsettings::folder_meta(&dir)).await.unwrap_or_default();
+            Message::FolderMeta(id, scan_gen, meta)
+        })
+    }
+
+    fn apply_folder_meta(&mut self, tab_id: u64, scan_gen: u64, meta: gsettings::FolderMeta) -> Task<Message> {
+        let defaults = self.prefs.columns;
+        let default_sort = self.prefs.sort;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id && t.scan_gen == scan_gen) else {
+            return Task::none();
+        };
+        tab.folder_columns = match (&meta.visible_columns, &meta.column_order) {
+            (None, None) => None,
+            (visible, order) => Some(viewprefs::Columns::from_names(
+                visible.as_deref().unwrap_or(&defaults.visible_names()),
+                order.as_deref().unwrap_or(&defaults.order_names()),
+            )),
+        };
+        let mut sort = default_sort;
+        if let Some(by) = meta.sort_by.as_deref().and_then(viewprefs::SortBy::from_key) {
+            sort.by = by;
+            sort.ascending = !meta.sort_reversed.unwrap_or(false);
+        }
+        if sort != tab.sort {
+            tab.set_sort(sort);
+        }
+        if let Some(c) = tab.folder_columns {
+            let (created, accessed) = tab.date_columns(c);
+            tab.populate_extra_dates(created, accessed);
+        }
+        self.request_thumbs()
+    }
+
+    /// The Visible Columns dialog closed: its columns go to the folder or
+    /// to Nautilus's defaults.
+    fn apply_columns(&mut self, outcome: columns_dialog::Outcome) -> Task<Message> {
+        match outcome {
+            columns_dialog::Outcome::Folder(dir, cols) => {
+                gsettings::set_folder_columns(dir.clone(), Some((cols.visible_names(), cols.order_names())));
+                for tab in &mut self.tabs {
+                    if tab.location.path_opt() == Some(&dir) {
+                        tab.folder_columns = Some(cols);
+                    }
+                }
+            }
+            columns_dialog::Outcome::Defaults(cols, dir) => {
+                self.prefs.columns = cols.with_widths_of(&self.prefs.columns);
+                gsettings::set_columns(&cols.visible_names(), &cols.order_names());
+                if let Some(dir) = dir {
+                    let had_own = self.tabs.iter().any(|t| t.location.path_opt() == Some(&dir) && t.folder_columns.is_some());
+                    if had_own {
+                        gsettings::set_folder_columns(dir.clone(), None);
+                    }
+                    for tab in &mut self.tabs {
+                        if tab.location.path_opt() == Some(&dir) {
+                            tab.folder_columns = None;
+                        }
+                    }
+                }
+            }
+        }
+        let cols = self.prefs.columns;
+        for tab in &mut self.tabs {
+            let c = tab.folder_columns.unwrap_or(cols);
+            let (created, accessed) = tab.date_columns(c);
+            tab.populate_extra_dates(created, accessed);
+        }
+        Task::none()
+    }
+
+    fn apply_zoom(&mut self, view: View, level: u8) -> Task<Message> {
+        let prev = self.prefs.zoom(view);
+        let next = level.min(Layout::max_zoom(view));
+        if next == prev {
+            return Task::none();
+        }
+        let from = self.effective_layout();
+        self.prefs.set_zoom(view, next);
+        match view {
+            View::List => gsettings::set_list_zoom(next),
+            View::Grid => gsettings::set_grid_zoom(next),
+        }
+        // Rows and icons grow (or shrink) to the new size.
+        self.zoom_from = Some((from, Instant::now()));
+        let eff = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
+        self.sizes = icon_sizes(&eff, self.scale);
+        let content_w = self.content_w();
+        let fallback_vh = (self.window_h - lume_ui::tokens::HEADER_H).max(300.0);
+        let tab = self.tab_mut();
+        let vh = if tab.viewport_h > 0.0 { tab.viewport_h } else { fallback_vh };
+        let max_y = (view::rows(tab, &eff, content_w).height() - vh).max(0.0);
+        if tab.scroll_y > max_y {
+            tab.scroll_y = max_y;
+        }
+        self.request_thumbs()
+    }
+
+    /// Quick Look of `item`, its preview on its way.
+    fn quick_look_at(&mut self, item: cosmic_files::item::Item) -> Task<Message> {
+        let app = item.path_opt().and_then(|p| {
+            open::apps_for(&self.mime_apps, std::slice::from_ref(p)).into_iter().find(|a| a.default).map(|a| a.name)
+        });
+        let ql = quicklook::QuickLook::new(item, app);
+        let task = ql.load();
+        self.quick_look = Some(ql);
+        task
+    }
+
+    /// Quick Look open, the keyboard cursor moved: it follows.
+    fn quick_look_follow(&mut self) -> Task<Message> {
+        let Some(ql) = &self.quick_look else { return Task::none() };
+        let tab = self.tab();
+        let Some(item) = tab.cursor.and_then(|p| tab.item_at(p)) else { return Task::none() };
+        if item.path_opt() == ql.path() {
+            return Task::none();
+        }
+        let item = item.clone();
+        self.quick_look_at(item)
+    }
+
+    /// Grouping by Application: the default app of each type the listing
+    /// shows that the groups do not know yet, then the listing regrouped.
+    /// Checked once per listing.
+    fn learn_default_apps(&mut self) {
+        let tab = self.tab();
+        if tab.group != groups::GroupBy::Application {
+            return;
+        }
+        let seen = (tab.id, tab.scan_gen, tab.items.len());
+        if self.apps_learned == Some(seen) {
+            return;
+        }
+        let unknown = groups::unknown_types(tab.items.iter());
+        self.apps_learned = Some(seen);
+        if unknown.is_empty() {
+            return;
+        }
+        let cache = &self.mime_apps;
+        groups::learn_default_apps(unknown.into_iter().map(|essence| {
+            let name = essence
+                .parse::<cosmic_files::mime_app::Mime>()
+                .ok()
+                .and_then(|mime| {
+                    let apps = cache.get(&mime);
+                    apps.iter().find(|a| a.is_default(&mime)).or(apps.first()).map(|a| a.name.clone())
+                })
+                .unwrap_or_default();
+            (essence, name)
+        }));
+        self.tab_mut().refilter();
+    }
+
+    fn content_w(&self) -> f32 {
+        (self.window_w - self.content_x()).max(1.0)
+    }
+
+    fn columns(&self) -> usize {
+        let eff = self.effective_layout();
+        match self.tab().view {
+            View::List => 1,
+            View::Grid => view::grid_columns(&eff, self.content_w()),
+        }
+    }
+
+    fn request_thumbs(&mut self) -> Task<Message> {
+        let content_w = self.content_w();
+        let layout = self.effective_layout();
+        let scale = self.scale;
+        let fallback_vh = (self.window_h - lume_ui::tokens::HEADER_H).max(300.0);
+        thumbs::request_visible(self.tab_mut(), &layout, content_w, fallback_vh, scale)
+    }
+
+    /// Scrolls so the keyboard cursor is in view.
+    fn reveal_cursor(&self) -> Task<Message> {
+        let tab = self.tab();
+        let Some(cursor) = tab.cursor else { return Task::none() };
+        let eff = self.effective_layout();
+        let row = match tab.view {
+            // The list's rows are its positions (view::rows places them).
+            View::List => cursor,
+            View::Grid => tab.grid_row_starts(self.columns()).partition_point(|&s| s <= cursor).saturating_sub(1),
+        };
+        match tab.scroll_for_row(row, &view::rows(tab, &eff, self.content_w())) {
+            Some(y) => view::scroll_task(tab, y),
+            None => Task::none(),
+        }
+    }
+
+    /// Opens what is selected: one folder → go there; several → one tab
+    /// each; files → their default apps (or confirms in chooser mode).
+    fn activate(&mut self) -> Task<Message> {
+        if self.tab().is_other_locations() && !self.tab().showing_search() {
+            return Task::none();
+        }
+        if !self.tab().is_starred() && self.tab().location.is_trash() {
+            return Task::none();
+        }
+        if self.chooser.is_some() {
+            let mut folders = Vec::new();
+            let mut files = Vec::new();
+            for item in self.tab().selected_items() {
+                if item.metadata.is_dir() {
+                    if let Some(location) = item.location_opt.clone() {
+                        folders.push(location);
+                    }
+                } else if let Some(path) = item.path_opt() {
+                    files.push((path.clone(), item.name.clone()));
+                }
+            }
+            // Double-click / Enter on a single folder navigates into it in all chooser modes.
+            if folders.len() == 1 && files.is_empty() {
+                let scan = self.tab_mut().go(folders.remove(0));
+                return self.after_nav(scan);
+            }
+            if !files.is_empty() {
+                if let Some(ch) = &mut self.chooser
+                    && ch.is_save_file()
+                {
+                    ch.save_name = files[0].1.clone();
+                }
+                return self.chooser_confirm();
+            }
+            return Task::none();
+        }
+        let mut folders = Vec::new();
+        let mut files = Vec::new();
+        for item in self.tab().selected_items() {
+            if item.metadata.is_dir() {
+                if let Some(location) = item.location_opt.clone() {
+                    folders.push(location);
+                }
+            } else if let Some(path) = item.path_opt() {
+                files.push(path.clone());
+            }
+        }
+        if !files.is_empty() {
+            open::open(&self.mime_apps, &files);
+        }
+        match folders.len() {
+            0 => Task::none(),
+            1 if files.is_empty() => {
+                let scan = self.tab_mut().go(folders.remove(0));
+                self.after_nav(scan)
+            }
+            _ => Task::batch(folders.into_iter().map(|l| self.new_tab(l, Vec::new())).collect::<Vec<_>>()),
+        }
+    }
+
+    fn on_key(&mut self, mods: Modifiers, key: Key) -> Task<Message> {
+        // Typing a path: ↑/↓ pick a suggestion (the field lets them through).
+        if let Some(edit) = &mut self.path_edit {
+            match key.as_ref() {
+                Key::Named(Named::ArrowDown) => edit.step(true),
+                Key::Named(Named::ArrowUp) => edit.step(false),
+                _ => {}
+            }
+            return Task::none();
+        }
+        if self.ops.has_dialog() || self.tab().rename.is_some() || self.bookmark_rename.is_some() {
+            return Task::none();
+        }
+        // Lone modifier keys (Super, Alt, Shift, Control…) and compositor Super chords
+        // must never dismiss open menus/popups (e.g. pressing Super for screenshots,
+        // launcher, or holding Alt inside a context menu).
+        if mods.logo()
+            || matches!(
+                key.as_ref(),
+                Key::Named(
+                    Named::Super
+                        | Named::Meta
+                        | Named::Hyper
+                        | Named::Shift
+                        | Named::Control
+                        | Named::Alt
+                        | Named::AltGraph
+                        | Named::CapsLock
+                        | Named::NumLock
+                        | Named::ScrollLock
+                )
+            )
+        {
+            return Task::none();
+        }
+        if self.menu.is_some() || self.bookmark_menu.is_some() {
+            self.menu = None;
+            self.bookmark_menu = None;
+            if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+                return Task::none();
+            }
+        }
+
+        let ctrl = mods.control();
+        let alt = mods.alt();
+        let shift = mods.shift();
+        let ch = |c: &str| matches!(key.as_ref(), Key::Character(k) if k.eq_ignore_ascii_case(c));
+        let named = |n: Named| matches!(key.as_ref(), Key::Named(k) if k == n);
+
+        if ctrl {
+            return if shift && ch("n") {
+                self.update(Message::NewFolderOpen)
+            } else if ch("c") {
+                self.update(Message::Copy)
+            } else if ch("x") {
+                self.update(Message::Cut)
+            } else if ch("v") && self.modifiers.alt() {
+                self.update(Message::PasteMove)
+            } else if ch("v") {
+                self.update(Message::Paste)
+            } else if ch("l") {
+                self.update(Message::EditLocation(true))
+            } else if ch("d") {
+                self.update(Message::ToggleBookmark)
+            } else if ch("f") {
+                self.update(Message::SearchOpen)
+            } else if ch("h") {
+                self.update(Message::ToggleHidden)
+            } else if ch("a") {
+                if self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple) {
+                    self.tab_mut().select_all();
+                }
+                Task::none()
+            } else if ch("r") {
+                self.update(Message::Reload)
+            } else if ch("1") {
+                self.update(Message::SetView(View::List))
+            } else if ch("2") {
+                self.update(Message::SetView(View::Grid))
+            } else if ch("+") || ch("=") {
+                self.update(Message::ZoomIn)
+            } else if ch("-") || ch("_") || ch("\u{2212}") {
+                self.update(Message::ZoomOut)
+            } else if ch("0") {
+                self.update(Message::ZoomReset)
+            } else if ch("t") {
+                if self.chooser.is_some() {
+                    Task::none()
+                } else {
+                    self.update(Message::TabNew)
+                }
+            } else if ch("w") {
+                if self.chooser.is_some() {
+                    self.update(Message::Chooser(chooser::Event::Cancel))
+                } else {
+                    self.update(Message::TabClose(self.active))
+                }
+            } else if shift && ch("p") {
+                self.update(Message::SendToPhone)
+            } else if named(Named::Tab) || named(Named::PageDown) || named(Named::PageUp) {
+                let n = self.tabs.len();
+                let back = shift || named(Named::PageUp);
+                let to = if back { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                self.update(Message::TabActivate(to))
+            } else {
+                Task::none()
+            };
+        }
+        if alt {
+            return if named(Named::ArrowLeft) {
+                self.update(Message::Back)
+            } else if named(Named::ArrowRight) {
+                self.update(Message::Forward)
+            } else if named(Named::ArrowUp) {
+                self.update(Message::Up)
+            } else if named(Named::Home) {
+                self.update(Message::Go(Location::Path(cosmic_files::home_dir())))
+            } else if named(Named::Enter) {
+                self.update(Message::Properties)
+            } else {
+                Task::none()
+            };
+        }
+
+        // `/` or `~` over the folder start typing a path, as in Nautilus.
+        match key.as_ref() {
+            Key::Character("/") => return self.update(Message::PathTyped("/".into())),
+            Key::Character("~") => return self.update(Message::PathTyped("~/".into())),
+            _ => {}
+        }
+
+        if self.tab().is_other_locations() && !self.tab().showing_search() {
+            if named(Named::F5) {
+                return self.update(Message::Reload);
+            }
+            return Task::none();
+        }
+
+        let grid = self.tab().view == View::Grid;
+        let cols = self.columns() as isize;
+        let up = named(Named::ArrowUp) || ch("i");
+        let down = named(Named::ArrowDown) || ch("k");
+        let left = named(Named::ArrowLeft) || ch("j");
+        let right = named(Named::ArrowRight) || ch("l");
+        let delta = if up {
+            Some(-cols)
+        } else if down {
+            Some(cols)
+        } else if grid && left {
+            Some(-1)
+        } else if grid && right {
+            Some(1)
+        } else {
+            None
+        };
+        // Grouped, a grid's rows are not all full: up and down go to the
+        // row above or below, to the same column or that row's last.
+        if grid
+            && (up || down)
+            && !self.tab().groups.is_empty()
+            && let Some(cursor) = self.tab().cursor
+        {
+            let starts = self.tab().grid_row_starts(cols as usize);
+            let row = starts.partition_point(|&s| s <= cursor).saturating_sub(1);
+            let col = cursor - starts[row];
+            let to = if up { row.checked_sub(1) } else { Some(row + 1).filter(|&r| r + 1 < starts.len()) };
+            if let Some(to) = to {
+                let pos = (starts[to] + col).min(starts[to + 1] - 1);
+                let delta = pos as isize - cursor as isize;
+                self.tab_mut().move_cursor(delta, shift);
+            }
+            return self.reveal_cursor();
+        }
+        if let Some(delta) = delta {
+            self.tab_mut().move_cursor(delta, shift);
+            return self.reveal_cursor();
+        }
+        // In the list tree, j/l (and ←/→) collapse/expand folders or move
+        // between a folder and its children/parent.
+        if left {
+            if !self.tab().use_tree() {
+                return Task::none();
+            }
+            let Some(pos) = self.tab().cursor else {
+                return Task::none();
+            };
+            let expanded_dir = self
+                .tab()
+                .item_at(pos)
+                .filter(|it| it.metadata.is_dir())
+                .and_then(|it| it.path_opt().cloned())
+                .filter(|p| self.tab().is_expanded(p));
+            if let Some(dir) = expanded_dir {
+                return self.toggle_expand(dir);
+            }
+            if let Some(parent_pos) = self.tab().parent_pos(pos) {
+                self.tab_mut().click(parent_pos, false, false);
+                return self.reveal_cursor();
+            }
+            return Task::none();
+        }
+        if right {
+            if !self.tab().use_tree() {
+                return Task::none();
+            }
+            let Some(pos) = self.tab().cursor else {
+                return Task::none();
+            };
+            let dir = self
+                .tab()
+                .item_at(pos)
+                .filter(|it| it.metadata.is_dir())
+                .and_then(|it| it.path_opt().cloned());
+            if let Some(dir) = dir {
+                if !self.tab().is_expanded(&dir) {
+                    return self.toggle_expand(dir);
+                }
+                if let Some(child_pos) = self.tab().first_child_pos(pos) {
+                    self.tab_mut().click(child_pos, false, false);
+                    return self.reveal_cursor();
+                }
+            }
+            return Task::none();
+        }
+        // The Finder's Quick Look.
+        if matches!(key.as_ref(), Key::Character(" ")) {
+            return self.update(Message::QuickLook);
+        }
+        if named(Named::Home) || named(Named::End) {
+            let n = self.tab().visible.len() as isize;
+            let delta = if named(Named::Home) { -n } else { n };
+            self.tab_mut().move_cursor(delta, shift);
+            return self.reveal_cursor();
+        }
+        if named(Named::Enter) {
+            return self.activate();
+        }
+        if named(Named::Backspace) {
+            return self.update(Message::Up);
+        }
+        if named(Named::Delete) {
+            return self.update(if shift { Message::PermanentlyDelete } else { Message::Delete });
+        }
+        if named(Named::F2) {
+            return self.update(Message::RenameStart);
+        }
+        if named(Named::F5) {
+            return self.update(Message::Reload);
+        }
+        Task::none()
+    }
+
+    /// The sidebar card's width: a fifth of the window, 180 to 260 (the
+    /// Finder's is 214 in a 980 window).
+    fn sidebar_w(&self) -> f32 {
+        (self.window_w * 0.22).clamp(180.0, 260.0)
+    }
+
+    /// Where the content starts: past the floating sidebar and its insets.
+    fn content_x(&self) -> f32 {
+        self.sidebar_w() + 2.0 * places::INSET
+    }
+
+    /// The Finder's unified toolbar (macOS Tahoe) over the content, right
+    /// of the floating sidebar: back and forward, the folder's name, and at
+    /// the right end the view (list, grid, its options), the folder's
+    /// actions and the search, as capsules 16 apart. The window's lights
+    /// are over the sidebar, so the strip keeps no room for them.
+    fn content_header(&self) -> Element<'_, Message> {
+        use lume_ui::glass;
+        let tab = self.tab();
+        let look = glass::Look::current();
+        let sym = |name: &str| toolbar_symbol(name);
+        let nav: Element<'_, Message> = {
+            use cosmic::iced::font::Weight;
+            use cosmic::iced::{Background, Border};
+            use lume_ui::symbol::{sym, symbol};
+            let dark = look.dark;
+            let fg: Color = cosmic::theme::active().cosmic().on_bg_color().into();
+            let nav_bg = if dark { Color::from_rgb8(0x25, 0x28, 0x32) } else { Color::WHITE };
+            let nav_edge = if dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.10)
+            };
+            let hover_bg = if dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.06)
+            };
+            let nav_btn = |s, on: bool, msg: Message| -> Element<'_, Message> {
+                let c = if on { fg } else { Color { a: 0.30, ..fg } };
+                let glyph = widget::container(symbol(s, 11.5, Weight::Semibold).class(cosmic::style::Text::Color(c)))
+                    .width(26)
+                    .height(24)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center);
+                if on {
+                    widget::button::custom(glyph)
+                        .padding(0)
+                        .class(cosmic::style::Button::Custom {
+                            active: Box::new(|_, _| widget::button::Style::new()),
+                            disabled: Box::new(|_| widget::button::Style::new()),
+                            hovered: Box::new(move |_, _| {
+                                let mut st = widget::button::Style::new();
+                                st.background = Some(Background::Color(hover_bg));
+                                st.border_radius = 12.0.into();
+                                st
+                            }),
+                            pressed: Box::new(move |_, _| {
+                                let mut st = widget::button::Style::new();
+                                st.background = Some(Background::Color(hover_bg));
+                                st.border_radius = 12.0.into();
+                                st
+                            }),
+                        })
+                        .on_press(msg)
+                        .into()
+                } else {
+                    glyph.into()
+                }
+            };
+            widget::container(
+                widget::row::with_children(vec![
+                    nav_btn(sym::CHEVRON_LEFT, tab.can_back(), Message::Back),
+                    nav_btn(sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward),
+                ])
+                .spacing(1)
+                .align_y(Alignment::Center),
+            )
+            .height(30)
+            .padding([0, 3])
+            .align_y(Alignment::Center)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(nav_bg)),
+                border: Border { radius: 15.0.into(), width: 1.0, color: nav_edge },
+                shadow: iced::Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.28 } else { 0.07 }),
+                    offset: iced::Vector::new(0.0, 2.0),
+                    blur_radius: 6.0,
+                },
+                ..Default::default()
+            })))
+            .into()
+        };
+
+        let view_menu_open = matches!(self.menu, Some(menu::ContextMenu { kind: menu::Kind::View, .. }));
+        let views = glass::group(
+            vec![
+                glass::toggle_button(sym("list.bullet"), tab.view == View::List, Some(Message::SetView(View::List)), look),
+                glass::toggle_button(sym("square.grid.2x2"), tab.view == View::Grid, Some(Message::SetView(View::Grid)), look),
+                glass::toggle_button(
+                    lume_ui::symbol::symbol(
+                        symbol_or_dot("chevron.down"),
+                        lume_ui::text::Style::Subheadline.size(),
+                        lume_ui::text::Style::Subheadline.emphasized_weight(),
+                    ),
+                    view_menu_open,
+                    Some(Message::ViewMenuToggle),
+                    look,
+                ),
+            ],
+            look,
+        );
+
+        let folder_menu_open = self.menu.as_ref().is_some_and(|m| m.kind == menu::Kind::Folder);
+        let more: Element<'_, Message> =
+            glass::toggle_button(sym("ellipsis"), folder_menu_open, Some(Message::FolderMenuToggle), look);
+        let actions = glass::capsule(more, look);
+
+        let search: Element<'_, Message> = if let Some(query) = tab.search_query() {
+            glass::capsule(
+                widget::container(
+                    widget::text_input::search_input("Search", query)
+                        .id(self.search_id.clone())
+                        .on_input(Message::SearchInput)
+                        .on_submit(|_| Message::SearchSubmit)
+                        .on_clear(Message::SearchInput(String::new()))
+                        .width(Length::Fill),
+                )
+                .width(SEARCH_W - 2.0 * glass::CAPSULE_PAD)
+                .center_y(Length::Fill),
+                look,
+            )
+            .into()
+        } else {
+            let label = widget::row::with_capacity(2)
+                .push(lume_ui::symbol::symbol(
+                    symbol_or_dot("magnifyingglass"),
+                    lume_ui::text::Style::Body.size(),
+                    lume_ui::text::Style::Body.weight(),
+                ))
+                .push(lume_ui::text::body("Search"))
+                .spacing(7)
+                .align_y(Alignment::Center);
+            let dim = Color { a: 0.55, ..look.fg };
+            glass::capsule(
+                widget::button::custom(
+                    widget::container(label).width(Length::Fill).height(Length::Fill).align_y(Alignment::Center).padding([0, 8]),
+                )
+                .width(SEARCH_W - 2.0 * glass::CAPSULE_PAD)
+                .height(glass::ITEM)
+                .padding(0)
+                .class(cosmic::style::Button::Custom {
+                    active: Box::new(move |_, _| plain_button(dim)),
+                    disabled: Box::new(move |_| plain_button(dim)),
+                    hovered: Box::new(move |_, _| plain_button(look.fg)),
+                    pressed: Box::new(move |_, _| plain_button(look.fg)),
+                })
+                .on_press(Message::SearchToggle),
+                look,
+            )
+            .into()
+        };
+
+        let trailing = widget::row::with_capacity(4)
+            .push(views)
+            .push(actions)
+            .push(search)
+            .push(lume_ui::lights::window_menu_button(look.dark, Message::WindowMenu))
+            .spacing(TOOLBAR_GAP)
+            .align_y(Alignment::Center);
+        let mut colors = lume_ui::unified::Colors::new(look.dark);
+        // Transparent strip so scrolled items pass under the floating toolbar
+        // and dissolve through the Tahoe Suave cubic gradient fade.
+        colors.strip = Color::TRANSPARENT;
+        let toolbar_title = match &self.chooser {
+            Some(ch) => {
+                let sheet_title = ch.title();
+                if sheet_title.eq_ignore_ascii_case(&tab.title) {
+                    tab.title.clone()
+                } else {
+                    format!("{sheet_title} — {}", tab.title)
+                }
+            }
+            None => tab.title.clone(),
+        };
+        let bar = lume_ui::Toolbar {
+            lights: false,
+            start: vec![nav.into()],
+            trailing: vec![trailing.into()],
+            ..lume_ui::Toolbar::new(toolbar_title, colors)
+        };
+        lume_ui::unified_toolbar(bar, Message::Drag, Message::ToggleMaximize)
+    }
+
+    /// Right edge of the `⋯` actions capsule in window coordinates.
+    fn folder_menu_right(&self) -> f32 {
+        self.window_w - TOOLBAR_END - 20.0 - TOOLBAR_GAP - SEARCH_W - TOOLBAR_GAP
+    }
+
+    /// Right edge of the view-options capsule in window coordinates.
+    fn view_menu_right(&self) -> f32 {
+        self.folder_menu_right() - (lume_ui::glass::ITEM + 2.0 * lume_ui::glass::CAPSULE_PAD) - TOOLBAR_GAP
+    }
+}
+
+/// The toolbar's capsules: 10 apart (LumeOS compact toolbar), search width,
+/// strip's right end (`lume_ui::unified`).
+const TOOLBAR_GAP: f32 = 10.0;
+const SEARCH_W: f32 = 176.0;
+const TOOLBAR_END: f32 = 14.0;
+
+/// An SF Symbol by name, or a dot where F12's map lacks it.
+fn symbol_or_dot(name: &str) -> lume_ui::symbol::Symbol {
+    lume_ui::symbol::Symbol::named(name)
+        .or_else(|| lume_ui::symbol::Symbol::named("ellipsis"))
+        .expect("ellipsis is in the SF Symbols map")
+}
+
+/// A toolbar symbol: Body's size and weight, large (the Finder's toolbar).
+fn toolbar_symbol<'a>(name: &str) -> cosmic::iced::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    use lume_ui::text::Style::Body;
+    lume_ui::symbol::scaled(symbol_or_dot(name), Body.size(), Body.weight(), lume_ui::symbol::Scale::Large)
+}
+
+/// A symbol greyed when its control does nothing.
+fn dim_unless<'a>(
+    text: cosmic::iced::widget::Text<'a, cosmic::Theme, cosmic::Renderer>,
+    enabled: bool,
+    look: lume_ui::glass::Look,
+) -> Element<'a, Message> {
+    if enabled { text.into() } else { text.class(cosmic::style::Text::Color(Color { a: 0.3, ..look.fg })).into() }
+}
+
+/// A button with no plate, its text in `fg`.
+fn plain_button(fg: Color) -> widget::button::Style {
+    let mut s = widget::button::Style::new();
+    s.text_color = Some(fg);
+    s.icon_color = Some(fg);
+    s
+}
+
+impl Application for App {
+    type Executor = executor::Default;
+    type Flags = Flags;
+    type Message = Message;
+    const APP_ID: &'static str = "org.lumeos.Files";
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
+        core.window.content_container = false;
+        // The header is ours (view), libcosmic's is off.
+        core.window.show_headerbar = false;
+        let layout = flags.layout;
+        let prefs = ViewPrefs::from_settings(&flags.settings);
+        follow_icon_theme(&flags.settings);
+        let mut layout = layout;
+        if flags.layout_from_settings {
+            layout.default_view = prefs.default_view;
+        }
+        let eff = layout.with_zoom(prefs.zoom_list, prefs.zoom_grid);
+        let sizes = icon_sizes(&eff, 1.0);
+        let chooser = flags.chooser.map(|(req, out_path)| chooser::ChooserState::new(req, out_path));
+        let is_chooser = chooser.is_some();
+        let initial_w = if is_chooser { 980.0 } else { 1000.0 };
+        let initial_h = if is_chooser { 640.0 } else { 700.0 };
+        let mut app = App {
+            core,
+            layout,
+            lights: lume_ui::lights::State::default(),
+            sizes,
+            tabs: Vec::new(),
+            active: 0,
+            next_tab_id: 0,
+            mime_apps: MimeAppCache::new(),
+            quick_look: None,
+            apps_learned: None,
+            bookmarks: places::bookmarks(),
+            mounts: BTreeMap::new(),
+            mount_usage: HashMap::new(),
+            sections: Vec::new(),
+            other: other::OtherLocations::new(),
+            bookmark_menu: None,
+            bookmark_rename: None,
+            modifiers: Modifiers::empty(),
+            window_w: initial_w,
+            window_h: initial_h,
+            scale: 1.0,
+            last_click: None,
+            path_edit: None,
+            search_id: widget::Id::unique(),
+            pending_mount: None,
+            placeholder_tab: !is_chooser && flags.paths.is_empty(),
+            properties_after_scan: None,
+            ops: ops::Ops::new(),
+            menu: None,
+            templates: Vec::new(),
+            open_with: Vec::new(),
+            folder_menu_gen: 0,
+            pending_rename: None,
+            prefs,
+            wheel_zoom_acc: 0.0,
+            zoom_from: None,
+            columns_dialog: None,
+            columns_pop: None,
+            columns_leaving: None,
+            menu_popup: None,
+            submenu_popup: None,
+            menu_reveal: None,
+            menu_leaving: None,
+            bookmark_menu_reveal: None,
+            bookmark_menu_leaving: None,
+            col_resize: None,
+            plate: motion::PlateMotion::default(),
+            tab_motion: lume_ui::TabMotion::new(0, 1, anim::enabled()),
+            watcher: watch::Watcher::new(),
+            starred: starred::Starred::new(),
+            chooser,
+        };
+        app.refresh_places();
+        let mut tasks = vec![app.starred.load()];
+        if let Some(ch) = &app.chooser {
+            let dir = ch.initial_dir();
+            let select = ch.initial_selected_file().into_iter().collect();
+            let focus_save = ch.is_save_file().then(|| ch.save_input_id.clone());
+            tasks.push(app.new_tab(Location::Path(dir), select));
+            if let Some(id) = focus_save {
+                tasks.push(widget::text_input::focus(id));
+            }
+        } else {
+            for target in flags.paths {
+                tasks.push(app.open_target(target));
+            }
+            if app.tabs.is_empty() {
+                tasks.push(app.new_tab(Location::Path(cosmic_files::home_dir()), Vec::new()));
+            }
+        }
+        app.active = 0;
+        tasks.push(app.update_title());
+        if let Some(id) = app.core.main_window_id() {
+            tasks.push(window::scale_factor(id).map(move |s| cosmic::Action::App(Message::WindowScale(id, s))));
+            // Like Nautilus's window, when its last one was maximized (never for chooser sheets).
+            if !is_chooser && flags.settings.maximized {
+                tasks.push(window::maximize(id, true));
+            }
+        }
+        (app, Task::batch(tasks))
+    }
+
+    fn dialog(&self) -> Option<Element<'_, Message>> {
+        let radius = lume_ui::tokens::RADIUS_DIALOG;
+        if let Some(card) = self.chooser.as_ref().and_then(chooser::ChooserState::overwrite_dialog_view) {
+            return Some(float::dialog(card, radius, None));
+        }
+        if let Some(d) = &self.columns_dialog {
+            return Some(float::dialog(ops::dialog_card_bare(d.view(), columns_dialog::WIDTH), radius, self.columns_pop));
+        }
+        if let Some(dialog) = self.ops.dialog() {
+            return Some(dialog);
+        }
+        let (d, pop) = self.columns_leaving.as_ref()?;
+        Some(float::deaf(float::dialog(ops::dialog_card_bare(d.view(), columns_dialog::WIDTH), radius, Some(*pop))))
+    }
+
+    fn on_escape(&mut self) -> Task<Message> {
+        if let Some(ch) = &mut self.chooser {
+            if ch.overwrite_confirm.take().is_some() {
+                return Task::none();
+            }
+            if ch.filter_menu_open {
+                ch.filter_menu_open = false;
+                return Task::none();
+            }
+        }
+        if self.menu.take().is_some() || self.bookmark_menu.take().is_some() {
+            return Task::none();
+        }
+        if self.quick_look.take().is_some() {
+            return Task::none();
+        }
+        if self.columns_dialog.is_some() {
+            return self.update(Message::ColumnsDialog(false));
+        }
+        if self.ops.has_dialog() {
+            return self.ops.cancel_dialog();
+        }
+        if self.bookmark_rename.take().is_some() {
+            return Task::none();
+        }
+        if self.tab().rename.is_some() {
+            self.tab_mut().rename = None;
+            return Task::none();
+        }
+        if self.path_edit.is_some() {
+            self.path_edit = None;
+        } else if self.tab().search.is_some() {
+            return self.update(Message::SearchClose);
+        } else if self.chooser.is_some() {
+            return self.update(Message::Chooser(chooser::Event::Cancel));
+        } else {
+            self.tab_mut().clear_selection();
+        }
+        Task::none()
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        // libcosmic frames a window that is not maximized (a tiled one too)
+        // with a 1 px line; Nautilus never draws one, the compositor's
+        // decoration is the window's edge.
+        self.core.window.is_maximized = true;
+        // Whatever has run out of time goes on any message, not only on the
+        // next frame: closing rows never outlive their tween.
+        self.prune(Instant::now());
+        let menu_before = self.menu;
+        let bookmark_menu_before = self.bookmark_menu.clone();
+        let task = self.handle(message);
+        let task = Task::batch([task, self.quick_look_follow()]);
+        if self.tab().group == groups::GroupBy::Application {
+            self.learn_default_apps();
+        }
+        self.sync_plate();
+        self.ops.sync_pop();
+        let menu_task = self.sync_menus(menu_before, bookmark_menu_before);
+        self.tab_motion.sync(self.active, self.tabs.len(), Instant::now());
+        Task::batch([task, menu_task])
+    }
+
+    fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if self.menu_popup == Some(id) {
+            if let Some(m) = &self.menu {
+                return menu::popup_main(
+                    m,
+                    self.tab(),
+                    &self.starred,
+                    &self.bookmarks,
+                    &self.open_with,
+                    &self.prefs,
+                    self.modifiers.alt(),
+                )
+                .element;
+            }
+            if let Some(bm) = &self.bookmark_menu {
+                return places::bookmark_menu(bm).0;
+            }
+        }
+        if let Some((sub, sid)) = self.submenu_popup
+            && sid == id
+            && let Some(m) = &self.menu
+        {
+            return menu::popup_sub(sub, m.sub_hover, self.tab(), &self.templates, &self.open_with).0;
+        }
+        widget::Space::new().into()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let tab = self.tab();
+        let now = Instant::now();
+        let popup_open = self.popup_open();
+        let mut header_col = widget::column::with_capacity(2).push(self.content_header());
+        let mut header_h = lume_ui::unified::STRIP_H;
+        if self.tabs.len() > 1 {
+            let tabs = self
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, t)| lume_ui::HeaderTab {
+                    label: t.title.as_str(),
+                    active: i == self.active,
+                    glow: self.tab_motion.name(i, now),
+                    on_select: Message::TabActivate(i),
+                    on_close: Message::TabClose(i),
+                })
+                .collect();
+            let tab_h = lume_ui::tokens::TAB_H + 4.0;
+            header_h += tab_h;
+            header_col = header_col.push(
+                widget::container(lume_ui::header_tabs(tabs, self.tab_motion.edges(now)))
+                    .padding([0, 6, 4, 6])
+                    .height(tab_h),
+            );
+        }
+        let eff = self.effective_layout();
+        // A tab switch brings the new folder in from the side it was
+        // reached by (only the drawing moves).
+        let items = lume_ui::tab_entrance(
+            view::items(
+                tab,
+                &self.starred,
+                &self.other,
+                &eff,
+                self.content_w(),
+                self.scale,
+                &self.prefs,
+                self.modifiers.control(),
+                header_h,
+                popup_open,
+            ),
+            self.tab_motion.content(now),
+            view::content_bg,
+        );
+        let mut item_layers = vec![items];
+        item_layers.extend(view::selection_bar(tab));
+        item_layers.push(header_col.width(Length::Fill).into());
+        let items = iced::widget::Stack::with_children(item_layers).width(Length::Fill).height(Length::Fill);
+        let mut main = widget::column::with_capacity(3).push(items);
+        if let Some(panel) = self.ops.panel() {
+            main = main.push(panel);
+        }
+        // The Finder's path bar: the toolbar has no path any more.
+        main = main.push(view::status_bar(tab));
+        if let Some(ch) = &self.chooser {
+            let current_dir = tab.location.path_opt().map(PathBuf::as_path);
+            main = main.push(ch.footer_view(current_dir, tab.selected.len(), self.chooser_can_confirm()));
+        }
+        // The folder pane paints its own opaque fill (the list and the
+        // scrollbar's gutter included), as the root does under everything.
+        let pane = widget::container(main.width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(view::fill(view::content_bg));
+        let sidebar_w = self.sidebar_w();
+        // The Finder's sidebar: full-bleed left column with matching Settings 8 px horizontal gap.
+        let sidebar = places::view(
+            &self.sections,
+            self.bookmark_rename.as_ref(),
+            &self.layout,
+            self.plate.at(Instant::now()),
+            sidebar_w,
+            lume_ui::lights::view(self.lights, lume_ui::glass::Look::current().dark, Message::Lights),
+            popup_open,
+        );
+        let content = widget::container(pane)
+            .padding([0.0, 0.0, 0.0, self.content_x()])
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let ground = widget::container(widget::Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(view::fill(view::content_bg));
+        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(5);
+        layers.push(ground.into());
+        layers.push(float::mute_cursor(content, popup_open));
+        layers.push(float::mute_cursor(widget::container(sidebar).width(Length::Shrink).height(Length::Fill), popup_open));
+        // Typing a path (Go to Folder): the field over the toolbar's middle,
+        // its suggestions hanging under it over the folder.
+        if let Some(edit) = &self.path_edit {
+            let top = (lume_ui::unified::STRIP_H - lume_ui::glass::CAPSULE_H) / 2.0;
+            let mut col = widget::column::with_capacity(2)
+                .push(widget::container(edit.field()).height(lume_ui::glass::CAPSULE_H));
+            if let Some(list) = edit.list_view() {
+                col = col.push(list);
+            }
+            layers.push(
+                widget::container(widget::container(col).max_width(chrome::PATH_GROUP_MAX_W))
+                    .center_x(Length::Fill)
+                    .padding([top, 0.0, 0.0, self.content_x()])
+                    .into(),
+            );
+        }
+        // Quick Look: over the folder, not a modal dialog (iced drew the
+        // dialog layer's images only now and then); a click past the card
+        // reaches the folder, and the preview follows the selection, as the
+        // Finder's panel does.
+        if let Some(ql) = &self.quick_look {
+            let window = Size::new(self.window_w, self.window_h);
+            let card = float::dialog(ql.view(window, self.scale), lume_ui::tokens::RADIUS_DIALOG, None);
+            layers.push(
+                widget::container(widget::mouse_area(card).on_press(Message::None).on_right_press(Message::None))
+                    .center(Length::Fill)
+                    .into(),
+            );
+        }
+        if self.menu.is_some() || self.bookmark_menu.is_some() {
+            layers.push(
+                widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
+                    .on_press(Message::MenuClose)
+                    .on_right_press(Message::MenuClose)
+                    .on_middle_press(Message::MenuClose)
+                    .on_scroll(|_| Message::None)
+                    .into(),
+            );
+        }
+        if let Some(filter_card) = self.chooser.as_ref().and_then(chooser::ChooserState::filter_menu_view) {
+            layers.push(
+                widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
+                    .on_press(Message::Chooser(chooser::Event::ToggleFilterMenu))
+                    .on_right_press(Message::Chooser(chooser::Event::ToggleFilterMenu))
+                    .on_scroll(|_| Message::None)
+                    .into(),
+            );
+            let left_pad = self.content_x()
+                + 16.0
+                + if self.chooser.as_ref().is_some_and(chooser::ChooserState::show_new_folder_button) {
+                    112.0
+                } else {
+                    0.0
+                };
+            layers.push(
+                widget::container(widget::mouse_area(filter_card).on_press(Message::None))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Start)
+                    .align_y(Alignment::End)
+                    .padding([0.0, 0.0, 52.0, left_pad])
+                    .into(),
+            );
+        }
+        let stack = iced::widget::Stack::with_children(layers)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        widget::container(stack)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(view::fill(view::content_bg))
+            .into()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = Vec::with_capacity(8);
+        if self.animating() {
+            subscriptions.push(window::frames().map(|_| Message::Frame));
+        }
+        subscriptions.push(event::listen_with(|event, status, window| match event {
+            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
+                Some(Message::Key(modifiers, key))
+            }
+            Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
+            Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(window)),
+            Event::Window(window::Event::Closed | window::Event::CloseRequested) => Some(Message::PopupClosed(window)),
+            Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
+                event::wayland::PopupEvent::Done,
+                _,
+                id,
+            ))) => Some(Message::PopupClosed(id)),
+            Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::HoverClear),
+            Event::Window(window::Event::Resized(size)) => Some(Message::WindowSize(window, size.width, size.height)),
+            Event::Window(window::Event::Focused) => Some(Message::WindowFocus(window, true)),
+            Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
+            Event::Window(window::Event::Rescaled(scale)) => Some(Message::WindowScale(window, scale)),
+            Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
+                event::wayland::WindowEvent::WindowState(_),
+            ))) => Some(Message::Reframe),
+            _ => None,
+        }));
+        for tab in &self.tabs {
+            if let Some(active) = tab.search.as_ref().and_then(|s| s.active.as_ref()) {
+                subscriptions.push(search::subscription(active).map(Message::SearchEvent));
+            }
+        }
+        subscriptions.extend(MOUNTERS.iter().map(|(key, mounter)| {
+            mounter.subscription().with(*key).map(|(key, message)| match message {
+                MounterMessage::Items(items) => Message::MounterItems(key, items),
+                MounterMessage::MountResult(item, res) => Message::MountResult(key, item, res),
+                MounterMessage::TrashChanged => Message::TrashChanged,
+                MounterMessage::NetworkAuth(uri, auth, auth_tx) => Message::NetworkAuthRequired(key, uri, auth, auth_tx),
+                MounterMessage::NetworkResult(uri, res) => Message::NetworkResult(key, uri, res),
+            })
+        }));
+        subscriptions.push(places::bookmarks_subscription().map(|()| Message::BookmarksChanged));
+        if self.chooser.is_none() {
+            subscriptions.push(dbus::subscription().map(Message::Dbus));
+        }
+        subscriptions.push(watch::subscription(!self.tabs.is_empty()).map(Message::Watch));
+        subscriptions.push(self.starred.subscription().map(Message::Starred));
+        subscriptions.push(gsettings::subscription().map(|()| Message::SettingsChanged));
+        if self.col_resize.is_some() {
+            subscriptions.push(event::listen_with(|event, _, _| match event {
+                Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(Message::ColumnResizeMove(position.x)),
+                Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                    Some(Message::ColumnResizeEnd)
+                }
+                _ => None,
+            }));
+        }
+        Subscription::batch(subscriptions)
+    }
+}
+
+/// Separate `Application` wrapper with its own Wayland `app_id`
+/// (`org.lumeos.Files.Chooser`) so Hyprland can float and size file chooser
+/// sheets independently from tiled `org.lumeos.Files` windows.
+struct ChooserApp(App);
+
+impl Application for ChooserApp {
+    type Executor = executor::Default;
+    type Flags = Flags;
+    type Message = Message;
+    const APP_ID: &'static str = "org.lumeos.Files.Chooser";
+
+    fn core(&self) -> &Core {
+        self.0.core()
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        self.0.core_mut()
+    }
+
+    fn init(core: Core, flags: Flags) -> (Self, Task<Message>) {
+        let (app, task) = App::init(core, flags);
+        (Self(app), task)
+    }
+
+    fn dialog(&self) -> Option<Element<'_, Message>> {
+        self.0.dialog()
+    }
+
+    fn on_escape(&mut self) -> Task<Message> {
+        self.0.on_escape()
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        self.0.update(message)
+    }
+
+    fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        self.0.view_window(id)
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        self.0.view()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        self.0.subscription()
+    }
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::*;
+
+    #[test]
+    fn file_uris_and_paths_as_percent_u_passes_them() {
+        let args = ["file:///tmp/a%20b", "/etc", "https://example.org/x", "file:///home/u/Docs/c%C3%A1.txt"];
+        let (_, paths) = parse_args_from(None, args.iter().map(|s| s.to_string()));
+        let path = |p: &str| target::Target::Path(PathBuf::from(p));
+        assert_eq!(paths, [path("/tmp/a b"), path("/etc"), path("/home/u/Docs/cá.txt")]);
+        let (_, rel) = parse_args_from(None, ["sub/dir".to_string()].into_iter());
+        assert_eq!(rel, [target::Target::Path(std::env::current_dir().unwrap().join("sub/dir"))]);
+    }
+}

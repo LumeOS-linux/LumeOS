@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.lume-files
+Exec=/usr/bin/env lume-files --portal
+SystemdService=xdg-desktop-portal-lume-files.service

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Preview
+Comment=View images
+Keywords=image;viewer;photos;preview;pictures;
+Icon=image-viewer
+Exec=lume-viewer %U
+Terminal=false
+MimeType=image/png;image/jpeg;image/webp;image/gif;image/svg+xml;image/avif;image/heif;image/heic;image/bmp;image/tiff;image/x-icon;image/vnd.microsoft.icon;image/x-portable-pixmap;image/x-portable-graymap;image/x-portable-bitmap;image/x-portable-anymap;image/qoi;image/x-qoi;image/vnd.radiance;image/jxl;
+Categories=Graphics;Viewer;
+StartupNotify=true
+StartupWMClass=org.lumeos.Viewer

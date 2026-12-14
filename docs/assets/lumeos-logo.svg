@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="lumeos-logo-title">
+  <title id="lumeos-logo-title">LumeOS Logo</title>
+  <defs>
+    <!-- Luminous sapphire-to-cyan gradient calibrated for both light and dark backgrounds -->
+    <linearGradient id="lume-bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E6BFF"/>
+      <stop offset="52%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#0B224A"/>
+    </linearGradient>
+
+    <!-- Soft ambient light bloom from the top-left corner -->
+    <radialGradient id="lume-bloom" cx="34%" cy="24%" r="72%" gradientUnits="objectBoundingBox">
+      <stop offset="0%" stop-color="#7DE4FF" stop-opacity="0.72"/>
+      <stop offset="45%" stop-color="#38B6FF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#09152B" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle bottom-right depth vignette -->
+    <radialGradient id="lume-depth" cx="80%" cy="86%" r="60%" gradientUnits="objectBoundingBox">
+      <stop offset="0%" stop-color="#061026" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#061026" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft radiant aura behind the optical spark -->
+    <radialGradient id="spark-aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#8CE8FF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#8CE8FF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Crisp pure-white to ice-tint fill for the 4-point optical Lume Spark -->
+    <linearGradient id="spark-fill" x1="34" y1="26" x2="94" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="70%" stop-color="#F2F9FF"/>
+      <stop offset="100%" stop-color="#D4F1FF"/>
+    </linearGradient>
+
+    <!-- Subtle top-edge specular rim -->
+    <linearGradient id="rim-stroke" x1="64" y1="8" x2="64" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.52"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#071329" stop-opacity="0.38"/>
+    </linearGradient>
+
+    <clipPath id="squircle-clip">
+      <path d="M64 8 C102.2 8 120 25.8 120 64 C120 102.2 102.2 120 64 120 C25.8 120 8 102.2 8 64 C8 25.8 25.8 8 64 8 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Continuous squircle emblem -->
+  <g clip-path="url(#squircle-clip)">
+    <rect x="8" y="8" width="112" height="112" fill="url(#lume-bg)"/>
+    <rect x="8" y="8" width="112" height="112" fill="url(#lume-bloom)"/>
+    <rect x="8" y="8" width="112" height="112" fill="url(#lume-depth)"/>
+
+    <!-- Radiant center halo -->
+    <circle cx="64" cy="64" r="42" fill="url(#spark-aura)"/>
+
+    <!-- Primary 4-point optical Lume Spark -->
+    <path
+      d="M64 25.5 C68.1 47.6 80.4 59.9 102.5 64 C80.4 68.1 68.1 80.4 64 102.5 C59.9 80.4 47.6 68.1 25.5 64 C47.6 59.9 59.9 47.6 64 25.5 Z"
+      fill="url(#spark-fill)"
+    />
+
+    <!-- Delicate companion glint -->
+    <path
+      d="M91.5 29.5 C92.4 34.1 94.9 36.6 99.5 37.5 C94.9 38.4 92.4 40.9 91.5 45.5 C90.6 40.9 88.1 38.4 83.5 37.5 C88.1 36.6 90.6 34.1 91.5 29.5 Z"
+      fill="#FFFFFF"
+      fill-opacity="0.88"
+    />
+  </g>
+
+  <!-- Specular inner edge -->
+  <path
+    d="M64 8.75 C101.7 8.75 119.25 26.3 119.25 64 C119.25 101.7 101.7 119.25 64 119.25 C26.3 119.25 8.75 101.7 8.75 64 C8.75 26.3 26.3 8.75 64 8.75 Z"
+    fill="none"
+    stroke="url(#rim-stroke)"
+    stroke-width="1.5"
+  />
+</svg>

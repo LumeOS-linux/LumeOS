@@ -1,0 +1,15 @@
+[package]
+name = "lume-monitor"
+description = "lume Monitor: the task manager (lume-resources) as a window of its own, port of lumeos's monitor-app.qml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+lume-ui.workspace = true
+lume-resources = { path = "../../crates/lume-resources" }
+lume-shell-core = { path = "../../crates/lume-shell-core" }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "time", "macros"] }
+log.workspace = true
+env_logger = "0.11"

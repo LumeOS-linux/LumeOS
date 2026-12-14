@@ -1,0 +1,42 @@
+[package]
+name = "cosmic-theme"
+version = "1.0.0"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata.docs.rs]
+features = ["test_all_features"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["export"]
+export = ["serde_json"]
+no-default = []
+
+[dependencies]
+palette = { workspace = true, features = ["serializing"] }
+hex_color = { version = "3", features = ["serde"] }
+almost = "0.2"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { version = "1.0.154", optional = true, features = [
+    "preserve_order",
+] }
+ron.workspace = true
+cosmic-config = { path = "../cosmic-config/", default-features = false, features = [
+    "subscription",
+    "macro",
+] }
+configparser = "3.3.0"
+dirs.workspace = true
+thiserror.workspace = true
+iced_core = { path = "../iced/core", default-features = false, features = [
+    "serde",
+] }
+
+[dev-dependencies]
+insta = "1.49.0"
+
+[profile.dev.package]
+insta.opt-level = 3
+similar.opt-level = 3

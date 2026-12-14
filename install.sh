@@ -1,0 +1,913 @@
+#!/usr/bin/env bash
+#
+# LumeOS Installer
+#
+# Installs LumeOS binaries, desktop/D-Bus/portal entries, helper scripts,
+# systemd user units, and optional Hyprland preset, themes, icons, and plugins.
+#
+# Environment overrides:
+#   LUMEOS_REPO     GitHub repository slug (default: gabrielrieger8-cmyk/LumeOS)
+#   LUMEOS_VERSION  Optional release tag (e.g. v0.1.0); defaults to latest
+#   NO_COLOR        Disable ANSI terminal colors when non-empty
+#
+
+set -euo pipefail
+
+LUMEOS_REPO="${LUMEOS_REPO:-gabrielrieger8-cmyk/LumeOS}"
+LUMEOS_VERSION="${LUMEOS_VERSION:-}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# --- Defaults & CLI state ---------------------------------------------------
+
+PREFIX="${HOME}/.local"
+MODE=""            # "", "source", "release"
+RUN_CHECK=0
+WITH_HYPR=0
+WITH_THEMES=0
+WITH_ICONS=0
+WITH_PLUGINS=0
+ENABLE_SERVICES=0
+ASSUME_YES=0
+DO_UNINSTALL=0
+DO_PURGE=0
+
+BINARIES=(
+  lume-bar
+  lume-launcher-ui
+  lume-launcherd
+  lume-settings
+  lume-monitor
+  lume-files
+  lume-term
+  lume-edit
+  lume-player
+  lume-viewer
+  lume-calc
+  lume-cosmic-theme
+)
+
+HELPER_SCRIPTS=(
+  lume-doctor
+  pick-path.py
+  setup-icons.sh
+  normalize-theme-icons.py
+  fetch-app-icons.sh
+  toggle-theme
+  lume-accent-sync
+)
+
+PATH_BIN_SCRIPTS=(
+  lume-doctor
+  toggle-theme
+  lume-accent-sync
+)
+
+SYSTEMD_UNITS=(
+  lume-bar.service
+  lume-launcherd.service
+  lume-accent-sync.service
+  lume-accent-sync.path
+  lume-cosmic-theme.service
+  lume-cosmic-theme.path
+)
+
+ENABLE_UNITS=(
+  lume-bar.service
+  lume-launcherd.service
+  lume-accent-sync.path
+  lume-cosmic-theme.path
+)
+
+# --- Terminal formatting ----------------------------------------------------
+
+USE_COLOR=1
+if [[ -n "${NO_COLOR:-}" || ! -t 1 ]]; then
+  USE_COLOR=0
+fi
+
+if [[ "$USE_COLOR" -eq 1 ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET=''
+  C_BOLD=''
+  C_DIM=''
+  C_GREEN=''
+  C_YELLOW=''
+  C_RED=''
+  C_CYAN=''
+fi
+
+step() { printf '\n%s==> %s%s\n' "${C_BOLD}${C_CYAN}" "$*" "${C_RESET}"; }
+info() { printf '  %s%s%s\n' "${C_DIM}" "$*" "${C_RESET}"; }
+ok()   { printf '  %s[ok]%s %s\n' "${C_GREEN}" "${C_RESET}" "$*"; }
+warn() { printf '  %s[warn]%s %s\n' "${C_YELLOW}" "${C_RESET}" "$*" >&2; }
+err()  { printf '  %s[error]%s %s\n' "${C_RED}" "${C_RESET}" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+has_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+confirm() {
+  local prompt="$1" default="${2:-n}" reply
+  if [[ "$ASSUME_YES" -eq 1 ]]; then
+    [[ "$default" == "y" ]]
+    return
+  fi
+  if [[ ! -t 0 ]]; then
+    [[ "$default" == "y" ]]
+    return
+  fi
+  local hint="[y/N]"
+  [[ "$default" == "y" ]] && hint="[Y/n]"
+  printf '  %s %s ' "$prompt" "$hint"
+  read -r reply || reply=""
+  reply="${reply:-$default}"
+  [[ "$reply" =~ ^[Yy]$ ]]
+}
+
+usage() {
+  cat <<'EOF'
+Usage: ./install.sh [OPTIONS]
+
+Install or uninstall LumeOS.
+
+Install source options:
+      --from-source      Build workspace locally with `cargo build --release --workspace`
+      --from-release     Download latest GitHub Release tarball and verify SHA256SUMS
+      --prefix DIR       Installation prefix (default: ~/.local)
+
+Optional components:
+      --with-hypr        Install Hyprland Lua preset to ~/.config/lumeos/hypr (never
+                         overwrites ~/.config/hypr; prints include instructions)
+      --with-themes      Run themes/install-themes.sh (GTK/Qt/Kvantum/xsettingsd)
+      --with-icons       Run scripts/setup-icons.sh (MacTahoe + lume-tahoe-dark overlay)
+      --with-plugins     Build optional Hyprland plugins (lume-winanim, hyprbars)
+      --enable-services  Reload and enable LumeOS systemd user units
+
+Diagnostics & removal:
+      --check            Run scripts/lume-doctor and exit
+      --uninstall        Remove installed binaries, desktop/D-Bus/portal entries,
+                         scripts, and systemd units (preserves ~/.config/lumeos/)
+      --purge            With --uninstall: also remove ~/.config/lumeos/ and ~/.cache/lumeos/
+
+General:
+  -y, --yes              Non-interactive mode (accept safe defaults)
+  -h, --help             Show this help message and exit
+
+Environment variables:
+  LUMEOS_REPO            GitHub slug (default: gabrielrieger8-cmyk/LumeOS)
+  LUMEOS_VERSION         Pin a specific release tag (e.g. v0.1.0)
+  NO_COLOR               Disable colored output
+EOF
+}
+
+# --- Argument parsing -------------------------------------------------------
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check)           RUN_CHECK=1 ;;
+    --from-source)     MODE="source" ;;
+    --from-release)    MODE="release" ;;
+    --prefix)
+      [[ $# -ge 2 ]] || die "--prefix requires a directory argument"
+      PREFIX="$2"
+      shift
+      ;;
+    --prefix=*)        PREFIX="${1#*=}" ;;
+    --with-hypr)       WITH_HYPR=1 ;;
+    --with-themes)     WITH_THEMES=1 ;;
+    --with-icons)      WITH_ICONS=1 ;;
+    --with-plugins)    WITH_PLUGINS=1 ;;
+    --enable-services) ENABLE_SERVICES=1 ;;
+    -y|--yes)          ASSUME_YES=1 ;;
+    --uninstall)       DO_UNINSTALL=1 ;;
+    --purge)           DO_PURGE=1 ;;
+    -h|--help)         usage; exit 0 ;;
+    *)                 die "Unknown option: $1 (run with --help)" ;;
+  esac
+  shift
+done
+
+# Normalize trailing slash from PREFIX
+PREFIX="${PREFIX%/}"
+[[ -n "$PREFIX" ]] || PREFIX="/"
+
+BIN_DIR="${PREFIX}/bin"
+SHARE_DIR="${PREFIX}/share"
+APPS_DIR="${SHARE_DIR}/applications"
+DBUS_DIR="${SHARE_DIR}/dbus-1/services"
+PORTALS_DIR="${SHARE_DIR}/xdg-desktop-portal/portals"
+LUME_SCRIPTS_DIR="${SHARE_DIR}/lumeos/scripts"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lumeos"
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+if [[ "$PREFIX" == "/usr" || "$PREFIX" == "/usr/local" ]]; then
+  SYSTEMD_USER_DIR="${PREFIX}/lib/systemd/user"
+fi
+
+# --- Quick --check mode -----------------------------------------------------
+
+if [[ "$RUN_CHECK" -eq 1 ]]; then
+  if [[ -x "${SCRIPT_DIR}/scripts/lume-doctor" ]]; then
+    exec "${SCRIPT_DIR}/scripts/lume-doctor"
+  elif has_cmd lume-doctor; then
+    exec lume-doctor
+  else
+    die "lume-doctor not found in ${SCRIPT_DIR}/scripts/ or PATH"
+  fi
+fi
+
+# --- Uninstall mode ---------------------------------------------------------
+
+uninstall_lumeos() {
+  step "Uninstalling LumeOS (prefix: ${PREFIX})"
+
+  # Stop and disable user systemd units first
+  if has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+    for unit in "${SYSTEMD_UNITS[@]}" xdg-desktop-portal-lume-files.service; do
+      if systemctl --user list-unit-files "$unit" --no-legend 2>/dev/null | grep -q .; then
+        systemctl --user disable --now "$unit" 2>/dev/null || true
+      fi
+    done
+  fi
+
+  # Remove installed binaries
+  for bin in "${BINARIES[@]}" "${PATH_BIN_SCRIPTS[@]}"; do
+    if [[ -e "${BIN_DIR}/${bin}" || -L "${BIN_DIR}/${bin}" ]]; then
+      rm -f "${BIN_DIR}/${bin}"
+      ok "removed ${BIN_DIR}/${bin}"
+    fi
+  done
+
+  # Remove desktop files
+  shopt -s nullglob
+  for f in "${APPS_DIR}"/org.lumeos.*.desktop; do
+    rm -f "$f"
+    ok "removed $f"
+  done
+
+  # Remove D-Bus service files owned by LumeOS
+  for f in "${DBUS_DIR}"/org.lumeos.*.service \
+           "${DBUS_DIR}"/org.freedesktop.impl.portal.desktop.lume-files.service; do
+    if [[ -e "$f" || -L "$f" ]]; then
+      rm -f "$f"
+      ok "removed $f"
+    fi
+  done
+  if [[ -f "${DBUS_DIR}/org.freedesktop.FileManager1.service" ]] && \
+     grep -q 'lume-files' "${DBUS_DIR}/org.freedesktop.FileManager1.service" 2>/dev/null; then
+    rm -f "${DBUS_DIR}/org.freedesktop.FileManager1.service"
+    ok "removed ${DBUS_DIR}/org.freedesktop.FileManager1.service"
+  fi
+  shopt -u nullglob
+
+  # Remove portal registration
+  if [[ -e "${PORTALS_DIR}/lume-files.portal" || -L "${PORTALS_DIR}/lume-files.portal" ]]; then
+    rm -f "${PORTALS_DIR}/lume-files.portal"
+    ok "removed ${PORTALS_DIR}/lume-files.portal"
+  fi
+
+  # Remove helper scripts directory
+  if [[ -d "${LUME_SCRIPTS_DIR}" ]]; then
+    rm -rf "${LUME_SCRIPTS_DIR}"
+    ok "removed ${LUME_SCRIPTS_DIR}"
+  fi
+
+  # Remove systemd user units
+  for unit in "${SYSTEMD_UNITS[@]}" xdg-desktop-portal-lume-files.service; do
+    if [[ -e "${SYSTEMD_USER_DIR}/${unit}" || -L "${SYSTEMD_USER_DIR}/${unit}" ]]; then
+      rm -f "${SYSTEMD_USER_DIR}/${unit}"
+      ok "removed ${SYSTEMD_USER_DIR}/${unit}"
+    fi
+  done
+
+  if has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
+  if has_cmd update-desktop-database && [[ -d "${APPS_DIR}" ]]; then
+    update-desktop-database "${APPS_DIR}" 2>/dev/null || true
+  fi
+
+  if [[ "$DO_PURGE" -eq 1 ]]; then
+    if [[ "$ASSUME_YES" -eq 1 ]] || confirm "Purge ${CONFIG_DIR} and ${CACHE_DIR}?" "n"; then
+      rm -rf "${CONFIG_DIR}" "${CACHE_DIR}"
+      ok "purged ${CONFIG_DIR} and ${CACHE_DIR}"
+    else
+      info "Kept ${CONFIG_DIR} and ${CACHE_DIR}."
+    fi
+  else
+    info "Preserved user configuration in ${CONFIG_DIR} (pass --purge to remove)."
+  fi
+
+  step "Uninstall complete"
+}
+
+if [[ "$DO_UNINSTALL" -eq 1 ]]; then
+  uninstall_lumeos
+  exit 0
+fi
+
+# --- Distro detection & dependency checks -----------------------------------
+
+DISTRO_FAMILY="generic"
+DISTRO_NAME="Linux"
+
+detect_distro() {
+  local id="" id_like="" pretty="Linux"
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    id="$(. /etc/os-release && printf '%s' "${ID:-}")"
+    # shellcheck disable=SC1091
+    id_like="$(. /etc/os-release && printf '%s' "${ID_LIKE:-}")"
+    # shellcheck disable=SC1091
+    pretty="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-Linux}}")"
+  fi
+  DISTRO_NAME="$pretty"
+  case " ${id} ${id_like} " in
+    *" arch "*|*" cachyos "*|*" endeavouros "*|*" manjaro "*|*" garuda "*|*" artix "*)
+      DISTRO_FAMILY="arch"
+      ;;
+    *" fedora "*|*" nobara "*|*" bazzite "*|*" rhel "*)
+      DISTRO_FAMILY="fedora"
+      ;;
+    *" debian "*|*" ubuntu "*|*" pop "*|*" linuxmint "*)
+      DISTRO_FAMILY="debian"
+      ;;
+    *" nixos "*)
+      DISTRO_FAMILY="nixos"
+      ;;
+    *)
+      DISTRO_FAMILY="generic"
+      ;;
+  esac
+}
+
+check_dependencies() {
+  step "Checking core system dependencies (${DISTRO_NAME})"
+
+  local missing_cmds=()
+  local missing_arch=()
+  local missing_fedora=()
+  local missing_debian=()
+
+  check_dep() {
+    local check_fn="$1" label="$2" arch_pkg="$3" fedora_pkg="$4" debian_pkg="$5"
+    if eval "$check_fn" >/dev/null 2>&1; then
+      ok "$label"
+    else
+      warn "missing: $label"
+      missing_cmds+=("$label")
+      if [[ -n "$arch_pkg" ]]; then
+        read -r -a _pkgs <<< "$arch_pkg"
+        missing_arch+=("${_pkgs[@]}")
+      fi
+      if [[ -n "$fedora_pkg" ]]; then
+        read -r -a _pkgs <<< "$fedora_pkg"
+        missing_fedora+=("${_pkgs[@]}")
+      fi
+      if [[ -n "$debian_pkg" ]]; then
+        read -r -a _pkgs <<< "$debian_pkg"
+        missing_debian+=("${_pkgs[@]}")
+      fi
+    fi
+  }
+
+  check_dep "has_cmd Hyprland || has_cmd hyprctl" \
+    "hyprland" "hyprland" "hyprland" "hyprland"
+  check_dep "has_cmd nmcli" \
+    "networkmanager" "networkmanager" "NetworkManager" "network-manager"
+  check_dep "has_cmd bluetoothctl" \
+    "bluez" "bluez bluez-utils" "bluez" "bluez"
+  check_dep "has_cmd wpctl" \
+    "pipewire/wireplumber" "pipewire wireplumber" "pipewire wireplumber" "pipewire wireplumber"
+  check_dep "has_cmd wl-copy" \
+    "wl-clipboard" "wl-clipboard" "wl-clipboard" "wl-clipboard"
+  check_dep "has_cmd cliphist" \
+    "cliphist" "cliphist" "cliphist" "cliphist"
+  check_dep "has_cmd grim" \
+    "grim" "grim" "grim" "grim"
+  check_dep "has_cmd slurp" \
+    "slurp" "slurp" "slurp" "slurp"
+  check_dep "has_cmd gst-inspect-1.0 || (has_cmd pkg-config && pkg-config --exists gstreamer-1.0)" \
+    "gstreamer" "gstreamer gst-plugins-base gst-plugins-good" "gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good" "gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good"
+  check_dep "has_cmd qalc || (has_cmd pkg-config && pkg-config --exists libqalculate) || ldconfig -p 2>/dev/null | grep -q 'libqalculate\.so'" \
+    "libqalculate" "libqalculate" "libqalculate" "qalc libqalculate-dev"
+  check_dep "has_cmd heif-info || (has_cmd pkg-config && pkg-config --exists libheif) || ldconfig -p 2>/dev/null | grep -q 'libheif\.so'" \
+    "libheif" "libheif" "libheif" "libheif1 libheif-examples"
+  check_dep "has_cmd fd || has_cmd fdfind" \
+    "fd" "fd" "fd-find" "fd-find"
+  check_dep "has_cmd fzf" \
+    "fzf" "fzf" "fzf" "fzf"
+  check_dep "[[ -x /usr/lib/xdg-desktop-portal-hyprland || -x /usr/libexec/xdg-desktop-portal-hyprland ]] || has_cmd xdg-desktop-portal-hyprland" \
+    "xdg-desktop-portal-hyprland" "xdg-desktop-portal xdg-desktop-portal-hyprland" "xdg-desktop-portal xdg-desktop-portal-hyprland" "xdg-desktop-portal xdg-desktop-portal-hyprland"
+
+  if [[ ${#missing_cmds[@]} -eq 0 ]]; then
+    ok "All core runtime dependencies are present."
+    return 0
+  fi
+
+  printf '\n'
+  warn "Missing core dependencies: ${missing_cmds[*]}"
+
+  case "$DISTRO_FAMILY" in
+    arch)
+      local cmd="sudo pacman -S --needed ${missing_arch[*]}"
+      info "Install command (Arch / CachyOS / EndeavourOS):"
+      printf '    %s\n' "$cmd"
+      if [[ "$ASSUME_YES" -eq 0 ]] && [[ -t 0 ]] && has_cmd pacman; then
+        if confirm "Install missing packages with pacman now?" "n"; then
+          sudo pacman -S --needed "${missing_arch[@]}"
+        fi
+      fi
+      ;;
+    fedora)
+      local cmd="sudo dnf install ${missing_fedora[*]}"
+      info "Install command (Fedora):"
+      printf '    %s\n' "$cmd"
+      if [[ "$ASSUME_YES" -eq 0 ]] && [[ -t 0 ]] && has_cmd dnf; then
+        if confirm "Install missing packages with dnf now?" "n"; then
+          sudo dnf install "${missing_fedora[@]}"
+        fi
+      fi
+      ;;
+    debian)
+      info "Install command (Debian / Ubuntu — Hyprland may require backports or a PPA):"
+      printf '    sudo apt update && sudo apt install %s\n' "${missing_debian[*]}"
+      ;;
+    nixos)
+      info "NixOS: add programs.hyprland.enable = true; and the missing packages to environment.systemPackages:"
+      printf '    %s\n' "${missing_cmds[*]}"
+      ;;
+    *)
+      info "Install the following packages using your distribution's package manager:"
+      printf '    %s\n' "${missing_cmds[*]}"
+      ;;
+  esac
+}
+
+# --- Source / Release acquisition -------------------------------------------
+
+WORK_TMP=""
+cleanup_tmp() {
+  if [[ -n "$WORK_TMP" && -d "$WORK_TMP" ]]; then
+    rm -rf "$WORK_TMP"
+  fi
+}
+trap cleanup_tmp EXIT
+
+BIN_SRC_DIR=""
+ASSETS_ROOT="${SCRIPT_DIR}"
+
+choose_install_mode() {
+  if [[ -n "$MODE" ]]; then
+    return 0
+  fi
+
+  # If local prebuilt binaries already exist in target/release, reuse them
+  if [[ -x "${SCRIPT_DIR}/target/release/lume-bar" ]]; then
+    MODE="local-target"
+    return 0
+  fi
+
+  if [[ "$ASSUME_YES" -eq 1 || ! -t 0 ]]; then
+    MODE="release"
+    return 0
+  fi
+
+  step "Select installation source"
+  printf '  1) Download prebuilt GitHub Release (recommended, fastest)\n'
+  printf '  2) Build from source with Cargo (requires Rust toolchain)\n'
+  local choice
+  printf '  Choose [1/2] (default 1): '
+  read -r choice || choice="1"
+  case "${choice:-1}" in
+    2) MODE="source" ;;
+    *) MODE="release" ;;
+  esac
+}
+
+prepare_from_source() {
+  step "Building LumeOS workspace from source"
+  [[ -f "${SCRIPT_DIR}/Cargo.toml" ]] || die "Cargo.toml not found in ${SCRIPT_DIR}; cannot build from source"
+  has_cmd cargo || die "cargo not found in PATH — install Rust via https://rustup.rs"
+
+  (
+    cd "${SCRIPT_DIR}"
+    cargo build --release --workspace
+  )
+  BIN_SRC_DIR="${SCRIPT_DIR}/target/release"
+  ASSETS_ROOT="${SCRIPT_DIR}"
+}
+
+prepare_from_release() {
+  step "Downloading LumeOS prebuilt release (${LUMEOS_REPO})"
+
+  local arch
+  arch="$(uname -m)"
+  if [[ "$arch" != "x86_64" ]]; then
+    die "Prebuilt release tarballs are only published for x86_64 (detected: ${arch}). Use --from-source."
+  fi
+
+  has_cmd curl || die "curl is required for --from-release"
+  has_cmd sha256sum || die "sha256sum is required to verify release checksums"
+  has_cmd tar || die "tar is required to extract release archives"
+  has_cmd zstd || die "zstd is required to extract .tar.zst archives"
+
+  WORK_TMP="$(mktemp -d)"
+  local base_url
+  if [[ -n "$LUMEOS_VERSION" ]]; then
+    base_url="https://github.com/${LUMEOS_REPO}/releases/download/${LUMEOS_VERSION}"
+  else
+    base_url="https://github.com/${LUMEOS_REPO}/releases/latest/download"
+  fi
+
+  local tarball="lumeos-x86_64-linux.tar.zst"
+  local sums="SHA256SUMS"
+
+  info "Fetching ${base_url}/${tarball}"
+  curl -fL --retry 3 --progress-bar -o "${WORK_TMP}/${tarball}" "${base_url}/${tarball}" \
+    || die "Failed to download ${tarball}. If no release is published yet, run with --from-source."
+
+  info "Fetching ${base_url}/${sums}"
+  curl -fsSL --retry 3 -o "${WORK_TMP}/${sums}" "${base_url}/${sums}" \
+    || die "Failed to download ${sums} for checksum verification."
+
+  # Verify only the tarball entry from SHA256SUMS
+  (
+    cd "${WORK_TMP}"
+    grep -E "[[:space:]](\./)?${tarball}$" "${sums}" > "${sums}.tarball" \
+      || die "Entry for ${tarball} not found in ${sums}"
+    sha256sum -c "${sums}.tarball"
+  )
+  ok "SHA256 checksum verified"
+
+  mkdir -p "${WORK_TMP}/extract"
+  tar --zstd -xf "${WORK_TMP}/${tarball}" -C "${WORK_TMP}/extract"
+
+  # Support both flat archive layout and a single top-level directory
+  local extracted="${WORK_TMP}/extract"
+  if [[ ! -d "${extracted}/bin" ]]; then
+    local sub
+    sub="$(find "${extracted}" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
+    if [[ -n "$sub" && -d "${sub}/bin" ]]; then
+      extracted="$sub"
+    fi
+  fi
+
+  if [[ -d "${extracted}/bin" ]]; then
+    BIN_SRC_DIR="${extracted}/bin"
+  else
+    BIN_SRC_DIR="${extracted}"
+  fi
+
+  # Prefer local checkout assets if running from repo, else use extracted bundle
+  if [[ ! -f "${SCRIPT_DIR}/Cargo.toml" ]]; then
+    ASSETS_ROOT="${extracted}"
+  fi
+}
+
+# --- Installation helpers ---------------------------------------------------
+
+rewrite_exec_prefix() {
+  local src="$1" dst="$2"
+  mkdir -p "$(dirname "$dst")"
+  sed -E \
+    -e "s|@BINDIR@|${BIN_DIR}|g" \
+    -e "s|@SCRIPTDIR@|${LUME_SCRIPTS_DIR}|g" \
+    -e "s|/home/[^/]+/\.local/bin/|${BIN_DIR}/|g" \
+    -e "s|%h/\.local/bin/|${BIN_DIR}/|g" \
+    -e "s|%h/\.local/share/lumeos/scripts/|${LUME_SCRIPTS_DIR}/|g" \
+    "$src" > "$dst"
+}
+
+install_binaries() {
+  step "Installing binaries to ${BIN_DIR}"
+  mkdir -p "${BIN_DIR}"
+
+  local installed=0
+  for bin in "${BINARIES[@]}"; do
+    if [[ -x "${BIN_SRC_DIR}/${bin}" ]]; then
+      install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
+      ok "${bin}"
+      installed=$((installed + 1))
+    else
+      warn "binary not found in ${BIN_SRC_DIR}: ${bin}"
+    fi
+  done
+
+  if [[ "$installed" -eq 0 ]]; then
+    die "No LumeOS binaries were found in ${BIN_SRC_DIR}."
+  fi
+}
+
+install_desktop_dbus_portal() {
+  step "Installing desktop entries, D-Bus services, and XDG portal"
+  mkdir -p "${APPS_DIR}" "${DBUS_DIR}" "${PORTALS_DIR}" "${SYSTEMD_USER_DIR}"
+
+  shopt -s nullglob
+
+  # Desktop files (from source tree or release bundle)
+  local desktop_files=(
+    "${ASSETS_ROOT}"/apps/lume-*/data/org.lumeos.*.desktop
+    "${ASSETS_ROOT}"/share/applications/org.lumeos.*.desktop
+  )
+  for f in "${desktop_files[@]}"; do
+    local base
+    base="$(basename "$f")"
+    rewrite_exec_prefix "$f" "${APPS_DIR}/${base}"
+    chmod 644 "${APPS_DIR}/${base}"
+    ok "desktop: ${base}"
+  done
+
+  # D-Bus & portal systemd service files
+  local service_files=(
+    "${ASSETS_ROOT}"/apps/lume-*/data/*.service
+    "${ASSETS_ROOT}"/share/dbus-1/services/*.service
+  )
+  for f in "${service_files[@]}"; do
+    local base
+    base="$(basename "$f")"
+    if [[ "$base" == xdg-desktop-portal-*.service ]]; then
+      rewrite_exec_prefix "$f" "${SYSTEMD_USER_DIR}/${base}"
+      chmod 644 "${SYSTEMD_USER_DIR}/${base}"
+      ok "portal systemd unit: ${base}"
+    else
+      rewrite_exec_prefix "$f" "${DBUS_DIR}/${base}"
+      chmod 644 "${DBUS_DIR}/${base}"
+      ok "D-Bus service: ${base}"
+    fi
+  done
+
+  # Portal registration file
+  local portal_src=""
+  if [[ -f "${ASSETS_ROOT}/apps/lume-files/data/lume-files.portal" ]]; then
+    portal_src="${ASSETS_ROOT}/apps/lume-files/data/lume-files.portal"
+  elif [[ -f "${ASSETS_ROOT}/share/xdg-desktop-portal/portals/lume-files.portal" ]]; then
+    portal_src="${ASSETS_ROOT}/share/xdg-desktop-portal/portals/lume-files.portal"
+  fi
+  if [[ -n "$portal_src" ]]; then
+    install -Dm644 "$portal_src" "${PORTALS_DIR}/lume-files.portal"
+    ok "portal: lume-files.portal"
+  fi
+
+  shopt -u nullglob
+
+  if has_cmd update-desktop-database; then
+    update-desktop-database "${APPS_DIR}" 2>/dev/null || true
+  fi
+}
+
+install_scripts() {
+  step "Installing helper scripts to ${LUME_SCRIPTS_DIR}"
+  mkdir -p "${LUME_SCRIPTS_DIR}" "${BIN_DIR}"
+
+  local found_any=0
+  for s in "${HELPER_SCRIPTS[@]}"; do
+    local src=""
+    if [[ -f "${ASSETS_ROOT}/scripts/${s}" ]]; then
+      src="${ASSETS_ROOT}/scripts/${s}"
+    elif [[ -f "${ASSETS_ROOT}/share/lumeos/scripts/${s}" ]]; then
+      src="${ASSETS_ROOT}/share/lumeos/scripts/${s}"
+    elif [[ -f "${ASSETS_ROOT}/themes/bin/${s}" ]]; then
+      src="${ASSETS_ROOT}/themes/bin/${s}"
+    fi
+
+    if [[ -n "$src" ]]; then
+      install -Dm755 "$src" "${LUME_SCRIPTS_DIR}/${s}"
+      ok "script: ${s}"
+      found_any=1
+    fi
+  done
+
+  # Expose CLI helpers on PATH
+  for s in "${PATH_BIN_SCRIPTS[@]}"; do
+    if [[ -x "${LUME_SCRIPTS_DIR}/${s}" ]]; then
+      install -Dm755 "${LUME_SCRIPTS_DIR}/${s}" "${BIN_DIR}/${s}"
+    fi
+  done
+
+  if [[ "$found_any" -eq 0 ]]; then
+    warn "No helper scripts found under ${ASSETS_ROOT}/scripts"
+  fi
+}
+
+install_systemd_units() {
+  step "Installing systemd user units to ${SYSTEMD_USER_DIR}"
+  mkdir -p "${SYSTEMD_USER_DIR}"
+
+  local installed=0
+  for unit in "${SYSTEMD_UNITS[@]}"; do
+    local src=""
+    if [[ -f "${ASSETS_ROOT}/systemd/${unit}" ]]; then
+      src="${ASSETS_ROOT}/systemd/${unit}"
+    elif [[ -f "${ASSETS_ROOT}/lib/systemd/user/${unit}" ]]; then
+      src="${ASSETS_ROOT}/lib/systemd/user/${unit}"
+    fi
+    if [[ -n "$src" ]]; then
+      rewrite_exec_prefix "$src" "${SYSTEMD_USER_DIR}/${unit}"
+      chmod 644 "${SYSTEMD_USER_DIR}/${unit}"
+      ok "unit: ${unit}"
+      installed=$((installed + 1))
+    fi
+  done
+
+  if [[ "$installed" -eq 0 ]]; then
+    warn "No systemd user units found in ${ASSETS_ROOT}/systemd"
+  fi
+}
+
+seed_default_config() {
+  step "Ensuring LumeOS user configuration"
+  mkdir -p "${CONFIG_DIR}" "${CACHE_DIR}"
+
+  local settings_file="${CONFIG_DIR}/settings.json"
+  if [[ ! -f "$settings_file" ]]; then
+    cat > "$settings_file" <<'EOF'
+{
+  "theme": "dark"
+}
+EOF
+    ok "created default ${settings_file}"
+  else
+    ok "existing ${settings_file} preserved"
+  fi
+}
+
+# --- Optional components ----------------------------------------------------
+
+install_hypr_preset() {
+  step "Installing Hyprland Lua preset to ${CONFIG_DIR}/hypr"
+
+  local src_hypr="${ASSETS_ROOT}/hypr"
+  [[ -d "$src_hypr" ]] || { warn "Hyprland preset directory not found at ${src_hypr}"; return 0; }
+
+  local dst_hypr="${CONFIG_DIR}/hypr"
+  if [[ -d "$dst_hypr" ]]; then
+    local backup="${dst_hypr}.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -a "$dst_hypr" "$backup"
+    ok "backed up existing ${dst_hypr} -> ${backup}"
+  fi
+
+  mkdir -p "$dst_hypr"
+  cp -a "${src_hypr}/." "${dst_hypr}/"
+  ok "installed preset to ${dst_hypr}"
+
+  printf '\n'
+  info "Your ~/.config/hypr was NOT modified."
+  info "To load the LumeOS Hyprland preset, choose one of the following:"
+  printf '\n'
+  printf '  Option A (Lua config — ~/.config/hypr/hyprland.lua):\n'
+  printf '    package.path = "%s/?.lua;" .. package.path\n' "${dst_hypr}"
+  printf '    dofile("%s/hyprland.lua")\n' "${dst_hypr}"
+  printf '\n'
+  printf '  Option B (Traditional hyprland.conf — source individual modules):\n'
+  printf '    source = %s/hyprland.conf\n' "${dst_hypr}"
+  printf '\n'
+  info "If replacing ~/.config/hypr completely, back it up first:"
+  printf '    mv ~/.config/hypr ~/.config/hypr.bak-$(date +%%Y%%m%%d-%%H%%M%%S)\n'
+}
+
+install_themes() {
+  step "Installing LumeOS themes"
+  local theme_script=""
+  if [[ -x "${ASSETS_ROOT}/themes/install-themes.sh" ]]; then
+    theme_script="${ASSETS_ROOT}/themes/install-themes.sh"
+  elif [[ -x "${ASSETS_ROOT}/themes/install.sh" ]]; then
+    theme_script="${ASSETS_ROOT}/themes/install.sh"
+  fi
+
+  if [[ -n "$theme_script" ]]; then
+    "$theme_script"
+    ok "themes installed via $(basename "$theme_script")"
+  else
+    warn "Theme installer script not found under ${ASSETS_ROOT}/themes/"
+  fi
+}
+
+install_icons() {
+  step "Setting up LumeOS icons"
+  local icon_script=""
+  if [[ -x "${ASSETS_ROOT}/scripts/setup-icons.sh" ]]; then
+    icon_script="${ASSETS_ROOT}/scripts/setup-icons.sh"
+  elif [[ -x "${LUME_SCRIPTS_DIR}/setup-icons.sh" ]]; then
+    icon_script="${LUME_SCRIPTS_DIR}/setup-icons.sh"
+  fi
+
+  if [[ -n "$icon_script" ]]; then
+    "$icon_script"
+    ok "icons configured"
+  else
+    warn "scripts/setup-icons.sh not found"
+  fi
+}
+
+build_hypr_plugins() {
+  step "Building optional Hyprland plugins"
+  local plugins_dir="${ASSETS_ROOT}/hypr/plugins"
+  [[ -d "$plugins_dir" ]] || { warn "Plugins directory not found at ${plugins_dir}"; return 0; }
+
+  local built=0
+  if [[ -x "${plugins_dir}/lume-winanim/build.sh" ]]; then
+    info "Building lume-winanim plugin..."
+    "${plugins_dir}/lume-winanim/build.sh"
+    ok "built lume-winanim plugin"
+    built=1
+  fi
+
+  if [[ -x "${plugins_dir}/build-hyprbars.sh" ]]; then
+    info "Building patched hyprbars plugin..."
+    "${plugins_dir}/build-hyprbars.sh"
+    ok "built hyprbars plugin"
+    built=1
+  fi
+
+  if [[ "$built" -eq 0 ]]; then
+    warn "No buildable Hyprland plugin scripts found in ${plugins_dir}"
+  else
+    info "Plugins take effect on your next Hyprland login (never hot-reload plugins)."
+  fi
+}
+
+enable_systemd_services() {
+  step "Enabling LumeOS systemd user services"
+  if ! has_cmd systemctl || ! systemctl --user show-environment >/dev/null 2>&1; then
+    warn "systemd --user session unavailable; skipping service enablement."
+    return 0
+  fi
+
+  systemctl --user daemon-reload
+  for unit in "${ENABLE_UNITS[@]}"; do
+    if [[ -f "${SYSTEMD_USER_DIR}/${unit}" ]]; then
+      systemctl --user enable --now "$unit" 2>/dev/null \
+        && ok "enabled & started ${unit}" \
+        || warn "enabled ${unit} (will start in active graphical session)"
+    fi
+  done
+}
+
+# --- Main flow --------------------------------------------------------------
+
+detect_distro
+check_dependencies
+choose_install_mode
+
+case "$MODE" in
+  local-target)
+    step "Using existing local build in ${SCRIPT_DIR}/target/release"
+    BIN_SRC_DIR="${SCRIPT_DIR}/target/release"
+    ASSETS_ROOT="${SCRIPT_DIR}"
+    ;;
+  source)
+    prepare_from_source
+    ;;
+  release)
+    prepare_from_release
+    ;;
+  *)
+    die "Unexpected install mode: ${MODE}"
+    ;;
+esac
+
+install_binaries
+install_desktop_dbus_portal
+install_scripts
+install_systemd_units
+seed_default_config
+
+[[ "$WITH_HYPR" -eq 1 ]]       && install_hypr_preset
+[[ "$WITH_THEMES" -eq 1 ]]     && install_themes
+[[ "$WITH_ICONS" -eq 1 ]]      && install_icons
+[[ "$WITH_PLUGINS" -eq 1 ]]    && build_hypr_plugins
+[[ "$ENABLE_SERVICES" -eq 1 ]] && enable_systemd_services
+
+step "Running lume-doctor"
+if [[ -x "${BIN_DIR}/lume-doctor" ]]; then
+  "${BIN_DIR}/lume-doctor" || true
+elif [[ -x "${SCRIPT_DIR}/scripts/lume-doctor" ]]; then
+  "${SCRIPT_DIR}/scripts/lume-doctor" || true
+fi
+
+step "LumeOS installation complete!"
+case ":${PATH}:" in
+  *":${BIN_DIR}:"*) ;;
+  *)
+    warn "${BIN_DIR} is not on your \$PATH."
+    info "Add this line to ~/.bashrc or ~/.zshrc:"
+    printf '    export PATH="%s:$PATH"\n' "${BIN_DIR}"
+    ;;
+esac
+
+printf '\n'
+info "Next steps:"
+[[ "$ENABLE_SERVICES" -eq 0 ]] && printf '  - Enable background services:  ./install.sh --enable-services\n'
+[[ "$WITH_HYPR" -eq 0 ]]       && printf '  - Install Hyprland preset:     ./install.sh --with-hypr\n'
+[[ "$WITH_THEMES" -eq 0 ]]     && printf '  - Install GTK/Qt themes:       ./install.sh --with-themes\n'
+[[ "$WITH_ICONS" -eq 0 ]]      && printf '  - Set up icon theme & fonts:   ./install.sh --with-icons\n'
+[[ "$WITH_PLUGINS" -eq 0 ]]    && printf '  - Build Hyprland plugins:      ./install.sh --with-plugins\n'
+printf '  - Re-run diagnostics anytime:  lume-doctor (or lume-doctor --markdown for bug reports)\n'

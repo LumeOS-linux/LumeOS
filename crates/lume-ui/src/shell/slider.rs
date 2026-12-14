@@ -1,0 +1,442 @@
+//! Shell sliders: Control Center slider row (`CcSlider.qml` / `popups.rs`) and
+//! standalone Settings slider (`SettingsSlider.qml`).
+
+use std::ops::RangeInclusive;
+use std::rc::Rc;
+
+use cosmic::iced::widget::slider;
+use cosmic::iced::{Alignment, Background, Border, Color, Length, mouse};
+use cosmic::widget::{self, container, mouse_area};
+use cosmic::Element;
+
+use crate::palette::Palette;
+use crate::shell::card::CARD_PAD;
+use crate::tokens::slider as t;
+
+/// Track thickness in px (`Theme.qml`: `ccSliderTrackHeight`, shared by CC and Settings).
+pub const TRACK_HEIGHT: f32 = t::TRACK_HEIGHT;
+/// Control Center knob radius in px (`Theme.qml`: `ccSliderThumbW/H: 18`, `popups.rs`: 9.0).
+pub const CC_KNOB_RADIUS: f32 = t::CC_KNOB_RADIUS;
+/// Settings slider knob radius in px (`Theme.qml`: `settingsSliderThumbSize: 16`).
+pub const SETTINGS_KNOB_RADIUS: f32 = t::SETTINGS_KNOB_RADIUS;
+
+/// Slider style matching `CcSlider.qml` / `SettingsSlider.qml` with a given knob radius.
+pub fn slider_class(palette: Palette, knob_radius: f32) -> cosmic::theme::iced::Slider {
+    let accent = palette.accent;
+    let track = palette.card.track;
+    // Subtle dark hairline derived from `palette.card.shadow` (`popups.rs`: 0.18 alpha).
+    let knob_edge = Color { a: t::KNOB_EDGE, ..palette.card.shadow };
+    let style = move |_: &cosmic::Theme| slider::Style {
+        rail: slider::Rail {
+            backgrounds: (Background::Color(accent), Background::Color(track)),
+            width: TRACK_HEIGHT,
+            border: Border { radius: (TRACK_HEIGHT / 2.0).into(), ..Default::default() },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: knob_radius },
+            background: Background::Color(Color::WHITE),
+            // `Theme.qml`: `hairline: 0.5`.
+            border_width: t::KNOB_EDGE_W,
+            border_color: knob_edge,
+        },
+        breakpoint: slider::Breakpoint { color: Color::TRANSPARENT },
+    };
+    cosmic::theme::iced::Slider::Custom {
+        active: Rc::new(style),
+        hovered: Rc::new(style),
+        dragging: Rc::new(style),
+    }
+}
+
+/// Control Center slider row (`CcSlider.qml` / `popups.rs`): 4 px track, 18 px white knob, and end icons.
+pub fn slider_row<'a, M: Clone + 'static>(
+    value: f32,
+    left_icon: impl Into<Element<'a, M>>,
+    right_icon: impl Into<Element<'a, M>>,
+    on_left: Option<M>,
+    on_change: impl Fn(f32) -> M + 'a,
+    on_release: Option<M>,
+    palette: Palette,
+) -> Element<'a, M> {
+    let left: Element<'a, M> = match on_left {
+        Some(m) => mouse_area(left_icon)
+            .interaction(mouse::Interaction::Pointer)
+            .on_press(m)
+            .into(),
+        None => left_icon.into(),
+    };
+    let mut s = tahoe::slider(0.0..=1.0, value.clamp(0.0, 1.0), on_change, palette).step(0.01_f32);
+    if let Some(release) = on_release {
+        s = s.on_release(release);
+    }
+    // `popups.rs` `slider_row`: 22 px icon slots, 8 px spacing, 24 px height, CARD_PAD inset.
+    container(
+        widget::row::with_children(vec![
+            container(left).width(t::CC_ICON_SLOT).center_x(t::CC_ICON_SLOT).into(),
+            container(s).width(Length::Fill).into(),
+            container(right_icon).width(t::CC_ICON_SLOT).center_x(t::CC_ICON_SLOT).into(),
+        ])
+        .spacing(t::CC_SPACING)
+        .align_y(Alignment::Center),
+    )
+    .padding([0, CARD_PAD as u16])
+    .height(t::CC_ROW_H)
+    .into()
+}
+
+/// Standalone Settings slider (`SettingsSlider.qml`): 4 px track, 16 px white knob, arbitrary range.
+pub fn settings_slider<'a, M: Clone + 'static>(
+    range: RangeInclusive<f32>,
+    value: f32,
+    step: f32,
+    on_change: impl Fn(f32) -> M + 'a,
+    on_release: Option<M>,
+    palette: Palette,
+) -> Element<'a, M> {
+    let clamped = value.clamp(*range.start(), *range.end());
+    let mut s = slider(range, clamped, on_change)
+        // `SettingsSlider.qml`: `implicitHeight: Math.max(18, Theme.settingsSliderThumbSize)`.
+        .height(t::SETTINGS_H)
+        .width(Length::Fill)
+        .class(slider_class(palette, SETTINGS_KNOB_RADIUS));
+    if step > 0.0 {
+        s = s.step(step);
+    }
+    if let Some(release) = on_release {
+        s = s.on_release(release);
+    }
+    s.into()
+}
+
+/// macOS Tahoe's slider, measured on System Settings @2x (Sound's alert
+/// volume, Displays' brightness): a 6 track with round ends, the accent flat
+/// up to the knob, Settings' grey after it; a white horizontal capsule knob
+/// of 20 × 16 with a soft shadow, kept inside the track; with steps, dots of
+/// 2 at each step's knob centre, 7 under the track's centre.
+pub mod tahoe {
+    use std::ops::RangeInclusive;
+
+    use cosmic::iced::advanced::layout::{self, Layout};
+    use cosmic::iced::advanced::renderer::{self, Renderer as _};
+    use cosmic::iced::advanced::widget::{Tree, Widget, tree};
+    use cosmic::iced::advanced::{Clipboard, Shell, mouse};
+    use cosmic::iced::{Background, Border, Color, Event, Length, Rectangle, Shadow, Size, Vector, touch};
+    use cosmic::Element;
+
+    use crate::palette::{self, Palette};
+
+    use crate::tokens::slider as t;
+    pub const TRACK_H: f32 = t::TAHOE_TRACK_H;
+    pub const KNOB: (f32, f32) = t::TAHOE_KNOB;
+    pub const TICK: f32 = t::TAHOE_TICK;
+    /// From the track's centre down to the ticks' centre.
+    pub const TICK_DROP: f32 = t::TAHOE_TICK_DROP;
+    /// The widget's height: the knob and its shadow.
+    pub const HEIGHT: f32 = t::TAHOE_HEIGHT;
+
+    /// A Tahoe slider over `range` (drag or press anywhere on it).
+    pub fn slider<'a, M: Clone + 'a>(
+        range: RangeInclusive<f32>,
+        value: f32,
+        on_change: impl Fn(f32) -> M + 'a,
+        palette: Palette,
+    ) -> Slider<'a, M> {
+        Slider {
+            range,
+            value,
+            step: 0.0,
+            ticks: false,
+            on_change: Some(Box::new(on_change)),
+            on_release: None,
+            palette,
+        }
+    }
+
+    #[allow(missing_debug_implementations)]
+    pub struct Slider<'a, M> {
+        range: RangeInclusive<f32>,
+        value: f32,
+        step: f32,
+        ticks: bool,
+        on_change: Option<Box<dyn Fn(f32) -> M + 'a>>,
+        on_release: Option<M>,
+        palette: Palette,
+    }
+
+    impl<'a, M: Clone + 'a> Slider<'a, M> {
+        /// Values snap to `step` (0: continuous).
+        #[must_use]
+        pub fn step(mut self, step: f32) -> Self {
+            self.step = step.max(0.0);
+            self
+        }
+
+        /// Dots under each step, as Sound's alert volume (needs a step).
+        #[must_use]
+        pub fn ticks(mut self) -> Self {
+            self.ticks = true;
+            self
+        }
+
+        /// Sent when the press or drag ends.
+        #[must_use]
+        pub fn on_release(mut self, m: M) -> Self {
+            self.on_release = Some(m);
+            self
+        }
+
+        #[must_use]
+        pub fn disabled(mut self) -> Self {
+            self.on_change = None;
+            self
+        }
+
+        fn fraction(&self) -> f32 {
+            let (a, b) = (*self.range.start(), *self.range.end());
+            if b > a { ((self.value - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 }
+        }
+
+        /// The value under `x`: the knob's centre follows the cursor.
+        fn value_at(&self, bounds: Rectangle, x: f32) -> f32 {
+            let (a, b) = (*self.range.start(), *self.range.end());
+            let t = ((x - bounds.x - KNOB.0 / 2.0) / (bounds.width - KNOB.0).max(1.0)).clamp(0.0, 1.0);
+            snap(a + t * (b - a), a, b, self.step)
+        }
+
+        /// How many steps, when there are few enough to dot.
+        fn tick_count(&self) -> usize {
+            let span = self.range.end() - self.range.start();
+            if !self.ticks || self.step <= 0.0 || span <= 0.0 {
+                return 0;
+            }
+            let n = (span / self.step).round() as usize + 1;
+            if n <= 32 { n } else { 0 }
+        }
+    }
+
+    fn snap(v: f32, a: f32, b: f32, step: f32) -> f32 {
+        let v = if step > 0.0 { a + ((v - a) / step).round() * step } else { v };
+        v.clamp(a.min(b), a.max(b))
+    }
+
+    /// Where the knob sits for a fraction `t` of the range.
+    fn knob(bounds: Rectangle, t: f32) -> Rectangle {
+        let cy = bounds.center_y();
+        Rectangle {
+            x: bounds.x + (bounds.width - KNOB.0).max(0.0) * t,
+            y: cy - KNOB.1 / 2.0,
+            width: KNOB.0,
+            height: KNOB.1,
+        }
+    }
+
+    #[derive(Default)]
+    struct State {
+        dragging: bool,
+        /// The last value sent during this drag (the app may lag a frame).
+        sent: Option<f32>,
+    }
+
+    impl<'a, M: Clone + 'a> Widget<M, cosmic::Theme, cosmic::Renderer> for Slider<'a, M> {
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<State>()
+        }
+
+        fn state(&self) -> tree::State {
+            tree::State::new(State::default())
+        }
+
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fixed(HEIGHT))
+        }
+
+        fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+            layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(HEIGHT), Size::ZERO))
+        }
+
+        fn update(
+            &mut self,
+            tree: &mut Tree,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            _renderer: &cosmic::Renderer,
+            _clipboard: &mut dyn Clipboard,
+            shell: &mut Shell<'_, M>,
+            _viewport: &Rectangle,
+        ) {
+            let Some(on_change) = self.on_change.as_ref() else { return };
+            let state = tree.state.downcast_mut::<State>();
+            let bounds = layout.bounds();
+            let this = &*self;
+            let change = |x: f32, state: &mut State, shell: &mut Shell<'_, M>| {
+                let v = this.value_at(bounds, x);
+                if (v - state.sent.unwrap_or(this.value)).abs() > f32::EPSILON {
+                    state.sent = Some(v);
+                    shell.publish(on_change(v));
+                }
+            };
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                    if let Some(p) = cursor.position_over(bounds) {
+                        state.dragging = true;
+                        state.sent = None;
+                        change(p.x, state, shell);
+                        shell.capture_event();
+                    }
+                }
+                Event::Mouse(mouse::Event::CursorMoved { .. }) | Event::Touch(touch::Event::FingerMoved { .. }) => {
+                    if state.dragging
+                        && let Some(p) = cursor.position()
+                    {
+                        change(p.x, state, shell);
+                        shell.capture_event();
+                    }
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
+                    if state.dragging {
+                        state.dragging = false;
+                        state.sent = None;
+                        if let Some(m) = self.on_release.clone() {
+                            shell.publish(m);
+                        }
+                        shell.capture_event();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn mouse_interaction(
+            &self,
+            tree: &Tree,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            _viewport: &Rectangle,
+            _renderer: &cosmic::Renderer,
+        ) -> mouse::Interaction {
+            let dragging = tree.state.downcast_ref::<State>().dragging;
+            if self.on_change.is_some() && (dragging || cursor.is_over(layout.bounds())) {
+                mouse::Interaction::Pointer
+            } else {
+                mouse::Interaction::default()
+            }
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            renderer: &mut cosmic::Renderer,
+            _theme: &cosmic::Theme,
+            _style: &renderer::Style,
+            layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+            let p = self.palette;
+            let b = layout.bounds();
+            let enabled = self.on_change.is_some();
+            let dim = |c: Color| if enabled { c } else { palette::over(p.card.bg, c, t::TAHOE_DISABLED) };
+            let t = self.fraction();
+            let k = knob(b, t);
+            let cy = b.center_y();
+            let track = Rectangle { x: b.x, y: cy - TRACK_H / 2.0, width: b.width, height: TRACK_H };
+            let round = Border { radius: (TRACK_H / 2.0).into(), ..Border::default() };
+            renderer.fill_quad(
+                renderer::Quad { bounds: track, border: round, ..renderer::Quad::default() },
+                Background::Color(dim(super::super::switch::tahoe_grey(&p))),
+            );
+            let filled = Rectangle { width: (k.center_x() - b.x).max(TRACK_H), ..track };
+            renderer.fill_quad(
+                renderer::Quad { bounds: filled, border: round, ..renderer::Quad::default() },
+                Background::Color(dim(p.accent)),
+            );
+            let n = self.tick_count();
+            if n >= 2 {
+                let ink = dim(if p.dark {
+                    palette::over(p.card.bg, Color::WHITE, t::TAHOE_TICK_INK.dark)
+                } else {
+                    palette::over(p.card.bg, Color::BLACK, t::TAHOE_TICK_INK.light)
+                });
+                for i in 0..n {
+                    let x = knob(b, i as f32 / (n - 1) as f32).center_x();
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle {
+                                x: x - TICK / 2.0,
+                                y: cy + TICK_DROP - TICK / 2.0,
+                                width: TICK,
+                                height: TICK,
+                            },
+                            border: Border { radius: (TICK / 2.0).into(), ..Border::default() },
+                            ..renderer::Quad::default()
+                        },
+                        Background::Color(ink),
+                    );
+                }
+            }
+            let fill = if enabled { Color::WHITE } else { palette::over(p.card.bg, Color::WHITE, t::TAHOE_DISABLED_KNOB) };
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: k,
+                    border: Border {
+                        radius: (KNOB.1 / 2.0).into(),
+                        width: t::TAHOE_KNOB_EDGE_W,
+                        color: Color { a: t::TAHOE_KNOB_EDGE, ..Color::BLACK },
+                    },
+                    // Settings: 228 under the knob on a 246 card, 236 over it.
+                    shadow: Shadow {
+                        color: Color { a: t::TAHOE_KNOB_SHADOW.get(p.dark), ..Color::BLACK },
+                        offset: Vector::new(0.0, t::TAHOE_KNOB_SHADOW_Y),
+                        blur_radius: t::TAHOE_KNOB_SHADOW_BLUR,
+                    },
+                    ..renderer::Quad::default()
+                },
+                Background::Color(fill),
+            );
+        }
+    }
+
+    impl<'a, M: Clone + 'a> From<Slider<'a, M>> for Element<'a, M> {
+        fn from(s: Slider<'a, M>) -> Self {
+            Element::new(s)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn pal() -> Palette {
+            Palette::new(false, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0)
+        }
+
+        #[test]
+        fn the_knob_stays_on_the_track_and_follows_the_cursor() {
+            let b = Rectangle { x: 10.0, y: 0.0, width: 200.0, height: HEIGHT };
+            assert_eq!(knob(b, 0.0).x, 10.0);
+            assert_eq!(knob(b, 1.0).x + KNOB.0, 210.0);
+            assert_eq!(knob(b, 0.5).center_y(), b.center_y());
+            let s = slider(0.0..=1.0, 0.0, |v| v, pal());
+            // The knob's centre lands under the cursor.
+            assert!((s.value_at(b, 10.0 + KNOB.0 / 2.0 + (200.0 - KNOB.0) * 0.5) - 0.5).abs() < 1e-6);
+            assert_eq!(s.value_at(b, -50.0), 0.0);
+            assert_eq!(s.value_at(b, 500.0), 1.0);
+        }
+
+        #[test]
+        fn steps_snap_and_dot() {
+            let b = Rectangle { x: 0.0, y: 0.0, width: 100.0, height: HEIGHT };
+            let s = slider(0.0..=10.0, 0.0, |v| v, pal()).step(2.0).ticks();
+            assert_eq!(s.tick_count(), 6);
+            assert_eq!(s.value_at(b, KNOB.0 / 2.0 + (100.0 - KNOB.0) * 0.38), 4.0);
+            // No dots without a step, or past 32 of them.
+            assert_eq!(slider(0.0..=1.0, 0.0, |v| v, pal()).ticks().tick_count(), 0);
+            assert_eq!(slider(0.0..=100.0, 0.0, |v| v, pal()).step(1.0).ticks().tick_count(), 0);
+            // Settings: dots at the knob's centre for each step.
+            assert_eq!(knob(b, 0.0).center_x(), KNOB.0 / 2.0);
+        }
+    }
+}

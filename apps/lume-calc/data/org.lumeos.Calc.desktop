@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Comment=Arithmetic and scientific calculations
+Exec=lume-calc
+Icon=accessories-calculator
+Categories=Utility;Calculator;
+Keywords=calculation;arithmetic;scientific;convert;units;
+StartupWMClass=org.lumeos.Calc
+StartupNotify=true

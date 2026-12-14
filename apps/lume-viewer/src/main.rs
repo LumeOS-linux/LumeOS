@@ -1,0 +1,690 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! lume-viewer: the lume image viewer.
+//!
+//! The backend is the COSMIC Image Viewer's libraries (fork
+//! third_party/cosmic-viewer, branch lume-lib): decoding (png, jpeg, webp,
+//! animated gif/webp, svg, heif/heic, bmp, tiff, qoi...), EXIF, the folder
+//! scan and its natural order, the canvas. Everything around it is ours, in
+//! the lume look, and used like GNOME's Image Viewer.
+//!
+//! Keys: Left/Right or PageUp/PageDown previous/next, Home/End first/last,
+//! Ctrl+= / Ctrl+- zoom, Ctrl+0 or 0 best fit, 1 = 100 %, 2 = 200 %,
+//! Ctrl+R / Ctrl+Shift+R rotate, F11 or F fullscreen, Escape leaves it,
+//! Ctrl+C copy, Delete trash, Alt+Return or F9 properties, Ctrl+W/Q close.
+//!
+//!   lume-viewer [PATH|URI]
+
+mod actions;
+mod dbus;
+mod props;
+mod stage;
+mod view;
+mod watch;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use cosmic::app::{Core, Settings, Task};
+use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
+use cosmic::iced::{self, Event, Limits, Size, Subscription, Vector, event, window};
+use cosmic::widget::canvas::Cache;
+use cosmic::{Application, ApplicationExt, Element, executor};
+use image::DynamicImage;
+use viewer_canvas::{CanvasImage, ViewportManager};
+use viewer_config::{SortMode, SortOrder};
+use viewer_core::{CachedImage, ImageCache, NavState, load_image, scan_dir};
+
+use crate::stage::StageEvent;
+
+/// The largest zoom, in percent of the image's real size.
+const MAX_PERCENT: f32 = 2000.0;
+/// Decoded images kept: the current one and its neighbors.
+const CACHE_IMAGES: usize = 4;
+/// Texture size cap, as the COSMIC loader does (the full image is kept).
+const MAX_TEX: u32 = 2048;
+
+fn main() -> cosmic::iced::Result {
+    let path = parse_args();
+    if dbus::start_or_forward(path.as_deref()) {
+        return Ok(());
+    }
+    let settings = Settings::default()
+        .size(Size::new(1100.0, 760.0))
+        .size_limits(Limits::NONE.min_width(360.0).min_height(260.0));
+    let settings = lume_ui::settings(settings);
+    cosmic::app::run::<App>(settings, Flags { path })
+}
+
+/// The first argument: a path, or a `file://` URI.
+fn parse_args() -> Option<PathBuf> {
+    let arg = std::env::args().nth(1)?;
+    let path = match url::Url::parse(&arg) {
+        Ok(url) if url.scheme() == "file" => url.to_file_path().ok()?,
+        Ok(_) => {
+            log::warn!("ignored argument {arg:?}");
+            return None;
+        }
+        Err(_) => PathBuf::from(&arg),
+    };
+    std::path::absolute(path).ok()
+}
+
+pub struct Flags {
+    path: Option<PathBuf>,
+}
+
+/// A rotated copy of the current image, made off the UI thread.
+#[derive(Debug)]
+pub struct Rotated {
+    path: PathBuf,
+    image: CanvasImage,
+    base: DynamicImage,
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Open(PathBuf),
+    Scanned(PathBuf, Vec<PathBuf>, Option<PathBuf>),
+    Loaded(PathBuf, Result<(), String>),
+    Prev,
+    Next,
+    First,
+    Last,
+    Stage(StageEvent),
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    /// Percent of the image's real size.
+    ZoomTo(f32),
+    /// The zoom label: best fit ↔ 100 %.
+    ZoomToggle,
+    /// true = clockwise.
+    Rotate(bool),
+    Rotated(Arc<Rotated>),
+    Fullscreen,
+    NextFrame,
+    MenuToggle,
+    MenuClose,
+    Actions(actions::Message),
+    Props(props::Message),
+    Dbus(dbus::Event),
+    FolderChanged,
+    Rescanned(PathBuf, Vec<PathBuf>, Vec<PathBuf>),
+    Key(Modifiers, Key),
+    WindowSize(Size),
+    Drag,
+    Close,
+    /// The shell's palette changed (light/dark, accent).
+    Look(lume_ui::palette::Palette),
+    Nop,
+}
+
+pub struct App {
+    core: Core,
+    nav: NavState,
+    cache: ImageCache,
+    viewport: ViewportManager,
+    canvas_cache: Cache,
+    /// The current image failed to load: why.
+    error: Option<String>,
+    /// Quarter turns clockwise applied to the current image (view only).
+    turns: u8,
+    fullscreen: bool,
+    menu_open: bool,
+    /// The window's size, from its resize events.
+    window: Size,
+    actions: actions::State,
+    props: props::State,
+    mtimes: watch::Mtimes,
+    /// The shell's palette, live (`lume_ui::theme::subscription`).
+    look: lume_ui::palette::Palette,
+}
+
+impl App {
+    fn current(&self) -> Option<&PathBuf> {
+        self.nav.current()
+    }
+
+    fn stage_size(&self) -> Size {
+        self.viewport.last_bounds().get().size()
+    }
+
+    /// Opens a file (its folder becomes the list) or a folder (its first image).
+    fn open(&mut self, path: PathBuf) -> Task<Message> {
+        let (dir, select) = if path.is_dir() {
+            (path, None)
+        } else {
+            match path.parent() {
+                Some(dir) => (dir.to_path_buf(), Some(path)),
+                None => return Task::none(),
+            }
+        };
+        cosmic::task::future(async move {
+            let mut images = scan_dir(&dir, false, SortMode::Name, SortOrder::Ascending).await;
+            // A file the scan does not list (hidden, unknown extension) is
+            // still what was asked for: show it on its own.
+            if let Some(file) = &select
+                && !images.contains(file)
+            {
+                images = vec![file.clone()];
+            }
+            Message::Scanned(dir, images, select)
+        })
+    }
+
+    /// Shows the current image: from the cache at once, or after decoding
+    /// (the previous one stays until then, no flash). Neighbors are decoded
+    /// ahead, the far ones dropped.
+    fn show_current(&mut self) -> Task<Message> {
+        let Some(path) = self.current().cloned() else {
+            self.viewport.set_image(None, None, false);
+            return self.update_title();
+        };
+        self.error = None;
+        self.turns = 0;
+        self.menu_open = false;
+        let mut tasks = vec![self.update_title(), self.props_task()];
+        if let Some(cached) = self.cache.get_full(&path) {
+            self.set_from_cache(cached);
+        } else {
+            tasks.push(self.load(path.clone()));
+        }
+        let idx = self.nav.index().unwrap_or(0);
+        let images = self.nav.images().to_vec();
+        for (i, other) in images.iter().enumerate() {
+            let dist = i.abs_diff(idx);
+            if dist == 1 && self.cache.get_full(other).is_none() {
+                tasks.push(self.load(other.clone()));
+            } else if dist > 2 {
+                self.cache.remove_full(other);
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn set_from_cache(&mut self, cached: CachedImage) {
+        let image = CanvasImage {
+            frames: cached.frames,
+            frame_delays: cached.frame_delays,
+            width: cached.width,
+            height: cached.height,
+        };
+        // Not "fit to window": zoom 1 is the best fit that never enlarges.
+        self.viewport.set_image(Some(image), Some(cached.image), false);
+        self.canvas_cache.clear();
+    }
+
+    fn load(&self, path: PathBuf) -> Task<Message> {
+        if self.cache.is_pending(&path) {
+            return Task::none();
+        }
+        self.cache.set_pending(path.clone());
+        let cache = self.cache.clone();
+        let mtimes = self.mtimes.clone();
+        cosmic::task::future(async move {
+            let mtime_path = path.clone();
+            let _ = tokio::task::spawn_blocking(move || mtimes.record(&mtime_path)).await;
+            let result = match load_image(path.clone()).await {
+                Ok(loaded) => {
+                    cache.insert_full(
+                        loaded.path.clone(),
+                        CachedImage {
+                            frames: loaded.frames,
+                            image: loaded.image,
+                            frame_delays: loaded.frame_delays,
+                            width: loaded.width,
+                            height: loaded.height,
+                        },
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    cache.clear_pending(&path);
+                    Err(e.to_string())
+                }
+            };
+            Message::Loaded(path, result)
+        })
+    }
+
+    fn props_task(&mut self) -> Task<Message> {
+        match self.current().cloned() {
+            Some(path) => props::refresh(&mut self.props, &path),
+            None => Task::none(),
+        }
+    }
+
+    fn update_title(&mut self) -> Task<Message> {
+        let title = self.title();
+        match self.core.main_window_id() {
+            Some(id) => self.set_window_title(title, id),
+            None => Task::none(),
+        }
+    }
+
+    fn title(&self) -> String {
+        self.current()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Image Viewer".to_string())
+    }
+
+    /// The zoom in percent of the image's real size, for the header. The
+    /// stage's size comes from the window's (minus header and pane), since
+    /// the canvas learns its bounds only when drawn, after this view.
+    fn percent(&self) -> f32 {
+        let mut stage = self.window;
+        if !self.fullscreen {
+            stage.height -= lume_ui::tokens::HEADER_H;
+            if self.props.open {
+                stage.width -= props::PANE_WIDTH + 1.0;
+            }
+        }
+        if stage.width <= 0.0 || stage.height <= 0.0 {
+            stage = self.stage_size();
+        }
+        self.viewport.actual_percent(stage)
+    }
+
+    /// Zooms by `factor` around `at` (relative to the stage's center),
+    /// between best fit and `MAX_PERCENT`, stopping at 100 % on the way.
+    fn zoom_at(&mut self, factor: f32, at: Vector) {
+        let size = self.stage_size();
+        let before_pct = self.percent();
+        let old = self.viewport.zoom();
+        let mut new = (old * factor).max(1.0);
+        self.viewport.set_zoom(new);
+        let after_pct = self.percent();
+        if (before_pct < 99.9 && after_pct > 100.1) || (before_pct > 100.1 && after_pct < 99.9) {
+            self.viewport.set_actual_percent(100.0, size);
+        } else if after_pct > MAX_PERCENT {
+            self.viewport.set_actual_percent(MAX_PERCENT, size);
+        }
+        new = self.viewport.zoom();
+        // The image point under `at` stays under it.
+        let pan = self.viewport.pan();
+        let k = new / old;
+        let pan = at - (at - pan) * k;
+        self.viewport.set_pan(stage::clamp_pan(&self.viewport, pan));
+    }
+
+    fn zoom_to(&mut self, percent: f32) {
+        let size = self.stage_size();
+        self.viewport.set_actual_percent(percent.min(MAX_PERCENT), size);
+        if self.viewport.zoom() < 1.0 {
+            self.viewport.set_zoom(1.0);
+        }
+        self.viewport.set_pan(stage::clamp_pan(&self.viewport, self.viewport.pan()));
+    }
+
+    fn fit(&mut self) {
+        self.viewport.set_zoom(1.0);
+        self.viewport.set_pan(Vector::ZERO);
+    }
+
+    fn rotate(&mut self, clockwise: bool) -> Task<Message> {
+        let Some(path) = self.current().cloned() else { return Task::none() };
+        // Animated images are not rotated (each frame would be).
+        if self.viewport.image().is_none_or(|i| i.frames.len() > 1) {
+            return Task::none();
+        }
+        let Some(base) = self.viewport.working_image().cloned() else { return Task::none() };
+        self.turns = (self.turns + if clockwise { 1 } else { 3 }) % 4;
+        cosmic::task::future(async move {
+            let rotated = tokio::task::spawn_blocking(move || {
+                let base = if clockwise { base.rotate90() } else { base.rotate270() };
+                let image = CanvasImage {
+                    frames: vec![display_handle(&base)],
+                    frame_delays: Vec::new(),
+                    width: base.width(),
+                    height: base.height(),
+                };
+                Rotated { path, image, base }
+            })
+            .await;
+            match rotated {
+                Ok(r) => Message::Rotated(Arc::new(r)),
+                Err(_) => Message::NextFrame,
+            }
+        })
+    }
+
+    fn set_fullscreen(&mut self, on: bool) -> Task<Message> {
+        if self.fullscreen == on {
+            return Task::none();
+        }
+        self.fullscreen = on;
+        self.menu_open = false;
+        match self.core.main_window_id() {
+            Some(id) => window::set_mode(id, if on { window::Mode::Fullscreen } else { window::Mode::Windowed }),
+            None => Task::none(),
+        }
+    }
+
+    fn close(&self) -> Task<Message> {
+        match self.core.main_window_id() {
+            Some(id) => window::close(id),
+            None => iced::exit(),
+        }
+    }
+
+    fn on_key(&mut self, mods: Modifiers, key: Key) -> Task<Message> {
+        let ctrl = mods.control();
+        let shift = mods.shift();
+        let alt = mods.alt();
+        let ch = |c: &str| matches!(key.as_ref(), Key::Character(k) if k.eq_ignore_ascii_case(c));
+        let named = |n: Named| matches!(key.as_ref(), Key::Named(k) if k == n);
+
+        if ctrl {
+            return if ch("=") || ch("+") {
+                self.update(Message::ZoomIn)
+            } else if ch("-") {
+                self.update(Message::ZoomOut)
+            } else if ch("0") {
+                self.update(Message::ZoomFit)
+            } else if ch("r") {
+                self.update(Message::Rotate(!shift))
+            } else if ch("c") {
+                self.update(Message::Actions(actions::Message::Copy))
+            } else if ch("w") || ch("q") {
+                self.close()
+            } else {
+                Task::none()
+            };
+        }
+        if alt {
+            return if named(Named::Enter) { self.update(Message::Props(props::Message::Toggle)) } else { Task::none() };
+        }
+        if named(Named::ArrowLeft) || named(Named::PageUp) {
+            self.update(Message::Prev)
+        } else if named(Named::ArrowRight) || named(Named::PageDown) {
+            self.update(Message::Next)
+        } else if named(Named::Home) {
+            self.update(Message::First)
+        } else if named(Named::End) {
+            self.update(Message::Last)
+        } else if ch("+") || ch("=") {
+            self.update(Message::ZoomIn)
+        } else if ch("-") {
+            self.update(Message::ZoomOut)
+        } else if ch("0") {
+            self.update(Message::ZoomFit)
+        } else if ch("1") {
+            self.update(Message::ZoomTo(100.0))
+        } else if ch("2") {
+            self.update(Message::ZoomTo(200.0))
+        } else if named(Named::F11) || ch("f") {
+            self.update(Message::Fullscreen)
+        } else if named(Named::F9) {
+            self.update(Message::Props(props::Message::Toggle))
+        } else if named(Named::Delete) {
+            self.update(Message::Actions(actions::Message::Trash))
+        } else if named(Named::Escape) {
+            if self.menu_open {
+                self.menu_open = false;
+                Task::none()
+            } else {
+                self.set_fullscreen(false)
+            }
+        } else {
+            Task::none()
+        }
+    }
+}
+
+/// The texture for a decoded image, at most `MAX_TEX` on its long edge.
+fn display_handle(image: &DynamicImage) -> cosmic::widget::image::Handle {
+    let image = if image.width() > MAX_TEX || image.height() > MAX_TEX {
+        image.resize(MAX_TEX, MAX_TEX, image::imageops::FilterType::Triangle)
+    } else {
+        image.clone()
+    };
+    let rgba = image.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    cosmic::widget::image::Handle::from_rgba(w, h, rgba.into_raw())
+}
+
+/// The file's name, for messages.
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+impl Application for App {
+    type Executor = executor::Default;
+    type Flags = Flags;
+    type Message = Message;
+
+    const APP_ID: &'static str = "org.lumeos.Viewer";
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
+        core.window.content_container = false;
+        // The header is ours (view), libcosmic's is off.
+        core.window.show_headerbar = false;
+        let mut app = App {
+            core,
+            nav: NavState::new(),
+            cache: ImageCache::new(CACHE_IMAGES, 1),
+            viewport: ViewportManager::new(),
+            canvas_cache: Cache::new(),
+            error: None,
+            turns: 0,
+            fullscreen: false,
+            menu_open: false,
+            window: Size::ZERO,
+            actions: actions::State::default(),
+            props: props::State::default(),
+            mtimes: watch::Mtimes::default(),
+            look: lume_ui::palette::Palette::current(),
+        };
+        let task = match flags.path {
+            Some(path) => app.open(path),
+            None => Task::none(),
+        };
+        (app, task)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Open(path) => return self.open(path),
+            Message::Scanned(dir, images, select) => {
+                self.nav.set_images(dir, images, select.as_deref());
+                if self.nav.current().is_none() {
+                    self.nav.first();
+                }
+                return self.show_current();
+            }
+            Message::Loaded(path, result) => {
+                if self.current() != Some(&path) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(cached) = self.cache.get_full(&path) {
+                            self.set_from_cache(cached);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("{}: {e}", path.display());
+                        self.viewport.set_image(None, None, false);
+                        self.error = Some(e);
+                    }
+                }
+            }
+            // The ends do not wrap around, as in GNOME's Image Viewer.
+            Message::Prev => {
+                if let Some(i) = self.nav.index()
+                    && i > 0
+                {
+                    self.nav.select(i - 1);
+                    return self.show_current();
+                }
+            }
+            Message::Next => {
+                if let Some(i) = self.nav.index()
+                    && i + 1 < self.nav.images().len()
+                {
+                    self.nav.select(i + 1);
+                    return self.show_current();
+                }
+            }
+            Message::First => {
+                if self.nav.first().is_some() {
+                    return self.show_current();
+                }
+            }
+            Message::Last => {
+                if self.nav.last().is_some() {
+                    return self.show_current();
+                }
+            }
+            Message::Stage(ev) => match ev {
+                StageEvent::Pan(pan) => self.viewport.set_pan(stage::clamp_pan(&self.viewport, pan)),
+                StageEvent::ZoomAt(factor, at) => self.zoom_at(factor, at),
+                StageEvent::Swipe(dir) => return self.update(if dir < 0 { Message::Prev } else { Message::Next }),
+                StageEvent::DoubleClick => return self.update(Message::Fullscreen),
+                StageEvent::Menu(_) => self.menu_open = !self.menu_open,
+            },
+            Message::ZoomIn => self.zoom_at(1.25, Vector::ZERO),
+            Message::ZoomOut => self.zoom_at(1.0 / 1.25, Vector::ZERO),
+            Message::ZoomFit => self.fit(),
+            Message::ZoomTo(percent) => self.zoom_to(percent),
+            Message::ZoomToggle => {
+                if self.viewport.zoom() > 1.001 {
+                    self.fit();
+                } else {
+                    self.zoom_to(100.0);
+                }
+            }
+            Message::Rotate(clockwise) => {
+                self.menu_open = false;
+                return self.rotate(clockwise);
+            }
+            Message::Rotated(rotated) => {
+                // Still the same image: show the turned copy, fitted.
+                if self.current() == Some(&rotated.path) {
+                    let image = rotated.image.clone();
+                    self.viewport.set_image(Some(image), Some(rotated.base.clone()), false);
+                    self.canvas_cache.clear();
+                }
+            }
+            Message::Fullscreen => return self.set_fullscreen(!self.fullscreen),
+            Message::NextFrame => self.viewport.increment_frame_index(),
+            Message::MenuToggle => self.menu_open = !self.menu_open,
+            Message::MenuClose => self.menu_open = false,
+            Message::Actions(msg) => {
+                // Only what the user asked for closes the menu, not a toast expiring.
+                if matches!(msg, actions::Message::Copy | actions::Message::SetWallpaper | actions::Message::Trash) {
+                    self.menu_open = false;
+                }
+                return actions::update(self, msg);
+            }
+            Message::Props(msg) => {
+                self.menu_open = false;
+                let path = self.current().cloned();
+                return props::update(&mut self.props, path.as_deref(), msg);
+            }
+            Message::Dbus(event) => {
+                let mut tasks = Vec::new();
+                match event {
+                    dbus::Event::Open(Some(path)) => tasks.push(self.open(path)),
+                    dbus::Event::Open(None) => {}
+                }
+                // Raise the existing window. Without an xdg-activation token,
+                // Wayland compositors ignore window::gain_focus (X11 honors it).
+                if let Some(id) = self.core.main_window_id() {
+                    tasks.push(window::minimize(id, false).chain(window::gain_focus(id)));
+                }
+                return Task::batch(tasks);
+            }
+            Message::FolderChanged => {
+                let Some(dir) = self.nav.dir().map(|d| d.to_path_buf()) else {
+                    return Task::none();
+                };
+                let mtimes = self.mtimes.clone();
+                return cosmic::task::future(async move {
+                    let (images, changed) = watch::rescan(&dir, mtimes).await;
+                    Message::Rescanned(dir, images, changed)
+                });
+            }
+            Message::Rescanned(dir, images, changed) => {
+                if !self.nav.dir().is_some_and(|d| Path::new(d) == dir.as_path()) {
+                    return Task::none();
+                }
+                for path in &changed {
+                    self.cache.remove_full(path);
+                    self.cache.clear_pending(path);
+                    self.mtimes.remove(path);
+                }
+                if images.is_empty() {
+                    self.nav = NavState::new();
+                    self.error = None;
+                    self.canvas_cache.clear();
+                    self.mtimes.clear();
+                    return self.show_current();
+                }
+                let prev_current = self.current().cloned();
+                let prev_index = self.nav.index();
+                let still_here = prev_current.as_ref().is_some_and(|p| images.contains(p));
+                if still_here {
+                    self.nav.set_images(dir, images, prev_current.as_deref());
+                    if prev_current.as_ref().is_some_and(|p| changed.contains(p)) {
+                        return self.show_current();
+                    }
+                } else {
+                    if let Some(cur) = &prev_current {
+                        self.cache.remove_full(cur);
+                        self.mtimes.remove(cur);
+                    }
+                    let idx = prev_index.unwrap_or(0).min(images.len() - 1);
+                    self.nav.set_images(dir, images, None);
+                    self.nav.select(idx);
+                    return self.show_current();
+                }
+            }
+            Message::Key(mods, key) => return self.on_key(mods, key),
+            Message::WindowSize(size) => self.window = size,
+            Message::Drag => return self.core.drag(None),
+            Message::Close => return self.close(),
+            Message::Look(look) => self.look = look,
+            Message::Nop => {}
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        view::view(self)
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let keys = event::listen_with(|event, status, _window| match event {
+            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
+                Some(Message::Key(modifiers, key))
+            }
+            Event::Window(window::Event::Resized(size)) => Some(Message::WindowSize(size)),
+            _ => None,
+        });
+        let mut subs = vec![keys, actions::subscription(&self.actions), dbus::subscription().map(Message::Dbus),
+            lume_ui::theme::subscription().map(Message::Look),
+        ];
+        if let Some(dir) = self.nav.dir() {
+            subs.push(watch::subscription(dir).map(|()| Message::FolderChanged));
+        }
+        // An animated image ticks only while it is the one on screen.
+        if let Some(image) = self.viewport.image()
+            && image.frames.len() > 1
+            && let Some(&delay) = image.frame_delays.get(self.viewport.frame_index())
+        {
+            let delay = u64::from(delay.max(20));
+            subs.push(iced::time::every(std::time::Duration::from_millis(delay)).map(|_| Message::NextFrame));
+        }
+        Subscription::batch(subs)
+    }
+}

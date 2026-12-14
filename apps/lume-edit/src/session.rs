@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Session persistence and automatic drafts, matching GNOME Text Editor with
+//! `restore-session = true` and `auto-save-delay = 3` s.
+//!
+//! State lives under `$XDG_STATE_HOME/lume-edit` (`~/.local/state/lume-edit`):
+//! - `session.json`: version, zoom, active tab index, and each non-pristine
+//!   tab's path, optional draft ID, and cursor position.
+//! - `drafts/<id>.txt`: full buffer contents of unsaved tabs.
+//!
+//! Edits start a one-shot 3 s debounced task keyed by a generation counter
+//! (zero timers when idle). Writes run off the UI thread via `spawn_blocking`,
+//! serialized by a mutex and replaced atomically (temp file + rename), except
+//! for the final synchronous write right before exiting.
+
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use cosmic::app::Task;
+use cosmic_edit::Config;
+use cosmic_text::{Cursor, Edit, Selection};
+use serde::{Deserialize, Serialize};
+
+use crate::doc::Doc;
+
+const VERSION: u32 = 1;
+const APP_DIR: &str = "lume-edit";
+const SESSION_FILE: &str = "session.json";
+const DRAFTS_DIR: &str = "drafts";
+const DRAFT_DELAY: Duration = Duration::from_secs(3);
+
+/// Serializes all disk updates to `session.json` and `drafts/`.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+/// Monotonic snapshot sequence so a late blocking worker never overwrites
+/// newer session state.
+static LATEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug)]
+pub enum Msg {
+    /// Fired when a one-shot 3 s debounce delay finishes.
+    Flush(u64),
+}
+
+pub struct Restored {
+    pub docs: Vec<Doc>,
+    pub active: usize,
+    pub zoom: i8,
+}
+
+#[derive(Default)]
+pub struct State {
+    debounce_gen: u64,
+    quitting: bool,
+}
+
+impl State {
+    /// Schedules a debounced draft and session flush 3 s after the latest edit.
+    pub fn schedule_draft(&mut self) -> Task<crate::Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        self.debounce_gen = self.debounce_gen.wrapping_add(1);
+        let generation = self.debounce_gen;
+        cosmic::task::future(async move {
+            tokio::time::sleep(DRAFT_DELAY).await;
+            crate::Message::Session(Msg::Flush(generation))
+        })
+    }
+
+    pub fn update(&mut self, msg: Msg, docs: &[Doc], active: usize, zoom: i8) -> Task<crate::Message> {
+        match msg {
+            Msg::Flush(generation) if generation == self.debounce_gen => self.save_async(docs, active, zoom),
+            Msg::Flush(_) => Task::none(),
+        }
+    }
+
+    /// Snapshots open tabs and dirty drafts and writes them off the UI thread.
+    pub fn save_async(&mut self, docs: &[Doc], active: usize, zoom: i8) -> Task<crate::Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        // Any pending debounce is superseded by this full snapshot.
+        self.debounce_gen = self.debounce_gen.wrapping_add(1);
+        let snapshot = Snapshot::capture(docs, active, zoom);
+        let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        cosmic::iced::Task::future(async move {
+            let _ = tokio::task::spawn_blocking(move || write_blocking(snapshot, seq)).await;
+        })
+        .discard()
+    }
+
+    /// Synchronously flushes drafts and session right before exiting.
+    pub fn save_sync(&mut self, docs: &[Doc], active: usize, zoom: i8) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        self.debounce_gen = self.debounce_gen.wrapping_add(1);
+        let snapshot = Snapshot::capture(docs, active, zoom);
+        let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        write_blocking(snapshot, seq);
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SessionFile {
+    version: u32,
+    #[serde(default)]
+    zoom: i8,
+    #[serde(default)]
+    active: usize,
+    #[serde(default)]
+    tabs: Vec<TabEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TabEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<String>,
+    #[serde(default)]
+    cursor: CursorPos,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+struct CursorPos {
+    line: usize,
+    index: usize,
+}
+
+struct Snapshot {
+    session: SessionFile,
+    /// `(draft_id, full_text)` for every dirty tab referenced by `session`.
+    drafts: Vec<(String, String)>,
+}
+
+impl Snapshot {
+    fn capture(docs: &[Doc], active: usize, zoom: i8) -> Self {
+        let mut tabs = Vec::with_capacity(docs.len());
+        let mut drafts = Vec::new();
+        let mut saved_active = 0;
+        let mut active_mapped = false;
+        let mut before_active = 0;
+
+        for (i, doc) in docs.iter().enumerate() {
+            // Untitled and clean documents do not belong in the saved session.
+            if doc.pristine() {
+                continue;
+            }
+            if i == active {
+                saved_active = tabs.len();
+                active_mapped = true;
+            } else if i < active {
+                before_active += 1;
+            }
+            let cursor = doc.pending_cursor.unwrap_or_else(|| doc.tab.editor.lock().unwrap().cursor());
+            let draft = if doc.dirty {
+                drafts.push((doc.draft_id.clone(), doc.text()));
+                Some(doc.draft_id.clone())
+            } else {
+                None
+            };
+            tabs.push(TabEntry {
+                path: doc.path().map(Path::to_path_buf),
+                draft,
+                cursor: CursorPos { line: cursor.line, index: cursor.index },
+            });
+        }
+
+        if !active_mapped && !tabs.is_empty() {
+            saved_active = before_active.min(tabs.len() - 1);
+        }
+
+        Self {
+            session: SessionFile { version: VERSION, zoom, active: saved_active, tabs },
+            drafts,
+        }
+    }
+}
+
+/// Restores tabs, active index and zoom from the saved session, if present.
+pub fn restore(config: &Config, zoom_min: i8, zoom_max: i8) -> Option<Restored> {
+    let dir = state_dir()?;
+    restore_from_dir(&dir, config, zoom_min, zoom_max)
+}
+
+fn state_dir() -> Option<PathBuf> {
+    dirs::state_dir().map(|d| d.join(APP_DIR))
+}
+
+fn restore_from_dir(dir: &Path, config: &Config, zoom_min: i8, zoom_max: i8) -> Option<Restored> {
+    let session_path = dir.join(SESSION_FILE);
+    let bytes = match std::fs::read(&session_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            log::warn!("failed to read session {}: {err}", session_path.display());
+            return None;
+        }
+    };
+    let file: SessionFile = match serde_json::from_slice(&bytes) {
+        Ok(file) => file,
+        Err(err) => {
+            log::warn!("failed to parse session {}: {err}", session_path.display());
+            return None;
+        }
+    };
+    if file.version != VERSION {
+        log::warn!("ignoring session {} with unsupported version {}", session_path.display(), file.version);
+        return None;
+    }
+
+    let zoom = file.zoom.clamp(zoom_min, zoom_max);
+    let drafts_dir = dir.join(DRAFTS_DIR);
+    let mut docs = Vec::with_capacity(file.tabs.len());
+    let mut active = 0;
+    let mut active_mapped = false;
+    let mut before_active = 0;
+
+    for (i, entry) in file.tabs.into_iter().enumerate() {
+        let Some(mut doc) = restore_tab(config, &drafts_dir, entry) else {
+            continue;
+        };
+        doc.tab.set_zoom_adj(zoom);
+        if i == file.active {
+            active = docs.len();
+            active_mapped = true;
+        } else if i < file.active {
+            before_active += 1;
+        }
+        docs.push(doc);
+    }
+
+    if !active_mapped && !docs.is_empty() {
+        active = before_active.min(docs.len() - 1);
+    }
+
+    Some(Restored { docs, active, zoom })
+}
+
+fn restore_tab(config: &Config, drafts_dir: &Path, entry: TabEntry) -> Option<Doc> {
+    let draft = match entry.draft {
+        Some(id) => {
+            if !is_valid_draft_id(&id) {
+                log::warn!("skipping session tab with invalid draft id {id:?}");
+                return None;
+            }
+            let path = drafts_dir.join(format!("{id}.txt"));
+            match std::fs::read_to_string(&path) {
+                Ok(text) => Some((id, text)),
+                Err(err) => {
+                    log::warn!("skipping session tab with unreadable draft {}: {err}", path.display());
+                    return None;
+                }
+            }
+        }
+        None => None,
+    };
+
+    let mut doc = match (entry.path, draft) {
+        // Clean file on disk: skip if the file disappeared or cannot be opened.
+        (Some(path), None) => {
+            if !path.is_file() {
+                log::info!("skipping missing session file {}", path.display());
+                return None;
+            }
+            let doc = Doc::open(config, path);
+            if doc.path().is_none() {
+                return None;
+            }
+            doc
+        }
+        // File with unsaved draft: open the file first (for path, syntax,
+        // disk stamp and undo baseline), then replace its contents in one change.
+        (Some(path), Some((draft_id, text))) => {
+            let mut doc = Doc::open(config, path);
+            doc.draft_id = draft_id;
+            apply_draft(&mut doc, &text);
+            doc
+        }
+        // Untitled with unsaved draft: new document containing the draft text.
+        (None, Some((draft_id, text))) => {
+            let mut doc = Doc::new(config);
+            doc.draft_id = draft_id;
+            apply_draft(&mut doc, &text);
+            doc
+        }
+        // Untitled and clean should not appear in the session.
+        (None, None) => return None,
+    };
+
+    restore_cursor(&mut doc, entry.cursor);
+    doc.refresh();
+    Some(doc)
+}
+
+/// Replaces the buffer with `text` in a single undoable change and ensures the
+/// document is marked modified.
+fn apply_draft(doc: &mut Doc, text: &str) {
+    let mut editor = doc.tab.editor.lock().unwrap();
+    editor.start_change();
+    editor.set_cursor(Cursor::new(0, 0));
+    let end = editor.with_buffer(|buffer| {
+        let last = buffer.lines.len().saturating_sub(1);
+        let len = buffer.lines.get(last).map(|line| line.text().len()).unwrap_or(0);
+        Cursor::new(last, len)
+    });
+    editor.set_selection(Selection::Normal(end));
+    editor.delete_selection();
+    // A draft is saved as the file would be: its final newline is implicit.
+    editor.insert_string(cosmic_edit::tab::shown_text(text), None);
+    editor.set_selection(Selection::None);
+    editor.finish_change();
+    if !editor.changed() {
+        editor.set_changed(true);
+    }
+    editor.set_redraw(true);
+}
+
+fn restore_cursor(doc: &mut Doc, pos: CursorPos) {
+    let mut editor = doc.tab.editor.lock().unwrap();
+    let target = editor.with_buffer(|buffer| {
+        if buffer.lines.is_empty() {
+            return Cursor::new(0, 0);
+        }
+        let line = pos.line.min(buffer.lines.len() - 1);
+        let text = buffer.lines[line].text();
+        let mut index = pos.index.min(text.len());
+        while index > 0 && !text.is_char_boundary(index) {
+            index -= 1;
+        }
+        Cursor::new(line, index)
+    });
+    editor.set_selection(Selection::None);
+    drop(editor);
+    // Applied on the tab's first frame (App, Message::ApplyCursor).
+    doc.pending_cursor = Some(target);
+}
+
+fn write_blocking(snapshot: Snapshot, seq: u64) {
+    let Some(dir) = state_dir() else {
+        log::warn!("no XDG state directory available; session not saved");
+        return;
+    };
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if seq < LATEST_SEQ.load(Ordering::Acquire) {
+        return;
+    }
+    write_to_dir(&dir, snapshot);
+}
+
+fn write_to_dir(dir: &Path, mut snapshot: Snapshot) {
+    let drafts_dir = dir.join(DRAFTS_DIR);
+    let mut available_drafts = HashSet::with_capacity(snapshot.drafts.len());
+
+    // Write drafts before updating session.json so the session never points to
+    // a missing draft if the process terminates mid-write.
+    for (id, text) in &snapshot.drafts {
+        let path = drafts_dir.join(format!("{id}.txt"));
+        match write_atomic(&path, text.as_bytes()) {
+            Ok(()) => {
+                available_drafts.insert(id.as_str());
+            }
+            Err(err) => {
+                log::warn!("failed to write draft {}: {err}", path.display());
+                if path.is_file() {
+                    available_drafts.insert(id.as_str());
+                }
+            }
+        }
+    }
+
+    let mut kept = Vec::with_capacity(snapshot.session.tabs.len());
+    let mut active = 0;
+    let mut active_mapped = false;
+    let mut before_active = 0;
+    for (i, mut tab) in snapshot.session.tabs.into_iter().enumerate() {
+        if let Some(id) = &tab.draft
+            && !available_drafts.contains(id.as_str())
+        {
+            tab.draft = None;
+        }
+        if tab.path.is_none() && tab.draft.is_none() {
+            continue;
+        }
+        if i == snapshot.session.active {
+            active = kept.len();
+            active_mapped = true;
+        } else if i < snapshot.session.active {
+            before_active += 1;
+        }
+        kept.push(tab);
+    }
+    if !active_mapped && !kept.is_empty() {
+        active = before_active.min(kept.len() - 1);
+    }
+    snapshot.session.tabs = kept;
+    snapshot.session.active = active;
+
+    let json = match serde_json::to_vec_pretty(&snapshot.session) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::warn!("failed to serialize session: {err}");
+            return;
+        }
+    };
+
+    let session_path = dir.join(SESSION_FILE);
+    if let Err(err) = write_atomic(&session_path, &json) {
+        log::warn!("failed to write session {}: {err}", session_path.display());
+        return;
+    }
+
+    let referenced: HashSet<&str> = snapshot.session.tabs.iter().filter_map(|t| t.draft.as_deref()).collect();
+    prune_orphans(&drafts_dir, &referenced);
+}
+
+fn prune_orphans(drafts_dir: &Path, referenced: &HashSet<&str>) {
+    let entries = match std::fs::read_dir(drafts_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            log::warn!("failed to read drafts dir {}: {err}", drafts_dir.display());
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let keep = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(".txt"))
+            .is_some_and(|id| referenced.contains(id));
+        if !keep {
+            let path = entry.path();
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("failed to remove orphan draft {}: {err}", path.display());
+            }
+        }
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn is_valid_draft_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lume-edit-session-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn valid_draft_ids_reject_traversal() {
+        assert!(is_valid_draft_id("1a2b3c-1234-0"));
+        assert!(is_valid_draft_id("draft_42"));
+        assert!(!is_valid_draft_id(""));
+        assert!(!is_valid_draft_id("../escape"));
+        assert!(!is_valid_draft_id("a/b"));
+        assert!(!is_valid_draft_id("a.txt"));
+    }
+
+    #[test]
+    fn write_and_prune_orphans() {
+        let dir = temp_dir("prune");
+        let drafts_dir = dir.join(DRAFTS_DIR);
+        std::fs::create_dir_all(&drafts_dir).unwrap();
+        std::fs::write(drafts_dir.join("stale.txt"), "old").unwrap();
+
+        let snapshot = Snapshot {
+            session: SessionFile {
+                version: VERSION,
+                zoom: 2,
+                active: 1,
+                tabs: vec![
+                    TabEntry { path: Some(PathBuf::from("/tmp/clean.txt")), draft: None, cursor: CursorPos::default() },
+                    TabEntry {
+                        path: None,
+                        draft: Some("live-1".to_string()),
+                        cursor: CursorPos { line: 3, index: 4 },
+                    },
+                ],
+            },
+            drafts: vec![("live-1".to_string(), "hello\nworld".to_string())],
+        };
+        write_to_dir(&dir, snapshot);
+
+        assert!(!drafts_dir.join("stale.txt").exists());
+        assert_eq!(std::fs::read_to_string(drafts_dir.join("live-1.txt")).unwrap(), "hello\nworld");
+
+        let parsed: SessionFile = serde_json::from_slice(&std::fs::read(dir.join(SESSION_FILE)).unwrap()).unwrap();
+        assert_eq!(parsed.version, VERSION);
+        assert_eq!(parsed.zoom, 2);
+        assert_eq!(parsed.active, 1);
+        assert_eq!(parsed.tabs.len(), 2);
+        assert_eq!(parsed.tabs[1].draft.as_deref(), Some("live-1"));
+        assert_eq!(parsed.tabs[1].cursor, CursorPos { line: 3, index: 4 });
+
+        // Once the dirty tab becomes clean/closed, its draft is pruned.
+        let clean = Snapshot {
+            session: SessionFile { version: VERSION, zoom: 2, active: 0, tabs: Vec::new() },
+            drafts: Vec::new(),
+        };
+        write_to_dir(&dir, clean);
+        assert!(!drafts_dir.join("live-1.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trip_restore_drafts_undo_save_and_skip_invalid() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let root = temp_dir("roundtrip");
+        let state = root.join("state");
+        let clean_path = root.join("clean.txt");
+        let dirty_path = root.join("dirty.txt");
+        std::fs::write(&clean_path, "alpha\nbeta\n").unwrap();
+        std::fs::write(&dirty_path, "orig 1\norig 2\n").unwrap();
+
+        let pristine = Doc::new(&config);
+        let clean_doc = Doc::open(&config, clean_path.clone());
+        clean_doc.tab.editor.lock().unwrap().set_cursor(Cursor::new(1, 2));
+
+        let mut dirty_doc = Doc::open(&config, dirty_path.clone());
+        let dirty_id = dirty_doc.draft_id.clone();
+        apply_draft(&mut dirty_doc, "edited\nção\n");
+        // In "ção", 'ç' is 2 bytes and 'ã' is 2 bytes, so byte 4 is before 'o'.
+        dirty_doc.tab.editor.lock().unwrap().set_cursor(Cursor::new(1, 4));
+        dirty_doc.refresh();
+        assert!(dirty_doc.dirty);
+
+        let mut untitled_doc = Doc::new(&config);
+        let untitled_id = untitled_doc.draft_id.clone();
+        apply_draft(&mut untitled_doc, "scratch notes\n");
+        untitled_doc.refresh();
+        assert!(untitled_doc.dirty);
+
+        let docs = vec![pristine, clean_doc, dirty_doc, untitled_doc];
+        let snapshot = Snapshot::capture(&docs, 2, 3);
+        // Pristine tab 0 is omitted, so active index 2 shifts to 1.
+        assert_eq!(snapshot.session.tabs.len(), 3);
+        assert_eq!(snapshot.session.active, 1);
+        write_to_dir(&state, snapshot);
+
+        let mut restored = restore_from_dir(&state, &config, -8, 24).expect("session restored");
+        assert_eq!(restored.zoom, 3);
+        assert_eq!(restored.active, 1);
+        assert_eq!(restored.docs.len(), 3);
+
+        assert!(!restored.docs[0].dirty);
+        assert_eq!(restored.docs[0].text(), "alpha\nbeta\n");
+        assert_eq!(restored.docs[0].pending_cursor, Some(Cursor::new(1, 2)));
+
+        assert!(restored.docs[1].dirty);
+        assert_eq!(restored.docs[1].draft_id, dirty_id);
+        assert_eq!(restored.docs[1].text(), "edited\nção\n");
+        assert_eq!(restored.docs[1].pending_cursor, Some(Cursor::new(1, 4)));
+
+        assert!(restored.docs[2].dirty);
+        assert!(restored.docs[2].path().is_none());
+        assert_eq!(restored.docs[2].draft_id, untitled_id);
+        assert_eq!(restored.docs[2].text(), "scratch notes\n");
+
+        // Single-change draft restoration lets Undo return cleanly to the file on disk.
+        restored.docs[1].tab.editor.lock().unwrap().undo();
+        restored.docs[1].refresh();
+        assert!(!restored.docs[1].dirty);
+        assert_eq!(restored.docs[1].text(), "orig 1\norig 2\n");
+
+        // Redo and save writes the restored draft to the original path on disk.
+        restored.docs[1].tab.editor.lock().unwrap().redo();
+        restored.docs[1].refresh();
+        assert!(restored.docs[1].dirty);
+        assert!(restored.docs[1].save());
+        assert_eq!(std::fs::read_to_string(&dirty_path).unwrap(), "edited\nção\n");
+
+        // Missing files without drafts and unreadable drafts are skipped; cursors clamp safely.
+        let drafts_dir = state.join(DRAFTS_DIR);
+        std::fs::write(drafts_dir.join("utf8-1.txt"), "ç").unwrap();
+        let edge_session = SessionFile {
+            version: VERSION,
+            zoom: 99,
+            active: 3,
+            tabs: vec![
+                TabEntry { path: Some(root.join("gone.txt")), draft: None, cursor: CursorPos::default() },
+                TabEntry { path: Some(clean_path.clone()), draft: Some("missing-draft".into()), cursor: CursorPos::default() },
+                TabEntry { path: Some(clean_path), draft: None, cursor: CursorPos { line: 99, index: 99 } },
+                TabEntry { path: None, draft: Some("utf8-1".into()), cursor: CursorPos { line: 0, index: 1 } },
+            ],
+        };
+        std::fs::write(state.join(SESSION_FILE), serde_json::to_vec(&edge_session).unwrap()).unwrap();
+
+        let edge = restore_from_dir(&state, &config, -8, 24).expect("edge session restored");
+        assert_eq!(edge.zoom, 24);
+        assert_eq!(edge.docs.len(), 2);
+        assert_eq!(edge.active, 1);
+        // "alpha\nbeta\n" shows two lines (the final newline is implicit):
+        // line 99 clamps to the end of "beta".
+        assert_eq!(edge.docs[0].pending_cursor, Some(Cursor::new(1, 4)));
+        // Byte index 1 splits 'ç' (2 bytes), so it clamps back to char boundary 0.
+        assert_eq!(edge.docs[1].pending_cursor, Some(Cursor::new(0, 0)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

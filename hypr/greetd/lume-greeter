@@ -1,0 +1,36 @@
+#!/bin/sh
+# lume-greeter — greetd greeter session runner (runs as the `greeter` user):
+# launches a minimal Hyprland (hyprland.lua) with the Quickshell login UI (qs/).
+#
+# Safety net: if Hyprland or qs crashes twice in a row (exits in under 15s
+# without completing login), the next attempt falls back to text-mode agreety.
+#
+# Installed to /usr/share/lume-greeter/ by install.sh.
+
+D=/usr/share/lume-greeter
+E=/var/cache/lume-greeter
+
+export XDG_CONFIG_HOME="$D/config"
+export XDG_CACHE_HOME="$E/cache"
+export XDG_DATA_HOME="$E/data"
+export XDG_STATE_HOME="$E"
+export LUME_GREETER_STATE="$E"
+mkdir -p "$E/cache" "$E/data"
+
+n=$(cat "$E/crashes" 2>/dev/null)
+n=${n:-0}
+if [ "$n" -ge 2 ]; then
+    echo 0 > "$E/crashes"
+    exec agreety --cmd /usr/bin/start-hyprland
+fi
+
+rm -f "$E/ok"
+t0=$(date +%s)
+Hyprland --config "$D/hyprland.lua" > "$E/hyprland.log" 2>&1
+dur=$(( $(date +%s) - t0 ))
+
+if [ -f "$E/ok" ] || [ "$dur" -ge 15 ]; then
+    echo 0 > "$E/crashes"
+else
+    echo $((n + 1)) > "$E/crashes"
+fi

@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! One opened file: COSMIC Player's playbin pipeline (`cosmic_player::video`:
+//! scaletempo for speed changes, automatic rotation, the malformed-gap probe)
+//! and what the pipeline carries: audio and subtitle tracks, duration.
+
+use std::time::Duration;
+
+use cosmic::app::Task;
+use cosmic_player::iced_video_player::gst::prelude::*;
+use cosmic_player::iced_video_player::{Video, gst};
+
+use crate::Message;
+
+const GST_PLAY_FLAG_VIDEO: i32 = 1 << 0;
+const GST_PLAY_FLAG_AUDIO: i32 = 1 << 1;
+const GST_PLAY_FLAG_TEXT: i32 = 1 << 2;
+
+/// An audio or subtitle stream of the file, as playbin numbers them.
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub id: i32,
+    pub name: String,
+}
+
+pub struct Media {
+    pub video: Video,
+    pub audio: Vec<Track>,
+    pub text: Vec<Track>,
+    pub current_audio: i32,
+    /// `None`: subtitles off.
+    pub current_text: Option<i32>,
+}
+
+impl Media {
+    /// Opens `url` (blocks up to 5 s while the pipeline prerolls, as
+    /// upstream). On failure, the task asks for the missing codec, if that
+    /// was the cause.
+    pub fn open(url: &url::Url, volume: f64, muted: bool, speed: f64) -> Result<Self, Task<Message>> {
+        let video = cosmic_player::video::new_video(url, cosmic_player::video::VideoSettings::default()).map_err(
+            |task| task.map(|action| action.map(|cosmic_player::Message::MissingPlugin(m)| Message::MissingPlugin(m))),
+        )?;
+        let mut media = Media {
+            video,
+            audio: Vec::new(),
+            text: Vec::new(),
+            current_audio: 0,
+            current_text: None,
+        };
+        media.read_tracks();
+        media.set_volume(volume);
+        media.video.set_muted(muted);
+        if speed != 1.0 {
+            media.set_speed(speed);
+        }
+        media.update_flags();
+        Ok(media)
+    }
+
+    fn read_tracks(&mut self) {
+        let pipeline = self.video.pipeline();
+        let name = |tags: &gst::TagList, fallback: String| {
+            if let Some(title) = tags.get::<gst::tags::Title>() {
+                title.get().to_string()
+            } else if let Some(code) = tags.get::<gst::tags::LanguageCode>() {
+                language_name(code.get()).unwrap_or_else(|| code.get().to_string())
+            } else {
+                fallback
+            }
+        };
+        let n_audio = pipeline.property::<i32>("n-audio");
+        self.audio = (0..n_audio)
+            .map(|i| {
+                let tags: gst::TagList = pipeline.emit_by_name("get-audio-tags", &[&i]);
+                Track { id: i, name: name(&tags, format!("Audio {}", i + 1)) }
+            })
+            .collect();
+        self.current_audio = pipeline.property::<i32>("current-audio");
+        let n_text = pipeline.property::<i32>("n-text");
+        self.text = (0..n_text)
+            .map(|i| {
+                let tags: gst::TagList = pipeline.emit_by_name("get-text-tags", &[&i]);
+                Track { id: i, name: name(&tags, format!("Subtitle {}", i + 1)) }
+            })
+            .collect();
+        let current = pipeline.property::<i32>("current-text");
+        self.current_text = (current >= 0).then_some(current);
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.video.has_video()
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.video.duration().as_secs_f64()
+    }
+
+    pub fn position(&self) -> f64 {
+        self.video.position().as_secs_f64()
+    }
+
+    /// Seeks to `secs` (clamped). `exact` decodes up to the very frame,
+    /// otherwise the nearest keyframe (fast, for scrubbing).
+    pub fn seek(&mut self, secs: f64, exact: bool) {
+        let to = Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or_default();
+        if let Err(err) = self.video.seek(to, exact) {
+            log::warn!("seek to {secs:.2}s failed: {err}");
+        }
+    }
+
+    /// Volume, linear: 1.0 is 100 %, up to `crate::VOLUME_MAX`.
+    pub fn set_volume(&mut self, volume: f64) {
+        self.video.set_volume(volume.clamp(0.0, crate::VOLUME_MAX));
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        if let Err(err) = self.video.set_speed(speed) {
+            log::warn!("failed to set speed {speed}: {err}");
+        }
+    }
+
+    pub fn set_audio(&mut self, id: i32) {
+        let pipeline = self.video.pipeline();
+        pipeline.set_property("current-audio", id);
+        self.current_audio = pipeline.property("current-audio");
+    }
+
+    pub fn set_text(&mut self, id: Option<i32>) {
+        if let Some(id) = id {
+            let pipeline = self.video.pipeline();
+            pipeline.set_property("current-text", id);
+            self.current_text = Some(pipeline.property("current-text"));
+        } else {
+            self.current_text = None;
+        }
+        self.update_flags();
+    }
+
+    /// One frame forward (paused), as mpv's `.`.
+    pub fn step_forward(&mut self) {
+        if self.has_video() {
+            self.video.set_paused(true);
+            self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
+        }
+    }
+
+    /// One frame back (paused), as mpv's `,`: an exact seek a frame earlier.
+    pub fn step_back(&mut self) {
+        if self.has_video() {
+            self.video.set_paused(true);
+            let fps = self.video.framerate();
+            let frame = if fps.is_finite() && fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 };
+            let to = (self.position() - frame - 0.001).max(0.0);
+            self.seek(to, true);
+        }
+    }
+
+    /// playbin's flags: video and audio always, text only with a subtitle on.
+    fn update_flags(&mut self) {
+        let pipeline = self.video.pipeline();
+        let value = pipeline.property_value("flags");
+        let Some(mut flags) = value.transform::<i32>().ok().and_then(|v| v.get::<i32>().ok()) else {
+            log::warn!("playbin flags are not an int");
+            return;
+        };
+        flags |= GST_PLAY_FLAG_VIDEO | GST_PLAY_FLAG_AUDIO;
+        if self.current_text.is_some() {
+            flags |= GST_PLAY_FLAG_TEXT;
+        } else {
+            flags &= !GST_PLAY_FLAG_TEXT;
+        }
+        match gst::glib::Value::from(flags).transform_with_type(value.type_()) {
+            Ok(value) => pipeline.set_property("flags", value),
+            Err(err) => log::warn!("failed to set playbin flags: {err}"),
+        }
+    }
+}
+
+impl Drop for Media {
+    fn drop(&mut self) {
+        // Upstream pauses before dropping: the pipeline's teardown is quicker
+        // from PAUSED.
+        self.video.set_paused(true);
+    }
+}
+
+/// "por" → "Portuguese" (ISO 639 codes as GStreamer's tags carry them).
+fn language_name(code: &str) -> Option<String> {
+    let code = std::ffi::CString::new(code).ok()?;
+    // SAFETY: gst_tag_get_language_name returns a static string or NULL.
+    let name = unsafe {
+        let ptr = gstreamer_tag::ffi::gst_tag_get_language_name(code.as_ptr());
+        if ptr.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(ptr)
+    };
+    name.to_str().ok().map(str::to_string)
+}

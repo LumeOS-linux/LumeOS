@@ -1,0 +1,56 @@
+# Rust / Cargo
+/target
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Local worktrees, build scratch, and agent artifacts
+.out/
+.worktrees/
+.chats/
+build/
+dist/
+
+# C/C++ Hyprland plugins and compiled objects
+*.so
+*.so.*
+*.o
+*.a
+*.lo
+*.la
+*.d
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+
+# Backups, patches, and editor temp files
+*.bak
+*.bak*
+*.orig
+*.rej
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Environment, secrets, and local logs
+.env
+.env.*
+*.key
+*.pem
+*.secret
+*.log
+
+# Arch packaging build outputs
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.pkg.tar.*
+packaging/arch/*.tar.zst
+packaging/arch/SHA256SUMS

@@ -1,0 +1,960 @@
+//! Clipboard history (modules/popouts/ClipboardManager.qml), Raycast-style: the
+//! search field on top, the history on the left and the selected entry on the
+//! right (the image itself, or the whole text) with its facts under it.
+//! cliphist is only the storage (the `wl-paste --watch cliphist store` daemons
+//! keep running): the list is `cliphist list`, a choice goes back on the
+//! clipboard through `cliphist decode | wl-copy`, ready for Ctrl+V.
+//!
+//! `cliphist list` carries a one-line preview only ("[[ binary data 246 KiB
+//! png 1638x801 ]]" for an image, the first 100 characters of a text). An
+//! image is decoded ONCE into ~/.cache/lumeos/clip/<id>.<format> (cliphist
+//! never reuses an id), lazily: the first screenful, then the selected one
+//! first. A text is decoded when it is selected and kept for the session.
+
+pub(super) mod picker;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use cosmic::Element;
+use cosmic::app::Task;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::event::{self, Event as IcedEvent};
+use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
+use cosmic::iced::widget::text::{LineHeight, Wrapping};
+use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, Padding, Subscription, window};
+use cosmic::widget::{self, container, mouse_area};
+use lume_ui::shell::edge_fade::edge_fade_strength;
+use lume_ui::shell::fast_wheel::{Viewport, fast_wheel};
+use lume_ui::shell::row::hover_gate;
+
+use self::picker::{Slide, danger, kind_fg, label, line_px, search_style};
+use super::kit;
+use super::{Cx, Placement, Screen, Shared, Surface};
+use crate::Look;
+
+const CARD_W: f32 = 840.0;
+const ROW_H: f32 = 45.0;
+const MAX_ROWS: usize = 8;
+const HEADER_H: f32 = 47.0;
+const FOOTER_H: f32 = 34.0;
+const BODY_H: f32 = MAX_ROWS as f32 * ROW_H + 20.0;
+const CARD_H: f32 = HEADER_H + BODY_H + FOOTER_H;
+const LIST_W: f32 = 340.0;
+const META_ROW_H: f32 = 26.0;
+const LIST_PAD: f32 = 10.0;
+const LIST_PAD_Y: f32 = 8.0;
+const DETAIL_PAD: f32 = 16.0;
+/// Decoded images kept on disk at most (the newest ids win).
+const CACHE_CAP: usize = 200;
+/// A text is read up to this much; the facts say "+" past it.
+const TEXT_CAP: usize = 60_000;
+/// A Text lays out every line it holds: past this the detail cuts.
+const TEXT_SHOWN: usize = 20_000;
+
+/// One `cliphist list` line: "<id>\t<preview>".
+#[derive(Debug, Clone)]
+pub struct Item {
+    id: String,
+    preview: String,
+    raw: String,
+    binary: bool,
+}
+
+/// What a row and the detail show, from the preview alone (no decode).
+struct Info {
+    kind: Kind,
+    icon: &'static str,
+    title: String,
+    sub: String,
+    fmt: String,
+    w: u32,
+    h: u32,
+    size: String,
+    host: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Image,
+    Link,
+    Text,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Query(String),
+    Listed(Vec<Item>, Vec<String>),
+    Decoded(Vec<String>),
+    Text { id: String, text: String, bytes: usize },
+    Move(i32),
+    Select(usize),
+    Activate(Option<usize>),
+    Delete(usize),
+    DeleteSelected,
+    Refresh,
+    Wipe,
+    Escape,
+    Tab,
+    Mods(Modifiers),
+    Scrolled(Viewport),
+    TextScrolled(Viewport),
+    Frame,
+    HoverDel(Option<usize>),
+    HoverClear(bool),
+}
+
+pub struct Clipboard {
+    query: String,
+    items: Vec<Item>,
+    selected: usize,
+    /// id -> decoded file name in the cache folder.
+    ready: HashMap<String, String>,
+    /// ids asked for this session (queued, in flight or failed): never twice.
+    queued: HashSet<String>,
+    queue: VecDeque<String>,
+    decoding: bool,
+    /// id -> (text, its full size in bytes), for the session.
+    texts: HashMap<String, (String, usize)>,
+    reading: Option<String>,
+    mods: Modifiers,
+    viewport: Option<Viewport>,
+    text_view: Option<Viewport>,
+    slide: Slide,
+    hover_del: Option<usize>,
+    hover_clear: bool,
+    search_id: widget::Id,
+    list_id: widget::Id,
+    text_id: widget::Id,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Clipboard {
+            query: String::new(),
+            items: Vec::new(),
+            selected: 0,
+            ready: HashMap::new(),
+            queued: HashSet::new(),
+            queue: VecDeque::new(),
+            decoding: false,
+            texts: HashMap::new(),
+            reading: None,
+            mods: Modifiers::default(),
+            viewport: None,
+            text_view: None,
+            slide: Slide::default(),
+            hover_del: None,
+            hover_clear: false,
+            search_id: widget::Id::unique(),
+            list_id: widget::Id::unique(),
+            text_id: widget::Id::unique(),
+        }
+    }
+}
+
+impl Surface for Clipboard {
+    type Msg = Msg;
+    const NAMESPACE: &'static str = "lume_clipboard";
+    const WIDTH: f32 = CARD_W;
+    const MAX_HEIGHT: f32 = CARD_H;
+    const PLACEMENT: Placement = Placement::Spotlight;
+    const KEYBOARD: bool = true;
+    /// Theme.radiusHuge: the central cards (launcher, clipboard, emoji).
+    const RADIUS: f32 = 18.0;
+    const SHORTCUT: Option<(&'static str, &'static str)> = Some(("clipboard-toggle", "Clipboard history: show / hide"));
+
+    fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
+        // Reset on OPEN only (a reset on close re-filtered during the fade).
+        self.query.clear();
+        self.selected = 0;
+        self.hover_del = None;
+        self.hover_clear = false;
+        self.slide.go((0.0, 1.0), false);
+        Task::batch([widget::text_input::focus(self.search_id.clone()), list_task()])
+    }
+
+    fn ipc(&self, verb: &str, _arg: &str) -> Option<Msg> {
+        (verb == "refresh").then_some(Msg::Refresh)
+    }
+
+    fn subscription(&self, open: bool) -> Subscription<Msg> {
+        if !open {
+            return Subscription::none();
+        }
+        if self.slide.running() {
+            return Subscription::batch([keyboard_subscription(), window::frames().map(|_| Msg::Frame)]);
+        }
+        keyboard_subscription()
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
+        // A new list: the plate snaps, no slide.
+        let snap = matches!(msg, Msg::Query(_) | Msg::Listed(..));
+        let before = self.results().get(self.selected).map(|i| i.id.clone());
+        let task = self.handle(msg, cx);
+        self.slide.go((0.0, self.selected as f32 * ROW_H + 1.0), cx.shared.animations && !snap);
+        if before == self.results().get(self.selected).map(|i| i.id.clone()) {
+            return task;
+        }
+        // Another entry: its text starts at the top.
+        self.text_view = None;
+        Task::batch([task, scrollable::snap_to(self.text_id.clone(), scrollable::RelativeOffset::START.into())])
+    }
+
+    fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
+        let look = &shared.look;
+        let results = self.results();
+        // The hairlines lie over the header's and the footer's neighbours in
+        // the QML: each takes its pixel from the part under it here.
+        let body = widget::row::with_children(vec![
+            container(self.list(look, &results)).width(LIST_W).height(BODY_H - 1.0).into(),
+            vrule(look),
+            container(self.detail(look, results.get(self.selected).copied()))
+                .width(Length::Fill)
+                .height(BODY_H - 1.0)
+                .into(),
+        ]);
+        widget::column::with_children(vec![
+            self.header(look),
+            hairline(look, 14.0),
+            body.into(),
+            self.footer(look),
+        ])
+        .width(CARD_W)
+        .height(CARD_H)
+        .into()
+    }
+}
+
+impl Clipboard {
+    fn handle(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
+        match msg {
+            Msg::Query(q) => {
+                self.query = q;
+                self.selected = 0;
+                return Task::batch([self.after_select(), self.snap_top()]);
+            }
+            Msg::Listed(items, cached) => {
+                self.items = items;
+                self.selected = self.selected.min(self.results().len().saturating_sub(1));
+                let stale = self.sync_cache(&cached);
+                // The first screenful, before anyone asks.
+                let first: Vec<Item> = self.items.iter().filter(|i| i.binary).take(12).cloned().collect();
+                for it in &first {
+                    self.want(it, false);
+                }
+                let mut tasks = vec![self.after_select(), self.decode_next()];
+                if !stale.is_empty() {
+                    tasks.push(super::run(async move {
+                        let dir = cache_dir();
+                        for n in stale {
+                            let _ = tokio::fs::remove_file(dir.join(n)).await;
+                        }
+                    }));
+                }
+                return Task::batch(tasks);
+            }
+            Msg::Decoded(names) => {
+                self.decoding = false;
+                for n in names {
+                    if let Some(id) = n.split('.').next() {
+                        self.ready.insert(id.to_string(), n.clone());
+                    }
+                }
+                return self.decode_next();
+            }
+            Msg::Text { id, text, bytes } => {
+                self.reading = None;
+                if self.texts.len() >= 60 {
+                    self.texts.clear();
+                }
+                self.texts.insert(id, (text, bytes));
+                return self.read_text();
+            }
+            Msg::Move(d) => {
+                self.step(d);
+                return Task::batch([self.after_select(), self.reveal_selected()]);
+            }
+            Msg::Select(i) => {
+                if i < self.results().len() && i != self.selected {
+                    self.selected = i;
+                    return self.after_select();
+                }
+            }
+            Msg::Activate(i) => {
+                let row = i.unwrap_or(self.selected);
+                if let Some(it) = self.results().get(row) {
+                    spawn_detached("printf %s \"$1\" | cliphist decode | wl-copy", &it.raw);
+                    cx.close();
+                }
+            }
+            Msg::Delete(i) => {
+                if let Some(it) = self.results().get(i) {
+                    return delete_task(it.raw.clone());
+                }
+            }
+            Msg::DeleteSelected => {
+                if let Some(it) = self.results().get(self.selected) {
+                    return delete_task(it.raw.clone());
+                }
+            }
+            Msg::Refresh => return list_task(),
+            Msg::Wipe => {
+                return cosmic::task::future(async {
+                    let _ = tokio::process::Command::new("cliphist").arg("wipe").status().await;
+                    Msg::Refresh
+                });
+            }
+            Msg::Escape => cx.close(),
+            Msg::Tab => {
+                self.step(if self.mods.shift() { -1 } else { 1 });
+                return Task::batch([self.after_select(), self.reveal_selected()]);
+            }
+            Msg::Mods(m) => self.mods = m,
+            Msg::Scrolled(vp) => self.viewport = Some(vp),
+            Msg::TextScrolled(vp) => self.text_view = Some(vp),
+            Msg::Frame => self.slide.tick(),
+            Msg::HoverDel(i) => self.hover_del = i,
+            Msg::HoverClear(on) => self.hover_clear = on,
+        }
+        Task::none()
+    }
+
+    fn results(&self) -> Vec<&Item> {
+        let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.items.iter().collect();
+        }
+        self.items.iter().filter(|i| i.preview.to_lowercase().contains(&q)).collect()
+    }
+
+    fn step(&mut self, d: i32) {
+        let n = self.results().len();
+        if n == 0 {
+            return;
+        }
+        self.selected = (self.selected as i64 + d as i64).clamp(0, n as i64 - 1) as usize;
+    }
+
+    /// The selected entry's image first in line, or its text read.
+    fn after_select(&mut self) -> Task<Msg> {
+        let Some(it) = self.results().get(self.selected).map(|i| (*i).clone()) else { return Task::none() };
+        if it.binary {
+            self.want(&it, true);
+            return self.decode_next();
+        }
+        self.read_text()
+    }
+
+    /// Keeps the selected row in view (ListView.Contain).
+    fn reveal_selected(&self) -> Task<Msg> {
+        let Some(vp) = self.viewport else { return Task::none() };
+        let top = self.selected as f32 * ROW_H;
+        let bottom = top + ROW_H;
+        let cur = vp.offset();
+        let h = vp.bounds().height;
+        let target = if top < cur {
+            top
+        } else if bottom > cur + h {
+            bottom - h
+        } else {
+            return Task::none();
+        };
+        scrollable::scroll_to(self.list_id.clone(), AbsoluteOffset { x: None, y: Some(target.max(0.0)) })
+    }
+
+    fn snap_top(&self) -> Task<Msg> {
+        scrollable::snap_to(self.list_id.clone(), scrollable::RelativeOffset::START.into())
+    }
+
+    fn want(&mut self, it: &Item, urgent: bool) {
+        if !it.binary || !it.id.bytes().all(|b| b.is_ascii_digit()) || self.ready.contains_key(&it.id) {
+            return;
+        }
+        let name = file_name(it);
+        if self.queued.contains(&it.id) {
+            if urgent && let Some(i) = self.queue.iter().position(|n| *n == name) {
+                self.queue.remove(i);
+                self.queue.push_front(name);
+            }
+            return;
+        }
+        self.queued.insert(it.id.clone());
+        if urgent {
+            self.queue.push_front(name);
+        } else {
+            self.queue.push_back(name);
+        }
+    }
+
+    /// Decodes the next batch (8), newest ask first.
+    fn decode_next(&mut self) -> Task<Msg> {
+        if self.decoding || self.queue.is_empty() {
+            return Task::none();
+        }
+        let batch: Vec<String> = (0..8).filter_map(|_| self.queue.pop_front()).collect();
+        self.decoding = true;
+        cosmic::task::future(async move {
+            let dir = cache_dir();
+            let _ = tokio::fs::create_dir_all(&dir).await;
+            let mut done = Vec::new();
+            for name in batch {
+                let id = name.split('.').next().unwrap_or_default().to_string();
+                let tmp = dir.join(format!(".{name}.tmp"));
+                let ok = match std::fs::File::create(&tmp) {
+                    Ok(f) => tokio::process::Command::new("cliphist")
+                        .args(["decode", &id])
+                        .stdout(f)
+                        .stderr(Stdio::null())
+                        .status()
+                        .await
+                        .is_ok_and(|s| s.success()),
+                    Err(_) => false,
+                };
+                let filled = ok && tokio::fs::metadata(&tmp).await.is_ok_and(|m| m.len() > 0);
+                if filled && tokio::fs::rename(&tmp, dir.join(&name)).await.is_ok() {
+                    done.push(name);
+                } else {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                }
+            }
+            Msg::Decoded(done)
+        })
+    }
+
+    /// Reads the selected text once (its size, then at most TEXT_CAP of it).
+    fn read_text(&mut self) -> Task<Msg> {
+        let Some(it) = self.results().get(self.selected).map(|i| (*i).clone()) else { return Task::none() };
+        if it.binary || self.reading.is_some() || self.texts.contains_key(&it.id) || !it.id.bytes().all(|b| b.is_ascii_digit()) {
+            return Task::none();
+        }
+        self.reading = Some(it.id.clone());
+        let id = it.id;
+        cosmic::task::future(async move {
+            let out = tokio::process::Command::new("cliphist")
+                .args(["decode", &id])
+                .stderr(Stdio::null())
+                .output()
+                .await
+                .map(|o| o.stdout)
+                .unwrap_or_default();
+            let bytes = out.len();
+            let mut cut = out;
+            cut.truncate(TEXT_CAP);
+            Msg::Text { id, text: String::from_utf8_lossy(&cut).into_owned(), bytes }
+        })
+    }
+
+    /// Rebuilds the cache index from the folder (plus what was decoded
+    /// meanwhile); returns the files to drop (entries cliphist no longer has,
+    /// and the oldest past CACHE_CAP).
+    fn sync_cache(&mut self, names: &[String]) -> Vec<String> {
+        let images: HashSet<&str> = self.items.iter().filter(|i| i.binary).map(|i| i.id.as_str()).collect();
+        let mut seen = HashSet::new();
+        let mut keep = Vec::new();
+        let mut stale = Vec::new();
+        for n in names.iter().cloned().chain(self.ready.values().cloned()) {
+            let Some((id, ext)) = n.split_once('.') else { continue };
+            if !id.bytes().all(|b| b.is_ascii_digit()) || id.is_empty() || ext.contains('.') || !seen.insert(n.clone()) {
+                continue;
+            }
+            if images.contains(id) { keep.push(n) } else { stale.push(n) }
+        }
+        keep.sort_by_key(|n| std::cmp::Reverse(n.split('.').next().and_then(|i| i.parse::<u64>().ok()).unwrap_or(0)));
+        self.ready.clear();
+        for (i, n) in keep.into_iter().enumerate() {
+            if i < CACHE_CAP {
+                self.ready.insert(n.split('.').next().unwrap_or_default().to_string(), n);
+            } else {
+                stale.push(n);
+            }
+        }
+        self.queued = self.queue.iter().filter_map(|n| n.split('.').next().map(str::to_string)).collect();
+        stale
+    }
+
+    fn image_path(&self, it: &Item) -> Option<PathBuf> {
+        it.binary.then(|| self.ready.get(&it.id)).flatten().map(|n| cache_dir().join(n))
+    }
+
+    // ===== view =====
+
+    fn header<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let input = widget::text_input::inline_input("Search Clipboard", &self.query)
+            .id(self.search_id.clone())
+            .on_input(Msg::Query)
+            .on_submit(|_| Msg::Activate(None))
+            .on_tab(Msg::Tab)
+            .size(19.0)
+            .line_height(LineHeight::Absolute(line_px(19.0).into()))
+            .style(search_style(look))
+            .padding(0)
+            .width(Length::Fill);
+        container(
+            widget::row::with_children(vec![
+                // Framework7 glyphs draw at 0.9 of their size (Theme.macIconScale).
+                container(kit::icon("doc_on_clipboard", 18.0, look.accent)).center(20).into(),
+                input.into(),
+            ])
+                .spacing(10)
+                .align_y(Alignment::Center),
+        )
+        .padding(Padding { left: 16.0, right: 16.0, ..Padding::ZERO })
+        .height(HEADER_H)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn list<'a>(&'a self, look: &Look, results: &[&'a Item]) -> Element<'a, Msg> {
+        if results.is_empty() {
+            let msg = if self.query.trim().is_empty() { "Clipboard history is empty" } else { "Nothing found in the clipboard" };
+            return container(label(msg, 14.0, look.fg_subtle))
+                .center(Length::Fill)
+                .into();
+        }
+        let rows: Vec<Element<'a, Msg>> = results.iter().enumerate().map(|(i, it)| self.row(look, i, it)).collect();
+        let col = widget::column::with_children(rows).width(Length::Fill);
+        // The selection plate slides under the rows (Spotlight veil + the CC
+        // tiles' edge).
+        let veil = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
+        let edge = look.card.edge;
+        let plate = container(widget::Space::new().width(Length::Fill).height(ROW_H - 2.0)).class(
+            cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(veil)),
+                border: Border { radius: 11.0.into(), width: 1.0, color: edge },
+                ..Default::default()
+            })),
+        );
+        let under = container(plate).padding(Padding { top: self.slide.at().1.max(0.0), ..Padding::ZERO });
+        let layers = cosmic::iced::widget::Stack::new().push(hover_gate(col)).push_under(under);
+        let wheel = fast_wheel(layers)
+            .id(self.list_id.clone())
+            .on_scroll(Msg::Scrolled)
+            .step(ROW_H * 3.0)
+            .height(Length::Fill);
+        container(wheel)
+            .padding(Padding { top: LIST_PAD_Y - 1.0, bottom: LIST_PAD_Y, left: LIST_PAD, right: LIST_PAD })
+            .into()
+    }
+
+    fn row<'a>(&'a self, look: &Look, i: usize, it: &'a Item) -> Element<'a, Msg> {
+        let info = describe(it);
+        let selected = i == self.selected;
+
+        // The type tile: the CC card, an accent glyph, or the image itself.
+        let tile_inner: Element<'a, Msg> = match self.image_path(it) {
+            Some(p) => widget::image(widget::image::Handle::from_path(p))
+                .width(26)
+                .height(26)
+                .content_fit(ContentFit::Cover)
+                .border_radius([7.0; 4])
+                .into(),
+            None => container(kit::icon(info.icon, 15.0, look.accent)).center(26).into(),
+        };
+        let plate = look.plate;
+        let edge = look.card.edge;
+        let tile = container(tile_inner).width(26).height(26).class(cosmic::style::Container::Custom(Box::new(move |_| {
+            container::Style {
+                background: Some(Background::Color(plate)),
+                border: Border { radius: 7.0.into(), width: 1.0, color: edge },
+                ..Default::default()
+            }
+        })));
+
+        let one_line = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
+        let title = label(info.title.replace('\n', " ⏎ "), 13.0, look.fg).ellipsize(one_line).width(Length::Fill);
+        let mut lines: Vec<Element<'a, Msg>> = vec![title.into()];
+        if !info.sub.is_empty() {
+            lines.push(label(info.sub, 11.0, look.fg_subtle).ellipsize(one_line).width(Length::Fill).into());
+        }
+        let texts = widget::column::with_children(lines).spacing(1).width(Length::Fill);
+
+        // Delete: on the selected row or under the cursor.
+        let del_hot = self.hover_del == Some(i);
+        let del_bg = if del_hot { look.hover } else { Color::TRANSPARENT };
+        let del: Element<'a, Msg> = if selected || del_hot {
+            mouse_area(
+                container(kit::icon("xmark", 13.0, look.fg_subtle)).center(26).class(cosmic::style::Container::Custom(Box::new(
+                    move |_| container::Style {
+                        background: Some(Background::Color(del_bg)),
+                        border: Border { radius: 13.0.into(), ..Default::default() },
+                        ..Default::default()
+                    },
+                ))),
+            )
+            .on_press(Msg::Delete(i))
+            .on_enter(Msg::HoverDel(Some(i)))
+            .on_exit(Msg::HoverDel(None))
+            .into()
+        } else {
+            widget::Space::new().width(26).height(26).into()
+        };
+
+        let gap = |w: f32| widget::Space::new().width(w).into();
+        let content = widget::row::with_children(vec![tile.into(), gap(10.0), texts.into(), gap(8.0), del])
+            .align_y(Alignment::Center)
+            .padding(Padding { left: 14.0, right: 10.0, ..Padding::ZERO });
+        mouse_area(container(content).width(Length::Fill).height(ROW_H).align_y(Alignment::Center))
+            .on_press(Msg::Activate(Some(i)))
+            .on_enter(Msg::Select(i))
+            .into()
+    }
+
+    fn detail<'a>(&'a self, look: &Look, current: Option<&'a Item>) -> Element<'a, Msg> {
+        let Some(it) = current else { return widget::Space::new().into() };
+        let info = describe(it);
+        let dark = look.dark;
+        let preview: Element<'a, Msg> = if it.binary {
+            // Fitted, never enlarged; the size is known from the preview, so
+            // the frame is right before the pixels land.
+            let area_w = CARD_W - LIST_W - 1.0 - 2.0 * DETAIL_PAD;
+            let area_h = BODY_H - DETAIL_PAD - 12.0 - 8.0 - 3.0 * META_ROW_H;
+            let (w, h) = if info.w > 0 && info.h > 0 {
+                let fit = (area_w / info.w as f32).min(area_h / info.h as f32).min(1.0);
+                ((info.w as f32 * fit).round().max(1.0), (info.h as f32 * fit).round().max(1.0))
+            } else {
+                (120.0, 90.0)
+            };
+            let mat = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.05) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
+            let line = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
+            let inner: Element<'a, Msg> = match self.image_path(it) {
+                Some(p) => widget::image(widget::image::Handle::from_path(p))
+                    .width(w)
+                    .height(h)
+                    .content_fit(if info.w > 0 { ContentFit::Fill } else { ContentFit::Contain })
+                    .border_radius([10.0; 4])
+                    .into(),
+                None => container(kit::icon("image", 28.0, look.fg_subtle)).center(Length::Fill).into(),
+            };
+            let framed = container(inner).width(w).height(h).class(cosmic::style::Container::Custom(Box::new(move |_| {
+                container::Style {
+                    background: Some(Background::Color(mat)),
+                    border: Border { radius: 10.0.into(), width: 1.0, color: line },
+                    ..Default::default()
+                }
+            })));
+            container(framed).center(Length::Fill).into()
+        } else {
+            let full = self.texts.get(&it.id).filter(|(t, _)| !t.is_empty());
+            let body = match full {
+                Some((t, _)) if t.chars().count() > TEXT_SHOWN => format!("{} …", t.chars().take(TEXT_SHOWN).collect::<String>()),
+                Some((t, _)) => t.clone(),
+                None => it.preview.clone(),
+            };
+            let color = if info.kind == Kind::Link { look.accent } else { look.fg };
+            // Text.lineHeight 1.15 over Qt's line.
+            let t = label(body, 13.0, color)
+                .line_height(LineHeight::Absolute((line_px(13.0) * 1.15).into()))
+                .wrapping(Wrapping::WordOrGlyph)
+                .width(Length::Fill);
+            let scroll =
+                fast_wheel(t).id(self.text_id.clone()).on_scroll(Msg::TextScrolled).step(66.0).height(Length::Fill);
+            let (above, below) = self.text_view.map_or((0.0, 0.0), |v| (v.above(20.0), v.below(20.0)));
+            edge_fade_strength(scroll, look.card.bg, above, below, 20.0)
+        };
+        // Qt adds Text.lineHeight's extra under the line, not around it.
+        let lead = if it.binary { 0.0 } else { line_px(13.0) * 0.15 / 2.0 };
+        let preview = container(preview)
+            .padding(Padding { top: DETAIL_PAD - 1.0 - lead, left: DETAIL_PAD, right: DETAIL_PAD, bottom: 12.0 })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        let meta = self.meta(it, &info);
+        let rows: Vec<Element<'a, Msg>> = meta
+            .into_iter()
+            .map(|(name, value)| {
+                let line = widget::row::with_children(vec![
+                    label(name, 12.0, look.fg_subtle).into(),
+                    widget::Space::new().width(16).into(),
+                    container(label(value, 12.0, look.fg).ellipsize(Ellipsize::Start(EllipsizeHeightLimit::Lines(1))))
+                        .width(Length::Fill)
+                        .align_x(Alignment::End)
+                        .into(),
+                ])
+                .align_y(Alignment::Center);
+                widget::column::with_children(vec![
+                    hairline(look, 0.0),
+                    container(line).padding(Padding { bottom: 3.0, ..Padding::ZERO }).height(META_ROW_H - 1.0).align_y(Alignment::Center).into(),
+                ])
+                .into()
+            })
+            .collect();
+        let meta = container(widget::column::with_children(rows))
+            .padding(Padding { left: DETAIL_PAD, right: DETAIL_PAD, bottom: 8.0, top: 0.0 });
+        widget::column::with_children(vec![preview.into(), meta.into()]).height(Length::Fill).into()
+    }
+
+    /// The three facts under the detail.
+    fn meta(&self, it: &Item, info: &Info) -> Vec<(String, String)> {
+        let pair = |a: &str, b: String| (a.to_string(), b);
+        if it.binary {
+            return vec![
+                pair("Type", if info.fmt.is_empty() { "Binary".into() } else { format!("{} image", info.fmt) }),
+                pair("Dimensions", if info.w > 0 { format!("{} × {}", info.w, info.h) } else { "—".into() }),
+                pair("Size", if info.size.is_empty() { "—".into() } else { info.size.clone() }),
+            ];
+        }
+        let full = self.texts.get(&it.id).filter(|(t, _)| !t.is_empty());
+        let more = if full.is_some_and(|(_, b)| *b > TEXT_CAP) { "+" } else { "" };
+        let count = |f: &dyn Fn(&str) -> usize| match full {
+            Some((t, _)) => format!("{}{more}", group(f(t))),
+            None => "…".into(),
+        };
+        let chars = count(&|t| t.chars().count());
+        if info.kind == Kind::Link {
+            return vec![pair("Type", "Link".into()), pair("Host", info.host.clone()), pair("Characters", chars)];
+        }
+        vec![
+            pair("Characters", chars),
+            pair("Words", count(&|t| t.split_whitespace().count())),
+            pair("Lines", count(&|t| t.strip_suffix('\n').unwrap_or(t).split('\n').count())),
+        ]
+    }
+
+    fn footer<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let mut row: Vec<Element<'a, Msg>> = Vec::new();
+        if !self.items.is_empty() {
+            let n = self.items.len();
+            let noun = if n == 1 { "item" } else { "items" };
+            row.push(label(format!("{n} {noun}  ·  ↵ copies  ·  ⇧⌦ removes"), 11.0, kind_fg(look)).into());
+            row.push(widget::Space::new().width(Length::Fill).into());
+            let bg = if self.hover_clear { look.hover } else { Color::TRANSPARENT };
+            let clear = container(label("Clear All", 11.0, danger(look)))
+                .padding(Padding { left: 10.0, right: 10.0, ..Padding::ZERO })
+                .height(22)
+                .align_y(Alignment::Center)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border { radius: 7.0.into(), ..Default::default() },
+                    ..Default::default()
+                })));
+            row.push(
+                mouse_area(clear)
+                    .on_press(Msg::Wipe)
+                    .on_enter(Msg::HoverClear(true))
+                    .on_exit(Msg::HoverClear(false))
+                    .into(),
+            );
+        }
+        widget::column::with_children(vec![
+            hairline(look, 14.0),
+            container(widget::row::with_children(row).align_y(Alignment::Center))
+                .padding(Padding { left: 18.0, right: 10.0, bottom: 1.0, top: 0.0 })
+                .height(FOOTER_H - 1.0)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .into()
+    }
+}
+
+// ===== model helpers =====
+
+fn describe(it: &Item) -> Info {
+    let p = it.preview.as_str();
+    if it.binary {
+        // "[[ binary data 37 KiB png 1920x1080 ]]"
+        let rest = p.split("binary data").nth(1).unwrap_or("").trim().trim_end_matches("]]").trim();
+        let mut parts = rest.split_whitespace();
+        let (num, unit) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let size = if num.is_empty() { String::new() } else { format!("{num} {unit}") };
+        let fmt = parts.next().unwrap_or("").to_uppercase();
+        let (w, h) = parts
+            .next()
+            .and_then(|d| d.split_once('x'))
+            .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+            .unwrap_or((0, 0));
+        let mut sub = Vec::new();
+        if !fmt.is_empty() {
+            sub.push(fmt.clone());
+        }
+        if w > 0 {
+            sub.push(format!("{w}×{h}"));
+        }
+        return Info { kind: Kind::Image, icon: "image", title: "Image".into(), sub: sub.join(" · "), fmt, w, h, size, host: String::new() };
+    }
+    let t = p.trim();
+    let is_link = ["http://", "https://", "ftp://"].iter().any(|s| t.starts_with(s)) && !t.contains(char::is_whitespace);
+    if is_link {
+        let host = t.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").to_string();
+        return Info {
+            kind: Kind::Link,
+            icon: "link",
+            title: t.to_string(),
+            sub: format!("Link · {host}"),
+            fmt: String::new(),
+            w: 0,
+            h: 0,
+            size: String::new(),
+            host,
+        };
+    }
+    Info { kind: Kind::Text, icon: "notes", title: t.to_string(), sub: "Text".into(), fmt: String::new(), w: 0, h: 0, size: String::new(), host: String::new() }
+}
+
+fn file_name(it: &Item) -> String {
+    let ext = it
+        .preview
+        .split("binary data")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().nth(2))
+        .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(str::to_lowercase)
+        .unwrap_or_else(|| "bin".into());
+    format!("{}.{ext}", it.id)
+}
+
+/// 12345 -> "12,345".
+fn group(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn cache_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
+    base.join("lumeos/clip")
+}
+
+fn parse_list(out: &str) -> Vec<Item> {
+    out.lines()
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let (id, preview) = line.split_once('\t').unwrap_or((line, ""));
+            Item { id: id.to_string(), preview: preview.to_string(), raw: line.to_string(), binary: preview.contains("[[ binary data") }
+        })
+        .collect()
+}
+
+/// The history, then the names in the image cache.
+fn list_task() -> Task<Msg> {
+    cosmic::task::future(async {
+        let out = tokio::process::Command::new("cliphist")
+            .arg("list")
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_else(|e| {
+                log::warn!("clipboard: cliphist list: {e}");
+                String::new()
+            });
+        let mut cached = Vec::new();
+        if let Ok(mut rd) = tokio::fs::read_dir(cache_dir()).await {
+            while let Ok(Some(e)) = rd.next_entry().await {
+                cached.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Msg::Listed(parse_list(&out), cached)
+    })
+}
+
+/// Deletes the entry whose raw line goes in on stdin, then reloads.
+fn delete_task(raw: String) -> Task<Msg> {
+    cosmic::task::future(async move {
+        let _ = tokio::process::Command::new("sh")
+            .args(["-c", "printf %s \"$1\" | cliphist delete", "sh", &raw])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        Msg::Refresh
+    })
+}
+
+/// `sh -c <script> sh <arg>`, detached: wl-copy must outlive the popup, and
+/// a restart of the bar.
+fn spawn_detached(script: &str, arg: &str) {
+    lume_shell_core::detached::launch("sh", ["-c", script, "sh", arg]);
+}
+
+fn hairline<'a>(look: &Look, inset: f32) -> Element<'a, Msg> {
+    let c = look.card.divider;
+    container(
+        container(widget::Space::new().width(Length::Fill).height(1)).class(cosmic::style::Container::Custom(Box::new(move |_| {
+            container::Style { background: Some(Background::Color(c)), ..Default::default() }
+        }))),
+    )
+    .padding(Padding { left: inset, right: inset, ..Padding::ZERO })
+    .into()
+}
+
+fn vrule<'a>(look: &Look) -> Element<'a, Msg> {
+    let c = look.card.divider;
+    container(widget::Space::new().width(1).height(BODY_H - 1.0))
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(c)),
+            ..Default::default()
+        })))
+        .into()
+}
+
+fn keyboard_subscription() -> Subscription<Msg> {
+    event::listen_with(|ev, status, _| {
+        let IcedEvent::Keyboard(kev) = ev else { return None };
+        match kev {
+            keyboard::Event::ModifiersChanged(m) => Some(Msg::Mods(m)),
+            keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                let ctrl = modifiers.control();
+                match key.as_ref() {
+                    Key::Named(Named::Escape) => Some(Msg::Escape),
+                    Key::Named(Named::ArrowDown) => Some(Msg::Move(1)),
+                    Key::Named(Named::ArrowUp) => Some(Msg::Move(-1)),
+                    Key::Named(Named::PageDown) => Some(Msg::Move(MAX_ROWS as i32)),
+                    Key::Named(Named::PageUp) => Some(Msg::Move(-(MAX_ROWS as i32))),
+                    Key::Named(Named::Tab) if status == event::Status::Ignored => {
+                        Some(Msg::Move(if modifiers.shift() { -1 } else { 1 }))
+                    }
+                    Key::Named(Named::Enter) if status == event::Status::Ignored => Some(Msg::Activate(None)),
+                    Key::Named(Named::Delete) if modifiers.shift() => Some(Msg::DeleteSelected),
+                    Key::Character("j" | "n") if ctrl => Some(Msg::Move(1)),
+                    Key::Character("k" | "p") if ctrl => Some(Msg::Move(-1)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_like_the_qml() {
+        let img = parse_list("12\t[[ binary data 246 KiB png 1638x801 ]]")[0].clone();
+        let i = describe(&img);
+        assert!(i.kind == Kind::Image && i.fmt == "PNG" && (i.w, i.h) == (1638, 801));
+        assert_eq!(i.size, "246 KiB");
+        assert_eq!(i.sub, "PNG · 1638×801");
+        assert_eq!(file_name(&img), "12.png");
+        let link = parse_list("13\thttps://git.example.com/lume/x")[0].clone();
+        let l = describe(&link);
+        assert!(l.kind == Kind::Link && l.host == "git.example.com" && l.sub == "Link · git.example.com");
+        let t = describe(&parse_list("14\t  hello world  ")[0]);
+        assert!(t.kind == Kind::Text && t.title == "hello world");
+        assert_eq!(group(1234567), "1,234,567");
+        assert_eq!(group(12), "12");
+    }
+
+    #[test]
+    fn cache_keeps_live_images_newest_first() {
+        let mut c = Clipboard { items: parse_list("9\t[[ binary data 1 KiB png 1x1 ]]\n7\t[[ binary data 1 KiB png 1x1 ]]\n5\ttext"), ..Clipboard::default() };
+        let stale = c.sync_cache(&["9.png".into(), "7.png".into(), "3.png".into(), "x.tmp".into(), ".9.png.tmp".into()]);
+        assert_eq!(stale, vec!["3.png".to_string()]);
+        assert_eq!(c.ready.get("9").map(String::as_str), Some("9.png"));
+        assert_eq!(c.ready.len(), 2);
+    }
+}

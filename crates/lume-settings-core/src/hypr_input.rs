@@ -1,0 +1,366 @@
+//! Settings → Keyboard and Mouse & Touchpad: Hyprland's `input` options.
+//!
+//! Like KeyboardPage.qml and MousePage.qml, nothing is written to the
+//! Hyprland config: values are read from the compositor (`j/getoption`) and
+//! applied live (`eval hl.config({input={...}})`). Only the keyboard layout
+//! and variant are read from ~/.config/hypr/config/input.lua (the QML's
+//! regex on that file), since a custom layout may not round-trip through
+//! getoption.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use serde_json::{Map, Value};
+
+/// Top-level `settings.json` object storing sparse Keyboard & Mouse overrides.
+pub const SETTINGS_KEY: &str = "hypr_input";
+
+pub const REPEAT_RATE_MIN: i64 = 0;
+pub const REPEAT_RATE_MAX: i64 = 100;
+pub const REPEAT_DELAY_MIN: i64 = 200;
+pub const REPEAT_DELAY_MAX: i64 = 1000;
+
+/// Fallback XKB layouts (KeyboardPage.qml), when no rules file is found.
+pub const FALLBACK_LAYOUTS: &[&str] =
+    &["us", "br", "de", "fr", "gb", "es", "it", "ru", "jp", "no", "se", "dvorak", "colemak"];
+
+/// Acceleration profiles in MousePage.qml's order.
+pub const ACCEL_PROFILES: [&str; 2] = ["adaptive", "flat"];
+
+pub fn input_lua_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home).join(".config/hypr/config/input.lua")
+}
+
+/// The first `key = "value"` of `src` outside a `--` comment (the QML's
+/// `/kb_layout\s*=\s*"([^"]*)"/`, minus commented-out lines).
+pub fn read_string(src: &str, key: &str) -> Option<String> {
+    for line in src.lines() {
+        let code = line.split("--").next().unwrap_or("");
+        let mut rest = code;
+        while let Some(i) = rest.find(key) {
+            let before_ok = rest[..i].chars().last().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let after = rest[i + key.len()..].trim_start();
+            if before_ok && let Some(v) = after.strip_prefix('=') {
+                let v = v.trim_start();
+                if let Some(q) = v.strip_prefix('"') {
+                    return q.find('"').map(|end| q[..end].to_string());
+                }
+            }
+            rest = &rest[i + key.len()..];
+        }
+    }
+    None
+}
+
+// ---- j/getoption answers -------------------------------------------------
+
+fn option(json: &str) -> Option<Value> {
+    serde_json::from_str(json).ok()
+}
+
+pub fn parse_option_int(json: &str) -> Option<i64> {
+    option(json)?.get("int").and_then(Value::as_i64)
+}
+
+pub fn parse_option_float(json: &str) -> Option<f64> {
+    let v = option(json)?;
+    v.get("float").and_then(Value::as_f64).or_else(|| v.get("int").and_then(Value::as_i64).map(|n| n as f64))
+}
+
+pub fn parse_option_bool(json: &str) -> Option<bool> {
+    let v = option(json)?;
+    v.get("bool").and_then(Value::as_bool).or_else(|| v.get("int").and_then(Value::as_i64).map(|n| n != 0))
+}
+
+pub fn parse_option_str(json: &str) -> Option<String> {
+    option(json)?.get("str").and_then(Value::as_str).map(str::to_string)
+}
+
+// ---- eval ----------------------------------------------------------------
+
+pub fn lua_bool(v: bool) -> &'static str {
+    if v { "true" } else { "false" }
+}
+
+pub fn lua_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The socket request applying `key = literal` at `path` (["input"] or
+/// ["input", "touchpad"]): `eval hl.config({input={touchpad={k=v}}})`.
+pub fn eval_request(path: &[&str], key: &str, literal: &str) -> String {
+    let mut expr = format!("{key}={literal}");
+    for table in path.iter().rev() {
+        expr = format!("{table}={{{expr}}}");
+    }
+    format!("eval hl.config({{{expr}}})")
+}
+
+pub fn eval_input(key: &str, literal: &str) -> String {
+    eval_request(&["input"], key, literal)
+}
+
+pub fn eval_touchpad(key: &str, literal: &str) -> String {
+    eval_request(&["input", "touchpad"], key, literal)
+}
+
+fn value_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+}
+
+/// Builds a single `eval hl.config({input={...}})` for all sparse Keyboard,
+/// Mouse and Touchpad overrides stored in `settings.json` (`hypr_input`).
+/// Returns `None` when no valid override is present.
+pub fn eval_overrides(stored: &Map<String, Value>) -> Option<String> {
+    let mut input = Vec::new();
+    let mut touchpad = Vec::new();
+
+    if let Some(s) = stored.get("kbLayout").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        input.push(format!("kb_layout={}", lua_string(s)));
+    }
+    if let Some(rate) = stored.get("repeatRate").and_then(value_i64) {
+        input.push(format!("repeat_rate={}", rate.clamp(REPEAT_RATE_MIN, REPEAT_RATE_MAX)));
+    }
+    if let Some(delay) = stored.get("repeatDelay").and_then(value_i64) {
+        input.push(format!("repeat_delay={}", delay.clamp(REPEAT_DELAY_MIN, REPEAT_DELAY_MAX)));
+    }
+    if let Some(on) = stored.get("numlockByDefault").and_then(Value::as_bool) {
+        input.push(format!("numlock_by_default={}", lua_bool(on)));
+    }
+    if let Some(sens) = stored.get("sensitivity").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        input.push(format!("sensitivity={}", format_sensitivity(sens)));
+    }
+    if let Some(prof) = stored.get("accelProfile").and_then(Value::as_str).and_then(normalize_accel_profile) {
+        input.push(format!("accel_profile={}", lua_string(prof)));
+    }
+    if let Some(on) = stored.get("leftHanded").and_then(Value::as_bool) {
+        input.push(format!("left_handed={}", lua_bool(on)));
+    }
+
+    if let Some(on) = stored.get("tapToClick").and_then(Value::as_bool) {
+        touchpad.push(format!("tap_to_click={}", lua_bool(on)));
+    }
+    if let Some(on) = stored.get("naturalScroll").and_then(Value::as_bool) {
+        touchpad.push(format!("natural_scroll={}", lua_bool(on)));
+    }
+    if let Some(on) = stored.get("disableWhileTyping").and_then(Value::as_bool) {
+        touchpad.push(format!("disable_while_typing={}", lua_bool(on)));
+    }
+
+    if !touchpad.is_empty() {
+        input.push(format!("touchpad={{{}}}", touchpad.join(",")));
+    }
+    if input.is_empty() {
+        return None;
+    }
+    Some(format!("eval hl.config({{input={{{}}}}})", input.join(",")))
+}
+
+// ---- keyboard layouts ----------------------------------------------------
+
+/// Layout codes of the `! layout` section of an XKB rules .lst file.
+pub fn parse_xkb_layouts_lst(raw: &str) -> Vec<String> {
+    let mut in_layout = false;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(section) = t.strip_prefix('!') {
+            in_layout = section.trim() == "layout";
+            continue;
+        }
+        if in_layout && let Some(code) = t.split_whitespace().next() {
+            out.push(code.to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn fallback_layouts() -> Vec<String> {
+    FALLBACK_LAYOUTS.iter().map(|s| s.to_string()).collect()
+}
+
+/// What `localectl list-x11-keymap-layouts` lists, from the XKB rules
+/// file (no process); localectl, then the fallback list, when it is missing.
+pub fn list_keyboard_layouts() -> Vec<String> {
+    for path in ["/usr/share/X11/xkb/rules/base.lst", "/usr/share/X11/xkb/rules/evdev.lst"] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let list = parse_xkb_layouts_lst(&raw);
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+    if let Ok(out) = Command::new("localectl").arg("list-x11-keymap-layouts").stdin(Stdio::null()).output()
+        && out.status.success()
+    {
+        let mut list: Vec<String> =
+            String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+        list.sort();
+        list.dedup();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    fallback_layouts()
+}
+
+/// The dropdown's options: `current` first when the list lacks it (a
+/// custom layout).
+pub fn layout_options(layouts: &[String], current: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(layouts.len() + 1);
+    if !current.is_empty() && !layouts.iter().any(|l| l == current) {
+        out.push(current.to_string());
+    }
+    out.extend(layouts.iter().cloned());
+    out
+}
+
+// ---- mouse ---------------------------------------------------------------
+
+/// What the Mouse & Touchpad page shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MouseState {
+    pub sensitivity: f64,
+    pub accel_profile: String,
+    pub left_handed: bool,
+    pub has_touchpad: bool,
+    pub tap_to_click: bool,
+    pub natural_scroll: bool,
+    pub disable_while_typing: bool,
+}
+
+impl Default for MouseState {
+    fn default() -> Self {
+        MouseState {
+            sensitivity: 0.0,
+            accel_profile: ACCEL_PROFILES[0].to_string(),
+            left_handed: false,
+            has_touchpad: false,
+            tap_to_click: false,
+            natural_scroll: false,
+            disable_while_typing: false,
+        }
+    }
+}
+
+/// -1..1 in steps of 0.1, without a -0.
+pub fn round_sensitivity(v: f64) -> f64 {
+    let c = if v.is_nan() { 0.0 } else { v.clamp(-1.0, 1.0) };
+    let r = (c * 10.0).round() / 10.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+/// "0", "0.3", "-0.7", "1" (MousePage.qml).
+pub fn format_sensitivity(v: f64) -> String {
+    let r = round_sensitivity(v);
+    if (r - r.round()).abs() < 1e-9 { format!("{}", r.round() as i32) } else { format!("{r:.1}") }
+}
+
+pub fn accel_profile_index(profile: &str) -> usize {
+    ACCEL_PROFILES.iter().position(|p| *p == profile).unwrap_or(0)
+}
+
+pub fn normalize_accel_profile(profile: &str) -> Option<&'static str> {
+    ACCEL_PROFILES.iter().copied().find(|p| *p == profile.trim())
+}
+
+pub fn has_touchpad_in_devices(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("touchpad") || lower.contains("synaptics")
+}
+
+/// A touchpad among the input devices (/proc/bus/input/devices, no process).
+pub fn detect_touchpad() -> bool {
+    std::fs::read_to_string("/proc/bus/input/devices").is_ok_and(|raw| has_touchpad_in_devices(&raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LUA: &str = r#"-- Input configuration
+hl.config({
+    input = {
+        -- kb_layout = "br",
+        accel_profile = "flat",
+        kb_layout  = "custom",
+        kb_variant = "backslash_p",
+        touchpad = { natural_scroll = true },
+    },
+})
+"#;
+
+    #[test]
+    fn reads_layout_skipping_comments() {
+        assert_eq!(read_string(LUA, "kb_layout").as_deref(), Some("custom"));
+        assert_eq!(read_string(LUA, "kb_variant").as_deref(), Some("backslash_p"));
+        assert_eq!(read_string(LUA, "layout"), None);
+        assert_eq!(read_string("", "kb_layout"), None);
+    }
+
+    #[test]
+    fn eval_requests() {
+        assert_eq!(eval_input("repeat_rate", "25"), "eval hl.config({input={repeat_rate=25}})");
+        assert_eq!(
+            eval_touchpad("tap_to_click", lua_bool(true)),
+            "eval hl.config({input={touchpad={tap_to_click=true}}})"
+        );
+        assert_eq!(lua_string("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn getoption_answers() {
+        assert_eq!(parse_option_int(r#"{"option":"input:repeat_rate","int":25,"set":true}"#), Some(25));
+        assert_eq!(parse_option_float(r#"{"float":-0.3}"#), Some(-0.3));
+        assert_eq!(parse_option_bool(r#"{"int":1}"#), Some(true));
+        assert_eq!(parse_option_str(r#"{"str":"flat"}"#).as_deref(), Some("flat"));
+        assert_eq!(parse_option_int("garbage"), None);
+    }
+
+    #[test]
+    fn layouts_and_sensitivity() {
+        let lst = "! model\n  pc104 Generic\n\n! layout\n  us English\n  br Portuguese\n\n! variant\n  abnt2 br: x\n";
+        assert_eq!(parse_xkb_layouts_lst(lst), vec!["br", "us"]);
+        let opts = layout_options(&["br".into(), "us".into()], "custom");
+        assert_eq!(opts[0], "custom");
+        assert_eq!(layout_options(&["br".into()], "br").len(), 1);
+        assert_eq!(format_sensitivity(-0.04), "0");
+        assert_eq!(format_sensitivity(0.33), "0.3");
+        assert_eq!(format_sensitivity(1.4), "1");
+        assert!(has_touchpad_in_devices("N: Name=\"SYNA7DB5:01 06CB:CD41 Touchpad\""));
+    }
+
+    #[test]
+    fn eval_overrides_is_sparse_and_clamped() {
+        use serde_json::json;
+
+        assert_eq!(eval_overrides(&Map::new()), None);
+
+        let mut bad = Map::new();
+        bad.insert("kbLayout".into(), json!(""));
+        bad.insert("accelProfile".into(), json!("turbo"));
+        assert_eq!(eval_overrides(&bad), None);
+
+        let mut stored = Map::new();
+        stored.insert("kbLayout".into(), json!("br"));
+        stored.insert("repeatRate".into(), json!(150));
+        stored.insert("repeatDelay".into(), json!(100));
+        stored.insert("numlockByDefault".into(), json!(true));
+        stored.insert("sensitivity".into(), json!(-0.34));
+        stored.insert("accelProfile".into(), json!("flat"));
+        stored.insert("leftHanded".into(), json!(false));
+        stored.insert("tapToClick".into(), json!(true));
+        stored.insert("naturalScroll".into(), json!(true));
+        stored.insert("disableWhileTyping".into(), json!(false));
+
+        assert_eq!(
+            eval_overrides(&stored).as_deref(),
+            Some(
+                "eval hl.config({input={kb_layout=\"br\",repeat_rate=100,repeat_delay=200,numlock_by_default=true,sensitivity=-0.3,accel_profile=\"flat\",left_handed=false,touchpad={tap_to_click=true,natural_scroll=true,disable_while_typing=false}}})"
+            )
+        );
+    }
+}

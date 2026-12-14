@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync LumeOS settings to libcosmic theme configuration
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lume-cosmic-theme

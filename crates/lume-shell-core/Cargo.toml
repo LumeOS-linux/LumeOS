@@ -1,0 +1,23 @@
+[package]
+name = "lume-shell-core"
+description = "lume shell services in Rust: Hyprland, power, audio, app icons (the backend the shell's frontends read)"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+lume-settings-core = { path = "../lume-settings-core" }
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "process", "rt", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+log = "0.4"
+wayland-backend = "0.3"
+wayland-client = "0.31"
+wayland-scanner = "0.31"
+wayland-protocols-hyprland = { version = "1.2", features = ["client"] }
+rustix = { version = "1", features = ["fs", "event"] }
+memmap2 = "0.9"
+libc = "0.2"
+png = "0.18"

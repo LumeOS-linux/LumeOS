@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Monitor
+Comment=Processes, memory, heat and GPU at a glance
+Exec=lume-monitor open
+Icon=utilities-system-monitor
+Categories=System;Monitor;
+Keywords=task;manager;process;cpu;memory;
+StartupWMClass=org.lumeos.Monitor
+StartupNotify=false

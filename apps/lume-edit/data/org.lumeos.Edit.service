@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.lumeos.Edit
+Exec=/usr/bin/env lume-edit

@@ -1,0 +1,1082 @@
+{
+  "clock": {
+    "codepoint": "U+10042B",
+    "char": "􀐫",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "folder.badge.person.crop": {
+    "codepoint": "U+10021D",
+    "char": "􀈝",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "app": {
+    "codepoint": "U+10044B",
+    "char": "􀑋",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "a": {
+    "codepoint": "U+10014F",
+    "char": "􀅏",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "menubar.dock.rectangle": {
+    "codepoint": "U+1008F0",
+    "char": "􀣰",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "doc": {
+    "codepoint": "U+100237",
+    "char": "􀈷",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "folder": {
+    "codepoint": "U+100215",
+    "char": "􀈕",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrow.down.circle": {
+    "codepoint": "U+100078",
+    "char": "􀁸",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "house": {
+    "codepoint": "U+10039E",
+    "char": "􀎞",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "externaldrive": {
+    "codepoint": "U+100902",
+    "char": "􀤂",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "icloud": {
+    "codepoint": "U+10030B",
+    "char": "􀌋",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "network": {
+    "codepoint": "U+100906",
+    "char": "􀤆",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "trash": {
+    "codepoint": "U+100211",
+    "char": "􀈑",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "chevron.left": {
+    "codepoint": "U+100189",
+    "char": "􀆉",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "chevron.right": {
+    "codepoint": "U+10018A",
+    "char": "􀆊",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "square.grid.2x2": {
+    "codepoint": "U+1001F7",
+    "char": "􀇷",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "list.bullet": {
+    "codepoint": "U+1002F2",
+    "char": "􀋲",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "rectangle.split.3x1": {
+    "codepoint": "U+1003DF",
+    "char": "􀏟",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "square.and.arrow.up": {
+    "codepoint": "U+100202",
+    "char": "􀈂",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "tag": {
+    "codepoint": "U+1002E1",
+    "char": "􀋡",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "ellipsis": {
+    "codepoint": "U+100360",
+    "char": "􀍠",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "magnifyingglass": {
+    "codepoint": "U+1002AB",
+    "char": "􀊫",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "plus": {
+    "codepoint": "U+10017C",
+    "char": "􀅼",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "xmark": {
+    "codepoint": "U+100184",
+    "char": "􀆄",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "chevron.down": {
+    "codepoint": "U+100188",
+    "char": "􀆈",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "wifi": {
+    "codepoint": "U+100647",
+    "char": "􀙇",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "battery.100percent": {
+    "codepoint": "U+1006E8",
+    "char": "􀛨",
+    "since": "2023",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "gearshape": {
+    "codepoint": "U+1008CB",
+    "char": "􀣋",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "circle.lefthalf.filled": {
+    "codepoint": "U+100002",
+    "char": "􀀂",
+    "since": "2021",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "switch.2": {
+    "codepoint": "U+10070A",
+    "char": "􀜊",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "dock.rectangle": {
+    "codepoint": "U+1003DE",
+    "char": "􀏞",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "display": {
+    "codepoint": "U+1008B9",
+    "char": "􀢹",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "photo": {
+    "codepoint": "U+1003C5",
+    "char": "􀏅",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "bell.badge": {
+    "codepoint": "U+100756",
+    "char": "􀝖",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "speaker.wave.3": {
+    "codepoint": "U+1002A8",
+    "char": "􀊨",
+    "since": "2020",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "moon": {
+    "codepoint": "U+1001B9",
+    "char": "􀆹",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "lock": {
+    "codepoint": "U+1003A0",
+    "char": "􀎠",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "person.crop.circle": {
+    "codepoint": "U+10026D",
+    "char": "􀉭",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "keyboard": {
+    "codepoint": "U+1001F3",
+    "char": "􀇳",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "computermouse": {
+    "codepoint": "U+100EA3",
+    "char": "􀺣",
+    "since": "2021",
+    "source": "contact-sheet"
+  },
+  "printer": {
+    "codepoint": "U+10039A",
+    "char": "􀎚",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "speaker.wave.1.fill": {
+    "codepoint": "U+1002A5",
+    "char": "􀊥",
+    "since": "2020",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "speaker.wave.2.fill": {
+    "codepoint": "U+1002A7",
+    "char": "􀊧",
+    "since": "2020",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "speaker.wave.3.fill": {
+    "codepoint": "U+1002A9",
+    "char": "􀊩",
+    "since": "2020",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "speaker.slash.fill": {
+    "codepoint": "U+1002A3",
+    "char": "􀊣",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "sun.max.fill": {
+    "codepoint": "U+1001AE",
+    "char": "􀆮",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "sun.min": {
+    "codepoint": "U+1001AB",
+    "char": "􀆫",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "play.fill": {
+    "codepoint": "U+100284",
+    "char": "􀊄",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "pause.fill": {
+    "codepoint": "U+100286",
+    "char": "􀊆",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "forward.fill": {
+    "codepoint": "U+10028C",
+    "char": "􀊌",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "backward.fill": {
+    "codepoint": "U+10028A",
+    "char": "􀊊",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "airpods": {
+    "codepoint": "U+1007E5",
+    "char": "􀟥",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "iphone": {
+    "codepoint": "U+1007DC",
+    "char": "􀟜",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "ipad": {
+    "codepoint": "U+1007E0",
+    "char": "􀟠",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "laptopcomputer.and.iphone": {
+    "codepoint": "U+100B29",
+    "char": "􀬩",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "cpu": {
+    "codepoint": "U+100AE5",
+    "char": "􀫥",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "memorychip": {
+    "codepoint": "U+100AE6",
+    "char": "􀫦",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "bolt": {
+    "codepoint": "U+1002E5",
+    "char": "􀋥",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "bolt.fill": {
+    "codepoint": "U+1002E6",
+    "char": "􀋦",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "wifi.slash": {
+    "codepoint": "U+100648",
+    "char": "􀙈",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "lock.shield": {
+    "codepoint": "U+100799",
+    "char": "􀞙",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "network.badge.shield.half.filled": {
+    "codepoint": "U+10114F",
+    "char": "􁅏",
+    "since": "2021",
+    "source": "contact-sheet"
+  },
+  "plus.forwardslash.minus": {
+    "codepoint": "U+10017A",
+    "char": "􀅺",
+    "since": "2021",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "percent": {
+    "codepoint": "U+10063E",
+    "char": "􀘾",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "divide": {
+    "codepoint": "U+10017F",
+    "char": "􀅿",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "multiply": {
+    "codepoint": "U+10017E",
+    "char": "􀅾",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "minus": {
+    "codepoint": "U+10017D",
+    "char": "􀅽",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "equal": {
+    "codepoint": "U+100180",
+    "char": "􀆀",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "delete.left": {
+    "codepoint": "U+10019B",
+    "char": "􀆛",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "plus.magnifyingglass": {
+    "codepoint": "U+1002AC",
+    "char": "􀊬",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "minus.magnifyingglass": {
+    "codepoint": "U+1002AD",
+    "char": "􀊭",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "rotate.left": {
+    "codepoint": "U+1003AE",
+    "char": "􀎮",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "pencil.tip.crop.circle": {
+    "codepoint": "U+100265",
+    "char": "􀉥",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "gearshape.fill": {
+    "codepoint": "U+1008CC",
+    "char": "􀣌",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "bell.badge.fill": {
+    "codepoint": "U+100757",
+    "char": "􀝗",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "externaldrive.fill": {
+    "codepoint": "U+100903",
+    "char": "􀤃",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "computermouse.fill": {
+    "codepoint": "U+100EA4",
+    "char": "􀺤",
+    "since": "2021",
+    "source": "contact-sheet"
+  },
+  "cpu.fill": {
+    "codepoint": "U+1009D3",
+    "char": "􀧓",
+    "since": "2021",
+    "source": "contact-sheet"
+  },
+  "memorychip.fill": {
+    "codepoint": "U+1009D6",
+    "char": "􀧖",
+    "since": "2021",
+    "source": "contact-sheet"
+  },
+  "airpodspro": {
+    "codepoint": "U+100AB7",
+    "char": "􀪷",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "iphone.homebutton": {
+    "codepoint": "U+1007DD",
+    "char": "􀟝",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "ipad.homebutton": {
+    "codepoint": "U+1007DF",
+    "char": "􀟟",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "laptopcomputer": {
+    "codepoint": "U+1007DB",
+    "char": "􀟛",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "folder.fill": {
+    "codepoint": "U+100216",
+    "char": "􀈖",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "trash.fill": {
+    "codepoint": "U+100212",
+    "char": "􀈒",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "house.fill": {
+    "codepoint": "U+10039F",
+    "char": "􀎟",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "clock.fill": {
+    "codepoint": "U+10042C",
+    "char": "􀐬",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "doc.fill": {
+    "codepoint": "U+100238",
+    "char": "􀈸",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "speaker.fill": {
+    "codepoint": "U+1002A1",
+    "char": "􀊡",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "speaker.wave.1": {
+    "codepoint": "U+1002A4",
+    "char": "􀊤",
+    "since": "2020",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "speaker.wave.2": {
+    "codepoint": "U+1002A6",
+    "char": "􀊦",
+    "since": "2020",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "speaker.slash": {
+    "codepoint": "U+1002A2",
+    "char": "􀊢",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "moon.fill": {
+    "codepoint": "U+1001BA",
+    "char": "􀆺",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "lock.fill": {
+    "codepoint": "U+1003A1",
+    "char": "􀎡",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "bolt.slash.fill": {
+    "codepoint": "U+1002EA",
+    "char": "􀋪",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "magnifyingglass.circle": {
+    "codepoint": "U+100492",
+    "char": "􀒒",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "xmark.circle.fill": {
+    "codepoint": "U+100061",
+    "char": "􀁡",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "chevron.up": {
+    "codepoint": "U+100187",
+    "char": "􀆇",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "checkmark": {
+    "codepoint": "U+100185",
+    "char": "􀆅",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "battery.0percent": {
+    "codepoint": "U+1006EA",
+    "char": "􀛪",
+    "since": "2023",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "battery.25percent": {
+    "codepoint": "U+1006E9",
+    "char": "􀛩",
+    "since": "2023",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "battery.50percent": {
+    "codepoint": "U+100EB6",
+    "char": "􀺶",
+    "since": "2023",
+    "source": "contact-sheet"
+  },
+  "battery.75percent": {
+    "codepoint": "U+100EB8",
+    "char": "􀺸",
+    "since": "2023",
+    "source": "contact-sheet"
+  },
+  "battery.100percent.bolt": {
+    "codepoint": "U+10088B",
+    "char": "􀢋",
+    "since": "2023",
+    "source": "contact-sheet"
+  },
+  "wifi.exclamationmark": {
+    "codepoint": "U+100665",
+    "char": "􀙥",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "sun.max": {
+    "codepoint": "U+1001AD",
+    "char": "􀆭",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "play": {
+    "codepoint": "U+100283",
+    "char": "􀊃",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "pause": {
+    "codepoint": "U+100285",
+    "char": "􀊅",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "stop.fill": {
+    "codepoint": "U+1006F7",
+    "char": "􀛷",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "backward.end.fill": {
+    "codepoint": "U+10028E",
+    "char": "􀊎",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "forward.end.fill": {
+    "codepoint": "U+100290",
+    "char": "􀊐",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "repeat": {
+    "codepoint": "U+10029E",
+    "char": "􀊞",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "shuffle": {
+    "codepoint": "U+10029D",
+    "char": "􀊝",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrow.clockwise": {
+    "codepoint": "U+100148",
+    "char": "􀅈",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrow.counterclockwise": {
+    "codepoint": "U+100149",
+    "char": "􀅉",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "rotate.right": {
+    "codepoint": "U+1003B0",
+    "char": "􀎰",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "square.and.arrow.down": {
+    "codepoint": "U+100204",
+    "char": "􀈄",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "sidebar.left": {
+    "codepoint": "U+1003DA",
+    "char": "􀏚",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "info.circle": {
+    "codepoint": "U+100174",
+    "char": "􀅴",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "questionmark.circle": {
+    "codepoint": "U+10005C",
+    "char": "􀁜",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "bell": {
+    "codepoint": "U+1002D9",
+    "char": "􀋙",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "bell.slash": {
+    "codepoint": "U+1002DD",
+    "char": "􀋝",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "person.crop.circle.fill": {
+    "codepoint": "U+10026E",
+    "char": "􀉮",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "star": {
+    "codepoint": "U+1002C2",
+    "char": "􀋂",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "star.fill": {
+    "codepoint": "U+1002C3",
+    "char": "􀋃",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "heart": {
+    "codepoint": "U+1002B4",
+    "char": "􀊴",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "heart.fill": {
+    "codepoint": "U+1002B5",
+    "char": "􀊵",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "photo.on.rectangle": {
+    "codepoint": "U+1003EB",
+    "char": "􀏫",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "film": {
+    "codepoint": "U+1003B6",
+    "char": "􀎶",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "music.note": {
+    "codepoint": "U+10046A",
+    "char": "􀑪",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "desktopcomputer": {
+    "codepoint": "U+100657",
+    "char": "􀙗",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "eject": {
+    "codepoint": "U+1001A5",
+    "char": "􀆥",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "eject.fill": {
+    "codepoint": "U+1001A6",
+    "char": "􀆦",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "doc.on.doc": {
+    "codepoint": "U+100241",
+    "char": "􀉁",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "square.and.pencil": {
+    "codepoint": "U+10020E",
+    "char": "􀈎",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "pencil": {
+    "codepoint": "U+10020A",
+    "char": "􀈊",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "line.3.horizontal": {
+    "codepoint": "U+100307",
+    "char": "􀌇",
+    "since": "2021",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "arrow.up": {
+    "codepoint": "U+100128",
+    "char": "􀄨",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrow.down": {
+    "codepoint": "U+100129",
+    "char": "􀄩",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "plus.square.on.square": {
+    "codepoint": "U+100407",
+    "char": "􀐇",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "captions.bubble": {
+    "codepoint": "U+100334",
+    "char": "􀌴",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrow.up.left.and.arrow.down.right": {
+    "codepoint": "U+10014A",
+    "char": "􀅊",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrow.down.right.and.arrow.up.left": {
+    "codepoint": "U+10014B",
+    "char": "􀅋",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "repeat.1": {
+    "codepoint": "U+10029F",
+    "char": "􀊟",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "camera": {
+    "codepoint": "U+10031E",
+    "char": "􀌞",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "eyedropper": {
+    "codepoint": "U+100397",
+    "char": "􀎗",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "paintpalette": {
+    "codepoint": "U+100765",
+    "char": "􀝥",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "server.rack": {
+    "codepoint": "U+100AAC",
+    "char": "􀪬",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "exclamationmark.triangle": {
+    "codepoint": "U+1001FE",
+    "char": "􀇾",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "xmark.octagon": {
+    "codepoint": "U+100489",
+    "char": "􀒉",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "music.note.list": {
+    "codepoint": "U+10046C",
+    "char": "􀑬",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "leaf": {
+    "codepoint": "U+100972",
+    "char": "􀥲",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "hare": {
+    "codepoint": "U+1004CE",
+    "char": "􀓎",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "tortoise": {
+    "codepoint": "U+1004D0",
+    "char": "􀓐",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "clock.arrow.circlepath": {
+    "codepoint": "U+1008D4",
+    "char": "􀣔",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "square.and.arrow.down.on.square": {
+    "codepoint": "U+100208",
+    "char": "􀈈",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "folder.badge.gearshape": {
+    "codepoint": "U+1008CD",
+    "char": "􀣍",
+    "since": "2021",
+    "source": "contact-sheet"
+  },
+  "film.fill": {
+    "codepoint": "U+1003B7",
+    "char": "􀎷",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "folder.badge.questionmark": {
+    "codepoint": "U+1009C6",
+    "char": "􀧆",
+    "since": "2020",
+    "source": "contact-sheet"
+  },
+  "gauge.with.dots.needle.67percent": {
+    "codepoint": "U+10037E",
+    "char": "􀍾",
+    "since": "2023",
+    "source": "sf-symbols-1 (old name)"
+  },
+  "arrow.down.doc": {
+    "codepoint": "U+10023D",
+    "char": "􀈽",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "magnifyingglass.circle.fill": {
+    "codepoint": "U+100493",
+    "char": "􀒓",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "sidebar.right": {
+    "codepoint": "U+1003DB",
+    "char": "􀏛",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "folder.badge.plus": {
+    "codepoint": "U+100219",
+    "char": "􀈙",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrow.up.right.square": {
+    "codepoint": "U+100114",
+    "char": "􀄔",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "eye": {
+    "codepoint": "U+1002ED",
+    "char": "􀋭",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrow.up.arrow.down": {
+    "codepoint": "U+10012C",
+    "char": "􀄬",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "archivebox": {
+    "codepoint": "U+10022D",
+    "char": "􀈭",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "link": {
+    "codepoint": "U+100263",
+    "char": "􀉣",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "doc.on.clipboard": {
+    "codepoint": "U+100243",
+    "char": "􀉃",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "rectangle.grid.1x2": {
+    "codepoint": "U+1004DB",
+    "char": "􀓛",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "rectangle.stack": {
+    "codepoint": "U+1003ED",
+    "char": "􀏭",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "envelope": {
+    "codepoint": "U+100355",
+    "char": "􀍕",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrowshape.turn.up.right": {
+    "codepoint": "U+100250",
+    "char": "􀉐",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "slider.horizontal.3": {
+    "codepoint": "U+100306",
+    "char": "􀌆",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "trash.slash": {
+    "codepoint": "U+100727",
+    "char": "􀜧",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "arrow.uturn.left": {
+    "codepoint": "U+10013C",
+    "char": "􀄼",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "doc.text": {
+    "codepoint": "U+10023F",
+    "char": "􀈿",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "doc.append": {
+    "codepoint": "U+100247",
+    "char": "􀉇",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  },
+  "greaterthan.square": {
+    "codepoint": "U+1000E8",
+    "char": "􀃨",
+    "since": "2019",
+    "source": "sf-symbols-1"
+  }
+}

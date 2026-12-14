@@ -1,0 +1,1421 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! File operations on COSMIC Files' `compio` backend: dedicated runtime thread,
+//! progress bar footer with cancel, transient error banners (single one-shot
+//! sleep, zero periodic timers), and confirmation / conflict / new-folder
+//! dialogs.
+//!
+//! The footer comes in growing from nothing and leaves shrinking back
+//! (`Reveal`); the operation that just finished stays in it, full, while
+//! it leaves, so it does not vanish blank.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cosmic::app::Task;
+use cosmic::iced::futures::{SinkExt, StreamExt, channel::mpsc as futures_mpsc};
+use cosmic::iced::{Alignment, Background, Border, Color, Length};
+use cosmic::widget;
+use cosmic::{Element, theme};
+use cosmic_files::app::{DialogPage as BackendDialogPage, Message as BackendMessage};
+use cosmic_files::item::Item;
+use cosmic_files::mounter::MounterAuth;
+use cosmic_files::location::Location;
+use cosmic_files::operation::recursive::{Context as CopyContext, Method as CopyMethod};
+use cosmic_files::operation::{Controller, Operation, OperationSelection, ReplaceResult};
+use cosmic_files::trash::TrashItem;
+use tokio::sync::mpsc;
+
+use crate::Message;
+use crate::anim::{self, Tween};
+use crate::float;
+
+/// How long an error banner stays visible before auto-dismissing.
+const ERROR_TIMEOUT: Duration = Duration::from_secs(6);
+/// Interval for sampling `Controller::progress()` while an operation is actively running.
+const PROGRESS_SAMPLE: Duration = Duration::from_millis(100);
+
+type CompioJob = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Directories and special locations touched by a finished operation.
+#[derive(Clone, Debug, Default)]
+pub struct Affected {
+    pub trash: bool,
+    pub recents: bool,
+    pub dirs: Vec<PathBuf>,
+}
+
+impl Affected {
+    pub fn matches(&self, location: &Location) -> bool {
+        match location {
+            Location::Trash => self.trash,
+            Location::Recents => self.recents,
+            other => other
+                .path_opt()
+                .is_some_and(|dir| self.dirs.iter().any(|d| same_dir(d, dir))),
+        }
+    }
+
+    fn push_dir(&mut self, dir: PathBuf) {
+        if !self.dirs.iter().any(|d| same_dir(d, &dir)) {
+            self.dirs.push(dir);
+        }
+    }
+
+    fn push_parent(&mut self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            self.push_dir(parent.to_path_buf());
+        }
+    }
+}
+
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    a.components().eq(b.components())
+}
+
+/// Prompt raised by `Operation::Copy` / `Operation::Move` on a name conflict.
+#[derive(Clone, Debug)]
+pub struct ReplacePrompt {
+    pub from: Box<Item>,
+    pub to: Box<Item>,
+    pub from_modified: String,
+    pub to_modified: String,
+    pub multiple: bool,
+    pub apply_to_all: bool,
+    pub conflict_count: usize,
+    pub tx: mpsc::Sender<ReplaceResult>,
+}
+
+/// Modal dialogs owned by the operations subsystem.
+#[derive(Debug)]
+pub enum Dialog {
+    NewFolder {
+        parent: PathBuf,
+        name: String,
+        input_id: widget::Id,
+    },
+    PermanentlyDelete {
+        paths: Box<[PathBuf]>,
+    },
+    DeleteTrash {
+        items: Vec<TrashItem>,
+    },
+    EmptyTrash,
+    Replace(ReplacePrompt),
+    Properties(Box<crate::properties::Properties>),
+    /// A network place asks who connects (gvfs's ask-password): the answer
+    /// goes back on `tx`; dropping it unanswered cancels the connection.
+    NetworkAuth {
+        uri: String,
+        auth: MounterAuth,
+        tx: mpsc::Sender<MounterAuth>,
+        input_id: widget::Id,
+    },
+}
+
+/// A field of the network sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthField {
+    User,
+    Domain,
+    Password,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Progress(u64, f32),
+    Complete(u64, OperationSelection),
+    Error(u64, String),
+    Cancel(u64),
+    DismissError(u64),
+    ReplacePrompt(ReplacePrompt),
+    ReplaceApplyToAll(bool),
+    ReplaceAnswer(ReplaceResult),
+    DialogCancel,
+    DialogConfirm,
+    NewFolderInput(String),
+    AuthInput(AuthField, String),
+    AuthRemember(bool),
+    /// The sign-in's Connect Anonymously.
+    AuthAnonymous,
+}
+
+struct PendingOp {
+    operation: Operation,
+    controller: Controller,
+    progress: f32,
+}
+
+pub struct Ops {
+    compio_tx: mpsc::Sender<CompioJob>,
+    next_op_id: u64,
+    pending: BTreeMap<u64, PendingOp>,
+    next_error_id: u64,
+    errors: Vec<(u64, String)>,
+    dialogs: VecDeque<Dialog>,
+    reveal: Reveal,
+    /// Dialogs taken off the front so far: the front's place in the order
+    /// they were raised, to tell a new front from the same one.
+    popped: u64,
+    /// The front dialog's opening, and which front it belongs to.
+    pop: Option<(u64, anim::Pop)>,
+    /// The dialog just dismissed, drawn while it fades out.
+    leaving: Option<(Dialog, anim::Pop)>,
+}
+
+/// The footer's entrance and exit: its height as a share of its own.
+#[derive(Default)]
+struct Reveal {
+    /// Whether the footer had rows at the last change.
+    shown: bool,
+    tween: Option<Tween>,
+    /// The last operation's line, full, while the footer leaves.
+    ghost: Option<String>,
+}
+
+/// Estimated footer heights (px), only to animate towards: past the
+/// animation the footer takes its own height. Rounded up, so the content
+/// is never cut while it grows.
+const PANEL_CHROME_H: f32 = 1.0 + 16.0;
+const PROGRESS_ROW_H: f32 = 32.0;
+const ERROR_ROW_H: f32 = 26.0;
+const ROW_GAP: f32 = 8.0;
+
+impl Ops {
+    /// Spawns the dedicated `compio` runtime thread used by `cosmic_files::operation`.
+    pub fn new() -> Self {
+        let (compio_tx, mut compio_rx) = mpsc::channel::<CompioJob>(16);
+        let tokio_handle = tokio::runtime::Handle::try_current().ok();
+        if let Err(err) = std::thread::Builder::new()
+            .name("lume-files-compio".into())
+            .spawn(move || {
+                let _tokio = tokio_handle.as_ref().map(|h| h.enter());
+                match compio::runtime::RuntimeBuilder::new().build() {
+                    Ok(rt) => rt.block_on(async move {
+                        while let Some(job) = compio_rx.recv().await {
+                            compio::runtime::spawn(job).detach();
+                        }
+                    }),
+                    Err(err) => log::error!("failed to create compio runtime: {err}"),
+                }
+            })
+        {
+            log::error!("failed to spawn compio thread: {err}");
+        }
+        Self {
+            compio_tx,
+            next_op_id: 0,
+            pending: BTreeMap::new(),
+            next_error_id: 0,
+            errors: Vec::new(),
+            dialogs: VecDeque::new(),
+            reveal: Reveal::default(),
+            popped: 0,
+            pop: None,
+            leaving: None,
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Dialog> {
+        let dialog = self.dialogs.pop_front();
+        if dialog.is_some() {
+            self.popped += 1;
+        }
+        dialog
+    }
+
+    /// `dialog` just left the front: draw it fading out from where its
+    /// opening got to.
+    fn retire(&mut self, dialog: Dialog) {
+        let now = Instant::now();
+        let mut pop = self.pop.take().map_or_else(anim::Pop::open, |(_, p)| p);
+        pop.close(now);
+        self.leaving = Some((dialog, pop));
+    }
+
+    /// After every update: a new front dialog starts its opening.
+    pub fn sync_pop(&mut self) {
+        let front = (!self.dialogs.is_empty()).then_some(self.popped);
+        if front != self.pop.map(|(id, _)| id) {
+            self.pop = front.map(|id| (id, anim::Pop::open()));
+        }
+    }
+
+    pub fn has_dialog(&self) -> bool {
+        !self.dialogs.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn open_new_folder(&mut self, parent: PathBuf) -> Task<Message> {
+        let input_id = widget::Id::unique();
+        let name = "Untitled Folder".to_string();
+        self.dialogs.push_back(Dialog::NewFolder {
+            parent,
+            name,
+            input_id: input_id.clone(),
+        });
+        Task::batch([
+            widget::text_input::focus(input_id.clone()),
+            widget::text_input::select_all(input_id),
+        ])
+    }
+
+    /// The network sign-in, its first field focused.
+    pub fn open_network_auth(&mut self, uri: String, auth: MounterAuth, tx: mpsc::Sender<MounterAuth>) -> Task<Message> {
+        let input_id = widget::Id::unique();
+        self.dialogs.push_back(Dialog::NetworkAuth { uri, auth, tx, input_id: input_id.clone() });
+        widget::text_input::focus(input_id)
+    }
+
+    /// The sign-in at the front answered with its fields (anonymously
+    /// when `anonymous`).
+    fn answer_network_auth(&mut self, anonymous: bool) -> Task<Message> {
+        if !matches!(self.dialogs.front(), Some(Dialog::NetworkAuth { .. })) {
+            return Task::none();
+        }
+        let Some(Dialog::NetworkAuth { uri, mut auth, tx, input_id }) = self.pop_front() else {
+            return Task::none();
+        };
+        if anonymous {
+            auth.anonymous_opt = Some(true);
+        }
+        let answer = auth.clone();
+        let sender = tx.clone();
+        // Fading out, the card shows no password.
+        auth.password_opt = auth.password_opt.map(|_| String::new());
+        self.retire(Dialog::NetworkAuth { uri, auth, tx, input_id });
+        cosmic::task::future(async move {
+            let _ = sender.send(answer).await;
+            Message::None
+        })
+    }
+
+    pub fn open_permanently_delete(&mut self, paths: Box<[PathBuf]>) {
+        if !paths.is_empty() {
+            self.dialogs.push_back(Dialog::PermanentlyDelete { paths });
+        }
+    }
+
+    pub fn open_delete_trash(&mut self, items: Vec<TrashItem>) {
+        if !items.is_empty() {
+            self.dialogs.push_back(Dialog::DeleteTrash { items });
+        }
+    }
+
+    pub fn open_empty_trash(&mut self) {
+        self.dialogs.push_back(Dialog::EmptyTrash);
+    }
+
+    /// Opens the modal Properties dialog, replacing any previous Properties
+    /// dialog (cancelling its background size calculation).
+    pub fn open_properties(&mut self, props: crate::properties::Properties) {
+        for dialog in &mut self.dialogs {
+            if let Dialog::Properties(existing) = dialog {
+                existing.cancel();
+            }
+        }
+        self.dialogs.retain(|d| !matches!(d, Dialog::Properties(_)));
+        self.dialogs.push_back(Dialog::Properties(Box::new(props)));
+    }
+
+    pub fn properties_mut(&mut self) -> Option<&mut crate::properties::Properties> {
+        self.dialogs.iter_mut().find_map(|d| match d {
+            Dialog::Properties(props) => Some(props.as_mut()),
+            _ => None,
+        })
+    }
+
+    /// Dismisses the front-most dialog (cancelling any pending Replace channel
+    /// or Properties recursive size walk).
+    pub fn cancel_dialog(&mut self) -> Task<Message> {
+        let Some(dialog) = self.pop_front() else {
+            return Task::none();
+        };
+        match dialog {
+            Dialog::Replace(prompt) => {
+                let tx = prompt.tx.clone();
+                self.retire(Dialog::Replace(prompt));
+                send_replace_result(tx, ReplaceResult::Cancel)
+            }
+            Dialog::Properties(mut props) => {
+                props.cancel();
+                self.retire(Dialog::Properties(props));
+                Task::none()
+            }
+            other => {
+                self.retire(other);
+                Task::none()
+            }
+        }
+    }
+
+    /// Shows a transient error banner that clears itself after a single sleep.
+    pub fn show_error(&mut self, text: String) -> Task<Message> {
+        let id = self.next_error_id;
+        self.next_error_id += 1;
+        self.errors.push((id, text));
+        self.sync_reveal(None);
+        cosmic::task::future(async move {
+            tokio::time::sleep(ERROR_TIMEOUT).await;
+            Message::Op(Event::DismissError(id))
+        })
+    }
+
+    /// Dispatches `operation` to the compio thread and streams progress,
+    /// conflict prompts, and completion back to the UI.
+    pub fn start(&mut self, operation: Operation) -> Task<Message> {
+        let id = self.next_op_id;
+        self.next_op_id += 1;
+
+        let controller = Controller::default();
+        let show_progress = operation.show_progress_notification();
+        let compio_tx = self.compio_tx.clone();
+        let ctrl_compio = controller.clone();
+        let ctrl_stream = controller.clone();
+        let op_compio = operation.clone();
+
+        self.pending.insert(
+            id,
+            PendingOp {
+                operation,
+                controller,
+                progress: 0.0,
+            },
+        );
+        self.sync_reveal(None);
+
+        cosmic::Task::stream(cosmic::iced::stream::channel(
+            8,
+            move |mut out_tx: futures_mpsc::Sender<Message>| async move {
+            let (backend_tx, mut backend_rx) = futures_mpsc::channel::<BackendMessage>(8);
+            let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+            let backend_tx = Arc::new(tokio::sync::Mutex::new(backend_tx));
+
+            if compio_tx
+                .send(Box::pin(async move {
+                    let result = op_compio.perform(&backend_tx, ctrl_compio).await;
+                    let _ = done_tx.send(result);
+                }))
+                .await
+                .is_err()
+            {
+                let _ = out_tx
+                    .send(Message::Op(Event::Error(
+                        id,
+                        "File operation worker is unavailable".into(),
+                    )))
+                    .await;
+                return;
+            }
+
+            // `cosmic_files` 1.12 updates progress atomically on `Controller` rather than
+            // emitting a channel message; sample it only while this operation is active.
+            let mut last_progress = -1.0_f32;
+            let mut backend_open = true;
+            let tick = tokio::time::sleep(PROGRESS_SAMPLE);
+            tokio::pin!(tick);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    msg = backend_rx.next(), if backend_open => match msg {
+                        Some(BackendMessage::DialogPush(
+                            BackendDialogPage::Replace {
+                                from,
+                                to,
+                                multiple,
+                                apply_to_all,
+                                conflict_count,
+                                tx,
+                            },
+                            _,
+                        )) => {
+                            let from_modified = format_item_modified(&from);
+                            let to_modified = format_item_modified(&to);
+                            let _ = out_tx
+                                .send(Message::Op(Event::ReplacePrompt(ReplacePrompt {
+                                    from,
+                                    to,
+                                    from_modified,
+                                    to_modified,
+                                    multiple,
+                                    apply_to_all,
+                                    conflict_count,
+                                    tx,
+                                })))
+                                .await;
+                        }
+                        Some(other) => {
+                            log::debug!("ignoring backend operation message: {other:?}");
+                        }
+                        None => backend_open = false,
+                    },
+                    res = &mut done_rx => {
+                        let event = match res {
+                            Ok(Ok(selection)) => Event::Complete(id, selection),
+                            Ok(Err(err)) => Event::Error(id, err.to_string()),
+                            Err(_) => Event::Error(id, "Operation stopped unexpectedly".into()),
+                        };
+                        let _ = out_tx.send(Message::Op(event)).await;
+                        break;
+                    }
+                    () = &mut tick, if show_progress => {
+                        let progress = ctrl_stream.progress();
+                        if (progress - last_progress).abs() >= 0.005 {
+                            last_progress = progress;
+                            let _ = out_tx.send(Message::Op(Event::Progress(id, progress))).await;
+                        }
+                        tick.as_mut().reset(tokio::time::Instant::now() + PROGRESS_SAMPLE);
+                    }
+                }
+            }
+        }))
+        .map(cosmic::Action::App)
+    }
+
+    /// Creates a new document in `dir` by copying `template` through the
+    /// backend copy engine without overwriting (`"Name (2).ext"` on conflict).
+    /// Returns the chosen destination path and the async operation task.
+    pub fn start_template_copy(
+        &mut self,
+        template: PathBuf,
+        dir: PathBuf,
+    ) -> Option<(PathBuf, Task<Message>)> {
+        let file_name = template.file_name()?;
+        let direct = dir.join(file_name);
+        let dest = unique_template_path(&dir, &template)?;
+        let is_symlink = template
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink());
+        let same_parent = template.parent().is_some_and(|p| same_dir(p, &dir));
+
+        // When no rename is needed, not copying into ~/Templates itself, and
+        // not dereferencing a symlink, run `Operation::Copy` directly.
+        if dest == direct && !same_parent && !is_symlink {
+            let task = self.start(Operation::Copy { paths: vec![template], to: dir });
+            return Some((dest, task));
+        }
+
+        let src = if is_symlink {
+            std::fs::canonicalize(&template).unwrap_or(template.clone())
+        } else {
+            template.clone()
+        };
+        let task = self.copy_as(vec![(src, dest.clone())], Operation::Copy { paths: vec![template], to: dir });
+        Some((dest, task))
+    }
+
+    /// Copies each `(from, to)` to exactly `to` (a name of the caller's,
+    /// as a template's or a duplicate's), shown as `operation`.
+    pub fn copy_as(&mut self, pairs: Vec<(PathBuf, PathBuf)>, operation: Operation) -> Task<Message> {
+        let id = self.next_op_id;
+        self.next_op_id += 1;
+
+        let controller = Controller::default();
+        let compio_tx = self.compio_tx.clone();
+        let ctrl_compio = controller.clone();
+        let ctrl_stream = controller.clone();
+        let selected: Vec<PathBuf> = pairs.iter().map(|(_, to)| to.clone()).collect();
+
+        self.pending.insert(
+            id,
+            PendingOp {
+                operation,
+                controller,
+                progress: 0.0,
+            },
+        );
+        self.sync_reveal(None);
+
+        cosmic::Task::stream(cosmic::iced::stream::channel(
+            8,
+            move |mut out_tx: futures_mpsc::Sender<Message>| async move {
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+
+                if compio_tx
+                    .send(Box::pin(async move {
+                        let result = compio::runtime::spawn(async move {
+                            let mut ctx = CopyContext::new(ctrl_compio.clone());
+                            let ctrl_prog = ctrl_compio.clone();
+                            ctx = ctx
+                                .on_progress(move |_op, progress| {
+                                    let item_progress = match progress.total_bytes {
+                                        Some(0) => 1.0,
+                                        Some(total) => progress.current_bytes as f32 / total as f32,
+                                        None => 0.0,
+                                    };
+                                    let total = (item_progress + progress.current_ops as f32)
+                                        / progress.total_ops.max(1) as f32;
+                                    ctrl_prog.set_progress(total);
+                                })
+                                .on_replace(|_op, _count| Box::pin(async { ReplaceResult::KeepBoth }));
+                            ctx.recursive_copy_or_move(pairs, CopyMethod::Copy).await?;
+                            Ok::<OperationSelection, cosmic_files::operation::OperationError>(
+                                OperationSelection { ignored: Vec::new(), selected },
+                            )
+                        })
+                        .await;
+                        let flattened = match result {
+                            Ok(inner) => inner,
+                            Err(err) => Err(cosmic_files::operation::OperationError::from_msg(
+                                format!("Copy task failed: {err:?}"),
+                            )),
+                        };
+                        let _ = done_tx.send(flattened);
+                    }))
+                    .await
+                    .is_err()
+                {
+                    let _ = out_tx
+                        .send(Message::Op(Event::Error(
+                            id,
+                            "File operation worker is unavailable".into(),
+                        )))
+                        .await;
+                    return;
+                }
+
+                let mut last_progress = -1.0_f32;
+                let tick = tokio::time::sleep(PROGRESS_SAMPLE);
+                tokio::pin!(tick);
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut done_rx => {
+                            let event = match res {
+                                Ok(Ok(selection)) => Event::Complete(id, selection),
+                                Ok(Err(err)) => Event::Error(id, err.to_string()),
+                                Err(_) => Event::Error(id, "Operation stopped unexpectedly".into()),
+                            };
+                            let _ = out_tx.send(Message::Op(event)).await;
+                            break;
+                        }
+                        () = &mut tick => {
+                            let progress = ctrl_stream.progress();
+                            if (progress - last_progress).abs() >= 0.005 {
+                                last_progress = progress;
+                                let _ = out_tx.send(Message::Op(Event::Progress(id, progress))).await;
+                            }
+                            tick.as_mut().reset(tokio::time::Instant::now() + PROGRESS_SAMPLE);
+                        }
+                    }
+                }
+            },
+        ))
+        .map(cosmic::Action::App)
+    }
+
+    /// Processes an operation event, returning a follow-up task and, when an
+    /// operation ends, the folders to rescan and items to select.
+    pub fn update(&mut self, event: Event) -> (Task<Message>, Option<(Affected, OperationSelection)>) {
+        match event {
+            Event::Progress(id, progress) => {
+                if let Some(op) = self.pending.get_mut(&id) {
+                    op.progress = progress.clamp(0.0, 1.0);
+                }
+            }
+            Event::Complete(id, selection) => {
+                if let Some(op) = self.pending.remove(&id) {
+                    let ghost = op.operation.show_progress_notification().then(|| op.operation.completed_text());
+                    self.sync_reveal(ghost);
+                    let affected = affected_by(&op.operation, &selection);
+                    return (Task::none(), Some((affected, selection)));
+                }
+            }
+            Event::Error(id, err) => {
+                if let Some(op) = self.pending.remove(&id) {
+                    self.sync_reveal(None);
+                    let affected = affected_by(&op.operation, &OperationSelection::default());
+                    let task = if op.controller.is_cancelled() {
+                        Task::none()
+                    } else {
+                        self.show_error(err)
+                    };
+                    return (task, Some((affected, OperationSelection::default())));
+                }
+            }
+            Event::Cancel(id) => {
+                if let Some(op) = self.pending.get(&id) {
+                    op.controller.cancel();
+                }
+            }
+            Event::DismissError(id) => {
+                self.errors.retain(|(err_id, _)| *err_id != id);
+                self.sync_reveal(None);
+            }
+            Event::ReplacePrompt(prompt) => {
+                self.dialogs.push_back(Dialog::Replace(prompt));
+            }
+            Event::ReplaceApplyToAll(value) => {
+                if let Some(Dialog::Replace(prompt)) = self.dialogs.front_mut() {
+                    prompt.apply_to_all = value;
+                }
+            }
+            Event::ReplaceAnswer(result) => {
+                if matches!(self.dialogs.front(), Some(Dialog::Replace(_)))
+                    && let Some(Dialog::Replace(prompt)) = self.pop_front()
+                {
+                    let tx = prompt.tx.clone();
+                    self.retire(Dialog::Replace(prompt));
+                    return (send_replace_result(tx, result), None);
+                }
+            }
+            Event::NewFolderInput(text) => {
+                if let Some(Dialog::NewFolder { name, .. }) = self.dialogs.front_mut() {
+                    *name = text;
+                }
+            }
+            Event::AuthInput(field, text) => {
+                if let Some(Dialog::NetworkAuth { auth, .. }) = self.dialogs.front_mut() {
+                    let slot = match field {
+                        AuthField::User => &mut auth.username_opt,
+                        AuthField::Domain => &mut auth.domain_opt,
+                        AuthField::Password => &mut auth.password_opt,
+                    };
+                    *slot = Some(text);
+                }
+            }
+            Event::AuthRemember(on) => {
+                if let Some(Dialog::NetworkAuth { auth, .. }) = self.dialogs.front_mut() {
+                    auth.remember_opt = Some(on);
+                }
+            }
+            Event::AuthAnonymous => return (self.answer_network_auth(true), None),
+            Event::DialogCancel => {
+                return (self.cancel_dialog(), None);
+            }
+            Event::DialogConfirm => {
+                let Some(dialog) = self.dialogs.front() else {
+                    return (Task::none(), None);
+                };
+                match dialog {
+                    Dialog::NewFolder { parent, name, .. } => {
+                        let Ok(path) = validate_folder_name(parent, name) else {
+                            return (Task::none(), None);
+                        };
+                        if let Some(dialog) = self.pop_front() {
+                            self.retire(dialog);
+                        }
+                        return (self.start(Operation::NewFolder { path }), None);
+                    }
+                    Dialog::PermanentlyDelete { .. } => {
+                        if let Some(Dialog::PermanentlyDelete { paths }) = self.pop_front() {
+                            self.retire(Dialog::PermanentlyDelete { paths: paths.clone() });
+                            return (self.start(Operation::PermanentlyDelete { paths }), None);
+                        }
+                    }
+                    Dialog::DeleteTrash { .. } => {
+                        if let Some(Dialog::DeleteTrash { items }) = self.pop_front() {
+                            self.retire(Dialog::DeleteTrash { items: items.clone() });
+                            return (self.start(Operation::DeleteTrash { items }), None);
+                        }
+                    }
+                    Dialog::EmptyTrash => {
+                        if let Some(dialog) = self.pop_front() {
+                            self.retire(dialog);
+                        }
+                        return (self.start(Operation::EmptyTrash), None);
+                    }
+                    Dialog::NetworkAuth { .. } => return (self.answer_network_auth(false), None),
+                    Dialog::Replace(_) | Dialog::Properties(_) => {}
+                }
+            }
+        }
+        (Task::none(), None)
+    }
+
+    fn visible_rows(&self) -> (usize, usize) {
+        let progress = self.pending.values().filter(|op| op.operation.show_progress_notification()).count();
+        (progress, self.errors.len())
+    }
+
+    fn natural_h(&self) -> f32 {
+        let (progress, errors) = self.visible_rows();
+        let (progress, errors) = if progress + errors == 0 { (1, 0) } else { (progress, errors) };
+        let rows = progress + errors;
+        PANEL_CHROME_H + progress as f32 * PROGRESS_ROW_H + errors as f32 * ERROR_ROW_H + (rows - 1) as f32 * ROW_GAP
+    }
+
+    /// The footer just gained its first row or lost its last: start its
+    /// entrance or exit, from wherever a running one got to.
+    fn sync_reveal(&mut self, ghost: Option<String>) {
+        let (progress, errors) = self.visible_rows();
+        let shown = progress + errors > 0;
+        if shown == self.reveal.shown {
+            return;
+        }
+        self.reveal.shown = shown;
+        let now = Instant::now();
+        let from = self.reveal.tween.as_ref().map_or(if shown { 0.0 } else { 1.0 }, |t| t.value(now));
+        self.reveal.tween = Some(if shown {
+            self.reveal.ghost = None;
+            Tween::new(from, 1.0, anim::BASE, anim::ease::out_cubic)
+        } else {
+            self.reveal.ghost = ghost;
+            Tween::new(from, 0.0, anim::EXIT, anim::ease::in_quad)
+        });
+    }
+
+    /// Is the footer coming in or leaving?
+    pub fn animating(&self, now: Instant) -> bool {
+        self.reveal.tween.as_ref().is_some_and(|t| !t.done(now))
+            || self.pop.is_some_and(|(_, p)| p.running(now))
+            || self.leaving.is_some()
+    }
+
+    pub fn prune(&mut self, now: Instant) {
+        if self.leaving.as_ref().is_some_and(|(_, p)| p.gone(now)) {
+            self.leaving = None;
+        }
+        if self.reveal.tween.as_ref().is_some_and(|t| t.done(now)) {
+            self.reveal.tween = None;
+            self.reveal.ghost = None;
+        }
+    }
+
+    /// Progress and error footer above the status bar; `None` when idle.
+    pub fn panel(&self) -> Option<Element<'_, Message>> {
+        let now = Instant::now();
+        let reveal = self.reveal.tween.as_ref().filter(|t| !t.done(now)).map(|t| t.value(now));
+        let panel = self.panel_body()?;
+        Some(match reveal {
+            // Growing or shrinking: cut to its share of the height, the
+            // top line first (the list above gives way as it grows).
+            Some(v) => widget::container(panel)
+                .max_height((self.natural_h() * v).max(0.0))
+                .clip(true)
+                .into(),
+            None => panel,
+        })
+    }
+
+    fn panel_body(&self) -> Option<Element<'_, Message>> {
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for (&id, op) in &self.pending {
+            if !op.operation.show_progress_notification() {
+                continue;
+            }
+            let text = op.operation.pending_text(op.progress, op.controller.state());
+            let top = widget::row::with_capacity(2)
+                .push(lume_ui::text::subheadline(text).width(Length::Fill))
+                .push(
+                    widget::button::custom(widget::icon::from_name("window-close-symbolic").size(14))
+                        .padding(4)
+                        .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_CTL))
+                        .on_press(Message::Op(Event::Cancel(id))),
+                )
+                .spacing(8)
+                .align_y(Alignment::Center);
+            let bar = cosmic::iced::widget::progress_bar(0.0..=1.0, op.progress).girth(4.0);
+            rows.push(widget::column::with_capacity(2).push(top).push(bar).spacing(4).into());
+        }
+        for (id, err) in &self.errors {
+            let id = *id;
+            let icon = widget::container(widget::icon::from_name("dialog-error-symbolic").size(16))
+                .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+                    cosmic::iced::widget::container::Style {
+                        icon_color: Some(t.cosmic().destructive_color().into()),
+                        ..Default::default()
+                    }
+                })));
+            let row = widget::row::with_capacity(3)
+                .push(icon)
+                .push(lume_ui::text::subheadline(err.as_str()).width(Length::Fill))
+                .push(
+                    widget::button::custom(widget::icon::from_name("window-close-symbolic").size(14))
+                        .padding(4)
+                        .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_CTL))
+                        .on_press(Message::Op(Event::DismissError(id))),
+                )
+                .spacing(8)
+                .align_y(Alignment::Center);
+            rows.push(row.into());
+        }
+        if rows.is_empty() {
+            // Leaving: the finished operation's line, full.
+            let ghost = self.reveal.ghost.as_deref().filter(|_| self.reveal.tween.is_some())?;
+            let bar = cosmic::iced::widget::progress_bar(0.0..=1.0, 1.0).girth(4.0);
+            let top = widget::container(lume_ui::text::subheadline(ghost)).height(22.0).center_y(22.0);
+            rows.push(widget::column::with_capacity(2).push(top).push(bar).spacing(4).into());
+        }
+        let body = widget::container(widget::column::with_children(rows).spacing(8))
+            .padding([8, 12])
+            .width(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+                let c = t.cosmic();
+                cosmic::iced::widget::container::Style {
+                    // Opaque: the window's transparency is Hyprland's, not ours.
+                    background: Some(Background::Color(Color { a: 1.0, ..c.primary(t.transparent).base.into() })),
+                    text_color: Some(c.on_bg_color().into()),
+                    icon_color: Some(c.on_bg_color().into()),
+                    ..Default::default()
+                }
+            })));
+        Some(
+            widget::column::with_capacity(2)
+                .push(widget::divider::horizontal::light())
+                .push(body)
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
+    /// Current modal dialog, if any (rendered via `Application::dialog`).
+    /// The front dialog at its opening, or the one just dismissed fading out.
+    pub fn dialog(&self) -> Option<Element<'_, Message>> {
+        if let Some(dialog) = self.dialogs.front() {
+            return Some(float::dialog(self.card_of(dialog), lume_ui::tokens::RADIUS_DIALOG, self.pop.map(|(_, p)| p)));
+        }
+        let (dialog, pop) = self.leaving.as_ref()?;
+        Some(float::deaf(float::dialog(self.card_of(dialog), lume_ui::tokens::RADIUS_DIALOG, Some(*pop))))
+    }
+
+    fn card_of<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
+        let space = theme::spacing();
+        let (width, content): (f32, Element<'_, Message>) = match dialog {
+            Dialog::NewFolder {
+                parent,
+                name,
+                input_id,
+            } => {
+                let validation = validate_folder_name(parent, name);
+                let can_create = validation.is_ok();
+                let mut input = widget::text_input("Folder name", name.as_str())
+                    .id(input_id.clone())
+                    .on_input(|s| Message::Op(Event::NewFolderInput(s)))
+                    .width(Length::Fill);
+                if can_create {
+                    input = input.on_submit(|_| Message::Op(Event::DialogConfirm));
+                }
+                let mut col = widget::column::with_capacity(4)
+                    .push(lume_ui::text::headline("New Folder"))
+                    .push(input)
+                    .spacing(space.space_s);
+                if let Err(reason) = validation
+                    && !reason.is_empty()
+                {
+                    col = col.push(
+                        lume_ui::text::subheadline(reason)
+                            .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                    );
+                }
+                let actions = widget::row::with_capacity(3)
+                    .push(widget::space::horizontal())
+                    .push(
+                        widget::button::standard("Cancel")
+                            .on_press(Message::Op(Event::DialogCancel)),
+                    )
+                    .push(
+                        widget::button::suggested("Create")
+                            .on_press_maybe(can_create.then_some(Message::Op(Event::DialogConfirm))),
+                    )
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center);
+                (400.0, col.push(actions).into())
+            }
+            Dialog::NetworkAuth { uri, auth, input_id, .. } => (420.0, network_auth_card(uri, auth, input_id)),
+            Dialog::PermanentlyDelete { paths } => {
+                let body = if paths.len() == 1 {
+                    let name = paths[0]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| paths[0].display().to_string());
+                    format!("\"{name}\" will be permanently deleted. This cannot be undone.")
+                } else {
+                    format!(
+                        "{} selected items will be permanently deleted. This cannot be undone.",
+                        paths.len()
+                    )
+                };
+                (
+                    420.0,
+                    confirm_card(
+                        "Permanently Delete?",
+                        body,
+                        "Delete",
+                        Message::Op(Event::DialogConfirm),
+                    ),
+                )
+            }
+            Dialog::DeleteTrash { items } => {
+                let body = if items.len() == 1 {
+                    let name = items[0].name.to_string_lossy();
+                    format!("\"{name}\" will be permanently deleted from Trash. This cannot be undone.")
+                } else {
+                    format!(
+                        "{} selected items will be permanently deleted from Trash. This cannot be undone.",
+                        items.len()
+                    )
+                };
+                (
+                    420.0,
+                    confirm_card(
+                        "Permanently Delete?",
+                        body,
+                        "Delete",
+                        Message::Op(Event::DialogConfirm),
+                    ),
+                )
+            }
+            Dialog::EmptyTrash => (
+                420.0,
+                confirm_card(
+                    "Empty Trash?",
+                    "All items in Trash will be permanently deleted. This cannot be undone.".into(),
+                    "Empty Trash",
+                    Message::Op(Event::DialogConfirm),
+                ),
+            ),
+            Dialog::Replace(prompt) => {
+                let apply = prompt.apply_to_all;
+                let mut col = widget::column::with_capacity(6)
+                    .push(lume_ui::text::headline(format!("Replace \"{}\"?", prompt.to.name)))
+                    .push(
+                        lume_ui::text::body(
+                            "An item with the same name already exists in this location.",
+                        )
+                        .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                    )
+                    .push(item_summary(
+                        if prompt.to.metadata.is_dir() { "Existing folder" } else { "Existing file" },
+                        &prompt.to,
+                        &prompt.to_modified,
+                    ))
+                    .push(item_summary(
+                        if prompt.from.metadata.is_dir() { "New folder" } else { "New file" },
+                        &prompt.from,
+                        &prompt.from_modified,
+                    ))
+                    .spacing(space.space_s);
+                if prompt.multiple {
+                    let label = if prompt.conflict_count > 1 {
+                        format!("Apply to all ({})", prompt.conflict_count)
+                    } else {
+                        "Apply to all".to_string()
+                    };
+                    col = col.push(
+                        widget::checkbox(apply)
+                            .label(label)
+                            .on_toggle(|v| Message::Op(Event::ReplaceApplyToAll(v))),
+                    );
+                }
+                let actions = widget::row::with_capacity(5)
+                    .push(
+                        widget::button::standard("Cancel")
+                            .on_press(Message::Op(Event::ReplaceAnswer(ReplaceResult::Cancel))),
+                    )
+                    .push(widget::space::horizontal())
+                    .push(
+                        widget::button::standard("Skip")
+                            .on_press(Message::Op(Event::ReplaceAnswer(ReplaceResult::Skip(apply)))),
+                    )
+                    .push(
+                        widget::button::standard("Keep Both")
+                            .on_press(Message::Op(Event::ReplaceAnswer(ReplaceResult::KeepBoth))),
+                    )
+                    .push(
+                        widget::button::suggested("Replace").on_press(Message::Op(
+                            Event::ReplaceAnswer(ReplaceResult::Replace(apply)),
+                        )),
+                    )
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center);
+                (500.0, col.push(actions).into())
+            }
+            Dialog::Properties(props) => (crate::properties::DIALOG_WIDTH, props.view()),
+        };
+        dialog_card(content, width)
+    }
+}
+
+fn send_replace_result(tx: mpsc::Sender<ReplaceResult>, result: ReplaceResult) -> Task<Message> {
+    cosmic::task::future(async move {
+        let _ = tx.send(result).await;
+        Message::None
+    })
+}
+
+fn validate_folder_name(parent: &Path, name: &str) -> Result<PathBuf, &'static str> {
+    if name.is_empty() {
+        return Err("");
+    }
+    if name == "." || name == ".." {
+        return Err("Invalid folder name");
+    }
+    if name.contains('/') {
+        return Err("Folder name cannot contain '/'");
+    }
+    let path = parent.join(name);
+    if path.symlink_metadata().is_ok() {
+        return Err("An item with that name already exists");
+    }
+    Ok(path)
+}
+
+fn format_item_modified(item: &Item) -> String {
+    let Some(modified) = item.metadata.modified() else {
+        return String::new();
+    };
+    let date_time = cosmic_files::format_time::date_time_formatter(false);
+    let time = cosmic_files::format_time::time_formatter(false);
+    cosmic_files::format_time::format_time(modified, &date_time, &time).to_string()
+}
+
+fn item_summary<'a>(heading: &'a str, item: &'a Item, modified: &'a str) -> Element<'a, Message> {
+    let size = if item.metadata.is_dir() {
+        match item.metadata.children_count() {
+            Some(1) => "1 item".into(),
+            Some(n) => format!("{n} items"),
+            None => String::new(),
+        }
+    } else {
+        item.metadata
+            .file_size()
+            .map(cosmic_files::format_size)
+            .unwrap_or_default()
+    };
+    let meta = match (size.is_empty(), modified.is_empty()) {
+        (false, false) => format!("{size}  •  {modified}"),
+        (false, true) => size,
+        (true, false) => modified.to_string(),
+        (true, true) => String::new(),
+    };
+    let mut details = widget::column::with_capacity(2)
+        .push(lume_ui::text::emphasized(heading, lume_ui::text::Style::Body))
+        .spacing(2);
+    if !meta.is_empty() {
+        details = details.push(
+            lume_ui::text::subheadline(meta).class(cosmic::style::Text::Custom(lume_ui::dim)),
+        );
+    }
+    widget::container(
+        widget::row::with_capacity(2)
+            .push(widget::icon::icon(item.icon_handle_list.clone()).size(32))
+            .push(details)
+            .spacing(12)
+            .align_y(Alignment::Center),
+    )
+    .padding([8, 10])
+    .width(Length::Fill)
+    .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+        let c = t.cosmic();
+        cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(c.primary(t.transparent).base.into())),
+            border: Border {
+                radius: lume_ui::tokens::RADIUS_GROUP.into(),
+                width: 1.0,
+                color: c.bg_divider().into(),
+            },
+            ..Default::default()
+        }
+    })))
+    .into()
+}
+
+fn confirm_card<'a>(
+    title: &'a str,
+    body: String,
+    confirm_label: &'a str,
+    on_confirm: Message,
+) -> Element<'a, Message> {
+    let space = theme::spacing();
+    let actions = widget::row::with_capacity(3)
+        .push(widget::space::horizontal())
+        .push(widget::button::standard("Cancel").on_press(Message::Op(Event::DialogCancel)))
+        .push(widget::button::destructive(confirm_label).on_press(on_confirm))
+        .spacing(space.space_xs)
+        .align_y(Alignment::Center);
+    widget::column::with_capacity(3)
+        .push(lume_ui::text::headline(title))
+        .push(lume_ui::text::body(body).class(cosmic::style::Text::Custom(lume_ui::dim)))
+        .push(actions)
+        .spacing(space.space_m)
+        .into()
+}
+
+/// The network sign-in: what gvfs asks (its message's first line as the
+/// title, the rest under it), each field it wants, Remember Password and
+/// Connect Anonymously when it offers them. Enter in a field connects.
+fn network_auth_card<'a>(uri: &'a str, auth: &'a MounterAuth, input_id: &widget::Id) -> Element<'a, Message> {
+    let space = theme::spacing();
+    let mut parts = auth.message.splitn(2, '\n');
+    let title = parts.next().filter(|t| !t.trim().is_empty()).unwrap_or("Sign In");
+    let body = parts.next().map(str::trim).filter(|b| !b.is_empty()).unwrap_or(uri);
+    let mut col = widget::column::with_capacity(8)
+        .push(lume_ui::text::headline(title))
+        .push(lume_ui::text::subheadline(body).class(cosmic::style::Text::Custom(lume_ui::dim)))
+        .spacing(space.space_s);
+    let confirm = || Message::Op(Event::DialogConfirm);
+    let fields = [
+        ("Username", auth.username_opt.as_deref(), AuthField::User),
+        ("Domain", auth.domain_opt.as_deref(), AuthField::Domain),
+        ("Password", auth.password_opt.as_deref(), AuthField::Password),
+    ];
+    let mut first = true;
+    for (label, value, which) in fields {
+        let Some(value) = value else { continue };
+        let input = if which == AuthField::Password {
+            widget::secure_input(label, value, None, true)
+        } else {
+            widget::text_input(label, value)
+        };
+        let mut input = input
+            .on_input(move |s| Message::Op(Event::AuthInput(which, s)))
+            .on_submit(move |_| confirm())
+            .width(Length::Fill);
+        if std::mem::take(&mut first) {
+            input = input.id(input_id.clone());
+        }
+        col = col.push(input);
+    }
+    if let Some(remember) = auth.remember_opt {
+        col = col.push(
+            widget::checkbox(remember)
+                .label("Remember password")
+                .on_toggle(|on| Message::Op(Event::AuthRemember(on))),
+        );
+    }
+    let mut actions = widget::row::with_capacity(4).spacing(space.space_xs).align_y(Alignment::Center);
+    if auth.anonymous_opt.is_some() {
+        actions = actions.push(widget::button::text("Connect Anonymously").on_press(Message::Op(Event::AuthAnonymous)));
+    }
+    actions = actions
+        .push(widget::space::horizontal())
+        .push(widget::button::standard("Cancel").on_press(Message::Op(Event::DialogCancel)))
+        .push(widget::button::suggested("Connect").on_press(confirm()));
+    col.push(actions).into()
+}
+
+/// A dialog's card without inner padding (the content brings its own
+/// header bar and margins, as an AdwDialog's).
+pub fn dialog_card_bare<'a>(content: Element<'a, Message>, width: f32) -> Element<'a, Message> {
+    card(content, width, 0.0)
+}
+
+/// Standard padded dialog card for modal confirmations (e.g. chooser overwrite).
+pub fn dialog_card_public<'a>(content: Element<'a, Message>, width: f32) -> Element<'a, Message> {
+    card(content, width, 20.0)
+}
+
+fn dialog_card<'a>(content: Element<'a, Message>, width: f32) -> Element<'a, Message> {
+    card(content, width, 20.0)
+}
+
+fn card<'a>(content: Element<'a, Message>, width: f32, padding: f32) -> Element<'a, Message> {
+    widget::container(content)
+        .padding(padding)
+        .width(Length::Fixed(width))
+        .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+            let c = t.cosmic();
+            let dark = c.is_dark;
+            // 100% opaque macOS Tahoe inspector/dialog surface (zero text bleed-through).
+            let bg = if dark {
+                Color::from_rgb8(0x23, 0x26, 0x2E)
+            } else {
+                Color::from_rgb8(0xFA, 0xFB, 0xFD)
+            };
+            let edge = if dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.14)
+            };
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Some(c.on_bg_color().into()),
+                icon_color: Some(c.on_bg_color().into()),
+                border: Border {
+                    radius: lume_ui::tokens::RADIUS_DIALOG.into(),
+                    width: 1.0,
+                    color: edge,
+                },
+                // The shadow is the popups' (float::shadowed), around the card.
+                ..Default::default()
+            }
+        })))
+        .into()
+}
+
+fn affected_by(op: &Operation, selection: &OperationSelection) -> Affected {
+    let mut affected = Affected::default();
+    match op {
+        Operation::Copy { to, .. }
+        | Operation::Compress { to, .. }
+        | Operation::Extract { to, .. } => {
+            affected.push_dir(to.clone());
+        }
+        Operation::Move { paths, to, .. } => {
+            affected.push_dir(to.clone());
+            for path in paths {
+                affected.push_parent(path);
+            }
+            affected.recents = true;
+        }
+        Operation::Delete { paths } => {
+            affected.trash = true;
+            affected.recents = true;
+            for path in paths {
+                affected.push_parent(path);
+            }
+        }
+        Operation::PermanentlyDelete { paths } => {
+            affected.recents = true;
+            for path in paths {
+                affected.push_parent(path);
+            }
+        }
+        Operation::DeleteTrash { .. } | Operation::EmptyTrash => {
+            affected.trash = true;
+        }
+        Operation::Restore { items } => {
+            affected.trash = true;
+            for item in items {
+                affected.push_parent(&item.original_path);
+            }
+        }
+        Operation::Rename { from, to } => {
+            affected.push_parent(from);
+            affected.push_parent(to);
+            affected.recents = true;
+        }
+        Operation::NewFolder { path }
+        | Operation::NewFile { path }
+        | Operation::SetExecutableAndLaunch { path }
+        | Operation::SetPermissions { path, .. } => {
+            affected.push_parent(path);
+        }
+        Operation::RemoveFromRecents { .. } => {
+            affected.recents = true;
+        }
+    }
+    for path in &selection.selected {
+        affected.push_parent(path);
+    }
+    affected
+}
+
+/// Computes a non-conflicting destination path for copying `template` into
+/// `dir`: uses the template's file name if free, otherwise `"Name (2).ext"`,
+/// `"Name (3).ext"`, and so on.
+fn unique_template_path(dir: &Path, template: &Path) -> Option<PathBuf> {
+    let file_name = template.file_name()?.to_string_lossy();
+    let candidate = dir.join(file_name.as_ref());
+    if candidate.symlink_metadata().is_err() {
+        return Some(candidate);
+    }
+
+    const COMPOUND_EXTS: &[&str] = &[
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.lz",
+        ".tar.lzma",
+    ];
+    let (stem, ext) = COMPOUND_EXTS
+        .iter()
+        .find_map(|&suffix| {
+            let s = file_name.strip_suffix(suffix)?;
+            (!s.is_empty()).then_some((s, Some(&suffix[1..])))
+        })
+        .unwrap_or_else(|| match file_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+            _ => (file_name.as_ref(), None),
+        });
+
+    for n in 2_u64.. {
+        let name = match ext {
+            Some(ext) => format!("{stem} ({n}).{ext}"),
+            None => format!("{stem} ({n})"),
+        };
+        let path = dir.join(&name);
+        if path.symlink_metadata().is_err() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Where the Finder's Duplicate puts a copy of `from`: beside it, as
+/// "name copy.ext", then "name copy 2.ext"… (a folder's or an extensionless
+/// name: "name copy"; the extension taken is the last one).
+pub fn duplicate_path(from: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let dir = from.parent()?;
+    let name = from.file_name()?.to_string_lossy().into_owned();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && !from.is_dir() => (s.to_owned(), Some(e.to_owned())),
+        _ => (name.clone(), None),
+    };
+    (1_u64..).map(|n| {
+        let copy = if n == 1 { format!("{stem} copy") } else { format!("{stem} copy {n}") };
+        dir.join(match &ext {
+            Some(ext) => format!("{copy}.{ext}"),
+            None => copy,
+        })
+    })
+    .find(|p| !exists(p))
+}
+
+/// The Finder's Make Alias beside `from`: "name alias", then "name alias
+/// 2"… (the whole name, extension and all, as the Finder names them).
+pub fn alias_path(from: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let dir = from.parent()?;
+    let name = from.file_name()?.to_string_lossy().into_owned();
+    (1_u64..)
+        .map(|n| dir.join(if n == 1 { format!("{name} alias") } else { format!("{name} alias {n}") }))
+        .find(|p| !exists(p))
+}
+
+/// The Finder's archive for Compress, in `dir`: "name.zip" for one item
+/// (its whole name, extension and all), "Archive.zip" for several; then
+/// "… 2.zip", "… 3.zip"….
+pub fn archive_path(dir: &Path, paths: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let base = match paths {
+        [one] => one.file_name()?.to_string_lossy().into_owned(),
+        [] => return None,
+        _ => "Archive".to_owned(),
+    };
+    (1_u64..)
+        .map(|n| dir.join(if n == 1 { format!("{base}.zip") } else { format!("{base} {n}.zip") }))
+        .find(|p| !exists(p))
+}
+
+#[cfg(test)]
+mod finder_names {
+    use super::*;
+
+    #[test]
+    fn a_duplicate_is_named_as_the_finder_names_it() {
+        let taken = |p: &Path| ["/d/Report copy.pdf"].iter().any(|t| Path::new(t) == p);
+        assert_eq!(duplicate_path(Path::new("/d/Notes.txt"), |_| false), Some(PathBuf::from("/d/Notes copy.txt")));
+        assert_eq!(duplicate_path(Path::new("/d/Report.pdf"), taken), Some(PathBuf::from("/d/Report copy 2.pdf")));
+        assert_eq!(duplicate_path(Path::new("/d/Makefile"), |_| false), Some(PathBuf::from("/d/Makefile copy")));
+        assert_eq!(duplicate_path(Path::new("/d/.bashrc"), |_| false), Some(PathBuf::from("/d/.bashrc copy")));
+        assert_eq!(
+            duplicate_path(Path::new("/d/a.tar.gz"), |_| false),
+            Some(PathBuf::from("/d/a.tar copy.gz"))
+        );
+    }
+
+    #[test]
+    fn an_alias_is_named_as_the_finder_names_it() {
+        let taken = |p: &Path| p == Path::new("/d/Notes.txt alias");
+        assert_eq!(alias_path(Path::new("/d/Notes.txt"), |_| false), Some(PathBuf::from("/d/Notes.txt alias")));
+        assert_eq!(alias_path(Path::new("/d/Notes.txt"), taken), Some(PathBuf::from("/d/Notes.txt alias 2")));
+    }
+
+    #[test]
+    fn an_archive_is_named_as_the_finder_names_it() {
+        let dir = Path::new("/d");
+        let one = [PathBuf::from("/d/Photo.jpg")];
+        let many = [PathBuf::from("/d/a"), PathBuf::from("/d/b")];
+        assert_eq!(archive_path(dir, &one, |_| false), Some(PathBuf::from("/d/Photo.jpg.zip")));
+        assert_eq!(archive_path(dir, &many, |_| false), Some(PathBuf::from("/d/Archive.zip")));
+        let taken = |p: &Path| p == Path::new("/d/Archive.zip");
+        assert_eq!(archive_path(dir, &many, taken), Some(PathBuf::from("/d/Archive 2.zip")));
+        assert_eq!(archive_path(dir, &[], |_| false), None);
+    }
+}

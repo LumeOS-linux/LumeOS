@@ -1,0 +1,63 @@
+name: Distro / Hardware Compatibility
+description: Report packaging, multi-monitor, GPU, fractional scaling, or distro-specific compatibility issues.
+title: "[Compat]: "
+labels: ["compatibility", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for Linux distribution packaging issues, multi-monitor layouts, fractional scaling quirks, NVIDIA/Intel/AMD Vulkan driver problems, or laptop hardware integrations (backlight, DDC/CI, Bluetooth, lid switch).
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Compatibility Category
+      options:
+        - Distro Packaging / Dependencies
+        - GPU / Vulkan / wgpu Rendering (AMD / Intel / NVIDIA)
+        - Multi-Monitor / Fractional Scaling / HiDPI
+        - External Monitor DDC/CI / Laptop Backlight
+        - Audio / PipeWire / Bluetooth / Network
+        - Hyprland Plugin ABI / Build Failure
+    validations:
+      required: true
+
+  - type: input
+    id: distro_kernel
+    attributes:
+      label: Distribution & Kernel
+      placeholder: "e.g. Fedora 42 · Linux 6.13.x"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu_driver
+    attributes:
+      label: GPU & Driver
+      placeholder: "e.g. AMD Radeon 780M (Mesa RADV 25.0) / NVIDIA RTX 4070 (nvidia-open 570.x)"
+    validations:
+      required: true
+
+  - type: input
+    id: monitors
+    attributes:
+      label: Monitor Setup & Scaling
+      placeholder: "e.g. eDP-1 2880x1800@120Hz (1.5x) + DP-1 3840x2160@60Hz (1.25x)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Description & Observed Behavior
+      description: Explain what failed, how it manifested, and any workarounds that helped.
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`lume-doctor --markdown` Output"
+      description: Paste the output of `lume-doctor --markdown`.
+    validations:
+      required: true

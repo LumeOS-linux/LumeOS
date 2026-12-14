@@ -1,0 +1,13 @@
+[package]
+name = "lume-resources"
+description = "lume task manager view (port of modules/resources/*.qml), reusable across the bar island and standalone Monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+lume-ui.workspace = true
+lume-shell-core = { path = "../lume-shell-core" }
+tokio = { version = "1", features = ["sync", "time", "process"] }
+log.workspace = true

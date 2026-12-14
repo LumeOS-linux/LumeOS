@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The dock's model: its apps (the pinned ones of settings.json
+//! `dock_favorites`, then the running ones, one per window class), what a
+//! click on one does, launching, pinning, and where each icon sits under the
+//! pointer's magnifying glass. No drawing and no timers: the surface asks
+//! for all of it while the dock is on screen.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use lume_settings_core::store::{self, Store};
+
+use crate::hypr::{self, Client};
+use crate::notifications::activate::clean_exec;
+use crate::notifications::apps::{Entry, Index};
+use crate::overview::lua_str;
+
+/// settings.json: the pinned apps' keys, in the dock's order.
+pub const FAVORITES: &str = "dock_favorites";
+
+/// An app in the dock: its windows share a class.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct App {
+    /// The class in lowercase: what groups windows and what is pinned.
+    pub key: String,
+    /// The class as Hyprland gives it (the key when nothing runs).
+    pub class: String,
+    pub name: String,
+    pub entry: Option<Arc<Entry>>,
+    /// In a fixed order, whatever the focus does.
+    pub windows: Vec<Client>,
+    pub pinned: bool,
+}
+
+impl App {
+    pub fn running(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    /// Whether the focused window is one of its (a minimized one never is).
+    pub fn focused(&self) -> bool {
+        self.windows.iter().any(focused)
+    }
+
+    /// Its windows on their desktops, and the minimized ones.
+    pub fn shown(&self) -> impl Iterator<Item = &Client> {
+        self.windows.iter().filter(|w| !minimized(w))
+    }
+
+    pub fn minimized(&self) -> impl Iterator<Item = &Client> {
+        self.windows.iter().filter(|w| minimized(w))
+    }
+
+    /// It runs, all its windows minimized.
+    pub fn hidden(&self) -> bool {
+        self.running() && self.shown().next().is_none()
+    }
+}
+
+/// A minimized window's desktop: minimized windows live in
+/// `special:min<N>` (crate::desks), N the desktop they came from.
+pub fn home(w: &Client) -> Option<i32> {
+    w.workspace.name.strip_prefix("special:min")?.parse().ok()
+}
+
+pub fn minimized(w: &Client) -> bool {
+    home(w).is_some()
+}
+
+/// The window with the focus: a minimized one keeps its place in the focus
+/// history (0 when it went away last) but never has it.
+pub fn focused(w: &Client) -> bool {
+    w.focus_history_id == 0 && !minimized(w)
+}
+
+/// When `autohide_tiled_only` is enabled, which tiled-window condition hides the Dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutohideTiledRule {
+    /// Hide when at least 1 window on the workspace is tiled.
+    #[default]
+    AtLeast1,
+    /// Hide when at least 2 windows on the workspace are tiled.
+    AtLeast2,
+    /// Hide when at least 3 windows on the workspace are tiled.
+    AtLeast3,
+    /// Hide when at least 4 windows on the workspace are tiled.
+    AtLeast4,
+    /// Hide when every visible window on the workspace is tiled (and at least 1 exists).
+    All,
+}
+
+impl AutohideTiledRule {
+    pub const ALL: [Self; 5] = [Self::AtLeast1, Self::AtLeast2, Self::AtLeast3, Self::AtLeast4, Self::All];
+
+    pub const LABELS: [&'static str; 5] = [
+        "At least 1 tiled",
+        "At least 2 tiled",
+        "At least 3 tiled",
+        "At least 4 tiled",
+        "All tiled",
+    ];
+
+    pub fn from_key(s: &str) -> Self {
+        match s {
+            "at_least_2" | "2" => Self::AtLeast2,
+            "at_least_3" | "3" => Self::AtLeast3,
+            "at_least_4" | "4" => Self::AtLeast4,
+            "all" => Self::All,
+            _ => Self::AtLeast1,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::AtLeast1 => "at_least_1",
+            Self::AtLeast2 => "at_least_2",
+            Self::AtLeast3 => "at_least_3",
+            Self::AtLeast4 => "at_least_4",
+            Self::All => "all",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&r| r == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::AtLeast1)
+    }
+
+    /// Evaluates whether the Dock should hide given `tiled` and `total` visible windows
+    /// on the active workspace. With 0 tiled windows (or 0 total windows), never hides.
+    pub fn matches(self, tiled: usize, total: usize) -> bool {
+        if tiled == 0 || total == 0 {
+            return false;
+        }
+        match self {
+            Self::AtLeast1 => tiled >= 1,
+            Self::AtLeast2 => tiled >= 2,
+            Self::AtLeast3 => tiled >= 3,
+            Self::AtLeast4 => tiled >= 4,
+            Self::All => tiled == total,
+        }
+    }
+}
+
+/// Live Dock configuration read from `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DockConfig {
+    pub enabled: bool,
+    pub autohide: bool,
+    pub autohide_tiled_only: bool,
+    pub autohide_tiled_rule: AutohideTiledRule,
+    pub icon_size: f32,
+    pub magnify: bool,
+    pub magnify_scale: f32,
+    pub click_minimize: bool,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            autohide: true,
+            autohide_tiled_only: false,
+            autohide_tiled_rule: AutohideTiledRule::AtLeast1,
+            icon_size: 48.0,
+            magnify: true,
+            magnify_scale: MAGNIFY,
+            click_minimize: true,
+        }
+    }
+}
+
+impl DockConfig {
+    pub fn read() -> Self {
+        Self::read_at(&store::default_path())
+    }
+
+    pub fn read_at(path: &Path) -> Self {
+        let s = Store::open(path);
+        let d = Self::default();
+        Self {
+            enabled: s.bool("dock_enabled", d.enabled),
+            autohide: s.bool("dock_autohide", d.autohide),
+            autohide_tiled_only: s.bool("dock_autohide_tiled_only", d.autohide_tiled_only),
+            autohide_tiled_rule: AutohideTiledRule::from_key(
+                s.str("dock_autohide_tiled_rule", d.autohide_tiled_rule.as_key()),
+            ),
+            icon_size: (s.f64("dock_icon_size", f64::from(d.icon_size)) as f32).clamp(36.0, 64.0),
+            magnify: s.bool("dock_magnify", d.magnify),
+            magnify_scale: (s.f64("dock_magnify_scale", f64::from(d.magnify_scale)) as f32).clamp(0.0, 1.0),
+            click_minimize: s.bool("dock_click_minimize", d.click_minimize),
+        }
+    }
+}
+
+/// Horizontal overlap (logical px) required for a monitor directly below
+/// another to take over its Dock (avoids corner-touch false positives).
+const BELOW_MIN_OVERLAP: f32 = 40.0;
+/// Vertical seam tolerance (logical px) between a monitor's bottom edge and
+/// the top edge of a monitor directly below it (handles fractional scales).
+const BELOW_SEAM_TOL: f32 = 16.0;
+
+/// Returns the monitor positioned directly beneath `output`, if any.
+///
+/// When another monitor sits directly below `output`, `output`'s bottom edge
+/// is a pass-through border rather than a physical stop edge, so the lower
+/// monitor assumes the Dock for that vertical stack.
+pub fn monitor_below<'a>(monitors: &'a [hypr::Monitor], output: &str) -> Option<&'a hypr::Monitor> {
+    let m = monitors.iter().find(|m| m.name == output)?;
+    let (mw, mh) = m.logical_size();
+    let m_left = m.x as f32;
+    let m_right = m_left + mw;
+    let m_bottom = m.y as f32 + mh;
+
+    monitors
+        .iter()
+        .filter(|other| other.name != m.name)
+        .filter_map(|other| {
+            let (ow, _) = other.logical_size();
+            let o_left = other.x as f32;
+            let o_right = o_left + ow;
+            let o_top = other.y as f32;
+            if (o_top - m_bottom).abs() > BELOW_SEAM_TOL {
+                return None;
+            }
+            let overlap = m_right.min(o_right) - m_left.max(o_left);
+            (overlap >= BELOW_MIN_OVERLAP).then_some((overlap, other))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, other)| other)
+}
+
+/// Outputs eligible to host a Dock surface: every monitor without another
+/// monitor positioned directly beneath it.
+pub fn dock_outputs(monitors: &[hypr::Monitor]) -> Vec<String> {
+    monitors
+        .iter()
+        .filter(|m| monitor_below(monitors, &m.name).is_none())
+        .map(|m| m.name.clone())
+        .collect()
+}
+
+/// Resolves which monitor should host the Dock for `output`, walking down any
+/// vertical stack until reaching the bottom-most monitor.
+pub fn dock_output_for<'a>(monitors: &'a [hypr::Monitor], output: &str) -> Option<&'a str> {
+    if output.is_empty() {
+        return None;
+    }
+    let mut current = monitors.iter().find(|m| m.name == output)?.name.as_str();
+    for _ in 0..monitors.len() {
+        match monitor_below(monitors, current) {
+            Some(below) => current = below.name.as_str(),
+            None => break,
+        }
+    }
+    Some(current)
+}
+
+/// Whether the Dock should auto-hide on `output` given the live Hyprland state.
+pub fn should_autohide(cfg: &DockConfig, st: &hypr::State, output: &str) -> bool {
+    if !cfg.autohide {
+        return false;
+    }
+    if !cfg.autohide_tiled_only {
+        return true;
+    }
+    let Some(ws_id) = st
+        .monitors
+        .iter()
+        .find(|m| m.name == output)
+        .or_else(|| st.monitors.iter().find(|m| m.focused))
+        .map(|m| m.active_workspace.id)
+        .filter(|&id| id > 0)
+    else {
+        return false;
+    };
+    let mut total = 0usize;
+    let mut tiled = 0usize;
+    for c in &st.clients {
+        if c.mapped && !c.hidden && !minimized(c) && c.workspace.id == ws_id {
+            total += 1;
+            if !c.floating {
+                tiled += 1;
+            }
+        }
+    }
+    cfg.autohide_tiled_rule.matches(tiled, total)
+}
+
+/// What a click on an app does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Click {
+    Launch,
+    /// Bring this window forward: its address and workspace name.
+    Raise(String, String),
+    /// Minimize this already-focused window (address, workspace id).
+    Minimize(String, i32),
+    Nothing,
+}
+
+pub fn app_key(class: &str) -> String {
+    class.to_lowercase()
+}
+
+/// The dock's apps: the pinned ones in their order, then the running ones in
+/// the order they appeared. `order` keeps that order between calls (Hyprland
+/// lists windows by stacking, which changes with the focus).
+pub fn apps(clients: &[Client], favorites: &[String], order: &mut Vec<String>, index: &Index) -> Vec<App> {
+    let live: Vec<&Client> = clients.iter().filter(|c| c.mapped && !c.class.is_empty()).collect();
+    order.retain(|k| live.iter().any(|c| app_key(&c.class) == *k));
+    for c in &live {
+        let key = app_key(&c.class);
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    let app = |key: &String, pinned: bool| {
+        let mut windows: Vec<Client> = live.iter().filter(|c| app_key(&c.class) == *key).map(|c| (*c).clone()).collect();
+        windows.sort_by(|a, b| a.address.cmp(&b.address));
+        let class = windows.first().map_or_else(|| key.clone(), |c| c.class.clone());
+        let entry = index.for_class(&class);
+        let name = name_of(&class, entry.as_deref(), &windows);
+        App { key: key.clone(), class, name, entry, windows, pinned }
+    };
+    let running = order.iter().filter(|k| !favorites.contains(k));
+    favorites.iter().map(|k| app(k, true)).chain(running.map(|k| app(k, false))).collect()
+}
+
+/// The entry's name; a browser's web app without one by its window's title;
+/// else the class's last part, made readable.
+fn name_of(class: &str, entry: Option<&Entry>, windows: &[Client]) -> String {
+    if let Some(e) = entry.filter(|e| !e.name.is_empty()) {
+        return e.name.clone();
+    }
+    let lower = class.to_lowercase();
+    if (lower.starts_with("brave-") || lower.starts_with("chrome-"))
+        && let Some(title) = windows.first().map(|w| w.title.trim()).filter(|t| !t.is_empty())
+    {
+        return title.to_string();
+    }
+    let last = lower.rsplit('.').next().unwrap_or(&lower);
+    let words: Vec<String> = last
+        .split(['-', '_', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        })
+        .collect();
+    if words.is_empty() { class.to_string() } else { words.join(" ") }
+}
+
+/// A click: launch what does not run, bring the app's last used window
+/// forward, or — when already focused — minimize it (when `click_minimize`
+/// is enabled) or cycle to its next window.
+pub fn click(app: &App) -> Click {
+    click_with(app, true)
+}
+
+pub fn click_with(app: &App, click_minimize: bool) -> Click {
+    let raise = |w: &Client| Click::Raise(w.address.clone(), w.workspace.name.clone());
+    if app.windows.is_empty() {
+        return Click::Launch;
+    }
+    match app.windows.iter().position(focused) {
+        Some(at) if click_minimize => {
+            let w = &app.windows[at];
+            if w.workspace.id > 0 {
+                Click::Minimize(w.address.clone(), w.workspace.id)
+            } else {
+                Click::Nothing
+            }
+        }
+        Some(_) if app.windows.len() == 1 => Click::Nothing,
+        Some(at) => raise(&app.windows[(at + 1) % app.windows.len()]),
+        None => app.windows.iter().min_by_key(|w| w.focus_history_id).map_or(Click::Nothing, raise),
+    }
+}
+
+/// Starts the app (again: a new window, for the apps that open one). Through
+/// Hyprland: a child of the bar's would end with the bar's service.
+pub async fn launch(app: &App) {
+    let command = match &app.entry {
+        Some(e) => clean_exec(&e.exec),
+        None => app.key.clone(),
+    };
+    if !command.trim().is_empty() {
+        hypr::dispatch(&format!("hl.dsp.exec_cmd({})", lua_str(&command))).await;
+    }
+}
+
+/// The pinned apps' keys now.
+pub fn favorites() -> Vec<String> {
+    favorites_at(&store::default_path())
+}
+
+fn favorites_at(path: &Path) -> Vec<String> {
+    // Once each: the icons' places index this list.
+    let mut keys: Vec<String> = Vec::new();
+    for key in Store::open(path).strings(FAVORITES) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Saves the pinned apps (that key alone; the rest of the file stays).
+pub fn save_favorites(keys: &[String]) -> Result<(), store::Error> {
+    save_favorites_at(&store::default_path(), keys)
+}
+
+fn save_favorites_at(path: &Path, keys: &[String]) -> Result<(), store::Error> {
+    Store::open(path).write_with(|m| {
+        m.insert(FAVORITES.to_string(), keys.to_vec().into());
+    })
+}
+
+// ---- where the icons sit ----
+
+pub const GAP: f32 = 8.0;
+pub const PAD_X: f32 = 12.0;
+/// The room the separator takes, its line in the middle.
+pub const SEPARATOR: f32 = 17.0;
+// The owner's pick, "macOS" in docs/laboratorio-de-animacoes.html.
+/// How far the magnifying glass reaches on each side: from the pointer to
+/// an icon's centre, in pixels.
+const REACH: f32 = 150.0;
+/// How much the icon under the pointer grows.
+pub const MAGNIFY: f32 = 0.7;
+
+/// One icon: its left edge and its size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slot {
+    pub x: f32,
+    pub size: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Layout {
+    /// The plate's left edge and width.
+    pub x: f32,
+    pub width: f32,
+    /// An icon's size away from the pointer.
+    pub icon: f32,
+    pub slots: Vec<Slot>,
+    /// The separator's line, between the pinned and the others.
+    pub separator: Option<f32>,
+}
+
+/// How open the magnifying glass is over each icon (0 to 1), the pointer at `x`.
+pub fn glass(pinned: usize, others: usize, room: f32, icon: f32, x: f32) -> Vec<f32> {
+    let flat = layout(pinned, others, room, icon, None);
+    let reach = REACH;
+    let bell = |s: &Slot| {
+        let d = (x - (s.x + s.size / 2.0)).abs() / reach;
+        if d < 1.0 { 0.5 * (1.0 + (std::f32::consts::PI * d).cos()) } else { 0.0 }
+    };
+    flat.slots.iter().map(bell).collect()
+}
+
+/// `pinned` and `others` icons centred in `room`. `lens` is the pointer's x
+/// and how open the glass is over each icon ([`glass`], or on its way there).
+/// The point of the dock under the pointer stays under it: the icons grow
+/// away from it, to both sides.
+pub fn layout(pinned: usize, others: usize, room: f32, icon: f32, lens: Option<(f32, &[f32])>) -> Layout {
+    layout_with(pinned, others, room, icon, MAGNIFY, lens)
+}
+
+pub fn layout_with(
+    pinned: usize,
+    others: usize,
+    room: f32,
+    icon: f32,
+    magnify: f32,
+    lens: Option<(f32, &[f32])>,
+) -> Layout {
+    let n = pinned + others;
+    if n == 0 {
+        return Layout::default();
+    }
+    let split = pinned > 0 && others > 0;
+    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + if split { SEPARATOR } else { 0.0 };
+    // Too many apps for the screen: smaller icons.
+    let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
+    let width = fixed + icon * n as f32;
+    let left = ((room - width) / 2.0).round();
+
+    let base = |i: usize| {
+        left + PAD_X + i as f32 * (icon + GAP) + if split && i >= pinned { SEPARATOR } else { 0.0 }
+    };
+    let grow = |i: usize| match lens {
+        Some((_, open)) => icon * magnify.max(0.0) * open.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0),
+        None => 0.0,
+    };
+    // What grows on the pointer's left pushes the dock's left edge out.
+    let before: f32 = match lens {
+        Some((x, _)) => (0..n).map(|i| grow(i) * ((x - base(i)) / icon).clamp(0.0, 1.0)).sum(),
+        None => 0.0,
+    };
+    let total: f32 = (0..n).map(grow).sum();
+    let mut pushed = -before;
+    let mut slots = Vec::with_capacity(n);
+    let mut separator = None;
+    for i in 0..n {
+        if split && i == pinned {
+            separator = Some(base(i) + pushed - (GAP + SEPARATOR) / 2.0);
+        }
+        slots.push(Slot { x: base(i) + pushed, size: icon + grow(i) });
+        pushed += grow(i);
+    }
+    Layout { x: left - before, width: width + total, icon, slots, separator }
+}
+
+impl Layout {
+    /// The icon at `x`, the gaps shared between neighbours.
+    pub fn at(&self, x: f32) -> Option<usize> {
+        self.slots.iter().position(|s| x >= s.x - GAP / 2.0 && x < s.x + s.size + GAP / 2.0)
+    }
+
+    /// Where, among the first `pinned` icons, one dropped at `x` goes.
+    pub fn drop_at(&self, x: f32, pinned: usize) -> usize {
+        let last = pinned.saturating_sub(1);
+        self.slots.iter().take(pinned).position(|s| x < s.x + s.size + GAP / 2.0).unwrap_or(last)
+    }
+}
+
+/// `keys` with the one at `from` moved to `to`.
+pub fn moved(keys: &[String], from: usize, to: usize) -> Vec<String> {
+    let mut out = keys.to_vec();
+    if from < out.len() && to < out.len() {
+        let key = out.remove(from);
+        out.insert(to, key);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(address: &str, class: &str, focus: i32) -> Client {
+        Client { address: address.into(), class: class.into(), mapped: true, focus_history_id: focus, ..Default::default() }
+    }
+
+    #[test]
+    fn a_minimized_window_is_not_focused_and_a_click_brings_it_back() {
+        let mut gone = win("0xa", "term", 0);
+        gone.workspace.name = "special:min3".into();
+        let app = App { windows: vec![gone.clone()], ..Default::default() };
+        assert!(!app.focused() && app.hidden());
+        assert_eq!(home(&gone), Some(3));
+        // The one used last comes back, from where it is.
+        assert_eq!(click(&app), Click::Raise("0xa".into(), "special:min3".into()));
+        let app = App { windows: vec![gone, win("0xb", "term", 1)], ..Default::default() };
+        assert!(!app.hidden() && app.shown().count() == 1 && app.minimized().count() == 1);
+        assert_eq!(click(&app), Click::Raise("0xa".into(), "special:min3".into()));
+    }
+
+    fn keys(list: &[App]) -> Vec<&str> {
+        list.iter().map(|a| a.key.as_str()).collect()
+    }
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn pinned_first_then_running_in_a_steady_order() {
+        let index = Index::default();
+        let mut order = Vec::new();
+        let fav = strings(&["files", "firefox"]);
+        let a = apps(&[win("0x1", "Term", 1), win("0x2", "Firefox", 0), win("0x3", "Code", 2)], &fav, &mut order, &index);
+        assert_eq!(keys(&a), ["files", "firefox", "term", "code"]);
+        assert!(a[0].pinned && !a[0].running());
+        assert!(a[1].pinned && a[1].focused());
+        assert_eq!(a[1].class, "Firefox");
+        // The stacking changes, the dock does not; a new app goes last.
+        let b = apps(&[win("0x3", "Code", 0), win("0x4", "Mail", 3), win("0x1", "Term", 1)], &fav, &mut order, &index);
+        assert_eq!(keys(&b), ["files", "firefox", "term", "code", "mail"]);
+    }
+
+    #[test]
+    fn names_from_the_entry_or_the_class() {
+        let index = Index::from_entries(vec![Entry {
+            id: "org.gnome.Nautilus".into(),
+            name: "Files".into(),
+            ..Default::default()
+        }]);
+        let a = apps(&[win("0x1", "org.gnome.nautilus", 0), win("0x2", "dev.foo.my-app", 1)], &[], &mut Vec::new(), &index);
+        assert_eq!(a[0].name, "Files");
+        assert_eq!(a[1].name, "My App");
+    }
+
+    #[test]
+    fn clicks_launch_raise_and_minimize() {
+        let raise = |a: &str| Click::Raise(a.into(), String::new());
+        let mut w1 = win("0x1", "a", 0);
+        w1.workspace.id = 1;
+        let app = |w: Vec<Client>| App { windows: w, ..Default::default() };
+        assert_eq!(click(&app(vec![])), Click::Launch);
+        assert_eq!(click(&app(vec![win("0x1", "a", 3), win("0x2", "a", 1)])), raise("0x2"));
+        assert_eq!(click_with(&app(vec![win("0x1", "a", 3), win("0x2", "a", 0)]), false), raise("0x1"));
+        assert_eq!(click_with(&app(vec![w1.clone()]), true), Click::Minimize("0x1".into(), 1));
+        assert_eq!(click_with(&app(vec![w1]), false), Click::Nothing);
+    }
+
+    #[test]
+    fn the_layout_is_centred_and_split() {
+        let l = layout(2, 3, 1000.0, 48.0, None);
+        assert!((l.x + l.width / 2.0 - 500.0).abs() <= 0.5);
+        assert!(l.slots.iter().all(|s| s.size == 48.0));
+        let sep = l.separator.expect("pinned and others");
+        assert!(sep > l.slots[1].x + 48.0 && sep < l.slots[2].x);
+        assert_eq!(layout(0, 3, 1000.0, 48.0, None).separator, None);
+        assert!(layout(0, 30, 1000.0, 48.0, None).width <= 1000.0);
+    }
+
+    #[test]
+    fn the_glass_keeps_the_point_under_the_pointer() {
+        let flat = layout(3, 3, 1000.0, 48.0, None);
+        for i in 0..6 {
+            let x = flat.slots[i].x + 12.0;
+            let open = glass(3, 3, 1000.0, 48.0, x);
+            // Half way there too.
+            let half: Vec<f32> = open.iter().map(|o| o / 2.0).collect();
+            assert_eq!(layout(3, 3, 1000.0, 48.0, Some((x, &half))).at(x), Some(i));
+            let l = layout(3, 3, 1000.0, 48.0, Some((x, &open)));
+            assert_eq!(l.at(x), Some(i));
+            let s = l.slots[i];
+            assert!(((x - s.x) / s.size - 0.25).abs() < 0.01, "icon {i}");
+            assert!(l.slots.iter().all(|s| s.size <= 48.0 * (1.0 + MAGNIFY) + 0.01));
+            assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP - 0.01));
+        }
+        let x = flat.slots[2].x + 24.0;
+        let centre = layout(3, 3, 1000.0, 48.0, Some((x, &glass(3, 3, 1000.0, 48.0, x))));
+        assert!((centre.slots[2].size - 48.0 * (1.0 + MAGNIFY)).abs() < 0.01);
+    }
+
+    #[test]
+    fn favorites_keep_the_rest_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("lume-dock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark","dock_favorites":["a","a"]}"#).unwrap();
+        assert_eq!(favorites_at(&path), ["a"]);
+        save_favorites_at(&path, &moved(&strings(&["a", "b", "c"]), 0, 2)).unwrap();
+        assert_eq!(favorites_at(&path), ["b", "c", "a"]);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"theme\": \"dark\""));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // No file: nothing is written from defaults.
+        assert!(save_favorites_at(&path, &[]).is_err());
+    }
+
+    #[test]
+    fn autohide_tiled_rules_evaluate_per_workspace() {
+        let mut st = hypr::State::default();
+        st.monitors.push(hypr::Monitor {
+            name: "DP-1".into(),
+            focused: true,
+            active_workspace: hypr::WorkspaceRef { id: 2, name: "2".into() },
+            ..Default::default()
+        });
+        let mk = |addr: &str, ws: i32, floating: bool| Client {
+            address: addr.into(),
+            class: "app".into(),
+            mapped: true,
+            floating,
+            workspace: hypr::WorkspaceRef { id: ws, name: ws.to_string() },
+            ..Default::default()
+        };
+
+        let mut cfg = DockConfig {
+            autohide: true,
+            autohide_tiled_only: true,
+            autohide_tiled_rule: AutohideTiledRule::AtLeast1,
+            ..Default::default()
+        };
+
+        // 0 windows -> stays visible
+        assert!(!should_autohide(&cfg, &st, "DP-1"));
+
+        // Only floating windows -> stays visible for every rule
+        st.clients = vec![mk("0x1", 2, true), mk("0x2", 2, true)];
+        for rule in AutohideTiledRule::ALL {
+            cfg.autohide_tiled_rule = rule;
+            assert!(!should_autohide(&cfg, &st, "DP-1"), "{rule:?}");
+        }
+
+        // 1 tiled + 1 floating on ws 2 (plus 3 tiled on ws 5 ignored)
+        st.clients = vec![
+            mk("0x1", 2, false),
+            mk("0x2", 2, true),
+            mk("0x3", 5, false),
+            mk("0x4", 5, false),
+            mk("0x5", 5, false),
+        ];
+        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast1;
+        assert!(should_autohide(&cfg, &st, "DP-1"));
+        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast2;
+        assert!(!should_autohide(&cfg, &st, "DP-1"));
+        cfg.autohide_tiled_rule = AutohideTiledRule::All;
+        assert!(!should_autohide(&cfg, &st, "DP-1"));
+
+        // 3 tiled, 0 floating -> AtLeast1/2/3 & All hide; AtLeast4 stays visible
+        st.clients = vec![mk("0x1", 2, false), mk("0x2", 2, false), mk("0x3", 2, false)];
+        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast3;
+        assert!(should_autohide(&cfg, &st, "DP-1"));
+        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast4;
+        assert!(!should_autohide(&cfg, &st, "DP-1"));
+        cfg.autohide_tiled_rule = AutohideTiledRule::All;
+        assert!(should_autohide(&cfg, &st, "DP-1"));
+
+        // Minimized tiled window does not count
+        st.clients[2].workspace = hypr::WorkspaceRef { id: -99, name: "special:min2".into() };
+        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast3;
+        assert!(!should_autohide(&cfg, &st, "DP-1"));
+        cfg.autohide_tiled_rule = AutohideTiledRule::AtLeast2;
+        assert!(should_autohide(&cfg, &st, "DP-1"));
+
+        // With autohide_tiled_only = false, always auto-hides when autohide = true
+        cfg.autohide_tiled_only = false;
+        st.clients.clear();
+        assert!(should_autohide(&cfg, &st, "DP-1"));
+    }
+
+    #[test]
+    fn lower_monitor_assumes_dock_for_vertical_stack() {
+        let mon = |name: &str, x: i32, y: i32, w: i32, h: i32, scale: f64| hypr::Monitor {
+            name: name.into(),
+            x,
+            y,
+            width: w,
+            height: h,
+            scale,
+            ..Default::default()
+        };
+        // Exact triple-monitor layout: eDP-1 left, HDMI-A-1 top-center, DP-2 directly below HDMI-A-1.
+        let mons = vec![
+            mon("eDP-1", 0, 191, 1920, 1200, 1.2),
+            mon("HDMI-A-1", 1600, 0, 3840, 2160, 1.6),
+            mon("DP-2", 2073, 1350, 1920, 1200, 1.2),
+        ];
+
+        assert_eq!(dock_outputs(&mons), vec!["eDP-1", "DP-2"]);
+        assert_eq!(dock_output_for(&mons, "eDP-1"), Some("eDP-1"));
+        assert_eq!(dock_output_for(&mons, "HDMI-A-1"), Some("DP-2"));
+        assert_eq!(dock_output_for(&mons, "DP-2"), Some("DP-2"));
+
+        // Side-by-side layout without a monitor underneath: all monitors keep the dock.
+        let side_by_side = vec![
+            mon("eDP-1", 0, 191, 1920, 1200, 1.2),
+            mon("HDMI-A-1", 1600, 0, 3840, 2160, 1.6),
+        ];
+        assert_eq!(dock_outputs(&side_by_side), vec!["eDP-1", "HDMI-A-1"]);
+        assert_eq!(dock_output_for(&side_by_side, "HDMI-A-1"), Some("HDMI-A-1"));
+
+        // 3-high vertical stack: bottom-most monitor takes over for the whole stack.
+        let triple_stack = vec![
+            mon("TOP", 0, 0, 1920, 1080, 1.0),
+            mon("MID", 0, 1080, 1920, 1080, 1.0),
+            mon("BOT", 0, 2160, 1920, 1080, 1.0),
+        ];
+        assert_eq!(dock_outputs(&triple_stack), vec!["BOT"]);
+        assert_eq!(dock_output_for(&triple_stack, "TOP"), Some("BOT"));
+        assert_eq!(dock_output_for(&triple_stack, "MID"), Some("BOT"));
+        assert_eq!(dock_output_for(&triple_stack, "BOT"), Some("BOT"));
+    }
+}

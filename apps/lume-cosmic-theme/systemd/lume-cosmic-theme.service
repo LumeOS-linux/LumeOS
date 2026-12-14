@@ -1,0 +1,6 @@
+[Unit]
+Description=Give the COSMIC apps the lumeos look (accent, dark/light, font)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lume-cosmic-theme

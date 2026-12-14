@@ -1,0 +1,13 @@
+[Unit]
+Description=LumeOS Launcher Index and Search Daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lume-launcherd serve
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

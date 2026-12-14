@@ -1,0 +1,739 @@
+//! The history and the toasts as plain data: no D-Bus, no clock, no files.
+//! The server feeds it (arrivals, closes, the frontends' commands) and runs
+//! the [`Effect`]s it returns. The port of the list/popup half of the QML
+//! `Notifications.qml`, with the traps it paid for:
+//!
+//! - a replace (Notify with a live `replaces_id`) updates IN PLACE; it moves
+//!   to the top and toasts again only with a text not among the last two
+//!   for that id (Chromium reuses one id per chat; some helpdesk apps re-send every
+//!   minute flipping between two bodies);
+//! - the history never loses an entry on its own: what the app closes, and
+//!   the text a replace pushes out, stay as FROZEN copies (negative ids);
+//! - the 50-entry cap runs on EVERY path that grows the list, and only a
+//!   live notification is closed on the server when it falls off;
+//! - one toast pill per app, at most 3: a 4th evicts the least recently
+//!   active one that nobody is reading (held).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use super::{Command, Id, Notification, Popup, State, Urgency, activate};
+
+pub const HISTORY_CAP: usize = 50;
+pub const MAX_POPUPS: usize = 3;
+pub const POPUP_MEMBERS: usize = 20;
+
+/// NotificationClosed reasons (the spec's).
+pub const EXPIRED: u32 = 1;
+pub const DISMISSED: u32 = 2;
+pub const CLOSED: u32 = 3;
+
+/// What the server must do after a change.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// Emit NotificationClosed(id, reason); the id is no longer live.
+    Closed { id: u32, reason: u32 },
+    /// Emit ActionInvoked(id, action).
+    ActionInvoked { id: u32, action: String },
+    /// Focus and raise the app's window a beat later (the app switches its
+    /// tab first), or launch the app.
+    Focus(activate::Target),
+    /// A screenshot result was clicked: open this image.
+    ShotOpen(String),
+}
+
+#[derive(Debug, Clone)]
+struct PopupSlot {
+    key: String,
+    screen: String,
+    members: Vec<Id>,
+    count: u32,
+    touched: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct Model {
+    /// Every notification something refers to (history, toasts, live).
+    store: HashMap<Id, Arc<Notification>>,
+    /// Live on the server: id → the last two texts (newest first).
+    live: BTreeMap<u32, Vec<String>>,
+    next_id: u32,
+    frozen_seq: Id,
+    list: Vec<Id>,
+    popups: Vec<PopupSlot>,
+    holds: BTreeMap<String, BTreeSet<String>>,
+    dnd: bool,
+    shot_toasts_held: bool,
+    owner: bool,
+}
+
+impl Model {
+    pub fn new() -> Model {
+        Model::default()
+    }
+
+    pub fn set_owner(&mut self, owner: bool) {
+        self.owner = owner;
+    }
+
+    pub fn dnd(&self) -> bool {
+        self.dnd
+    }
+
+    pub fn is_live(&self, id: u32) -> bool {
+        self.live.contains_key(&id)
+    }
+
+    pub fn get(&self, id: Id) -> Option<&Arc<Notification>> {
+        self.store.get(&id)
+    }
+
+    /// A Notify call. `n.id`, `received_at` and `frozen` are set here; `n.app`
+    /// must be resolved already. `muted` is the settings' `muted_apps`,
+    /// `screen` the monitor focused now. Returns the id to answer with.
+    pub fn notify(&mut self, mut n: Notification, replaces_id: u32, now: i64, muted: &[String], screen: &str) -> (u32, Vec<Effect>) {
+        let mut fx = Vec::new();
+        n.frozen = false;
+        if replaces_id != 0 && self.live.contains_key(&replaces_id) {
+            self.replace(n, replaces_id, now, muted, screen, &mut fx);
+            self.gc();
+            return (replaces_id, fx);
+        }
+        let id = self.alloc();
+        n.id = id as Id;
+        n.received_at = now;
+        let transient = n.transient;
+        self.live.insert(id, vec![n.text_key()]);
+        let n = Arc::new(n);
+        self.store.insert(id as Id, n.clone());
+        if !transient {
+            let mut next = vec![id as Id];
+            next.extend(self.list.iter().copied().filter(|x| *x != id as Id));
+            self.set_list(next, &mut fx);
+        }
+        if self.toasts(&n, muted) {
+            self.push_popup(id as Id, screen, now, &mut fx);
+        } else if transient {
+            // Toast only and no toast: nothing keeps it.
+            self.forget(id, EXPIRED, &mut fx);
+        }
+        self.gc();
+        (id, fx)
+    }
+
+    /// The notification is gone from the server: the app closed it
+    /// (CloseNotification, reason 3) or invoking its action did (2). The
+    /// history keeps it as a frozen copy, in place.
+    pub fn close(&mut self, id: u32, reason: u32) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        self.closed(id, reason, &mut fx);
+        self.gc();
+        fx
+    }
+
+    pub fn command(&mut self, c: Command, now: i64) -> Vec<Effect> {
+        let _ = now;
+        let mut fx = Vec::new();
+        match c {
+            Command::Dismiss(id) => self.dismiss(id, &mut fx),
+            Command::DismissGroup(key) => {
+                let members: Vec<Id> = self.list.iter().copied().filter(|id| self.key_of(*id) == Some(&key)).collect();
+                self.list.retain(|id| !members.contains(id));
+                for id in &members {
+                    self.drop_from_popups(*id, &mut fx);
+                }
+                for id in members {
+                    self.close_live(id, DISMISSED, &mut fx);
+                }
+            }
+            Command::ClearAll => {
+                let old = std::mem::take(&mut self.list);
+                let popped: Vec<Id> = self.popups.drain(..).flat_map(|p| p.members).collect();
+                for id in old {
+                    self.close_live(id, DISMISSED, &mut fx);
+                }
+                // Transient toasts too (the QML left them tracked forever).
+                for id in popped {
+                    self.close_live(id, DISMISSED, &mut fx);
+                }
+            }
+            Command::Activate(id) => self.activate(id, &mut fx),
+            Command::InvokeAction(id, action) => self.invoke(id, &action, &mut fx),
+            Command::SetDnd(on) => self.dnd = on,
+            Command::DismissPopup(key) => self.remove_popup(&key, &mut fx),
+            Command::DropPopupMember(key, id) => {
+                if let Some(i) = self.popups.iter().position(|p| p.key == key && p.members.contains(&id)) {
+                    let p = &mut self.popups[i];
+                    p.members.retain(|x| *x != id);
+                    p.count = p.count.saturating_sub(1);
+                    if p.members.is_empty() {
+                        self.remove_popup(&key, &mut fx);
+                    }
+                    self.expire_if_transient(id, &mut fx);
+                }
+            }
+            Command::HoldPopup { key, screen, held } => {
+                let s = self.holds.entry(key.clone()).or_default();
+                if held {
+                    s.insert(screen);
+                } else {
+                    s.remove(&screen);
+                }
+                if s.is_empty() {
+                    self.holds.remove(&key);
+                }
+            }
+            Command::HoldShotToasts(on) => self.shot_toasts_held = on,
+            Command::DismissShotsOf(path) => {
+                let ids: Vec<Id> = self.list.iter().copied().filter(|id| self.store[id].shot_path() == path).collect();
+                for id in ids {
+                    self.dismiss(id, &mut fx);
+                }
+            }
+        }
+        self.gc();
+        fx
+    }
+
+    pub fn state(&self) -> State {
+        let get = |id: &Id| self.store.get(id).cloned();
+        State {
+            owner: self.owner,
+            dnd: self.dnd,
+            shot_toasts_held: self.shot_toasts_held,
+            list: self.list.iter().filter_map(get).collect(),
+            popups: self
+                .popups
+                .iter()
+                .map(|p| Popup {
+                    key: p.key.clone(),
+                    screen: p.screen.clone(),
+                    members: p.members.iter().filter_map(get).collect(),
+                    count: p.count,
+                    touched: p.touched,
+                })
+                .collect(),
+            holds: self.holds.clone(),
+        }
+    }
+
+    // ===== internals =====
+
+    fn alloc(&mut self) -> u32 {
+        loop {
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.next_id != 0 && !self.live.contains_key(&self.next_id) && !self.store.contains_key(&(self.next_id as Id)) {
+                return self.next_id;
+            }
+        }
+    }
+
+    fn key_of(&self, id: Id) -> Option<&String> {
+        self.store.get(&id).map(|n| &n.app.key)
+    }
+
+    /// The toast gate. DND and muting silence the toast only (the history
+    /// keeps everything). A CRITICAL alert from the shell itself (battery,
+    /// disk) or a failed screenshot breaks through DND; `x-lume-pierce`
+    /// does too. A held screenshot (a freeze is up) and `x-lume-quiet` never
+    /// toast.
+    fn toasts(&self, n: &Notification, muted: &[String]) -> bool {
+        let shot = !n.shot_kind().is_empty();
+        let critical = n.urgency == Urgency::Critical;
+        let break_through = (n.app_name == "System" || shot) && critical;
+        let held = (shot && self.shot_toasts_held) || n.hint_bool("x-lume-quiet");
+        let pierce = n.hint_bool("x-lume-pierce");
+        let muted = muted.iter().any(|k| *k == n.app.key);
+        !held && (break_through || pierce || (!self.dnd && !muted))
+    }
+
+    fn replace(&mut self, mut n: Notification, id: u32, now: i64, muted: &[String], screen: &str, fx: &mut Vec<Effect>) {
+        let old = self.store.get(&(id as Id)).cloned();
+        n.id = id as Id;
+        n.received_at = old.as_ref().map_or(now, |o| o.received_at);
+        let txt = n.text_key();
+        let seen = self.live.get(&id).cloned().unwrap_or_default();
+        if seen.contains(&txt) {
+            // Same text (or the one before it): updated in place, quietly.
+            self.store.insert(id as Id, Arc::new(n));
+            return;
+        }
+        self.live.insert(id, vec![txt, seen.first().cloned().unwrap_or_default()]);
+        n.received_at = now;
+        let n = Arc::new(n);
+        self.store.insert(id as Id, n.clone());
+        if self.list.contains(&(id as Id)) {
+            // The text it replaced stays, with its own time: a new message in
+            // the same chat must not erase the previous one.
+            let mut next = vec![id as Id];
+            if let Some(old) = old {
+                next.push(self.freeze(&old));
+            }
+            next.extend(self.list.iter().copied().filter(|x| *x != id as Id));
+            self.set_list(next, fx);
+        }
+        // The same gate as an arrival (the QML's replace path skipped the
+        // DND break-through and the quiet/held hints).
+        if self.toasts(&n, muted) {
+            self.push_popup(id as Id, screen, now, fx);
+        }
+    }
+
+    /// A frozen copy of `n` in the store; its new id.
+    fn freeze(&mut self, n: &Notification) -> Id {
+        self.frozen_seq -= 1;
+        let copy = Notification { id: self.frozen_seq, transient: false, actions: Vec::new(), frozen: true, ..n.clone() };
+        self.store.insert(copy.id, Arc::new(copy));
+        self.frozen_seq
+    }
+
+    /// The history becomes `next`, capped: what falls off is closed on the
+    /// server when still live (a frozen copy just goes).
+    fn set_list(&mut self, mut next: Vec<Id>, fx: &mut Vec<Effect>) {
+        let cut = if next.len() > HISTORY_CAP { next.split_off(HISTORY_CAP) } else { Vec::new() };
+        self.list = next;
+        for id in cut {
+            self.drop_from_popups(id, fx);
+            self.close_live(id, DISMISSED, fx);
+        }
+    }
+
+    /// Server-side close of a live id, nothing else.
+    fn close_live(&mut self, id: Id, reason: u32, fx: &mut Vec<Effect>) {
+        if id > 0 && self.live.contains_key(&(id as u32)) {
+            self.forget(id as u32, reason, fx);
+        }
+    }
+
+    fn forget(&mut self, id: u32, reason: u32, fx: &mut Vec<Effect>) {
+        if self.live.remove(&id).is_some() {
+            fx.push(Effect::Closed { id, reason });
+        }
+    }
+
+    fn closed(&mut self, id: u32, reason: u32, fx: &mut Vec<Effect>) {
+        if !self.live.contains_key(&id) {
+            return;
+        }
+        let nid = id as Id;
+        if let Some(at) = self.list.iter().position(|x| *x == nid)
+            && let Some(n) = self.store.get(&nid).cloned()
+        {
+            let copy = self.freeze(&n);
+            self.list[at] = copy;
+        }
+        self.drop_from_popups(nid, fx);
+        self.forget(id, reason, fx);
+    }
+
+    fn dismiss(&mut self, id: Id, fx: &mut Vec<Effect>) {
+        self.list.retain(|x| *x != id);
+        self.drop_from_popups(id, fx);
+        self.close_live(id, DISMISSED, fx);
+    }
+
+    fn activate(&mut self, id: Id, fx: &mut Vec<Effect>) {
+        let Some(n) = self.store.get(&id).cloned() else { return };
+        if !n.shot_kind().is_empty() {
+            let path = n.shot_path();
+            if !path.is_empty() {
+                fx.push(Effect::ShotOpen(path.to_string()));
+            }
+            return;
+        }
+        if n.color().is_some() {
+            return; // nothing to open: the click just closes the toast
+        }
+        if n.is_local() {
+            // The shell's own entries answer "default" themselves; no window.
+            if n.actions.iter().any(|(a, _)| a == "default") {
+                self.invoke(id, "default", fx);
+            }
+            return;
+        }
+        // Captured BEFORE the action, which closes a non-resident one.
+        let target = activate::target(&n);
+        if let Some((a, _)) = n.actions.iter().find(|(a, _)| a.eq_ignore_ascii_case("default")) {
+            let a = a.clone();
+            self.invoke(id, &a, fx);
+        }
+        fx.push(Effect::Focus(target));
+    }
+
+    /// One of its actions: only a live notification still has an app to
+    /// answer. A non-resident one closes (and stays in the history frozen).
+    fn invoke(&mut self, id: Id, action: &str, fx: &mut Vec<Effect>) {
+        if id <= 0 || !self.live.contains_key(&(id as u32)) {
+            return;
+        }
+        let Some(n) = self.store.get(&id).cloned() else { return };
+        if !n.actions.iter().any(|(a, _)| a == action) {
+            return;
+        }
+        fx.push(Effect::ActionInvoked { id: id as u32, action: action.to_string() });
+        if !n.resident {
+            self.closed(id as u32, DISMISSED, fx);
+        }
+    }
+
+    // ===== toasts =====
+
+    fn push_popup(&mut self, id: Id, screen: &str, now: i64, fx: &mut Vec<Effect>) {
+        let Some(key) = self.key_of(id).cloned() else { return };
+        if let Some(p) = self.popups.iter_mut().find(|p| p.key == key) {
+            let was_in = p.members.contains(&id);
+            p.members.retain(|x| *x != id);
+            p.members.insert(0, id);
+            p.members.truncate(POPUP_MEMBERS);
+            if !was_in {
+                p.count += 1;
+            }
+            p.touched = now;
+            p.screen = screen.to_string();
+            return;
+        }
+        self.popups.insert(0, PopupSlot { key: key.clone(), screen: screen.to_string(), members: vec![id], count: 1, touched: now });
+        // Over the cap: the LEAST RECENTLY ACTIVE pill goes, sparing the
+        // ones being read — not whichever sits last on screen.
+        while self.popups.len() > MAX_POPUPS {
+            let others: Vec<&PopupSlot> = self.popups.iter().filter(|p| p.key != key).collect();
+            let pool: Vec<&PopupSlot> = others.iter().copied().filter(|p| !self.is_held(&p.key)).collect();
+            let cands = if pool.is_empty() { others } else { pool };
+            let mut victim = cands[0];
+            for p in &cands {
+                if p.touched < victim.touched {
+                    victim = p;
+                }
+            }
+            let victim = victim.key.clone();
+            self.remove_popup(&victim, fx);
+        }
+    }
+
+    fn is_held(&self, key: &str) -> bool {
+        self.holds.get(key).is_some_and(|s| !s.is_empty())
+    }
+
+    fn remove_popup(&mut self, key: &str, fx: &mut Vec<Effect>) {
+        let Some(i) = self.popups.iter().position(|p| p.key == key) else { return };
+        let p = self.popups.remove(i);
+        for id in p.members {
+            self.expire_if_transient(id, fx);
+        }
+    }
+
+    fn drop_from_popups(&mut self, id: Id, fx: &mut Vec<Effect>) {
+        let mut emptied = Vec::new();
+        for p in self.popups.iter_mut().filter(|p| p.members.contains(&id)) {
+            p.members.retain(|x| *x != id);
+            p.count = p.count.saturating_sub(1);
+            if p.members.is_empty() {
+                emptied.push(p.key.clone());
+            }
+        }
+        for key in emptied {
+            self.remove_popup(&key, fx);
+        }
+    }
+
+    /// A transient notification only lives as a toast: out of the toasts it
+    /// is closed on the server, or it stays tracked forever.
+    fn expire_if_transient(&mut self, id: Id, fx: &mut Vec<Effect>) {
+        let transient = self.store.get(&id).is_some_and(|n| n.transient);
+        if transient && !self.list.contains(&id) && !self.popups.iter().any(|p| p.members.contains(&id)) {
+            self.close_live(id, EXPIRED, fx);
+        }
+    }
+
+    /// Forgets what nothing refers to any more.
+    fn gc(&mut self) {
+        let mut keep: BTreeSet<Id> = self.list.iter().copied().collect();
+        keep.extend(self.popups.iter().flat_map(|p| p.members.iter().copied()));
+        keep.extend(self.live.keys().map(|id| *id as Id));
+        self.store.retain(|id, _| keep.contains(id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifications::{AppInfo, Hint};
+
+    fn n(app: &str, summary: &str, body: &str) -> Notification {
+        Notification {
+            app_name: app.into(),
+            summary: summary.into(),
+            body: body.into(),
+            actions: vec![("default".into(), "Open".into())],
+            app: AppInfo { key: app.to_lowercase(), name: app.into(), icon: app.to_lowercase(), ..AppInfo::default() },
+            ..Notification::default()
+        }
+    }
+
+    fn post(m: &mut Model, x: Notification) -> (u32, Vec<Effect>) {
+        m.notify(x, 0, 1000, &[], "DP-1")
+    }
+
+    fn keys(m: &Model) -> Vec<String> {
+        m.state().popups.iter().map(|p| p.key.clone()).collect()
+    }
+
+    #[test]
+    fn arrival_lands_in_history_and_toast() {
+        let mut m = Model::new();
+        let (id, fx) = post(&mut m, n("Teams", "Ana", "hi"));
+        assert_eq!(id, 1);
+        assert!(fx.is_empty());
+        let s = m.state();
+        assert_eq!(s.list.len(), 1);
+        assert_eq!(s.list[0].received_at, 1000);
+        assert_eq!(s.popups.len(), 1);
+        assert_eq!(s.popups[0].screen, "DP-1");
+    }
+
+    #[test]
+    fn same_app_joins_its_pill() {
+        let mut m = Model::new();
+        post(&mut m, n("Teams", "Ana", "1"));
+        post(&mut m, n("Teams", "Bia", "2"));
+        let s = m.state();
+        assert_eq!(s.popups.len(), 1);
+        assert_eq!(s.popups[0].count, 2);
+        assert_eq!(s.popups[0].members[0].summary, "Bia");
+        assert_eq!(s.groups().len(), 1);
+        assert_eq!(s.groups()[0].members.len(), 2);
+    }
+
+    #[test]
+    fn fourth_app_evicts_least_recently_active_not_held() {
+        let mut m = Model::new();
+        m.notify(n("A", "a", ""), 0, 10, &[], "");
+        m.notify(n("B", "b", ""), 0, 20, &[], "");
+        m.notify(n("C", "c", ""), 0, 30, &[], "");
+        // A gets a new message: now B is the least recently active.
+        m.notify(n("A", "a2", ""), 0, 40, &[], "");
+        m.command(Command::HoldPopup { key: "b".into(), screen: "DP-1".into(), held: true }, 0);
+        m.notify(n("D", "d", ""), 0, 50, &[], "");
+        let k = keys(&m);
+        assert_eq!(k.len(), 3);
+        assert!(k.contains(&"b".to_string()), "held pill spared: {k:?}");
+        assert!(!k.contains(&"c".to_string()), "C was the LRA not held: {k:?}");
+        assert_eq!(k[0], "d");
+    }
+
+    #[test]
+    fn replace_same_text_is_quiet_new_text_retoasts_and_freezes_old() {
+        let mut m = Model::new();
+        let (id, _) = m.notify(n("WhatsApp", "Ana", "one"), 0, 10, &[], "");
+        m.command(Command::DismissPopup("whatsapp".into()), 0);
+        // The same text again: in place, no toast.
+        let (rid, _) = m.notify(n("WhatsApp", "Ana", "one"), id, 20, &[], "");
+        assert_eq!(rid, id);
+        assert!(m.state().popups.is_empty());
+        assert_eq!(m.state().list.len(), 1);
+        // New text: toast, moves on top with a new time, old text frozen below.
+        m.notify(n("WhatsApp", "Ana", "two"), id, 30, &[], "");
+        let s = m.state();
+        assert_eq!(s.popups.len(), 1);
+        assert_eq!(s.list.len(), 2);
+        assert_eq!(s.list[0].id, id as Id);
+        assert_eq!(s.list[0].body, "two");
+        assert_eq!(s.list[0].received_at, 30);
+        assert!(s.list[1].frozen && s.list[1].id < 0);
+        assert_eq!(s.list[1].body, "one");
+        assert_eq!(s.list[1].received_at, 10);
+        assert!(s.list[1].actions.is_empty());
+    }
+
+    #[test]
+    fn flipping_between_two_texts_does_not_retoast() {
+        let mut m = Model::new();
+        let (id, _) = m.notify(n("Helpdesk", "t", "A"), 0, 10, &[], "");
+        m.notify(n("Helpdesk", "t", "B"), id, 20, &[], "");
+        m.command(Command::DismissPopup("helpdesk".into()), 0);
+        m.notify(n("Helpdesk", "t", "A"), id, 30, &[], "");
+        m.notify(n("Helpdesk", "t", "B"), id, 40, &[], "");
+        assert!(m.state().popups.is_empty());
+        // A third text does.
+        m.notify(n("Helpdesk", "t", "C"), id, 50, &[], "");
+        assert_eq!(m.state().popups.len(), 1);
+    }
+
+    #[test]
+    fn replace_of_a_dead_id_is_a_new_notification() {
+        let mut m = Model::new();
+        let (id, _) = post(&mut m, n("A", "a", ""));
+        m.close(id, CLOSED);
+        let (id2, _) = m.notify(n("A", "b", ""), id, 20, &[], "");
+        assert_ne!(id2, id);
+        assert_eq!(m.state().list.len(), 2);
+    }
+
+    #[test]
+    fn app_close_keeps_a_frozen_copy_in_place() {
+        let mut m = Model::new();
+        let (a, _) = post(&mut m, n("A", "a", ""));
+        post(&mut m, n("B", "b", ""));
+        let fx = m.close(a, CLOSED);
+        assert_eq!(fx, vec![Effect::Closed { id: a, reason: CLOSED }]);
+        let s = m.state();
+        assert_eq!(s.list.len(), 2);
+        assert!(s.list[1].frozen);
+        assert_eq!(s.list[1].summary, "a");
+        assert_eq!(keys(&m), vec!["b".to_string()], "its toast went");
+        assert!(!m.is_live(a));
+        // Closing it again is a no-op.
+        assert!(m.close(a, CLOSED).is_empty());
+    }
+
+    #[test]
+    fn cap_closes_only_live_ones_and_never_breaks() {
+        let mut m = Model::new();
+        let (first, _) = post(&mut m, n("A", "0", ""));
+        let (second, _) = post(&mut m, n("A", "1", ""));
+        m.close(second, CLOSED); // a frozen copy near the tail
+        let mut closed = Vec::new();
+        for i in 2..60 {
+            let (_, fx) = post(&mut m, n("A", &i.to_string(), ""));
+            closed.extend(fx);
+        }
+        let s = m.state();
+        assert_eq!(s.list.len(), HISTORY_CAP);
+        assert!(closed.contains(&Effect::Closed { id: first, reason: DISMISSED }));
+        assert!(!closed.iter().any(|e| matches!(e, Effect::Closed { id, .. } if *id == second)));
+        // Still alive after the frozen copy fell off.
+        let (_, _) = post(&mut m, n("B", "after", ""));
+        assert_eq!(m.state().list[0].summary, "after");
+        assert_eq!(m.state().list.len(), HISTORY_CAP);
+        assert!(m.store.len() <= HISTORY_CAP + 25, "store garbage collected");
+    }
+
+    #[test]
+    fn replace_with_new_text_respects_the_cap() {
+        let mut m = Model::new();
+        let (id, _) = post(&mut m, n("A", "x", "0"));
+        for i in 1..70 {
+            m.notify(n("A", "x", &i.to_string()), id, i, &[], "");
+        }
+        let s = m.state();
+        assert_eq!(s.list.len(), HISTORY_CAP);
+        assert_eq!(s.list[0].id, id as Id);
+        assert!(m.is_live(id));
+    }
+
+    #[test]
+    fn transient_is_toast_only_and_expires_with_its_toast() {
+        let mut m = Model::new();
+        let mut t = n("A", "t", "");
+        t.transient = true;
+        let (id, _) = post(&mut m, t.clone());
+        assert!(m.state().list.is_empty());
+        assert_eq!(m.state().popups.len(), 1);
+        let fx = m.command(Command::DismissPopup("a".into()), 0);
+        assert_eq!(fx, vec![Effect::Closed { id, reason: EXPIRED }]);
+        // No toast at all (DND): expired right away.
+        m.command(Command::SetDnd(true), 0);
+        let (id2, fx) = post(&mut m, t);
+        assert_eq!(fx, vec![Effect::Closed { id: id2, reason: EXPIRED }]);
+    }
+
+    #[test]
+    fn dnd_and_mute_silence_toasts_not_history_with_holes() {
+        let mut m = Model::new();
+        m.command(Command::SetDnd(true), 0);
+        post(&mut m, n("Teams", "a", ""));
+        assert!(m.state().popups.is_empty());
+        assert_eq!(m.state().list.len(), 1);
+        let mut sys = n("System", "Battery 5%", "");
+        sys.urgency = Urgency::Critical;
+        post(&mut m, sys.clone());
+        assert_eq!(keys(&m), vec!["system".to_string()]);
+        let mut pierce = n("Calendar", "now", "");
+        pierce.hints.insert("x-lume-pierce".into(), Hint::Bool(true));
+        post(&mut m, pierce);
+        assert_eq!(m.state().popups.len(), 2);
+        // Muted app.
+        m.command(Command::SetDnd(false), 0);
+        m.notify(n("Discord", "x", ""), 0, 0, &["discord".into()], "");
+        assert_eq!(m.state().popups.len(), 2);
+        // Quiet never toasts.
+        let mut q = n("Q", "q", "");
+        q.hints.insert("x-lume-quiet".into(), Hint::Bool(true));
+        post(&mut m, q);
+        assert_eq!(m.state().popups.len(), 2);
+        assert_eq!(m.state().list.len(), 5);
+    }
+
+    #[test]
+    fn dismiss_and_group_and_clear() {
+        let mut m = Model::new();
+        let (a, _) = post(&mut m, n("A", "a", ""));
+        let (b, _) = post(&mut m, n("B", "b", ""));
+        let (b2, _) = post(&mut m, n("B", "b2", ""));
+        let fx = m.command(Command::Dismiss(a as Id), 0);
+        assert_eq!(fx, vec![Effect::Closed { id: a, reason: DISMISSED }]);
+        assert_eq!(keys(&m), vec!["b".to_string()]);
+        let fx = m.command(Command::DismissGroup("b".into()), 0);
+        assert_eq!(fx.len(), 2);
+        assert!(fx.contains(&Effect::Closed { id: b, reason: DISMISSED }));
+        assert!(fx.contains(&Effect::Closed { id: b2, reason: DISMISSED }));
+        assert!(m.state().list.is_empty() && m.state().popups.is_empty());
+        post(&mut m, n("C", "c", ""));
+        m.command(Command::ClearAll, 0);
+        assert_eq!(m.state(), State { holds: m.state().holds, ..State::default() });
+    }
+
+    #[test]
+    fn drop_popup_member_keeps_history() {
+        let mut m = Model::new();
+        let (a, _) = post(&mut m, n("A", "a", ""));
+        post(&mut m, n("A", "a2", ""));
+        m.command(Command::DropPopupMember("a".into(), a as Id), 0);
+        let s = m.state();
+        assert_eq!(s.popups[0].count, 1);
+        assert_eq!(s.popups[0].members.len(), 1);
+        assert_eq!(s.list.len(), 2);
+    }
+
+    #[test]
+    fn activate_invokes_default_then_focuses_and_freezes_non_resident() {
+        let mut m = Model::new();
+        let (id, _) = post(&mut m, n("Teams", "a", ""));
+        let fx = m.command(Command::Activate(id as Id), 0);
+        assert_eq!(fx[0], Effect::ActionInvoked { id, action: "default".into() });
+        assert_eq!(fx[1], Effect::Closed { id, reason: DISMISSED });
+        assert!(matches!(fx[2], Effect::Focus(_)));
+        let s = m.state();
+        assert!(s.list[0].frozen, "stays in history as a frozen copy");
+        assert!(s.popups.is_empty());
+        // A frozen copy still focuses, with no action.
+        let fx = m.command(Command::Activate(s.list[0].id), 0);
+        assert!(matches!(fx.as_slice(), [Effect::Focus(_)]));
+    }
+
+    #[test]
+    fn resident_stays_live_after_its_action() {
+        let mut m = Model::new();
+        let mut r = n("A", "a", "");
+        r.resident = true;
+        let (id, _) = post(&mut m, r);
+        let fx = m.command(Command::InvokeAction(id as Id, "default".into()), 0);
+        assert_eq!(fx, vec![Effect::ActionInvoked { id, action: "default".into() }]);
+        assert!(m.is_live(id));
+    }
+
+    #[test]
+    fn screenshots_open_and_hold() {
+        let mut m = Model::new();
+        let mut s = n("Screenshot", "Saved", "");
+        s.hints.insert("x-lume-shot".into(), Hint::Str("image".into()));
+        s.hints.insert("image-path".into(), Hint::Str("/tmp/s.png".into()));
+        m.command(Command::HoldShotToasts(true), 0);
+        let (id, _) = post(&mut m, s);
+        assert!(m.state().popups.is_empty());
+        let fx = m.command(Command::Activate(id as Id), 0);
+        assert_eq!(fx, vec![Effect::ShotOpen("/tmp/s.png".into())]);
+        m.command(Command::DismissShotsOf("/tmp/s.png".into()), 0);
+        assert!(m.state().list.is_empty());
+    }
+}

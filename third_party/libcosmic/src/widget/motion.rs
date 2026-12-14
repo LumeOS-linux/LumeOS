@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MPL-2.0
+//! lume: draws its content faded, moved and scaled, in place, for animations
+//! (a popover or dialog fading and settling in). Layout and input are the
+//! content's own; only the drawing moves, so nothing jumps when it ends.
+
+use iced_core::event::Event;
+use iced_core::widget::{Operation, Tree, tree};
+use iced_core::{
+    Clipboard, Element, Layout, Length, Rectangle, Shell, Size, Transformation, Vector, Widget,
+    layout, mouse, overlay, renderer,
+};
+
+/// Wraps `content` so it can be drawn faded, moved and scaled.
+pub fn motion<'a, Message, Theme, E>(content: E) -> Motion<'a, Message, Theme, crate::Renderer>
+where
+    E: Into<Element<'a, Message, Theme, crate::Renderer>>,
+{
+    Motion { content: content.into(), opacity: 1.0, offset: Vector::ZERO, scale: 1.0 }
+}
+
+#[allow(missing_debug_implementations)]
+pub struct Motion<'a, Message, Theme, Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+    opacity: f32,
+    offset: Vector,
+    scale: f32,
+}
+
+impl<Message, Theme, Renderer> Motion<'_, Message, Theme, Renderer> {
+    /// The alpha the whole content is drawn with, 0 to 1.
+    #[must_use]
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self
+    }
+
+    /// How far the drawing is moved from its place.
+    #[must_use]
+    pub fn offset(mut self, offset: Vector) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// The scale of the drawing around its center.
+    #[must_use]
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for Motion<'_, Message, Theme, Renderer>
+where
+    Renderer: iced_core::Renderer,
+{
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        self.content.as_widget_mut().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if self.opacity <= 0.001 {
+            return;
+        }
+        let still = self.offset == Vector::ZERO && (self.scale - 1.0).abs() < 0.0005;
+        let draw = |renderer: &mut Renderer| {
+            if still {
+                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+                return;
+            }
+            let c = layout.bounds().center();
+            let transformation = Transformation::translate(c.x + self.offset.x, c.y + self.offset.y)
+                * Transformation::scale(self.scale)
+                * Transformation::translate(-c.x, -c.y);
+            // The viewport grows so a moved or grown drawing is not culled.
+            let viewport = viewport.expand(64.0);
+            renderer.with_transformation(transformation, |renderer| {
+                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &viewport);
+            });
+        };
+        if self.opacity >= 0.999 {
+            draw(renderer);
+        } else {
+            renderer.with_opacity(self.opacity, draw);
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(tree, layout, renderer, viewport, translation)
+    }
+
+    fn drag_destinations(
+        &self,
+        state: &Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        dnd_rectangles: &mut iced_core::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(state, layout, renderer, dnd_rectangles);
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, state, cursor)
+    }
+}
+
+impl<'a, Message: 'a, Theme: 'a> From<Motion<'a, Message, Theme, crate::Renderer>>
+    for Element<'a, Message, Theme, crate::Renderer>
+{
+    fn from(motion: Motion<'a, Message, Theme, crate::Renderer>) -> Self {
+        Element::new(motion)
+    }
+}

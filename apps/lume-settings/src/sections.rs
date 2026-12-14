@@ -1,0 +1,185 @@
+//! The sections of the sidebar: id (the deep-link name), label, group,
+//! search keywords, the glyph of its tile (an SF Symbol, else a WhiteSur
+//! symbolic) and the tile's color.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Group {
+    /// Wi-Fi, Bluetooth, Network, Power (Tahoe's first block).
+    Connect,
+    /// General, Appearance, Multitasking (Desktop & Dock), Displays, Wallpapers.
+    System,
+    /// Notifications, Sound.
+    Alerts,
+    /// Keyboard, Mouse & Touchpad.
+    Input,
+    /// lume's own pages, with no Tahoe pane: Window Decorations, Shortcuts.
+    Lume,
+    /// General's pages (About, Storage, Date & Time, Applications, Default
+    /// Apps): not in the sidebar, only in General and in search results.
+    InGeneral,
+}
+
+impl Group {
+    pub const ORDER: [Group; 6] = [Group::Connect, Group::System, Group::Alerts, Group::Input, Group::Lume, Group::InGeneral];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    General,
+    Appearance,
+    Wallpapers,
+    Decorations,
+    Shortcuts,
+    Multitasking,
+    Displays,
+    Audio,
+    Keyboard,
+    Mouse,
+    Wifi,
+    Network,
+    Bluetooth,
+    Storage,
+    Power,
+    DateTime,
+    Applications,
+    Defaults,
+    Notifications,
+    About,
+}
+
+pub struct Info {
+    pub section: Section,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub group: Group,
+    pub keywords: &'static [&'static str],
+    /// Relative to /usr/share/icons/WhiteSur/: the tile's glyph when there
+    /// is no SF Symbol for it (Bluetooth, Window Decorations, Shortcuts).
+    pub symbolic: &'static str,
+    /// The SF Symbol on its tile (lume_ui::symbol), as the Tahoe's pane;
+    /// empty: `symbolic`.
+    pub sf: &'static str,
+    /// The tile's color (its gradient's foot), the Tahoe pane's.
+    pub tint: u32,
+}
+
+use Group::*;
+use Section::*;
+
+/// In the Tahoe's order (System Settings), lume's own pages last; the
+/// sidebar shows them by group, in this order within each group.
+pub const ALL: &[Info] = &[
+    Info { section: Wifi, id: "wifi", label: "Wi-Fi", group: Connect, keywords: &["network", "wireless", "internet"], symbolic: "devices/symbolic/network-wireless-symbolic.svg", sf: "wifi", tint: 0x2F7CF6 },
+    Info { section: Bluetooth, id: "bluetooth", label: "Bluetooth", group: Connect, keywords: &["devices", "pair", "wireless"], symbolic: "apps/symbolic/org.gnome.Settings-bluetooth-symbolic.svg", sf: "", tint: 0x2F7CF6 },
+    Info { section: Network, id: "network", label: "Network", group: Connect, keywords: &["ethernet", "wired", "vpn", "proxy", "internet"], symbolic: "apps/symbolic/org.gnome.Settings-network-symbolic.svg", sf: "network", tint: 0x0EA5E9 },
+    Info { section: Power, id: "power", label: "Power", group: Connect, keywords: &["battery", "suspend", "sleep", "idle", "screen off", "energy"], symbolic: "apps/symbolic/org.gnome.Settings-power-symbolic.svg", sf: "battery.100percent", tint: 0x22C55E },
+    Info { section: General, id: "general", label: "General", group: System, keywords: &["system", "about", "storage", "date", "time", "applications", "default apps", "login"], symbolic: "apps/symbolic/preferences-system-details-symbolic.svg", sf: "gearshape.fill", tint: 0x64748B },
+    Info { section: Appearance, id: "appearance", label: "Appearance", group: System, keywords: &["theme", "color", "font", "icon", "cursor", "dark", "accent", "animations"], symbolic: "apps/symbolic/org.gnome.Settings-appearance-symbolic.svg", sf: "circle.lefthalf.filled", tint: 0x6366F1 },
+    Info { section: Multitasking, id: "multitasking", label: "Desktop & Dock", group: System, keywords: &["dock", "autohide", "magnification", "minimize", "icon size", "workspaces", "dwindle", "split", "layout", "virtual desktops"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "menubar.dock.rectangle", tint: 0x5E5CE6 },
+    Info { section: Displays, id: "displays", label: "Displays", group: System, keywords: &["monitor", "screen", "resolution", "scale", "brightness", "night light", "refresh"], symbolic: "apps/symbolic/org.gnome.Settings-display-symbolic.svg", sf: "sun.max.fill", tint: 0x2563EB },
+    Info { section: Wallpapers, id: "wallpapers", label: "Wallpapers", group: System, keywords: &["wallpaper", "background", "desktop", "image", "picture", "folder"], symbolic: "places/symbolic/folder-pictures-symbolic.svg", sf: "photo.on.rectangle", tint: 0x06B6D4 },
+    Info { section: Notifications, id: "notifications", label: "Notifications", group: Alerts, keywords: &["dnd", "do not disturb", "popups", "alerts", "suppress"], symbolic: "apps/symbolic/org.gnome.Settings-notifications-symbolic.svg", sf: "bell.badge.fill", tint: 0xEF4444 },
+    Info { section: Audio, id: "audio", label: "Sound", group: Alerts, keywords: &["volume", "speaker", "microphone", "input", "output", "mic"], symbolic: "apps/symbolic/org.gnome.Settings-sound-symbolic.svg", sf: "speaker.wave.3.fill", tint: 0xF43F5E },
+    Info { section: Keyboard, id: "keyboard", label: "Keyboard", group: Input, keywords: &["layout", "repeat", "numlock", "input", "language"], symbolic: "apps/symbolic/org.gnome.Settings-keyboard-symbolic.svg", sf: "keyboard", tint: 0x64748B },
+    Info { section: Mouse, id: "mouse", label: "Mouse & Touchpad", group: Input, keywords: &["pointer", "sensitivity", "touchpad", "trackpad", "click", "scroll"], symbolic: "apps/symbolic/org.gnome.Settings-mouse-symbolic.svg", sf: "computermouse.fill", tint: 0x64748B },
+    Info { section: Decorations, id: "decorations", label: "Window Decorations", group: Lume, keywords: &["gaps", "rounding", "opacity", "border", "corners"], symbolic: "actions/symbolic/window-symbolic.svg", sf: "", tint: 0x7C3AED },
+    Info { section: Shortcuts, id: "shortcuts", label: "Keyboard Shortcuts", group: Lume, keywords: &["keybinds", "hotkeys", "shortcuts", "bindings"], symbolic: "apps/symbolic/preferences-desktop-keyboard-shortcuts-symbolic.svg", sf: "", tint: 0x475569 },
+    Info { section: About, id: "about", label: "About", group: InGeneral, keywords: &["system", "kernel", "hardware", "cpu", "gpu", "memory", "version"], symbolic: "apps/symbolic/org.gnome.Settings-about-symbolic.svg", sf: "info.circle", tint: 0x64748B },
+    Info { section: Storage, id: "storage", label: "Storage", group: InGeneral, keywords: &["disk", "drive", "mount", "space"], symbolic: "devices/symbolic/drive-harddisk-symbolic.svg", sf: "externaldrive.fill", tint: 0x64748B },
+    Info { section: DateTime, id: "datetime", label: "Date & Time", group: InGeneral, keywords: &["timezone", "clock", "ntp", "24 hour", "calendar"], symbolic: "apps/symbolic/org.gnome.Settings-time-symbolic.svg", sf: "clock.fill", tint: 0x2F7CF6 },
+    Info { section: Applications, id: "applications", label: "Applications", group: InGeneral, keywords: &["apps", "installed", "programs", "launch", "software", "default apps"], symbolic: "apps/symbolic/org.gnome.Settings-applications-symbolic.svg", sf: "square.grid.2x2", tint: 0xF59E0B },
+    Info { section: Defaults, id: "defaults", label: "Default Apps", group: InGeneral, keywords: &["browser", "mail", "pdf", "file manager", "mime", "associations"], symbolic: "apps/symbolic/org.gnome.Settings-default-apps-symbolic.svg", sf: "app", tint: 0x64748B },
+];
+
+impl Section {
+    pub fn info(self) -> &'static Info {
+        ALL.iter().find(|i| i.section == self).expect("every section is in ALL")
+    }
+
+    pub fn from_id(id: &str) -> Option<Section> {
+        let id = match id {
+            "default-apps" => "defaults",
+            "date-time" => "datetime",
+            "sound" => "audio",
+            other => other,
+        };
+        ALL.iter().find(|i| i.id == id).map(|i| i.section)
+    }
+
+    /// The page this one lives in (General's pages), if any.
+    pub fn parent(self) -> Option<Section> {
+        (self.info().group == Group::InGeneral).then_some(Section::General)
+    }
+
+    /// The sidebar row that stands for this page: itself, or its parent.
+    pub fn sidebar_row(self) -> Section {
+        self.parent().unwrap_or(self)
+    }
+}
+
+/// The sections as the sidebar lists them.
+#[cfg(test)]
+fn sidebar_order() -> impl Iterator<Item = Section> {
+    Group::ORDER
+        .into_iter()
+        .filter(|&g| g != Group::InGeneral)
+        .flat_map(|g| ALL.iter().filter(move |i| i.group == g).map(|i| i.section))
+}
+
+impl Info {
+    /// Search by label or keyword, case-insensitive substring.
+    pub fn matches(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        q.is_empty() || self.label.to_lowercase().contains(&q) || self.keywords.iter().any(|k| k.contains(&q))
+    }
+}
+
+/// The sections matching `query`, by group, groups in order (empty groups
+/// left out). General's pages show only while searching.
+pub fn filtered(query: &str) -> Vec<(Group, Vec<&'static Info>)> {
+    let searching = !query.trim().is_empty();
+    Group::ORDER
+        .into_iter()
+        .filter(|&g| searching || g != Group::InGeneral)
+        .map(|g| (g, ALL.iter().filter(|i| i.group == g && i.matches(query)).collect::<Vec<_>>()))
+        .filter(|(_, v)| !v.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_by_keyword_and_label() {
+        let hits: Vec<_> = filtered("volume").into_iter().flat_map(|(_, v)| v).map(|i| i.id).collect();
+        assert_eq!(hits, ["audio"]);
+        assert!(filtered("zzz").is_empty());
+        // General's pages are left out of the plain sidebar, found by name.
+        let sub = ALL.iter().filter(|i| i.group == Group::InGeneral).count();
+        assert_eq!(sub, 5);
+        assert_eq!(filtered("").iter().map(|(_, v)| v.len()).sum::<usize>(), ALL.len() - sub);
+        let hits: Vec<_> = filtered("storage").into_iter().flat_map(|(_, v)| v).map(|i| i.id).collect();
+        assert!(hits.contains(&"storage"));
+        assert_eq!(Section::from_id("about"), Some(Section::About));
+        assert_eq!(Section::from_id("default-apps"), Some(Section::Defaults));
+    }
+
+    #[test]
+    fn every_sf_symbol_is_mapped() {
+        for i in ALL.iter().filter(|i| !i.sf.is_empty()) {
+            assert!(lume_ui::symbol::Symbol::named(i.sf).is_some(), "{} has no symbol {}", i.id, i.sf);
+        }
+    }
+
+    #[test]
+    fn general_pages_sit_under_general() {
+        for s in [Section::About, Section::Storage, Section::DateTime, Section::Applications, Section::Defaults] {
+            assert_eq!(s.parent(), Some(Section::General));
+            assert_eq!(s.sidebar_row(), Section::General);
+        }
+        let order: Vec<_> = sidebar_order().map(|s| s.info().id).collect();
+        assert_eq!(&order[..5], ["wifi", "bluetooth", "network", "power", "general"]);
+        assert_eq!(&order[order.len() - 2..], ["decorations", "shortcuts"]);
+    }
+}

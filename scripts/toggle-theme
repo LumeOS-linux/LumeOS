@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+#
+# toggle-theme — switch the LumeOS desktop between light and dark modes live.
+#
+#   toggle-theme            toggle
+#   toggle-theme dark       force dark
+#   toggle-theme light      force light
+#   toggle-theme apply      re-apply the current mode (e.g. at login)
+#   toggle-theme borders    re-apply only the Hyprland border colors
+#   toggle-theme status     print "dark" or "light"
+#
+#   -q, --quiet             no stdout
+#       --no-notify         no desktop notification
+
+set -uo pipefail
+
+# ---------------------------------------------------------------- config ----
+
+readonly DARK_BORDER_ACTIVE_1="82dcccff"
+readonly DARK_BORDER_ACTIVE_2="007d6fff"
+readonly DARK_BORDER_INACTIVE="798bb2ff"
+readonly LIGHT_BORDER_ACTIVE_1="00aa84ff"
+readonly LIGHT_BORDER_ACTIVE_2="007d6fff"
+readonly LIGHT_BORDER_INACTIVE="b8c0d0ff"
+readonly BORDER_ANGLE=45
+
+readonly KITTY_DIR="$HOME/.config/kitty"
+readonly HYPR_COLORS="$HOME/.config/hypr/config/colors.lua"
+readonly VSCODE_SETTINGS="$HOME/.config/Code/User/settings.json"
+readonly OBSIDIAN_REGISTRY="$HOME/.config/obsidian/obsidian.json"
+readonly KDEGLOBALS="$HOME/.config/kdeglobals"
+
+readonly ICONS_DARK="lume-tahoe-dark"
+readonly ICONS_LIGHT="lume-tahoe-light"
+
+readonly GTK_DARK="Adwaita"
+readonly GTK_LIGHT="Adwaita"
+readonly GTK4_USER_CSS=0
+
+readonly KVANTUM_CONF="$HOME/.config/Kvantum/kvantum.kvconfig"
+readonly KVANTUM_DARK="KvLibadwaitaDark"
+readonly KVANTUM_LIGHT="KvLibadwaita"
+
+readonly SHELL_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos/settings.json"
+readonly STATE="${XDG_STATE_HOME:-$HOME/.local/state}/theme-mode"
+
+readonly MARK_BEGIN="-- >>> toggle-theme: managed block, rewritten on every switch >>>"
+readonly MARK_END="-- <<< toggle-theme: end managed block <<<"
+
+# ----------------------------------------------------------------- utils ----
+
+QUIET=0
+NOTIFY=1
+WARNINGS=()
+
+say()  { (( QUIET )) || printf '%s\n' "$*"; }
+warn() { WARNINGS+=("$*"); printf 'toggle-theme: %s\n' "$*" >&2; }
+
+backup_once() {
+    local f=$1
+    [[ -f $f && ! -e "$f.orig" ]] && cp -p -- "$f" "$f.orig"
+    return 0
+}
+
+apply_wallpaper() {
+    local w="$HOME/.config/hypr/scripts/wallpaper.sh"
+    [[ -x $w ]] || return 0
+    setsid -f "$w" sync >/dev/null 2>&1
+}
+
+module() {
+    local name=$1; shift
+    "$@" || warn "module '$name' failed (exit $?)"
+}
+
+usage() { sed -n '3,14p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# ----------------------------------------------------------- mode plumbing --
+
+current_mode() {
+    local cs
+    cs=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null) || cs=""
+    case "$cs" in
+        *prefer-dark*)  echo dark  ;;
+        *prefer-light*) echo light ;;
+        *)
+            if [[ -r $STATE ]] && read -r m < "$STATE" && [[ $m == dark || $m == light ]]
+            then echo "$m"; else echo light; fi ;;
+    esac
+}
+
+gtk_theme_exists() {
+    local n=$1 d
+    [[ $n == Adwaita ]] && return 0
+    for d in "$HOME/.themes" "${XDG_DATA_HOME:-$HOME/.local/share}/themes" /usr/share/themes; do
+        [[ -d "$d/$n" ]] && return 0
+    done
+    return 1
+}
+
+pick_gtk_theme() {
+    local c
+    if [[ $MODE == dark ]]; then
+        for c in "$GTK_DARK" adw-gtk3-dark Adwaita-dark; do gtk_theme_exists "$c" && { echo "$c"; return; }; done
+    else
+        for c in "$GTK_LIGHT" adw-gtk3 Adwaita; do gtk_theme_exists "$c" && { echo "$c"; return; }; done
+    fi
+    echo Adwaita
+}
+
+icon_theme_exists() {
+    local n=$1 d
+    for d in "$HOME/.icons" "${XDG_DATA_HOME:-$HOME/.local/share}/icons" /usr/share/icons; do
+        [[ -d "$d/$n" ]] && return 0
+    done
+    return 1
+}
+
+pick_icon_theme() {
+    local c
+    if [[ $MODE == dark ]]; then
+        for c in "$ICONS_DARK" MacTahoe-dark WhiteSur-dark breeze-dark Adwaita; do icon_theme_exists "$c" && { echo "$c"; return; }; done
+    else
+        for c in "$ICONS_LIGHT" MacTahoe-light WhiteSur breeze Adwaita; do icon_theme_exists "$c" && { echo "$c"; return; }; done
+    fi
+    echo Adwaita
+}
+
+# ------------------------------------------------------ module: gsettings ----
+
+apply_gsettings() {
+    command -v gsettings >/dev/null || { warn "gsettings not found"; return 1; }
+    local gtk_theme; gtk_theme=$(pick_gtk_theme)
+    gsettings set org.gnome.desktop.interface color-scheme "prefer-$MODE" || return 1
+    gsettings set org.gnome.desktop.interface gtk-theme "$gtk_theme"      || return 1
+}
+
+# ------------------------------------------------------- module: GTK inis ----
+
+ini_set() {
+    local f=$1 k=$2 v=$3 tmp
+    [[ -f $f ]] || { mkdir -p -- "$(dirname -- "$f")"; printf '[Settings]\n' > "$f"; }
+    grep -q '^\[Settings\]' "$f" || printf '[Settings]\n' >> "$f"
+    tmp=$(mktemp) || return 1
+    if grep -qE "^[[:space:]]*${k}[[:space:]]*=" "$f"; then
+        sed -E "s|^[[:space:]]*${k}[[:space:]]*=.*|${k}=${v}|" "$f" > "$tmp"
+    else
+        awk -v k="$k" -v v="$v" '
+            {print}
+            /^\[Settings\]/ && !seen {print k "=" v; seen=1}
+        ' "$f" > "$tmp"
+    fi
+    mv -f -- "$tmp" "$f"
+}
+
+apply_gtk_ini() {
+    local prefer_dark gtk_theme
+    [[ $MODE == dark ]] && prefer_dark=1 || prefer_dark=0
+    gtk_theme=$(pick_gtk_theme)
+    local f
+    for f in "$HOME/.config/gtk-3.0/settings.ini" "$HOME/.config/gtk-4.0/settings.ini"; do
+        backup_once "$f"
+        ini_set "$f" gtk-theme-name "$gtk_theme"                      || return 1
+        ini_set "$f" gtk-application-prefer-dark-theme "$prefer_dark" || return 1
+    done
+}
+
+# ---------------------------------------------------------- module: kitty ----
+
+apply_kitty() {
+    command -v kitty >/dev/null || return 0
+    local theme="$KITTY_DIR/themes/adwaita-$MODE.conf"
+    [[ -f $theme ]] || return 0
+    mkdir -p -- "$KITTY_DIR/themes"
+    ln -sfn "themes/adwaita-$MODE.conf" "$KITTY_DIR/current-theme.conf" || return 1
+    pkill -USR1 -x kitty 2>/dev/null || true
+    return 0
+}
+
+# ---------------------------------------------------------- module: cosmic ----
+# LumeOS native apps (bar, launcher, settings, files, terminal, editor, viewer,
+# player) use libcosmic and watch cosmic-config's Theme.Mode/is_dark live.
+
+apply_cosmic() {
+    local dir="$HOME/.config/cosmic/com.system76.CosmicTheme.Mode/v1"
+    mkdir -p -- "$dir" || return 1
+    local val; [[ $MODE == dark ]] && val=true || val=false
+    printf '%s' "$val" > "$dir/.is_dark.tmp" && mv -f -- "$dir/.is_dark.tmp" "$dir/is_dark"
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/lumeos"
+    mkdir -p -- "$cache_dir" 2>/dev/null || true
+    printf '%s\n' "$MODE" > "$cache_dir/.color-scheme.tmp" && mv -f -- "$cache_dir/.color-scheme.tmp" "$cache_dir/color-scheme" || true
+}
+
+# ------------------------------------------------------- module: Hyprland ----
+
+hypr_write_colors_lua() {
+    [[ -f $HYPR_COLORS ]] || { warn "not found: $HYPR_COLORS"; return 1; }
+    backup_once "$HYPR_COLORS"
+    local tmp body
+    tmp=$(mktemp) || return 1
+    awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
+        index($0, b) == 1 {skip=1}
+        !skip {print}
+        index($0, e) == 1 {skip=0}
+    ' "$HYPR_COLORS" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+
+    body=$(printf '%s\nTHEME_MODE      = "%s"\nBORDER_ACTIVE_1 = "rgba(%s)"\nBORDER_ACTIVE_2 = "rgba(%s)"\nBORDER_ANGLE    = %s\nBORDER_INACTIVE = "rgba(%s)"\n%s' \
+        "$MARK_BEGIN" "$MODE" "$A1" "$A2" "$BORDER_ANGLE" "$INACT" "$MARK_END")
+
+    printf '%s\n\n%s\n' "$(< "$tmp")" "$body" > "$tmp.new" && mv -f -- "$tmp.new" "$HYPR_COLORS"
+    local rc=$?; rm -f -- "$tmp" "$tmp.new"; return $rc
+}
+
+apply_hyprland() {
+    hypr_write_colors_lua || return 1
+    command -v hyprctl >/dev/null || return 0
+    [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] || return 0
+    local out
+    out=$(hyprctl reload config-only 2>&1)
+    [[ $out == ok ]] || { warn "hyprctl reload said: $out"; return 1; }
+}
+
+# ---------------------------------------------------------- module: icons ----
+
+apply_icons() {
+    local icons rc=0 f
+    icons=$(pick_icon_theme)
+
+    if command -v gsettings >/dev/null; then
+        gsettings set org.gnome.desktop.interface icon-theme "$icons" || rc=1
+    else
+        warn "gsettings not found; icon theme not published to portal"
+    fi
+
+    for f in "$HOME/.config/gtk-3.0/settings.ini" "$HOME/.config/gtk-4.0/settings.ini"; do
+        backup_once "$f"
+        ini_set "$f" gtk-icon-theme-name "$icons" || rc=1
+    done
+
+    if [[ -f $KDEGLOBALS ]] && command -v python3 >/dev/null; then
+        backup_once "$KDEGLOBALS"
+        python3 - "$KDEGLOBALS" "$icons" <<'PY' || rc=1
+import configparser, os, sys, tempfile
+path, icons = sys.argv[1], sys.argv[2]
+c = configparser.ConfigParser(strict=False, interpolation=None)
+c.optionxform = str
+if os.path.exists(path):
+    c.read(path, encoding="utf-8")
+if not c.has_section("Icons"):
+    c.add_section("Icons")
+c["Icons"]["Theme"] = icons
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    c.write(f, space_around_delimiters=False)
+os.replace(tmp, path)
+PY
+    fi
+
+    return $rc
+}
+
+# ----------------------------------------------------------- module: gtk4 ----
+
+theme_dir() {
+    local d
+    for d in "$HOME/.themes" "${XDG_DATA_HOME:-$HOME/.local/share}/themes" /usr/share/themes; do
+        [[ -f "$d/$1/gtk-4.0/gtk.css" ]] && { echo "$d/$1"; return 0; }
+    done
+    return 1
+}
+
+apply_gtk4() {
+    local light dark n dst="$HOME/.config/gtk-4.0" out
+    if (( ! GTK4_USER_CSS )); then
+        [[ -f $dst/gtk.css ]] && head -1 "$dst/gtk.css" | grep -q "^/\* generated by gtk4-dual-theme" && mv -f -- "$dst/gtk.css" "$dst/gtk.css.off"
+        return 0
+    fi
+    light=$(theme_dir "$GTK_LIGHT") && dark=$(theme_dir "$GTK_DARK") || return 0
+    out="$dst/gtk.css"
+    mkdir -p -- "$dst"
+    for n in gtk.css gtk-dark.css assets windows-assets; do
+        [[ -L "$dst/$n" ]] && rm -f -- "$dst/$n"
+    done
+    if [[ ! -f $out || $out -ot "$light/gtk-4.0/gtk.css" || $out -ot "$dark/gtk-4.0/gtk.css" ]] \
+       || ! grep -q "gtk4-dual-theme.*/$GTK_LIGHT .*/$GTK_DARK " "$out"; then
+        [[ -f $out ]] && ! grep -q gtk4-dual-theme "$out" && mv -- "$out" "$out.pre-toggle-theme"
+        "$HOME/.local/bin/gtk4-dual-theme" "$light" "$dark" "$out" || return 1
+    fi
+}
+
+# -------------------------------------------------------- module: kvantum ----
+
+apply_kvantum() {
+    [[ -d "$HOME/.config/Kvantum" ]] || return 0
+    local rest=""
+    [[ -f $KVANTUM_CONF ]] && rest=$(awk '/^\[/{keep=($0!="[General]")} keep' "$KVANTUM_CONF")
+    { printf '[General]\ntheme=%s\n' \
+        "$([[ $MODE == dark ]] && echo "$KVANTUM_DARK" || echo "$KVANTUM_LIGHT")"
+      if [[ -n $rest ]]; then printf '\n%s\n' "$rest"; fi; } > "$KVANTUM_CONF.tmp" && mv -- "$KVANTUM_CONF.tmp" "$KVANTUM_CONF"
+}
+
+# -------------------------------------------------------- module: VS Code ----
+
+apply_vscode() {
+    [[ -f $VSCODE_SETTINGS ]] || return 0
+    command -v jq >/dev/null || { warn "jq not found; skipped VS Code"; return 0; }
+    if ! jq -e . "$VSCODE_SETTINGS" >/dev/null 2>&1; then
+        warn "VS Code settings.json isn't strict JSON; left untouched"
+        return 0
+    fi
+    local want tmp
+    want=$(jq -r --arg m "$MODE" '
+        if $m == "dark"
+        then (.["workbench.preferredDarkColorTheme"]  // "Dark Modern")
+        else (.["workbench.preferredLightColorTheme"] // "Light Modern") end' "$VSCODE_SETTINGS")
+
+    tmp=$(mktemp) || return 1
+    jq --arg t "$want" '
+          .["window.autoDetectColorScheme"] = true
+        | .["workbench.colorTheme"] = $t
+    ' "$VSCODE_SETTINGS" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+
+    if cmp -s -- "$tmp" "$VSCODE_SETTINGS"; then rm -f -- "$tmp"; return 0; fi
+    backup_once "$VSCODE_SETTINGS"
+    mv -f -- "$tmp" "$VSCODE_SETTINGS"
+}
+
+# ------------------------------------------------------- module: Obsidian ----
+
+apply_obsidian() {
+    [[ -f $OBSIDIAN_REGISTRY ]] || return 0
+    command -v jq >/dev/null || return 0
+    local vault f tmp
+    while IFS= read -r vault; do
+        [[ -n $vault ]] || continue
+        f="$vault/.obsidian/appearance.json"
+        [[ -f $f ]] || continue
+        jq -e . "$f" >/dev/null 2>&1 || { warn "bad JSON, skipped: $f"; continue; }
+        tmp=$(mktemp) || continue
+        jq 'del(.baseTheme) | .theme = "system"' "$f" > "$tmp" || { rm -f -- "$tmp"; continue; }
+        if cmp -s -- "$tmp" "$f"; then rm -f -- "$tmp"; continue; fi
+        backup_once "$f"
+        mv -f -- "$tmp" "$f"
+    done < <(jq -r '.vaults // {} | to_entries[] | .value.path // empty' "$OBSIDIAN_REGISTRY" 2>/dev/null)
+}
+
+# --------------------------------------------- LumeOS border color lookup ----
+
+shell_border() {
+    local mode=$1 role=$2 hex
+    [[ -f $SHELL_SETTINGS ]] || return 0
+    command -v jq >/dev/null || return 0
+    hex=$(jq -r --arg m "$mode" --arg r "$role" \
+        '.border_colors[$m][$r] // empty' "$SHELL_SETTINGS" 2>/dev/null) || return 0
+    [[ $hex =~ ^#?[0-9a-fA-F]{6}$ ]] || return 0
+    printf '%sff' "${hex#\#}"
+}
+
+# ------------------------------------------------------------------ main ----
+
+ACTION=""
+for arg in "$@"; do
+    case "$arg" in
+        dark|light|toggle|apply|status|borders) ACTION=$arg ;;
+        -q|--quiet)   QUIET=1 ;;
+        --no-notify)  NOTIFY=0 ;;
+        -h|--help|help) usage; exit 0 ;;
+        *) printf 'toggle-theme: unknown argument: %s\n\n' "$arg" >&2; usage >&2; exit 2 ;;
+    esac
+done
+ACTION=${ACTION:-toggle}
+
+if [[ $ACTION == status ]]; then current_mode; exit 0; fi
+
+case "$ACTION" in
+    dark|light)    MODE=$ACTION ;;
+    apply|borders) MODE=$(current_mode) ;;
+    toggle)        [[ $(current_mode) == dark ]] && MODE=light || MODE=dark ;;
+esac
+readonly MODE
+
+LOCKFILE="${XDG_RUNTIME_DIR:-/tmp}/toggle-theme.lock"
+exec 9>"$LOCKFILE" || true
+flock -w 10 9 2>/dev/null || warn "could not take lock; running anyway"
+
+if [[ $MODE == dark ]]; then
+    A1=$DARK_BORDER_ACTIVE_1;  A2=$DARK_BORDER_ACTIVE_2;  INACT=$DARK_BORDER_INACTIVE
+else
+    A1=$LIGHT_BORDER_ACTIVE_1; A2=$LIGHT_BORDER_ACTIVE_2; INACT=$LIGHT_BORDER_INACTIVE
+fi
+
+_u=$(shell_border "$MODE" active1);  [[ -n $_u ]] && A1=$_u
+_u=$(shell_border "$MODE" active2);  [[ -n $_u ]] && A2=$_u
+_u=$(shell_border "$MODE" inactive); [[ -n $_u ]] && INACT=$_u
+
+if [[ $ACTION == borders ]]; then
+    module hyprland apply_hyprland
+    if (( ${#WARNINGS[@]} )); then
+        say "border refresh ($MODE): ${#WARNINGS[@]} warning(s)"; exit 1
+    fi
+    say "refreshed borders ($MODE)"
+    exit 0
+fi
+
+module gsettings apply_gsettings
+module gtk-ini   apply_gtk_ini
+module kitty     apply_kitty
+module cosmic    apply_cosmic
+module hyprland  apply_hyprland
+module icons     apply_icons
+module gtk4      apply_gtk4
+module kvantum   apply_kvantum
+module vscode    apply_vscode
+module obsidian  apply_obsidian
+module wallpaper apply_wallpaper
+
+mkdir -p -- "$(dirname -- "$STATE")" && printf '%s\n' "$MODE" > "$STATE"
+
+if (( NOTIFY )) && command -v notify-send >/dev/null; then
+    icon=$([[ $MODE == dark ]] && echo weather-clear-night-symbolic || echo weather-clear-symbolic)
+    notify-send -a toggle-theme -i "$icon" -t 2000 "${MODE^} mode" "Switched the desktop to $MODE." 2>/dev/null || true
+fi
+
+if (( ${#WARNINGS[@]} )); then
+    say "switched to $MODE with ${#WARNINGS[@]} warning(s)"
+    exit 1
+fi
+say "switched to $MODE"

@@ -1,0 +1,816 @@
+//! The Android device view (`PhoneView.qml`, `PhoneSwitchRow.qml`, `PhoneBtRow.qml`,
+//! and `ConfirmDialog.qml`): header, status line, radio switches with link-drop
+//! confirmation, Bluetooth audio handoff rows, screen mirror / file send, and Refresh.
+
+use cosmic::Element;
+use cosmic::iced::widget::{stack, text::Wrapping};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector, mouse};
+use cosmic::widget::{self, container, mouse_area, svg, text};
+use lume_shell_core::phones::{self, BtDevice, Phone, Switch, Which};
+use lume_ui::palette;
+use lume_ui::shell::{row, switch};
+
+use crate::glyphs;
+use crate::surfaces::kit::{self, PAD};
+use crate::surfaces::Shared;
+
+use super::rings::{hover_veil, menu_icon_disc, spinner};
+use super::{Msg, ago};
+
+pub fn phone_view<'a>(
+    shared: &Shared<'a>,
+    which: Which,
+    device: &Phone,
+    now_ms: i64,
+    spinner_phase: u8,
+    confirm_pending: Option<(Which, Switch)>,
+    airplane_tip: bool,
+) -> Element<'a, Msg> {
+    let look = &shared.look;
+    let live = device.reachable;
+    let mut col: Vec<Element<'a, Msg>> = Vec::new();
+
+    // Header: title left, battery % right (20 px tall, PAD inset).
+    let mut header_items: Vec<Element<'a, Msg>> = vec![
+        text(device.title().to_string())
+            .size(13)
+            .font(cosmic::font::bold())
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg))
+            .width(Length::Fill)
+            .into(),
+    ];
+    if live && device.battery >= 0 {
+        header_items.push(
+            text(format!("{}%", device.battery))
+                .size(13)
+                .font(cosmic::font::semibold())
+                .wrapping(Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into(),
+        );
+    }
+    col.push(
+        container(widget::row::with_children(header_items).spacing(8).align_y(Alignment::Center))
+            .padding([0, PAD as u16])
+            .height(20)
+            .into(),
+    );
+    col.push(kit::gap(4.0));
+
+    // One status line (wraps up to 2 lines so disconnect reasons stay readable).
+    col.push(
+        container(
+            text(status_line(device, now_ms))
+                .size(12)
+                .wrapping(Wrapping::Word)
+                .class(cosmic::style::Text::Color(look.fg_subtle)),
+        )
+        .padding([0, PAD as u16])
+        .width(Length::Fill)
+        .into(),
+    );
+    col.push(kit::gap(12.0));
+
+    // --- Connectivity ---
+    if live {
+        col.push(kit::divider(look));
+        col.push(kit::gap(8.0));
+        col.push(section_subtle("Connectivity", look.fg_subtle));
+
+        col.push(switch_row(
+            shared,
+            if device.wifi_on { "wifi" } else { "wifi_slash" },
+            "Wi-Fi",
+            wifi_detail(device),
+            device.wifi_on,
+            device.busy == "wifi",
+            spinner_phase,
+            Msg::FlipSwitch(which, Switch::Wifi, !device.wifi_on),
+        ));
+        col.push(switch_row(
+            shared,
+            "signal_cellular_alt",
+            "Mobile data",
+            data_detail(device),
+            device.mobile_data,
+            device.busy == "data",
+            spinner_phase,
+            Msg::FlipSwitch(which, Switch::Data, !device.mobile_data),
+        ));
+
+        let airplane_row = switch_row(
+            shared,
+            "airplane",
+            "Airplane mode",
+            String::new(),
+            device.airplane,
+            device.busy == "airplane",
+            spinner_phase,
+            Msg::FlipSwitch(which, Switch::Airplane, !device.airplane),
+        );
+        col.push(
+            mouse_area(airplane_row)
+                .on_enter(Msg::AirplaneHover(true))
+                .on_exit(Msg::AirplaneHover(false))
+                .into(),
+        );
+        col.push(kit::gap(6.0));
+    }
+
+    // --- Bluetooth (the phone's headsets and watch) ---
+    let bt_shown = device.bt_known || device.bt_loading || !device.bt_error.is_empty();
+    if bt_shown {
+        col.push(kit::divider(look));
+        col.push(kit::gap(8.0));
+
+        let mut bt_header: Vec<Element<'a, Msg>> = vec![
+            text("Bluetooth")
+                .size(11)
+                .font(cosmic::font::semibold())
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .width(Length::Fill)
+                .into(),
+        ];
+        if device.bt_loading {
+            bt_header.push(spinner(11.0, look.fg_subtle, spinner_phase));
+        }
+        col.push(
+            container(widget::row::with_children(bt_header).align_y(Alignment::Center))
+                .padding([0, PAD as u16])
+                .height(18)
+                .align_y(Alignment::Center)
+                .into(),
+        );
+
+        if !device.bt_known && device.bt_error.is_empty() {
+            col.push(
+                container(
+                    text(format!("Reading the {}'s devices…", device.noun))
+                        .size(12)
+                        .class(cosmic::style::Text::Color(look.fg_subtle)),
+                )
+                .padding([0, PAD as u16])
+                .height(32)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+
+        for info in device.bt.iter().filter(|d| d.kind == "audio" || d.kind == "watch") {
+            col.push(bt_row(shared, which, device, info, spinner_phase));
+        }
+
+        if !device.bt_error.is_empty() {
+            col.push(
+                container(
+                    text(device.bt_error.clone())
+                        .size(11)
+                        .wrapping(Wrapping::Word)
+                        .class(cosmic::style::Text::Color(look.danger)),
+                )
+                .padding([4, PAD as u16])
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        col.push(kit::gap(6.0));
+    }
+
+    // --- Mirror Screen & Send File ---
+    let can_send = device.can_send();
+    if live || can_send {
+        col.push(kit::divider(look));
+        col.push(kit::gap(4.0));
+        if live && device.has_mirror {
+            col.push(
+                row::row("Mirror Screen", *look)
+                    .icon(kit::icon("screen_share", 16.0, look.fg))
+                    .on_press(Msg::Mirror(which))
+                    .view(),
+            );
+        }
+        if can_send {
+            let label = if device.sending { "Sending…" } else { "Send File…" };
+            let mut r = row::row(label, *look)
+                .icon(kit::icon("send_to_mobile", 16.0, look.fg))
+                .on_press(Msg::PickSend(which));
+            if device.send_queued > 0 {
+                r = r.detail(format!("{} more waiting", device.send_queued));
+            }
+            col.push(r.view());
+        }
+        col.push(kit::gap(4.0));
+    }
+
+    // --- Footer: Refresh / Try Again + age ---
+    col.push(kit::divider(look));
+    col.push(kit::gap(4.0));
+    let refresh_label = if live || !device.known { "Refresh" } else { "Try Again" };
+    let refresh_detail = if device.in_flight {
+        "Updating…".to_string()
+    } else if device.updated_at <= 0 {
+        String::new()
+    } else {
+        let prefix = if live { "Updated " } else { "Last reached " };
+        format!("{prefix}{}", ago(device.updated_at, now_ms))
+    };
+    let mut footer = row::row(refresh_label, *look)
+        .footer(true)
+        .on_press_maybe((!device.in_flight).then_some(Msg::RefreshPhone(which)));
+    if !refresh_detail.is_empty() {
+        footer = footer.detail(refresh_detail);
+    }
+    col.push(footer.view());
+    col.push(kit::gap(8.0));
+
+    let body: Element<'a, Msg> = container(widget::column::with_children(col))
+        .padding(Padding { top: PAD, right: 0.0, bottom: 0.0, left: 0.0 })
+        .width(Length::Fill)
+        .into();
+
+    let mut layers: Vec<Element<'a, Msg>> = vec![body];
+
+    // Airplane mode hover tooltip: floated below the airplane row so the card never resizes.
+    if airplane_tip && live && confirm_pending.is_none() {
+        let hint = format!(
+            "Turning it on takes the {} off Tailscale: the shell loses it until airplane mode is turned off on the {} itself.",
+            device.noun, device.noun
+        );
+        // Position right under the airplane row (header + status + divider + heading + Wi-Fi + Data + Airplane).
+        let wifi_h = if wifi_detail(device).is_empty() { 32.0 } else { 40.0 };
+        let data_h = if data_detail(device).is_empty() { 32.0 } else { 40.0 };
+        let top_y = PAD + 20.0 + 4.0 + 20.0 + 12.0 + 1.0 + 8.0 + 18.0 + wifi_h + data_h + 32.0 + 2.0;
+        let tip_bg = Color { a: 1.0, ..look.card.bg };
+        let tip_edge = look.card.edge;
+        let tip_shadow = look.card.shadow;
+        let tip_box = container(
+            text(hint)
+                .size(11)
+                .wrapping(Wrapping::Word)
+                .class(cosmic::style::Text::Color(look.fg)),
+        )
+        .padding([7, 8])
+        .width(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(tip_bg.into()),
+            border: Border { radius: 8.0.into(), width: 0.5, color: tip_edge },
+            shadow: Shadow { color: tip_shadow, offset: Vector::new(0.0, 4.0), blur_radius: 10.0 },
+            ..Default::default()
+        })));
+        layers.push(
+            container(tip_box)
+                .padding(Padding { top: top_y, right: PAD, bottom: 0.0, left: PAD })
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+
+    // Link-drop confirmation overlay (`ConfirmDialog.qml`).
+    if let Some((pending_which, pending_sw)) = confirm_pending
+        && pending_which == which
+    {
+        layers.push(confirm_dialog(look, device, pending_sw));
+    }
+
+    if layers.len() == 1 {
+        layers.pop().expect("one layer")
+    } else {
+        stack(layers).into()
+    }
+}
+
+/// Checks whether flipping `what` to `on` would cut the phone's only active link (`PhoneView.qml`).
+pub fn switch_cuts_link(device: &Phone, what: Switch, on: bool) -> bool {
+    let cell_usable = device.mobile_data && !device.airplane && device.cell_level > 0;
+    match what {
+        Switch::Airplane => on,
+        Switch::Wifi => !on && !cell_usable,
+        Switch::Data => !on && !device.wifi_connected,
+    }
+}
+
+fn section_subtle<'a>(label: &'static str, color: Color) -> Element<'a, Msg> {
+    container(
+        text(label)
+            .size(11)
+            .font(cosmic::font::semibold())
+            .class(cosmic::style::Text::Color(color)),
+    )
+    .padding([0, PAD as u16])
+    .height(18)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_row<'a>(
+    shared: &Shared<'a>,
+    icon_name: &'static str,
+    label: &'static str,
+    detail: String,
+    checked: bool,
+    busy: bool,
+    spinner_phase: u8,
+    on_toggle: Msg,
+) -> Element<'a, Msg> {
+    let look = &shared.look;
+    let has_detail = !detail.is_empty();
+    let height = if has_detail { 40.0 } else { 32.0 };
+
+    let mut text_col: Vec<Element<'a, Msg>> = vec![
+        text(label)
+            .size(13)
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg))
+            .into(),
+    ];
+    if has_detail {
+        text_col.push(
+            text(detail)
+                .size(11)
+                .wrapping(Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into(),
+        );
+    }
+
+    let toggle_for_switch = on_toggle.clone();
+    let trailing: Element<'a, Msg> = if busy {
+        container(spinner(13.0, look.fg_subtle, spinner_phase))
+            .padding(Padding { top: 0.0, right: 6.0, bottom: 0.0, left: 0.0 })
+            .into()
+    } else {
+        switch::switch(checked, move |_| toggle_for_switch.clone(), *look)
+            .mini()
+            .animated(shared.animations)
+            .view()
+    };
+
+    let content = widget::row::with_children(vec![
+        kit::icon(icon_name, 16.0, look.fg),
+        container(widget::column::with_children(text_col))
+            .width(Length::Fill)
+            .into(),
+        trailing,
+    ])
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let (fg, hover, pressed) = (look.fg, look.card.row_hover, look.card.row_pressed);
+    let veil = move |bg: Option<Color>| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.border_radius = 8.0.into();
+        s.text_color = Some(fg);
+        s.icon_color = Some(fg);
+        s
+    };
+
+    container(
+        widget::button::custom(container(content).padding([0, 8]).height(height).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding(0)
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| veil(None)),
+                disabled: Box::new(move |_| veil(None)),
+                hovered: Box::new(move |_, _| veil(Some(hover))),
+                pressed: Box::new(move |_, _| veil(Some(pressed))),
+            })
+            .on_press_maybe((!busy).then_some(on_toggle)),
+    )
+    .padding([0, 6])
+    .into()
+}
+
+fn bt_row<'a>(
+    shared: &Shared<'a>,
+    which: Which,
+    device: &Phone,
+    info: &BtDevice,
+    spinner_phase: u8,
+) -> Element<'a, Msg> {
+    let look = &shared.look;
+    let audio = info.kind == "audio";
+    let linked = info.with == "phone" || info.with == "pc";
+    let moving = !device.bt_moving_mac.is_empty() && device.bt_moving_mac == info.mac;
+    let any_moving = !device.bt_moving_mac.is_empty();
+    let here = device.noun_title();
+
+    let disc = menu_icon_disc(look, 26.0, linked, if audio { "headphones" } else { "watch" }, 15.0);
+
+    // Line 1: device name across the full width.
+    let name_el = text(info.name.clone())
+        .size(13)
+        .wrapping(Wrapping::None)
+        .class(cosmic::style::Text::Color(look.fg));
+
+    // Line 2 left: current side + small battery glyph + %.
+    let mut sub_left: Vec<Element<'a, Msg>> = Vec::new();
+    let state_txt = if moving {
+        if device.bt_moving_to == "pc" {
+            "Moving to PC…".to_string()
+        } else {
+            format!("Moving to {here}…")
+        }
+    } else if info.with == "phone" {
+        here.to_string()
+    } else if info.with == "pc" {
+        "PC".to_string()
+    } else if info.with == "other" {
+        if info.with_name.is_empty() { "Other device".into() } else { info.with_name.clone() }
+    } else if audio {
+        String::new()
+    } else {
+        "Not connected".to_string()
+    };
+    if !state_txt.is_empty() {
+        sub_left.push(
+            text(state_txt)
+                .size(11)
+                .wrapping(Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into(),
+        );
+    }
+    if !moving && info.battery >= 0 {
+        let bat_handle = glyphs::battery(
+            info.battery as f64 / 100.0,
+            info.charging,
+            false,
+            look.fg_subtle,
+            Color { a: 1.0, ..look.card.bg },
+        );
+        sub_left.push(svg(bat_handle).width(16.25).height(7.8).into());
+        sub_left.push(
+            text(format!("{}%", info.battery))
+                .size(11)
+                .wrapping(Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into(),
+        );
+    }
+
+    // Line 2 right: spinner while moving, else accent handoff links (`PhoneLink.qml`).
+    let mut trail: Vec<Element<'a, Msg>> = Vec::new();
+    if moving {
+        trail.push(spinner(11.0, look.fg_subtle, spinner_phase));
+    } else if audio {
+        let mac = info.mac.clone();
+        if (info.with == "phone" || info.with == "other") && info.pc_paired {
+            trail.push(phone_link(look, "Move to PC", any_moving, Msg::MoveBt(which, mac.clone(), true)));
+        }
+        if info.with == "pc" || info.with == "other" {
+            trail.push(phone_link(look, format!("Move to {here}"), any_moving, Msg::MoveBt(which, mac.clone(), false)));
+        }
+        if info.with == "none" {
+            trail.push(
+                text("Connect to")
+                    .size(11)
+                    .wrapping(Wrapping::None)
+                    .class(cosmic::style::Text::Color(look.fg_subtle))
+                    .into(),
+            );
+            trail.push(phone_link(look, here, any_moving, Msg::MoveBt(which, mac.clone(), false)));
+            if info.pc_paired {
+                trail.push(
+                    text("·")
+                        .size(11)
+                        .wrapping(Wrapping::None)
+                        .class(cosmic::style::Text::Color(look.fg_subtle))
+                        .into(),
+                );
+                trail.push(phone_link(look, "PC", any_moving, Msg::MoveBt(which, mac, true)));
+            }
+        }
+    }
+
+    let line2 = widget::row::with_children(vec![
+        container(widget::row::with_children(sub_left).spacing(5).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .clip(true)
+            .into(),
+        widget::row::with_children(trail).spacing(4).align_y(Alignment::Center).into(),
+    ])
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let text_col = widget::column::with_children(vec![name_el.into(), line2.into()])
+        .spacing(2)
+        .width(Length::Fill);
+
+    let inner = widget::row::with_children(vec![disc, text_col.into()])
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+    container(hover_veil(
+        container(inner)
+            .padding([0, 8])
+            .width(Length::Fill)
+            .height(42)
+            .align_y(Alignment::Center),
+        look.card.row_hover,
+        8.0,
+    ))
+    .padding([0, 6])
+    .into()
+}
+
+fn phone_link<'a>(
+    look: &crate::Look,
+    label: impl Into<String>,
+    dimmed: bool,
+    on_press: Msg,
+) -> Element<'a, Msg> {
+    let accent = if dimmed {
+        palette::over(look.card.bg, look.accent, 0.4)
+    } else {
+        look.accent
+    };
+    let label_str = label.into();
+    let txt = text(label_str)
+        .size(11)
+        .font(cosmic::font::semibold())
+        .wrapping(Wrapping::None)
+        .class(cosmic::style::Text::Color(accent));
+    if dimmed {
+        txt.into()
+    } else {
+        mouse_area(txt)
+            .interaction(mouse::Interaction::Pointer)
+            .on_press(on_press)
+            .into()
+    }
+}
+
+fn confirm_dialog<'a>(look: &crate::Look, device: &Phone, pending: Switch) -> Element<'a, Msg> {
+    let title = match pending {
+        Switch::Airplane => "Turn on airplane mode?",
+        Switch::Wifi => "Turn off Wi-Fi?",
+        Switch::Data => "Turn off mobile data?",
+    };
+    let message = match pending {
+        Switch::Airplane => format!(
+            "The {} will drop off Tailscale, and this shell can't reach it again until airplane mode is turned off on the {}.",
+            device.noun, device.noun
+        ),
+        Switch::Wifi | Switch::Data => format!(
+            "It's the {}'s only connection right now: it will drop off Tailscale until it is turned back on on the {}.",
+            device.noun, device.noun
+        ),
+    };
+    let confirm_label = if pending == Switch::Airplane { "Turn On" } else { "Turn Off" };
+
+    let card_bg = Color { a: 1.0, ..look.card.bg };
+    let card_edge = look.card.edge;
+    let card_shadow = look.card.shadow;
+
+    let cancel_bg = palette::over(card_bg, look.fg, if look.dark { 0.11 } else { 0.06 });
+    let cancel_hover = palette::over(card_bg, look.fg, if look.dark { 0.16 } else { 0.09 });
+    let fg = look.fg;
+    let cancel_btn = widget::button::custom(
+        container(text("Cancel").size(11).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
+            .width(78)
+            .height(24)
+            .center_x(78)
+            .center_y(24),
+    )
+    .padding(0)
+    .class(cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(cancel_bg));
+            s.border_radius = 7.0.into();
+            s
+        }),
+        disabled: Box::new(move |_| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(cancel_bg));
+            s.border_radius = 7.0.into();
+            s
+        }),
+        hovered: Box::new(move |_, _| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(cancel_hover));
+            s.border_radius = 7.0.into();
+            s
+        }),
+        pressed: Box::new(move |_, _| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(cancel_hover));
+            s.border_radius = 7.0.into();
+            s
+        }),
+    })
+    .on_press(Msg::ConfirmReject);
+
+    let danger = look.danger;
+    let danger_hover = palette::over(danger, Color::WHITE, 0.08);
+    let confirm_btn = widget::button::custom(
+        container(
+            text(confirm_label)
+                .size(11)
+                .font(cosmic::font::semibold())
+                .class(cosmic::style::Text::Color(Color::WHITE)),
+        )
+        .width(78)
+        .height(24)
+        .center_x(78)
+        .center_y(24),
+    )
+    .padding(0)
+    .class(cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(danger));
+            s.border_radius = 7.0.into();
+            s
+        }),
+        disabled: Box::new(move |_| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(danger));
+            s.border_radius = 7.0.into();
+            s
+        }),
+        hovered: Box::new(move |_, _| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(danger_hover));
+            s.border_radius = 7.0.into();
+            s
+        }),
+        pressed: Box::new(move |_, _| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(danger));
+            s.border_radius = 7.0.into();
+            s
+        }),
+    })
+    .on_press(Msg::ConfirmAccept);
+
+    let buttons = container(widget::row::with_children(vec![cancel_btn.into(), confirm_btn.into()]).spacing(8))
+        .width(Length::Fill)
+        .height(34)
+        .align_x(Alignment::End)
+        .align_y(Alignment::Center);
+
+    let card_col = widget::column::with_children(vec![
+        text(title)
+            .size(13)
+            .font(cosmic::font::semibold())
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg))
+            .into(),
+        text(message)
+            .size(11)
+            .wrapping(Wrapping::Word)
+            .class(cosmic::style::Text::Color(look.fg_subtle))
+            .into(),
+        buttons.into(),
+    ])
+    .spacing(8);
+
+    // Absorb presses on the card so clicks inside don't trigger the outside backdrop catcher.
+    let card = mouse_area(
+        container(card_col)
+            .padding(14)
+            .width(268)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(card_bg.into()),
+                border: Border { radius: 18.0.into(), width: 1.0, color: card_edge },
+                shadow: Shadow { color: card_shadow, offset: Vector::new(0.0, 11.0), blur_radius: 30.0 },
+                ..Default::default()
+            }))),
+    )
+    .on_press(Msg::Noop);
+
+    let catcher = mouse_area(container(widget::Space::new()).width(Length::Fill).height(Length::Fill))
+        .on_press(Msg::ConfirmReject);
+
+    stack![
+        catcher,
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    ]
+    .into()
+}
+
+fn link_text(device: &Phone) -> String {
+    let ts = device.tailscale.as_ref();
+    let ts_offline = ts.is_some_and(|t| !t.online);
+    if device.link == "vps" {
+        return format!("VPS relay{}", if ts_offline { " (Tailscale offline)" } else { "" });
+    }
+    if device.link == "bluetooth" {
+        return format!("Bluetooth{}", if ts_offline { " (Tailscale offline)" } else { "" });
+    }
+    let Some(t) = ts else { return "SSH".into() };
+    if t.direct {
+        "Tailscale".into()
+    } else {
+        let relay = if t.relay.is_empty() { "DERP" } else { &t.relay };
+        format!("Tailscale relay {relay}")
+    }
+}
+
+fn reason_text(device: &Phone, now_ms: i64) -> String {
+    match device.error.as_str() {
+        "offline" => {
+            let last = device
+                .tailscale
+                .as_ref()
+                .filter(|t| !t.last_seen.is_empty())
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t.last_seen).ok())
+                .map(|dt| format!(", last seen {}", ago(dt.timestamp_millis(), now_ms)))
+                .unwrap_or_default();
+            format!("Offline on Tailscale{last}")
+        }
+        "ssh" => "SSH not answering (is Termux's sshd running?)".into(),
+        "shizuku" => {
+            if device.noun == "tablet" {
+                "rish (Magisk su) not answering on the tablet".into()
+            } else {
+                "Shizuku is stopped on the phone".into()
+            }
+        }
+        _ => "No answer in time".into(),
+    }
+}
+
+fn status_line(device: &Phone, now_ms: i64) -> String {
+    if !device.known {
+        return "Checking…".into();
+    }
+    if !device.reachable {
+        return format!("Disconnected · {}", reason_text(device, now_ms));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if device.battery >= 0 {
+        let state = if device.charging {
+            "Charging"
+        } else if device.full {
+            "Fully charged"
+        } else if !device.plugged.is_empty() {
+            "Not charging"
+        } else {
+            "On battery"
+        };
+        parts.push(state.into());
+    }
+    if !device.plugged.is_empty() {
+        parts.push(device.plugged.clone());
+    }
+    if device.temperature >= 0.0 {
+        parts.push(format!("{:.1} °C", device.temperature));
+    }
+    parts.push(link_text(device));
+    parts.join(" · ")
+}
+
+fn wifi_detail(device: &Phone) -> String {
+    if !device.wifi_on {
+        return String::new();
+    }
+    if !device.wifi_connected {
+        return "Not connected".into();
+    }
+    let q = if device.rssi >= -55 {
+        "excellent"
+    } else if device.rssi >= -67 {
+        "good"
+    } else if device.rssi >= -78 {
+        "fair"
+    } else {
+        "weak"
+    };
+    format!("{} · {q}", device.ssid)
+}
+
+fn data_detail(device: &Phone) -> String {
+    if device.airplane {
+        return "Airplane mode".into();
+    }
+    if !device.mobile_data {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !device.operator.is_empty() {
+        parts.push(device.operator.clone());
+    }
+    if !device.cell_type.is_empty() {
+        parts.push(device.cell_type.clone());
+    }
+    if device.cell_level >= 0 {
+        parts.push(format!("{}/4", device.cell_level));
+    }
+    parts.join(" · ")
+}
+
+/// Returns whether `device` currently has any animated spinner visible in `PhoneView`.
+pub fn has_visible_spinner(device: &phones::Phone) -> bool {
+    (device.reachable && !device.busy.is_empty())
+        || device.bt_loading
+        || !device.bt_moving_mac.is_empty()
+}

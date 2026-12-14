@@ -1,0 +1,865 @@
+//! Galaxy Buds 3 Pro service (Buds.qml): BlueZ connect/disconnect via D-Bus,
+//! live RFCOMM watcher (`scripts/buds-status.py MAC --watch`) with stdin noise
+//! control, one-shot fallback, `/proc` coexistence guard while the QML shell
+//! still runs its own watcher, and optional BT handoff helper commands.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use zbus::zvariant::OwnedValue;
+
+use crate::dbus::Changes;
+use crate::hypr::publish;
+use crate::shell;
+
+/// State of the Galaxy Buds 3 Pro (`Buds.qml`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    pub mac: String,
+    pub name: String,
+    pub connected: bool,
+    /// 0..=100, -1 when unknown.
+    pub left: i32,
+    /// 0..=100, -1 when unknown.
+    pub right: i32,
+    /// 0 disconnected/unknown, 1 in ear, 2 out of ear, 3/4 in case.
+    pub placement_left: i32,
+    pub placement_right: i32,
+    pub charging_left: bool,
+    pub charging_right: bool,
+    pub charging_case: bool,
+    /// 0 off, 1 noise reduction, 2 ambient, 3 adaptive, -1 unknown.
+    pub noise_mode: i32,
+    /// Counts the modes picked ON the buds (touch and hold), not from here:
+    /// each one is announced (the clip toast).
+    pub noise_picks: u32,
+    /// Last known case percentage (0..=100, -1 when unknown).
+    pub case_level: i32,
+    /// Epoch milliseconds when `case_level` was recorded (0 if never).
+    pub case_at: i64,
+    /// Last status read failed.
+    pub failed: bool,
+    /// The `--watch` RFCOMM process is currently running.
+    pub live: bool,
+    /// Another process (e.g. the QML shell) already holds `buds-status.py` for this MAC.
+    pub held_elsewhere: bool,
+    /// Hub-reported holder when disconnected: `""`, `"pc"`, `"phone"`, `"tablet"`, `"none"`.
+    pub where_at: String,
+    /// Battery reported by the hub when held elsewhere (-1 when unknown).
+    pub where_battery: i32,
+    pub locating: bool,
+    pub bringing: bool,
+    pub bring_error: String,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            mac: String::new(),
+            name: String::new(),
+            connected: false,
+            left: -1,
+            right: -1,
+            placement_left: 0,
+            placement_right: 0,
+            charging_left: false,
+            charging_right: false,
+            charging_case: false,
+            noise_mode: -1,
+            noise_picks: 0,
+            case_level: -1,
+            case_at: 0,
+            failed: false,
+            live: false,
+            held_elsewhere: false,
+            where_at: String::new(),
+            where_battery: -1,
+            locating: false,
+            bringing: false,
+            bring_error: String::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Cmd {
+    SetWatching(bool),
+    SetNoise(i32),
+    Locate,
+    BringHere,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BluezInfo {
+    mac: String,
+    name: String,
+    connected: bool,
+}
+
+struct Bus {
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_rx: Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
+    watch_tx: watch::Sender<State>,
+    started: AtomicBool,
+}
+
+static BUS: LazyLock<Bus> = LazyLock::new(|| {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (watch_tx, _) = watch::channel(State::default());
+    Bus {
+        cmd_tx,
+        cmd_rx: Mutex::new(Some(cmd_rx)),
+        watch_tx,
+        started: AtomicBool::new(false),
+    }
+});
+
+/// Sets whether the Devices island is open and watching Buds battery/state.
+pub fn set_watching(on: bool) {
+    let _ = BUS.cmd_tx.send(Cmd::SetWatching(on));
+}
+
+/// Sets noise mode: 0 off, 1 noise reduction, 2 ambient.
+pub fn set_noise(mode: i32) {
+    let _ = BUS.cmd_tx.send(Cmd::SetNoise(mode));
+}
+
+/// Asks the configured BT helper where the Buds currently are (used when disconnected).
+pub fn locate() {
+    let _ = BUS.cmd_tx.send(Cmd::Locate);
+}
+
+/// Asks the configured BT helper to move the Buds to this PC.
+pub fn bring_here() {
+    let _ = BUS.cmd_tx.send(Cmd::BringHere);
+}
+
+/// Subscribes to published Buds states without spawning extra loops.
+pub fn subscribe() -> watch::Receiver<State> {
+    BUS.watch_tx.subscribe()
+}
+
+pub fn spawn() -> watch::Receiver<State> {
+    if !BUS.started.swap(true, Ordering::SeqCst)
+        && let Ok(mut guard) = BUS.cmd_rx.lock()
+        && let Some(rx) = guard.take()
+    {
+        tokio::spawn(service_loop(rx));
+    }
+    BUS.watch_tx.subscribe()
+}
+
+/// Reads volume (0..=1) and mute state of a specific PipeWire sink via `pactl`.
+pub async fn read_sink_volume(sink_name: String) -> Option<(f32, bool)> {
+    let out = Command::new("pactl")
+        .args(["-f", "json", "list", "sinks"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let sink = val
+        .as_array()?
+        .iter()
+        .find(|s| s["name"].as_str() == Some(sink_name.as_str()))?;
+    let muted = sink["mute"].as_bool().unwrap_or(false);
+    let map = sink["volume"].as_object()?;
+    let percents: Vec<f32> = map
+        .values()
+        .filter_map(|c| c.get("value_percent")?.as_str()?.trim_end_matches('%').trim().parse().ok())
+        .collect();
+    let vol = if percents.is_empty() {
+        0.0
+    } else {
+        (percents.iter().sum::<f32>() / percents.len() as f32 / 100.0).clamp(0.0, 1.0)
+    };
+    Some((vol, muted))
+}
+
+/// Sets a specific PipeWire sink's volume (0..=1) and unmutes it.
+pub async fn set_sink_volume(sink_name: String, v: f32) {
+    let pct = format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32);
+    let _ = Command::new("pactl")
+        .args(["set-sink-mute", &sink_name, "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    let _ = Command::new("pactl")
+        .args(["set-sink-volume", &sink_name, &pct])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+/// Toggles mute on a specific PipeWire sink.
+pub async fn toggle_sink_mute(sink_name: String) {
+    let _ = Command::new("pactl")
+        .args(["set-sink-mute", &sink_name, "toggle"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+/// Matches `/buds\s*3\s*pro/i` without pulling in a regex dependency.
+fn is_buds_3_pro(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("buds") {
+        let after_buds = &rest[pos + 4..];
+        let trimmed = after_buds.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if let Some(after_3) = trimmed.strip_prefix('3') {
+            let trimmed2 = after_3.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if trimmed2.starts_with("pro") {
+                return true;
+            }
+        }
+        rest = &rest[pos + 4..];
+    }
+    false
+}
+
+/// Zero-fork `/proc` check: is the RFCOMM channel someone else's? Only one
+/// connection fits (a second fails with EBUSY), so we yield to any foreign
+/// `python3 .../buds-status.py <MAC>`. A running `qs` means nothing: the QML
+/// shell is gone, and the screen-share picker is one too.
+fn foreign_buds_process(mac: &str, own_pids: &[u32]) -> bool {
+    if mac.is_empty() {
+        return false;
+    }
+    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
+    for entry in dir.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+        if own_pids.contains(&pid) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else { continue };
+        let args: Vec<String> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        let Some(first) = args.first() else { continue };
+        let prog = first.rsplit('/').next().unwrap_or(first);
+        if !prog.starts_with("python") {
+            continue;
+        }
+        let has_script = args
+            .iter()
+            .skip(1)
+            .any(|a| a == "buds-status.py" || a.ends_with("/buds-status.py"));
+        let has_mac = args.iter().skip(1).any(|a| a.eq_ignore_ascii_case(mac));
+        if has_script && has_mac {
+            return true;
+        }
+    }
+    false
+}
+
+async fn read_bluez_buds(conn: &zbus::Connection) -> BluezInfo {
+    let proxy = zbus::fdo::ObjectManagerProxy::builder(conn)
+        .destination("org.bluez")
+        .and_then(|b| b.path("/"))
+        .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No));
+    let Ok(builder) = proxy else { return BluezInfo::default() };
+    let Ok(om) = builder.build().await else { return BluezInfo::default() };
+    let objects = om.get_managed_objects().await.unwrap_or_default();
+    for ifaces in objects.values() {
+        let ifaces: HashMap<&str, &HashMap<String, OwnedValue>> =
+            ifaces.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let Some(d) = ifaces.get("org.bluez.Device1") else { continue };
+        let name = Some(crate::dbus::s(d, "Alias"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::dbus::s(d, "Name"));
+        if is_buds_3_pro(&name) {
+            return BluezInfo {
+                mac: crate::dbus::s(d, "Address"),
+                name,
+                connected: crate::dbus::b(d, "Connected"),
+            };
+        }
+    }
+    BluezInfo::default()
+}
+
+async fn bluez_watcher(tx: mpsc::UnboundedSender<BluezInfo>) {
+    let mut last: Option<BluezInfo> = None;
+    loop {
+        let Ok(conn) = zbus::Connection::system().await else {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        };
+        let info = read_bluez_buds(&conn).await;
+        if last.as_ref() != Some(&info) {
+            last = Some(info.clone());
+            if tx.send(info).is_err() {
+                return;
+            }
+        }
+        let Some(mut changes) = Changes::new(&conn, "org.bluez", Duration::from_millis(200)).await else {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        };
+        while changes.next().await.is_some() {
+            let info = read_bluez_buds(&conn).await;
+            if last.as_ref() != Some(&info) {
+                last = Some(info.clone());
+                if tx.send(info).is_err() {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+struct Watcher {
+    child: Child,
+    pid: Option<u32>,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl Watcher {
+    fn spawn(mac: &str) -> Option<Self> {
+        let script = shell::script_path("buds-status.py");
+        let mut watch = Command::new("python3");
+        watch
+            .arg(script)
+            .arg(mac)
+            .arg("--watch")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = crate::tied::spawn(watch).ok()?;
+        let pid = child.id();
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let lines = BufReader::new(stdout).lines();
+        Some(Self { child, pid, stdin, lines })
+    }
+
+    async fn stop(mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+struct Oneshot {
+    pid: Option<u32>,
+    writing: bool,
+    fut: BoxFut<(bool, String)>,
+}
+
+fn spawn_oneshot(mac: &str, noise: Option<i32>) -> Option<Oneshot> {
+    let script = shell::script_path("buds-status.py");
+    let mut cmd = Command::new("python3");
+    cmd.arg(script)
+        .arg(mac)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(m) = noise {
+        cmd.arg("--noise").arg(m.to_string());
+    }
+    let child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let fut = Box::pin(async move {
+        match tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await {
+            Ok(Ok(out)) => (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()),
+            _ => (false, String::new()),
+        }
+    });
+    Some(Oneshot { pid, writing: noise.is_some(), fut })
+}
+
+fn bt_cmd_from_settings() -> Vec<String> {
+    let settings = shell::settings().unwrap_or_default();
+    settings
+        .get("phone_bt_cmd")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+async fn run_bt_helper(args: &[&str], timeout_secs: u64) -> Value {
+    let cmd_vec = bt_cmd_from_settings();
+    let Some((prog, base)) = cmd_vec.split_first() else {
+        return serde_json::json!({ "ok": false, "error": "bt helper not configured" });
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(base)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let out = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => String::new(),
+    };
+    let last = out.trim().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    serde_json::from_str::<Value>(last)
+        .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "bt helper gave no answer" }))
+}
+
+fn apply_data(state: &mut State, data: &Value, pending_noise: Option<i32>) {
+    state.left = data["left"].as_i64().unwrap_or(-1) as i32;
+    state.right = data["right"].as_i64().unwrap_or(-1) as i32;
+    state.placement_left = data["placementLeft"].as_i64().unwrap_or(0) as i32;
+    state.placement_right = data["placementRight"].as_i64().unwrap_or(0) as i32;
+    state.charging_left = data["chargingLeft"].as_bool() == Some(true);
+    state.charging_right = data["chargingRight"].as_bool() == Some(true);
+    state.charging_case = data["chargingCase"].as_bool() == Some(true);
+    // A read started before a newer pick must not undo the optimistic noise mode.
+    let mode = data["noiseMode"].as_i64().unwrap_or(-1) as i32;
+    if pending_noise.is_none() && mode >= 0 {
+        state.noise_mode = mode;
+    }
+    state.case_level = data["case"].as_i64().unwrap_or(-1) as i32;
+    state.case_at = data["caseAt"].as_i64().unwrap_or(0);
+    state.failed = false;
+}
+
+fn own_pids(watcher: &Option<Watcher>, oneshot: &Option<Oneshot>) -> Vec<u32> {
+    let mut pids = Vec::with_capacity(2);
+    if let Some(w) = watcher
+        && let Some(p) = w.pid
+    {
+        pids.push(p);
+    }
+    if let Some(o) = oneshot
+        && let Some(p) = o.pid
+    {
+        pids.push(p);
+    }
+    pids
+}
+
+async fn next_watch_line(watcher: &mut Option<Watcher>) -> Option<String> {
+    match watcher.as_mut() {
+        Some(w) => w.lines.next_line().await.ok().flatten(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn poll_oneshot(oneshot: &mut Option<Oneshot>) -> (bool, String) {
+    match oneshot.as_mut() {
+        Some(o) => o.fut.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn poll_opt<T>(slot: &mut Option<BoxFut<T>>) -> T {
+    match slot.as_mut() {
+        Some(fut) => fut.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
+    let (bz_tx, mut bz_rx) = mpsc::unbounded_channel();
+    tokio::spawn(bluez_watcher(bz_tx));
+
+    let mut state = State::default();
+    let mut watching = false;
+    let mut watch_fails: u32 = 0;
+    let mut pending_noise: Option<i32> = None;
+
+    let mut watcher: Option<Watcher> = None;
+    let mut oneshot: Option<Oneshot> = None;
+    let mut locate_task: Option<BoxFut<Value>> = None;
+    let mut bring_task: Option<BoxFut<Value>> = None;
+
+    let mut connect_delay: Option<Instant> = None;
+    let mut watch_retry: Option<Instant> = None;
+    let mut oneshot_next: Option<Instant> = None;
+    let mut held_recheck: Option<Instant> = None;
+
+    let publish_state = |s: &State| publish(&BUS.watch_tx, s.clone());
+
+    let start_watch = |state: &mut State,
+                       watcher: &mut Option<Watcher>,
+                       oneshot: &Option<Oneshot>,
+                       watch_fails: &mut u32,
+                       watch_retry: &mut Option<Instant>,
+                       oneshot_next: &mut Option<Instant>,
+                       held_recheck: &mut Option<Instant>| {
+        if watcher.is_some() || oneshot.is_some() || !state.connected || state.mac.is_empty() || *watch_fails >= 3 {
+            return;
+        }
+        let pids = own_pids(watcher, oneshot);
+        if foreign_buds_process(&state.mac, &pids) {
+            state.held_elsewhere = true;
+            state.live = false;
+            *oneshot_next = None;
+            *held_recheck = Some(Instant::now() + Duration::from_secs(300));
+            publish_state(state);
+            return;
+        }
+        state.held_elsewhere = false;
+        *held_recheck = None;
+        if let Some(w) = Watcher::spawn(&state.mac) {
+            *watcher = Some(w);
+            state.live = true;
+            *oneshot_next = None;
+        } else {
+            state.live = false;
+            state.failed = true;
+            *watch_fails += 1;
+            let delay = if *watch_fails < 3 {
+                Duration::from_secs(1u64 << *watch_fails)
+            } else {
+                Duration::from_secs(300)
+            };
+            *watch_retry = Some(Instant::now() + delay);
+        }
+        publish_state(state);
+    };
+
+    let start_oneshot = |state: &mut State,
+                         watcher: &Option<Watcher>,
+                         oneshot: &mut Option<Oneshot>,
+                         pending_noise: &mut Option<i32>,
+                         oneshot_next: &mut Option<Instant>,
+                         held_recheck: &mut Option<Instant>,
+                         watching: bool| {
+        if oneshot.is_some() || watcher.is_some() || !state.connected || state.mac.is_empty() {
+            return;
+        }
+        let pids = own_pids(watcher, oneshot);
+        if foreign_buds_process(&state.mac, &pids) {
+            state.held_elsewhere = true;
+            *oneshot_next = None;
+            *held_recheck = Some(Instant::now() + Duration::from_secs(300));
+            publish_state(state);
+            return;
+        }
+        state.held_elsewhere = false;
+        *held_recheck = None;
+        let noise = pending_noise.take();
+        *oneshot = spawn_oneshot(&state.mac, noise);
+        let cadence = if watching { Duration::from_secs(30) } else { Duration::from_secs(300) };
+        *oneshot_next = Some(Instant::now() + cadence);
+        publish_state(state);
+    };
+
+    let start_locate = |state: &mut State, locate_task: &mut Option<BoxFut<Value>>, bring_running: bool| {
+        if locate_task.is_some() || bring_running {
+            return;
+        }
+        state.locating = true;
+        publish_state(state);
+        *locate_task = Some(Box::pin(async { run_bt_helper(&["onde"], 45).await }));
+    };
+
+    loop {
+        tokio::select! {
+            Some(info) = bz_rx.recv() => {
+                let was_connected = state.connected;
+                let mac_changed = state.mac != info.mac;
+                state.mac = info.mac;
+                state.name = info.name;
+                state.connected = info.connected;
+
+                if state.connected && (!was_connected || mac_changed) {
+                    if let Some(old) = watcher.take() {
+                        old.stop().await;
+                    }
+                    oneshot = None;
+                    watch_fails = 0;
+                    watch_retry = None;
+                    oneshot_next = None;
+                    held_recheck = None;
+                    state.live = false;
+                    state.held_elsewhere = false;
+                    state.where_at = "pc".into();
+                    state.bring_error.clear();
+                    // Give BlueZ audio profiles 2 s to settle before opening RFCOMM.
+                    connect_delay = Some(Instant::now() + Duration::from_secs(2));
+                } else if !state.connected && was_connected {
+                    connect_delay = None;
+                    watch_retry = None;
+                    oneshot_next = None;
+                    held_recheck = None;
+                    if let Some(old) = watcher.take() {
+                        old.stop().await;
+                    }
+                    oneshot = None;
+                    pending_noise = None;
+                    state.left = -1;
+                    state.right = -1;
+                    state.placement_left = 0;
+                    state.placement_right = 0;
+                    state.charging_left = false;
+                    state.charging_right = false;
+                    state.charging_case = false;
+                    state.noise_mode = -1;
+                    state.failed = false;
+                    state.live = false;
+                    state.held_elsewhere = false;
+                    if watching {
+                        start_locate(&mut state, &mut locate_task, bring_task.is_some());
+                    } else {
+                        state.where_at.clear();
+                    }
+                }
+                publish_state(&state);
+            }
+
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    Cmd::SetWatching(on) => {
+                        let turned_on = on && !watching;
+                        watching = on;
+                        if turned_on && state.connected {
+                            if state.held_elsewhere {
+                                let pids = own_pids(&watcher, &oneshot);
+                                if foreign_buds_process(&state.mac, &pids) {
+                                    held_recheck = Some(Instant::now() + Duration::from_secs(300));
+                                } else {
+                                    state.held_elsewhere = false;
+                                    held_recheck = None;
+                                    if watch_fails < 3 {
+                                        start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
+                                    } else {
+                                        start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                                    }
+                                }
+                            } else if watcher.is_none() && connect_delay.is_none() {
+                                start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                            }
+                        } else if !on && oneshot_next.is_some() {
+                            // Step back to 5 min cadence immediately when the island closes.
+                            oneshot_next = Some(Instant::now() + Duration::from_secs(300));
+                        }
+                    }
+                    Cmd::SetNoise(mode) => {
+                        if !state.connected || !(0..=2).contains(&mode) {
+                            continue;
+                        }
+                        if let Some(w) = watcher.as_mut() {
+                            state.noise_mode = mode;
+                            publish_state(&state);
+                            let line = format!("noise {mode}\n");
+                            let _ = w.stdin.write_all(line.as_bytes()).await;
+                            let _ = w.stdin.flush().await;
+                        } else {
+                            let pids = own_pids(&watcher, &oneshot);
+                            if foreign_buds_process(&state.mac, &pids) {
+                                state.held_elsewhere = true;
+                                held_recheck = Some(Instant::now() + Duration::from_secs(300));
+                                publish_state(&state);
+                                continue;
+                            }
+                            state.held_elsewhere = false;
+                            state.noise_mode = mode;
+                            pending_noise = Some(mode);
+                            publish_state(&state);
+                            start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                        }
+                    }
+                    Cmd::Locate => {
+                        if !state.connected && !state.mac.is_empty() {
+                            start_locate(&mut state, &mut locate_task, bring_task.is_some());
+                        }
+                    }
+                    Cmd::BringHere => {
+                        if bring_task.is_none() && !state.mac.is_empty() {
+                            state.bringing = true;
+                            state.bring_error.clear();
+                            publish_state(&state);
+                            bring_task = Some(Box::pin(async { run_bt_helper(&["para", "pc"], 110).await }));
+                        }
+                    }
+                }
+            }
+
+            line = next_watch_line(&mut watcher), if watcher.is_some() => {
+                match line {
+                    Some(text) => {
+                        if let Ok(data) = serde_json::from_str::<Value>(&text) {
+                            match data["event"].as_str() {
+                                Some("status") => {
+                                    watch_fails = 0;
+                                    apply_data(&mut state, &data, pending_noise);
+                                    publish_state(&state);
+                                }
+                                Some("noise") => {
+                                    watch_fails = 0;
+                                    state.noise_mode = data["noiseMode"].as_i64().unwrap_or(-1) as i32;
+                                    if data["source"] == "buds" && state.noise_mode >= 0 {
+                                        state.noise_picks = state.noise_picks.wrapping_add(1);
+                                    }
+                                    publish_state(&state);
+                                }
+                                _ if data.get("error").is_some() => {
+                                    state.failed = true;
+                                    publish_state(&state);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(mut w) = watcher.take() {
+                            let _ = w.child.wait().await;
+                        }
+                        state.live = false;
+                        publish_state(&state);
+                        if state.connected {
+                            watch_fails += 1;
+                            if watch_fails < 3 {
+                                let backoff = Duration::from_secs(1u64 << watch_fails);
+                                watch_retry = Some(Instant::now() + backoff);
+                            } else {
+                                watch_retry = Some(Instant::now() + Duration::from_secs(300));
+                                start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                            }
+                        }
+                    }
+                }
+            }
+
+            (ok, out) = poll_oneshot(&mut oneshot), if oneshot.is_some() => {
+                let writing = oneshot.as_ref().is_some_and(|o| o.writing);
+                oneshot = None;
+                if ok {
+                    if let Ok(data) = serde_json::from_str::<Value>(&out) {
+                        apply_data(&mut state, &data, pending_noise);
+                    } else {
+                        state.failed = true;
+                    }
+                } else {
+                    state.failed = true;
+                }
+                publish_state(&state);
+                if state.connected {
+                    if pending_noise.is_some() || (!ok && writing) {
+                        start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                    } else if watch_fails < 3 && watcher.is_none() && watch_retry.is_none() && connect_delay.is_none() {
+                        start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
+                    }
+                }
+            }
+
+            () = sleep_opt(connect_delay), if connect_delay.is_some() => {
+                connect_delay = None;
+                if state.connected {
+                    if watch_fails < 3 {
+                        start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
+                    } else {
+                        start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                    }
+                }
+            }
+
+            () = sleep_opt(watch_retry), if watch_retry.is_some() => {
+                watch_retry = None;
+                if state.connected {
+                    if watch_fails >= 3 {
+                        watch_fails = 0;
+                    }
+                    start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
+                }
+            }
+
+            () = sleep_opt(oneshot_next), if oneshot_next.is_some() && state.connected && watcher.is_none() && !state.held_elsewhere => {
+                let cadence = if watching { Duration::from_secs(30) } else { Duration::from_secs(300) };
+                oneshot_next = Some(Instant::now() + cadence);
+                start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+            }
+
+            () = sleep_opt(held_recheck), if held_recheck.is_some() && state.connected && state.held_elsewhere => {
+                let pids = own_pids(&watcher, &oneshot);
+                if foreign_buds_process(&state.mac, &pids) {
+                    held_recheck = Some(Instant::now() + Duration::from_secs(300));
+                } else {
+                    state.held_elsewhere = false;
+                    held_recheck = None;
+                    if watch_fails < 3 {
+                        start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
+                    } else {
+                        start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                    }
+                }
+            }
+
+            res = poll_opt(&mut locate_task), if locate_task.is_some() => {
+                locate_task = None;
+                state.locating = false;
+                if res["ok"].as_bool() == Some(true) {
+                    state.where_at = res["with"].as_str().unwrap_or_default().into();
+                    state.where_battery = res["battery"].as_i64().unwrap_or(-1) as i32;
+                } else {
+                    state.where_at.clear();
+                    state.where_battery = -1;
+                }
+                publish_state(&state);
+            }
+
+            res = poll_opt(&mut bring_task), if bring_task.is_some() => {
+                bring_task = None;
+                state.bringing = false;
+                if res["ok"].as_bool() != Some(true) {
+                    let err = res["error"].as_str().filter(|s| !s.is_empty()).unwrap_or("the swap failed");
+                    state.bring_error = capitalize_first(err);
+                    publish_state(&state);
+                    start_locate(&mut state, &mut locate_task, false);
+                } else {
+                    publish_state(&state);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_buds_3_pro;
+
+    #[test]
+    fn matches_buds_3_pro_variants() {
+        assert!(is_buds_3_pro("Galaxy Buds3 Pro"));
+        assert!(is_buds_3_pro("User's Buds 3 Pro"));
+        assert!(is_buds_3_pro("BUDS  3   PRO"));
+        assert!(!is_buds_3_pro("Galaxy Buds 2 Pro"));
+        assert!(!is_buds_3_pro("AirPods Pro"));
+    }
+}

@@ -1,0 +1,86 @@
+name: Bug Report
+description: Report a crash, visual glitch, or unexpected behavior in LumeOS.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please run `lume-doctor --markdown` in a terminal and paste its output below so we can diagnose your setup quickly.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which LumeOS component is affected?
+      options:
+        - lume-bar
+        - lume-files
+        - lume-term
+        - lume-settings
+        - lume-launcher
+        - lume-edit
+        - lume-player
+        - lume-viewer
+        - lume-calc
+        - lume-monitor
+        - hyprland-config / plugins
+        - themes / installer
+    validations:
+      required: true
+
+  - type: input
+    id: distro
+    attributes:
+      label: Linux Distribution
+      placeholder: "e.g. Arch Linux, CachyOS, Fedora 42, Ubuntu 24.04, NixOS"
+    validations:
+      required: true
+
+  - type: input
+    id: hyprland_version
+    attributes:
+      label: Hyprland Version
+      description: Output of `hyprctl version | head -n 2`
+      placeholder: "e.g. Hyprland 0.57.2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: Clear, numbered steps to trigger the issue.
+      placeholder: |
+        1. Open ...
+        2. Click / press ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`lume-doctor --markdown` Output"
+      description: Run `lume-doctor --markdown` and paste the output here (review for any private paths/hostnames before submitting).
+      placeholder: |
+        Paste `lume-doctor --markdown` output here...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs & Screenshots
+      description: Relevant terminal stderr, `journalctl --user` excerpts, or screenshots/screen recordings.
+      render: shell
+    validations:
+      required: false

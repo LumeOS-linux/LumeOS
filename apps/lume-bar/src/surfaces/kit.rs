@@ -1,0 +1,492 @@
+//! The pieces the status popovers are drawn with (the QML StatusPopover
+//! family): title, section, divider, row, slider, the card. Generic over the
+//! surface's message. To be replaced by lume-ui's shell widgets as they land.
+
+use std::rc::Rc;
+
+use cosmic::Element;
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Shadow, Vector};
+use cosmic::widget::{self, container, mouse_area, svg, text};
+use lume_ui::shell::slider as shell_slider;
+use lume_ui::tokens::menu as tm;
+
+use crate::{Look, symbols};
+
+/// The popovers' side padding.
+pub const PAD: f32 = 14.0;
+
+pub fn icon<M: 'static>(name: &'static str, size: f32, color: Color) -> Element<'static, M> {
+    svg(symbols::get(name))
+        .width(size)
+        .height(size)
+        .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(color) })))
+        .into()
+}
+
+pub fn title<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
+    text(s.to_string()).size(14).font(cosmic::font::bold()).class(cosmic::style::Text::Color(color)).into()
+}
+
+pub fn section<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
+    container(text(s.to_string()).size(11).font(cosmic::font::bold()).class(cosmic::style::Text::Color(color)))
+        .height(18)
+        .align_y(Alignment::Center)
+        .padding([0, PAD as u16])
+        .into()
+}
+
+pub fn divider<M: 'static>(look: &Look) -> Element<'static, M> {
+    let c = look.card.divider;
+    container(
+        container(widget::Space::new())
+            .width(Length::Fill)
+            .height(1)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(c.into()),
+                ..Default::default()
+            }))),
+    )
+    .padding([0, PAD as u16])
+    .into()
+}
+
+/// A menu's separator (tokens::menu): a hairline with `SEP_GAP` above and
+/// below, indented to the rows' text.
+pub const MENU_SEP_H: f32 = tm::SEP_GAP * 2.0 + tm::SEP_H;
+
+pub fn menu_sep<M: 'static>(look: &Look) -> Element<'static, M> {
+    let c = look.card.divider;
+    let indent = tm::CARD_PAD + tm::TEXT_PAD_L;
+    container(
+        container(widget::Space::new())
+            .width(Length::Fill)
+            .height(tm::SEP_H)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(c.into()),
+                ..Default::default()
+            }))),
+    )
+    .height(MENU_SEP_H)
+    .align_y(Alignment::Center)
+    .padding(cosmic::iced::Padding { top: 0.0, bottom: 0.0, left: indent, right: indent })
+    .into()
+}
+
+pub fn gap<M: 'static>(h: f32) -> Element<'static, M> {
+    widget::Space::new().height(h).into()
+}
+
+/// A popover row (PopoverRow.qml): icon, label, a check when chosen; a
+/// rounded veil on hover.
+pub fn row_item<M: Clone + 'static>(
+    look: &Look,
+    icon_name: Option<&'static str>,
+    label: String,
+    checked: bool,
+    footer: bool,
+    on_press: M,
+) -> Element<'static, M> {
+    let lead = icon_name.map(|n| icon(n, 16.0, look.fg));
+    row_with(look, lead, label, look.fg, checked, footer, on_press, None)
+}
+
+/// A `row_item` in a menu on the highlight plate (`plated`), measured by
+/// tokens::menu: no hover veil of its own; `lit` (0 to 1, `MenuPlate::glow`) takes its text, icon and
+/// check to the white on the accent.
+pub fn plate_item<M: Clone + 'static>(
+    look: &Look,
+    icon_name: Option<&'static str>,
+    label: String,
+    checked: bool,
+    on_press: M,
+    lit: f32,
+) -> Element<'static, M> {
+    let lead = icon_name.map(|n| icon(n, 16.0, lume_ui::palette::over(look.fg, look.fg_on_accent, lit)));
+    row_with(look, lead, label, look.fg, checked, false, on_press, Some(lit))
+}
+
+/// A row with a mark in a narrow column before its label (a dock menu's
+/// minimized window: ◆), the label in `ink`; `plate`, how lit it is on a
+/// menu's highlight plate (None: a row with its own hover veil).
+pub fn marked_row<M: Clone + 'static>(
+    look: &Look,
+    mark: Option<&'static str>,
+    label: String,
+    ink: Color,
+    checked: bool,
+    on_press: M,
+    plate: Option<f32>,
+) -> Element<'static, M> {
+    let mark_ink = lume_ui::palette::over(ink, look.fg_on_accent, plate.unwrap_or(0.0));
+    let mark = text(mark.unwrap_or("")).size(9).class(cosmic::style::Text::Color(mark_ink)).width(10).into();
+    row_with(look, Some(mark), label, ink, checked, false, on_press, plate)
+}
+
+/// Where a plated menu's rows lie: each row's top, its height, and the
+/// index its plate answers to (None where the plate goes out: a disabled
+/// row). Between the spans (dividers) the plate goes out too.
+pub type Spans = Vec<(f32, f32, Option<usize>)>;
+
+/// A menu's rows over its one highlight plate (lume_ui::shell::menu_plate):
+/// `inset` the rows' side margin (the plate's x), the plate the accent, full
+/// (tokens::menu: the Finder's highlight, white text on it). The pointer over a span sends `on_hover(index, top)`;
+/// over no lit span, or leaving the rows, `on_leave`.
+#[allow(clippy::too_many_arguments)]
+pub fn plated<'a, M: Clone + 'a>(
+    look: &Look,
+    plate: &lume_ui::shell::menu_plate::MenuPlate,
+    now: std::time::Instant,
+    width: f32,
+    inset: f32,
+    rows: Vec<Element<'a, M>>,
+    spans: Spans,
+    on_hover: impl Fn(usize, f32) -> M + 'a,
+    on_leave: M,
+) -> Element<'a, M> {
+    let height = spans.last().map_or(0.0, |&(top, h, _)| top + h);
+    let off = on_leave.clone();
+    let lit = move |p: Point| {
+        match spans.iter().find(|&&(top, h, _)| p.y >= top && p.y < top + h) {
+            Some(&(top, _, Some(i))) => on_hover(i, top),
+            _ => off.clone(),
+        }
+    };
+    // One sensor on top reads the pointer for every row: the rows' own
+    // mouse_areas cannot, since a mouse_area hears only the events its
+    // content did not capture, and the rows' buttons capture the moves (and
+    // a wrapper around them never saw itself entered, so never left).
+    cosmic::iced::widget::stack![
+        widget::Space::new().width(width).height(height),
+        plate.view(now, inset, width - 2.0 * inset, tm::HIGHLIGHT_RADIUS, look.accent),
+        widget::column::with_children(rows).width(width),
+        mouse_area(widget::Space::new().width(width).height(height)).on_move(lit).on_exit(on_leave),
+    ]
+    .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_with<M: Clone + 'static>(
+    look: &Look,
+    lead: Option<Element<'static, M>>,
+    label: String,
+    label_ink: Color,
+    checked: bool,
+    footer: bool,
+    on_press: M,
+    plate: Option<f32>,
+) -> Element<'static, M> {
+    // On a plate: no veil of its own, the ink going white as it lights.
+    let plated = plate.is_some();
+    let lit = plate.unwrap_or(0.0);
+    let ink = |c: Color| lume_ui::palette::over(c, look.fg_on_accent, lit);
+    let mut items: Vec<Element<'static, M>> = lead.into_iter().collect();
+    items.push(
+        text(label)
+            .size(if footer { 12 } else { 13 })
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .class(cosmic::style::Text::Color(ink(label_ink)))
+            .width(Length::Fill)
+            .into(),
+    );
+    if checked {
+        items.push(icon("checkmark_alt", 15.0 * 0.9, ink(look.accent)));
+    }
+    // On a plate, a menu row (tokens::menu); else a LumeOS popover row (`border-radius: 10px`).
+    let (gap, height, radius, inner, outer) = if plated {
+        let p = cosmic::iced::Padding { top: 0.0, bottom: 0.0, left: tm::TEXT_PAD_L, right: tm::TEXT_PAD_R };
+        (tm::ICON_GAP, tm::ROW_H, tm::HIGHLIGHT_RADIUS, p, tm::CARD_PAD)
+    } else {
+        (10.0, 32.0, 10.0, cosmic::iced::Padding::from([0, 9]), 6.0)
+    };
+    let content = widget::row::with_children(items).spacing(gap).align_y(Alignment::Center);
+    let (fg, hover, pressed) = (ink(look.fg), look.card.row_hover, look.card.row_pressed);
+    let veil = move |bg: Option<Color>| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.border_radius = radius.into();
+        s.text_color = Some(fg);
+        s.icon_color = Some(fg);
+        s
+    };
+    container(
+        widget::button::custom(container(content).padding(inner).height(height).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding(0)
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| veil(None)),
+                disabled: Box::new(move |_| veil(None)),
+                hovered: Box::new(move |_, _| veil((!plated).then_some(hover))),
+                // On a plate the accent shows the press; a grey veil would
+                // cover it.
+                pressed: Box::new(move |_, _| veil((!plated).then_some(pressed))),
+            })
+            .on_press(on_press),
+    )
+    .padding([0.0, outer])
+    .into()
+}
+
+/// LumeOS popover row with a 28×28 circular icon well (`.pop-well`),
+/// two-line title + optional subtitle, and optional checkmark or trailing text.
+#[allow(clippy::too_many_arguments)]
+pub fn well_row<M: Clone + 'static>(
+    look: &Look,
+    icon_name: &'static str,
+    label: String,
+    subtitle: Option<String>,
+    active: bool,
+    checked: bool,
+    trail: Option<String>,
+    on_press: M,
+) -> Element<'static, M> {
+    let well_bg = if active {
+        look.accent
+    } else if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.07)
+    };
+    let well_fg = if active { Color::WHITE } else { look.fg };
+    let well = container(icon(icon_name, 14.0, well_fg))
+        .width(28)
+        .height(28)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(well_bg.into()),
+            border: Border { radius: 14.0.into(), ..Default::default() },
+            ..Default::default()
+        })));
+
+    let mut text_col: Vec<Element<'static, M>> = vec![
+        text(label)
+            .size(13)
+            .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg))
+            .into(),
+    ];
+    if let Some(sub) = subtitle {
+        text_col.push(
+            text(sub)
+                .size(11)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into(),
+        );
+    }
+
+    let mut items: Vec<Element<'static, M>> = vec![
+        well.into(),
+        container(widget::column::with_children(text_col).spacing(1))
+            .width(Length::Fill)
+            .clip(true)
+            .into(),
+    ];
+    if let Some(t) = trail {
+        items.push(
+            text(t)
+                .size(11.5)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into(),
+        );
+    }
+    if checked {
+        items.push(icon("checkmark_alt", 13.5, look.accent));
+    }
+
+    let content = widget::row::with_children(items).spacing(10).align_y(Alignment::Center);
+    let (fg, hover, pressed) = (look.fg, look.card.row_hover, look.card.row_pressed);
+    let veil = move |bg: Option<Color>| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.border_radius = 10.0.into();
+        s.text_color = Some(fg);
+        s.icon_color = Some(fg);
+        s
+    };
+    container(
+        widget::button::custom(container(content).padding([6, 8]).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding(0)
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| veil(None)),
+                disabled: Box::new(move |_| veil(None)),
+                hovered: Box::new(move |_, _| veil(Some(hover))),
+                pressed: Box::new(move |_, _| veil(Some(pressed))),
+            })
+            .on_press(on_press),
+    )
+    .padding([0.0, 6.0])
+    .into()
+}
+
+/// LumeOS segmented control (`html[data-design="lume"] .seg`): 10 px track
+/// radius with subtle 1 px border and floating 7.5 px active pill.
+pub fn segmented<M: Clone + 'static>(
+    look: &Look,
+    items: Vec<(Option<&'static str>, String, bool, M)>,
+) -> Element<'static, M> {
+    let track_bg = if look.dark {
+        Color::from_rgba(120.0 / 255.0, 120.0 / 255.0, 128.0 / 255.0, 0.24)
+    } else {
+        Color::from_rgba(120.0 / 255.0, 120.0 / 255.0, 128.0 / 255.0, 0.16)
+    };
+    let track_edge = look.card.edge;
+    let active_bg = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.20)
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.94)
+    };
+    let active_edge = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.10)
+    };
+    let active_fg = if look.dark { Color::WHITE } else { Color::from_rgb8(0x11, 0x13, 0x18) };
+    let idle_fg = look.fg_subtle;
+    let hover_fg = look.fg;
+
+    let buttons: Vec<Element<'static, M>> = items
+        .into_iter()
+        .map(|(ic, label, active, msg)| {
+            let fg = if active { active_fg } else { idle_fg };
+            let mut parts: Vec<Element<'static, M>> = Vec::new();
+            if let Some(name) = ic {
+                parts.push(icon(name, 11.5, fg));
+            }
+            parts.push(
+                text(label)
+                    .size(11.5)
+                    .font(if active {
+                        cosmic::font::semibold()
+                    } else {
+                        cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() }
+                    })
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(fg))
+                    .into(),
+            );
+            let inner = container(widget::row::with_children(parts).spacing(4).align_y(Alignment::Center))
+                .width(Length::Fill)
+                .height(24)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center);
+            let btn_style = move |is_active: bool, is_hover: bool| {
+                let mut s = widget::button::Style::new();
+                s.border_radius = 7.5.into();
+                if is_active {
+                    s.background = Some(Background::Color(active_bg));
+                    s.border_width = 1.0;
+                    s.border_color = active_edge;
+                    s.text_color = Some(active_fg);
+                    s.icon_color = Some(active_fg);
+                } else {
+                    s.background = None;
+                    let c = if is_hover { hover_fg } else { idle_fg };
+                    s.text_color = Some(c);
+                    s.icon_color = Some(c);
+                }
+                s
+            };
+            widget::button::custom(inner)
+                .width(Length::Fill)
+                .padding(0)
+                .class(cosmic::style::Button::Custom {
+                    active: Box::new(move |_, _| btn_style(active, false)),
+                    disabled: Box::new(move |_| btn_style(active, false)),
+                    hovered: Box::new(move |_, _| btn_style(active, true)),
+                    pressed: Box::new(move |_, _| btn_style(active, true)),
+                })
+                .on_press(msg)
+                .into()
+        })
+        .collect();
+
+    container(
+        container(widget::row::with_children(buttons).spacing(2).width(Length::Fill))
+            .padding(Padding::from(3.0))
+            .width(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(track_bg.into()),
+                border: Border { radius: 10.0.into(), width: 1.0, color: track_edge },
+                ..Default::default()
+            }))),
+    )
+    .padding([0, PAD as u16])
+    .width(Length::Fill)
+    .into()
+}
+
+/// The Tahoe slider with its two drawn ends (`low` and `high` icons). 30 px tall.
+pub fn slider_ends<M: Clone + 'static>(
+    look: &Look,
+    value: f32,
+    low: &'static str,
+    high: &'static str,
+    on_change: impl Fn(f32) -> M + 'static,
+    on_release: M,
+) -> Element<'static, M> {
+    const H: f32 = 30.0;
+    let s = track(look, value, on_change, on_release);
+    let end = |name, size: f32, width: f32| {
+        container(icon(name, size, look.fg_subtle))
+            .width(width)
+            .height(H)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+    };
+    container(
+        widget::row::with_children(vec![
+            end(low, 15.0, 18.0).into(),
+            container(s).width(Length::Fill).into(),
+            end(high, 17.0, 22.0).into(),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([0, PAD as u16])
+    .height(H)
+    .into()
+}
+
+/// [`track`]'s effective spacing inset.
+pub const KNOB: f32 = 4.0;
+
+/// LumeOS / Tahoe pill slider (22 × 15 px white pill thumb, 5 px glowing fill).
+pub fn track<M: Clone + 'static>(
+    look: &Look,
+    value: f32,
+    on_change: impl Fn(f32) -> M + 'static,
+    on_release: M,
+) -> Element<'static, M> {
+    shell_slider::tahoe::slider(0.0..=1.0, value.clamp(0.0, 1.0), on_change, *look)
+        .step(0.01_f32)
+        .on_release(on_release)
+        .into()
+}
+
+/// The card around a popover's content, with its shadow and hairline.
+pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look, content: Element<'a, M>) -> Element<'a, M> {
+    let card = look.card;
+    container(content)
+        .width(width)
+        .clip(true)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(card.bg.into()),
+            border: Border { radius: radius.into(), width: 1.0, color: card.edge },
+            shadow: Shadow { color: card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// A popover's column: the content under the 14 px top padding, 8 px of air
+/// at the bottom.
+pub fn column<M: 'static>(mut col: Vec<Element<'static, M>>) -> Element<'static, M> {
+    col.push(gap(8.0));
+    widget::column::with_children(col)
+        .padding(cosmic::iced::Padding { top: PAD, bottom: 0.0, left: 0.0, right: 0.0 })
+        .into()
+}

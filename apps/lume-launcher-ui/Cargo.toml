@@ -1,0 +1,14 @@
+[package]
+name = "lume-launcher-ui"
+description = "lume launcher: the search card of lumeos on our libcosmic, client of lume-launcherd"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+libcosmic.workspace = true
+lume-ui.workspace = true
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }

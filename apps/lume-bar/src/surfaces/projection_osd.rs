@@ -1,0 +1,346 @@
+//! The display-mode picker (`ProjectionOsd.qml`): Laptop Only · Mirror · Extend
+//! · Display Only, the Win+P / Super+B twin of `power_osd.rs`.
+//!
+//! Reads the live Hyprland monitors on every open (`lume_shell_core::monitors`),
+//! preselects the current projection mode (or Extend if indeterminate), and
+//! applies the chosen mode AFTER the card's exit fade so the modeset never
+//! turns off an output underneath a visible layer.
+
+use std::time::Instant;
+
+use cosmic::Element;
+use cosmic::app::Task;
+use cosmic::iced::advanced::layout::{self, Layout};
+use cosmic::iced::advanced::renderer::{self, Renderer as _};
+use cosmic::iced::advanced::widget::{Tree, Widget};
+use cosmic::iced::advanced::mouse;
+use cosmic::iced::{Background, Border, Color, Length, Rectangle, Size, Subscription};
+use cosmic::widget::{self, container, text};
+use lume_shell_core::monitors::{self, Monitor, Projection};
+use lume_shell_core::lidswitch;
+use lume_ui::palette;
+
+use super::power_osd::{
+    CARD_H, CARD_W, KeyCmd, Picker, PickerColors, TILE_COUNT, Tile, after_exit, picker_card,
+    subscription,
+};
+use super::{Cx, Placement, Screen, Shared, Surface};
+
+/// Height of the card when no external display is connected (`ProjectionOsd.qml`).
+const EMPTY_H: f32 = 56.0;
+/// Fallback tile index when the current mode cannot be matched (Extend).
+const FALLBACK_INDEX: usize = 2;
+
+struct ModeOption {
+    mode: Projection,
+    label: &'static str,
+}
+
+const MODES: [ModeOption; TILE_COUNT] = [
+    ModeOption { mode: Projection::Internal, label: "Laptop Only" },
+    ModeOption { mode: Projection::Duplicate, label: "Mirror" },
+    ModeOption { mode: Projection::Extend, label: "Extend" },
+    ModeOption { mode: Projection::External, label: "Display Only" },
+];
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Prev,
+    Next,
+    Activate,
+    Close,
+    Frame(Instant),
+    Hover(usize, bool),
+    Press(usize),
+    Loaded(u64, Vec<Monitor>),
+}
+
+fn map_key(cmd: KeyCmd) -> Msg {
+    match cmd {
+        KeyCmd::Prev => Msg::Prev,
+        KeyCmd::Next => Msg::Next,
+        KeyCmd::Activate => Msg::Activate,
+        KeyCmd::Close => Msg::Close,
+    }
+}
+
+/// Centered modal display-mode picker (`lume_projection_osd`).
+#[derive(Default)]
+pub struct ProjectionOsd {
+    picker: Picker,
+    /// `None` only until the first `monitors::read()` completes.
+    can_project: Option<bool>,
+    /// The mode the outputs were in when the card opened.
+    current: Option<Projection>,
+    /// Bumped on every open so stale async reads are ignored.
+    epoch: u64,
+    /// Avoids snapping back if the user already stepped before `Loaded` arrived.
+    user_moved: bool,
+    closing: bool,
+}
+
+impl ProjectionOsd {
+    fn can_project(&self) -> bool {
+        self.can_project == Some(true)
+    }
+
+    fn apply(&mut self, index: usize, cx: &mut Cx<'_, '_>) -> Task<Msg> {
+        if self.closing {
+            return Task::none();
+        }
+        self.closing = true;
+        if !self.can_project() {
+            cx.close();
+            return Task::none();
+        }
+        let Some(opt) = MODES.get(index) else {
+            cx.close();
+            return Task::none();
+        };
+        self.picker.snap(index);
+        cx.close();
+        let mode = opt.mode;
+        if self.current == Some(mode) {
+            return Task::none();
+        }
+        after_exit(cx.shared.animations, async move {
+            // The panel's on/off is now the user's decision: the lid policy
+            // (lume_shell_core::lidswitch) stands by until the next lid
+            // event, as after a Displays Apply. The flag is written before
+            // the change, so the policy reads it before the outputs move.
+            lidswitch::request_override();
+            if let Err(err) = monitors::set_projection(mode).await {
+                log::warn!("projection_osd: {err}");
+            }
+        })
+    }
+}
+
+impl Surface for ProjectionOsd {
+    type Msg = Msg;
+    const NAMESPACE: &'static str = "lume_projection_osd";
+    const WIDTH: f32 = CARD_W;
+    const MAX_HEIGHT: f32 = CARD_H;
+    const PLACEMENT: Placement = Placement::Center;
+    const KEYBOARD_EXCLUSIVE: bool = true;
+    const PIECE: Option<&'static str> = Some("display-mode");
+    const SHORTCUT: Option<(&'static str, &'static str)> = Some(("display-mode", "Display mode: laptop only, duplicate, extend, second only"));
+
+    fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
+        self.closing = false;
+        self.user_moved = false;
+        self.picker.stop();
+        self.epoch = self.epoch.wrapping_add(1);
+        let epoch = self.epoch;
+        cosmic::task::future(async move { Msg::Loaded(epoch, monitors::read().await) })
+    }
+
+    fn on_close(&mut self) {
+        self.closing = true;
+        self.picker.stop();
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
+        match msg {
+            Msg::Loaded(epoch, mons) => {
+                if epoch != self.epoch {
+                    return Task::none();
+                }
+                let can = monitors::can_project(&mons);
+                let current = monitors::current_projection(&mons);
+                let shape_changed = self.can_project != Some(can);
+                self.can_project = Some(can);
+                self.current = current;
+                if can && !self.user_moved {
+                    let idx = current
+                        .and_then(|cur| MODES.iter().position(|m| m.mode == cur))
+                        .unwrap_or(FALLBACK_INDEX);
+                    self.picker.snap(idx);
+                }
+                if shape_changed {
+                    cx.remeasure();
+                }
+            }
+            Msg::Frame(now) => self.picker.tick(now),
+            Msg::Hover(i, on) => self.picker.set_hover(i, on),
+            Msg::Press(i) => return self.apply(i, cx),
+            Msg::Close => {
+                self.closing = true;
+                cx.close();
+            }
+            Msg::Prev => {
+                if self.can_project()
+                    && self.picker.step(-1, MODES.len(), |_| true, cx.shared.animations)
+                {
+                    self.user_moved = true;
+                }
+            }
+            Msg::Next => {
+                if self.can_project()
+                    && self.picker.step(1, MODES.len(), |_| true, cx.shared.animations)
+                {
+                    self.user_moved = true;
+                }
+            }
+            Msg::Activate => return self.apply(self.picker.selected, cx),
+        }
+        Task::none()
+    }
+
+    fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
+        match self.can_project {
+            None => widget::Space::new().width(CARD_W).height(CARD_H).into(),
+            Some(false) => container(
+                text("No external display connected")
+                    .size(13)
+                    .class(cosmic::style::Text::Color(shared.look.fg_subtle)),
+            )
+            .width(CARD_W)
+            .height(EMPTY_H)
+            .center_x(CARD_W)
+            .center_y(EMPTY_H)
+            .into(),
+            Some(true) => {
+                let colors = PickerColors::from_look(&shared.look);
+                let tiles = MODES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, opt)| {
+                        let is_sel = self.picker.selected == i;
+                        let hovered = self.picker.hovered == Some(i);
+                        let ink = if is_sel { Color::WHITE } else { colors.fg };
+                        let cut = if is_sel {
+                            colors.sel_bg
+                        } else if hovered {
+                            colors.plate_hover
+                        } else {
+                            colors.plate_bg
+                        };
+                        Tile {
+                            label: opt.label,
+                            usable: true,
+                            graphic: ProjectionGlyph { mode: opt.mode, ink, cut }.into(),
+                        }
+                    })
+                    .collect();
+                picker_card("Display Mode", &self.picker, colors, tiles, Msg::Hover, Msg::Press)
+            }
+        }
+    }
+
+    fn subscription(&self, open: bool) -> Subscription<Msg> {
+        subscription(open, self.picker.moving(), map_key, Msg::Frame)
+    }
+}
+
+/// The 58 × 30 laptop + external monitor diagram drawn directly in quads,
+/// matching `ProjectionOsd.qml`: a lit screen is filled, a dark screen is an
+/// outline only, and mirror/extend window marks are cut in the plate's colour.
+struct ProjectionGlyph {
+    mode: Projection,
+    ink: Color,
+    cut: Color,
+}
+
+impl ProjectionGlyph {
+    const W: f32 = 58.0;
+    const H: f32 = 30.0;
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for ProjectionGlyph {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(Self::W), Length::Fixed(Self::H))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &cosmic::Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(Size::new(Self::W, Self::H))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let origin = layout.bounds();
+        let laptop_lit =
+            matches!(self.mode, Projection::Internal | Projection::Duplicate | Projection::Extend);
+        let screen_lit =
+            matches!(self.mode, Projection::Duplicate | Projection::Extend | Projection::External);
+        let lap_ink = if laptop_lit { self.ink } else { palette::over(self.cut, self.ink, 0.45) };
+        let mon_ink = if screen_lit { self.ink } else { palette::over(self.cut, self.ink, 0.45) };
+
+        let mut quad = |x: f32,
+                        y: f32,
+                        w: f32,
+                        h: f32,
+                        radius: f32,
+                        fill: Color,
+                        border_w: f32,
+                        border_c: Color| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle { x: origin.x + x, y: origin.y + y, width: w, height: h },
+                    border: Border { radius: radius.into(), width: border_w, color: border_c },
+                    ..renderer::Quad::default()
+                },
+                Background::Color(fill),
+            );
+        };
+
+        // Laptop (left): screen + base.
+        quad(
+            2.0,
+            7.0,
+            22.0,
+            15.0,
+            2.5,
+            if laptop_lit { lap_ink } else { Color::TRANSPARENT },
+            1.5,
+            lap_ink,
+        );
+        quad(0.0, 23.0, 26.0, 2.5, 1.25, lap_ink, 0.0, Color::TRANSPARENT);
+
+        // External display (right): screen + neck + foot.
+        quad(
+            31.0,
+            0.0,
+            27.0,
+            19.0,
+            2.5,
+            if screen_lit { mon_ink } else { Color::TRANSPARENT },
+            1.5,
+            mon_ink,
+        );
+        quad(43.0, 19.0, 3.0, 4.0, 0.0, mon_ink, 0.0, Color::TRANSPARENT);
+        quad(38.5, 23.0, 12.0, 2.0, 1.0, mon_ink, 0.0, Color::TRANSPARENT);
+
+        // Content marks: same window on both (mirror), one window across both (extend).
+        match self.mode {
+            Projection::Duplicate => {
+                quad(7.0, 11.0, 12.0, 7.0, 1.5, self.cut, 0.0, Color::TRANSPARENT);
+                quad(37.0, 5.0, 15.0, 9.0, 1.5, self.cut, 0.0, Color::TRANSPARENT);
+            }
+            Projection::Extend => {
+                quad(14.0, 12.0, 8.5, 6.0, 0.0, self.cut, 0.0, Color::TRANSPARENT);
+                quad(32.5, 12.0, 13.0, 6.0, 0.0, self.cut, 0.0, Color::TRANSPARENT);
+            }
+            Projection::Internal | Projection::External => {}
+        }
+    }
+}
+
+impl<'a, M: 'a> From<ProjectionGlyph> for Element<'a, M> {
+    fn from(glyph: ProjectionGlyph) -> Self {
+        Element::new(glyph)
+    }
+}

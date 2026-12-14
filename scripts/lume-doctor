@@ -1,0 +1,523 @@
+#!/usr/bin/env bash
+#
+# lume-doctor — LumeOS environment & installation diagnostic CLI.
+#
+# Usage:
+#   lume-doctor              Run interactive/colored diagnostic report
+#   lume-doctor --markdown   Output privacy-redacted Markdown for GitHub issues
+#   lume-doctor --strict     Exit non-zero if any core check fails
+#   lume-doctor --help       Show this help text
+#
+
+set -euo pipefail
+
+MARKDOWN=0
+STRICT=0
+FORCE_NO_COLOR=0
+
+usage() {
+  cat <<'EOF'
+Usage: lume-doctor [OPTIONS]
+
+Diagnose the LumeOS installation, Hyprland session, GPU/Vulkan stack,
+systemd user units, dependencies, icons, fonts, portals, and configuration.
+
+Options:
+  -m, --markdown   Emit GitHub-ready Markdown with $HOME and $USER redacted
+      --strict     Exit with status 1 if any required check fails
+      --no-color   Disable ANSI color output (also honors NO_COLOR)
+  -h, --help       Show this help message and exit
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -m|--markdown) MARKDOWN=1 ;;
+    --strict)      STRICT=1 ;;
+    --no-color)    FORCE_NO_COLOR=1 ;;
+    -h|--help)     usage; exit 0 ;;
+    *)
+      printf 'lume-doctor: unknown option: %s\n' "$1" >&2
+      printf 'Run "lume-doctor --help" for usage.\n' >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+# --- Color handling ---------------------------------------------------------
+
+USE_COLOR=1
+if [[ "$MARKDOWN" -eq 1 || "$FORCE_NO_COLOR" -eq 1 || -n "${NO_COLOR:-}" || ! -t 1 ]]; then
+  USE_COLOR=0
+fi
+
+if [[ "$USE_COLOR" -eq 1 ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET=''
+  C_BOLD=''
+  C_DIM=''
+  C_GREEN=''
+  C_YELLOW=''
+  C_RED=''
+  C_CYAN=''
+fi
+
+# --- Privacy redaction (active in --markdown mode) --------------------------
+
+CURRENT_USER="${USER:-$(id -un 2>/dev/null || true)}"
+CURRENT_HOME="${HOME:-}"
+
+redact() {
+  local text="$1" tilde='~'
+  if [[ "$MARKDOWN" -eq 1 ]]; then
+    if [[ -n "$CURRENT_HOME" ]]; then
+      text="${text//"$CURRENT_HOME"/$tilde}"
+    fi
+    if [[ -n "$CURRENT_USER" ]]; then
+      text="${text//"$CURRENT_USER"/<user>}"
+    fi
+  fi
+  printf '%s' "$text"
+}
+
+# --- Counters & output helpers ----------------------------------------------
+
+OK_COUNT=0
+WARN_COUNT=0
+FAIL_COUNT=0
+
+section() {
+  local title="$1"
+  if [[ "$MARKDOWN" -eq 1 ]]; then
+    printf '\n### %s\n\n' "$title"
+  else
+    printf '\n%s== %s ==%s\n' "${C_BOLD}${C_CYAN}" "$title" "${C_RESET}"
+  fi
+}
+
+item_info() {
+  local label="$1" value
+  value="$(redact "$2")"
+  if [[ "$MARKDOWN" -eq 1 ]]; then
+    printf -- '- **%s:** %s\n' "$label" "$value"
+  else
+    printf '  %s%-22s%s %s\n' "${C_DIM}" "${label}:" "${C_RESET}" "$value"
+  fi
+}
+
+item_ok() {
+  local label="$1" detail
+  detail="$(redact "${2:-ok}")"
+  OK_COUNT=$((OK_COUNT + 1))
+  if [[ "$MARKDOWN" -eq 1 ]]; then
+    printf -- '- [x] `%s` — %s\n' "$label" "$detail"
+  else
+    printf '  %s[ OK ]%s %-26s %s\n' "${C_GREEN}" "${C_RESET}" "$label" "$detail"
+  fi
+}
+
+item_warn() {
+  local label="$1" detail
+  detail="$(redact "${2:-missing (optional)}")"
+  WARN_COUNT=$((WARN_COUNT + 1))
+  if [[ "$MARKDOWN" -eq 1 ]]; then
+    printf -- '- [ ] `%s` *(optional/warn)* — %s\n' "$label" "$detail"
+  else
+    printf '  %s[WARN]%s %-26s %s\n' "${C_YELLOW}" "${C_RESET}" "$label" "$detail"
+  fi
+}
+
+item_fail() {
+  local label="$1" detail
+  detail="$(redact "${2:-missing}")"
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+  if [[ "$MARKDOWN" -eq 1 ]]; then
+    printf -- '- [ ] **`%s` (missing/error)** — %s\n' "$label" "$detail"
+  else
+    printf '  %s[MISS]%s %-26s %s\n' "${C_RED}" "${C_RESET}" "$label" "$detail"
+  fi
+}
+
+has_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+find_bin_path() {
+  local name="$1"
+  if has_cmd "$name"; then
+    command -v "$name"
+    return 0
+  fi
+  for dir in "${HOME}/.local/bin" "/usr/local/bin" "/usr/bin"; do
+    if [[ -x "${dir}/${name}" ]]; then
+      printf '%s/%s\n' "$dir" "$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# --- Header -----------------------------------------------------------------
+
+if [[ "$MARKDOWN" -eq 1 ]]; then
+  printf '## LumeOS Diagnostic Report (`lume-doctor`)\n'
+  printf '\n> Generated at %s (paths and username redacted)\n' "$(date -u '+%Y-%m-%d %H:%M UTC')"
+else
+  printf '%sLumeOS Doctor%s — system & installation diagnostics\n' "${C_BOLD}" "${C_RESET}"
+fi
+
+# --- 1. System & Wayland / Hyprland session ---------------------------------
+
+section "System & Session"
+
+OS_PRETTY="Unknown Linux"
+OS_ID="unknown"
+if [[ -r /etc/os-release ]]; then
+  # shellcheck disable=SC1091
+  OS_PRETTY="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-Unknown Linux}}")"
+  # shellcheck disable=SC1091
+  OS_ID="$(. /etc/os-release && printf '%s' "${ID:-unknown}")"
+fi
+
+item_info "OS / Distro" "${OS_PRETTY} (${OS_ID})"
+item_info "Kernel" "$(uname -r) ($(uname -m))"
+item_info "Session Type" "${XDG_SESSION_TYPE:-unset} (desktop: ${XDG_CURRENT_DESKTOP:-unset})"
+
+if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+  item_ok "WAYLAND_DISPLAY" "${WAYLAND_DISPLAY}"
+else
+  item_warn "WAYLAND_DISPLAY" "not set (not inside an active Wayland session)"
+fi
+
+if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+  item_ok "Hyprland session" "active"
+else
+  item_warn "Hyprland session" "HYPRLAND_INSTANCE_SIGNATURE not set"
+fi
+
+HYPR_VER=""
+if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && has_cmd hyprctl; then
+  HYPR_VER="$(hyprctl version 2>/dev/null | head -n 1 || true)"
+fi
+if [[ -z "$HYPR_VER" ]] && has_cmd Hyprland; then
+  HYPR_VER="$(Hyprland --version 2>/dev/null | head -n 1 || true)"
+fi
+if [[ -z "$HYPR_VER" ]] && has_cmd start-hyprland; then
+  HYPR_VER="$(start-hyprland --version 2>/dev/null | head -n 1 || true)"
+fi
+if [[ -n "$HYPR_VER" ]]; then
+  item_ok "Hyprland" "$HYPR_VER"
+else
+  item_fail "Hyprland" "not found in PATH"
+fi
+
+# --- 2. GPU & Vulkan --------------------------------------------------------
+
+section "GPU & Vulkan"
+
+if has_cmd lspci; then
+  GPU_LINES="$(lspci 2>/dev/null | grep -iE 'vga|3d|display' || true)"
+  if [[ -n "$GPU_LINES" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && item_info "GPU" "$line"
+    done <<< "$GPU_LINES"
+  else
+    item_warn "GPU (lspci)" "no VGA/3D/Display controller reported"
+  fi
+else
+  item_warn "lspci" "pciutils not installed; cannot enumerate PCI GPUs"
+fi
+
+if has_cmd vulkaninfo; then
+  VK_SUMMARY="$(vulkaninfo --summary 2>/dev/null || true)"
+  VK_DEVS="$(printf '%s\n' "$VK_SUMMARY" | grep -E 'deviceName|driverInfo|apiVersion' | sed 's/^[[:space:]]*//' | head -n 9 || true)"
+  if [[ -n "$VK_DEVS" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && item_info "Vulkan" "$line"
+    done <<< "$VK_DEVS"
+  else
+    item_warn "Vulkan" "vulkaninfo returned no adapters"
+  fi
+else
+  item_warn "vulkaninfo" "vulkan-tools not installed; skipping Vulkan adapter summary"
+fi
+
+# --- 3. LumeOS Binaries & PATH ----------------------------------------------
+
+section "LumeOS Binaries & PATH"
+
+LOCAL_BIN="${HOME}/.local/bin"
+case ":${PATH}:" in
+  *":${LOCAL_BIN}:"*)
+    item_ok "~/.local/bin in PATH" "present"
+    ;;
+  *)
+    item_warn "~/.local/bin in PATH" "missing — add 'export PATH=\"\$HOME/.local/bin:\$PATH\"' to your shell profile"
+    ;;
+esac
+
+LUME_BINARIES=(
+  lume-bar
+  lume-launcher-ui
+  lume-launcherd
+  lume-settings
+  lume-monitor
+  lume-files
+  lume-term
+  lume-edit
+  lume-player
+  lume-viewer
+  lume-calc
+  lume-cosmic-theme
+)
+
+for bin in "${LUME_BINARIES[@]}"; do
+  if bin_path="$(find_bin_path "$bin")"; then
+    item_ok "$bin" "$bin_path"
+  else
+    item_fail "$bin" "not installed"
+  fi
+done
+
+SCRIPTS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/lumeos/scripts"
+if [[ -d "$SCRIPTS_DIR" ]]; then
+  item_ok "helper scripts" "$SCRIPTS_DIR"
+elif [[ -d "/usr/share/lumeos/scripts" ]]; then
+  item_ok "helper scripts" "/usr/share/lumeos/scripts"
+else
+  item_warn "helper scripts" "not found in ~/.local/share/lumeos/scripts or /usr/share/lumeos/scripts"
+fi
+
+# --- 4. Systemd User Units --------------------------------------------------
+
+section "Systemd User Units"
+
+SYSTEMD_UNITS=(
+  lume-bar.service
+  lume-launcherd.service
+  lume-accent-sync.service
+  lume-accent-sync.path
+  lume-cosmic-theme.service
+  lume-cosmic-theme.path
+)
+
+if has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+  for unit in "${SYSTEMD_UNITS[@]}"; do
+    unit_file="$(systemctl --user list-unit-files "$unit" --no-legend 2>/dev/null | awk '{print $2}' | head -n 1 || true)"
+    unit_active="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+    if [[ -n "$unit_file" ]]; then
+      if [[ "$unit_active" == "active" || "$unit_file" == "enabled" || "$unit_file" == "static" ]]; then
+        item_ok "$unit" "unit=${unit_file}, state=${unit_active:-inactive}"
+      else
+        item_warn "$unit" "unit=${unit_file}, state=${unit_active:-inactive}"
+      fi
+    else
+      item_warn "$unit" "unit not installed"
+    fi
+  done
+else
+  item_warn "systemd --user" "user manager unavailable (no D-Bus session bus)"
+fi
+
+# --- 5. Core Dependencies ---------------------------------------------------
+
+section "Core Dependencies"
+
+check_core_cmd() {
+  local cmd="$1" label="$2" note="$3"
+  if has_cmd "$cmd"; then
+    item_ok "$label" "$(command -v "$cmd")"
+  else
+    item_fail "$label" "missing (${note})"
+  fi
+}
+
+check_core_cmd nmcli        "networkmanager" "nmcli — Wi-Fi & network controls"
+check_core_cmd bluetoothctl "bluez"          "bluetoothctl — Bluetooth management"
+check_core_cmd wpctl        "wireplumber"    "wpctl — PipeWire audio control"
+check_core_cmd wl-copy      "wl-clipboard"   "wl-copy — Wayland clipboard"
+check_core_cmd cliphist     "cliphist"       "clipboard history"
+check_core_cmd grim         "grim"           "Wayland screenshots"
+check_core_cmd slurp        "slurp"          "region selection for screenshots"
+check_core_cmd fd           "fd"             "fast file search"
+check_core_cmd fzf          "fzf"            "fuzzy finder"
+
+# GStreamer
+if has_cmd gst-inspect-1.0 || (has_cmd pkg-config && pkg-config --exists gstreamer-1.0 2>/dev/null); then
+  item_ok "gstreamer" "available (media playback in lume-player)"
+else
+  item_fail "gstreamer" "missing (required for lume-player)"
+fi
+
+# libqalculate
+if has_cmd qalc || (has_cmd pkg-config && pkg-config --exists libqalculate 2>/dev/null) || ldconfig -p 2>/dev/null | grep -q 'libqalculate\.so'; then
+  item_ok "libqalculate" "available (lume-calc engine)"
+else
+  item_fail "libqalculate" "missing (required for lume-calc)"
+fi
+
+# libheif
+if has_cmd heif-info || (has_cmd pkg-config && pkg-config --exists libheif 2>/dev/null) || ldconfig -p 2>/dev/null | grep -q 'libheif\.so'; then
+  item_ok "libheif" "available (HEIC/AVIF decoding in lume-viewer)"
+else
+  item_fail "libheif" "missing (required for HEIC/HEIF images in lume-viewer)"
+fi
+
+# xdg-desktop-portal-hyprland
+if [[ -x /usr/lib/xdg-desktop-portal-hyprland || -x /usr/libexec/xdg-desktop-portal-hyprland ]] || has_cmd xdg-desktop-portal-hyprland; then
+  item_ok "xdg-desktop-portal-hyprland" "installed"
+else
+  item_fail "xdg-desktop-portal-hyprland" "missing (required for screen sharing & portals)"
+fi
+
+# --- 6. Optional Dependencies -----------------------------------------------
+
+section "Optional Dependencies"
+
+check_opt_cmd() {
+  local cmd="$1" label="$2" note="$3"
+  if has_cmd "$cmd"; then
+    item_ok "$label" "$(command -v "$cmd")"
+  else
+    item_warn "$label" "not installed — ${note}"
+  fi
+}
+
+check_opt_cmd hyprpaper     "hyprpaper"      "wallpaper preset disabled without a wallpaper daemon"
+check_opt_cmd hyprlock      "hyprlock"       "lock screen shortcuts will be unavailable"
+check_opt_cmd hypridle      "hypridle"       "automatic idle lock/suspend disabled"
+check_opt_cmd brightnessctl "brightnessctl"  "laptop backlight slider falls back/disabled"
+check_opt_cmd playerctl     "playerctl"      "MPRIS media controls unavailable"
+check_opt_cmd python3       "python3"        "needed for helper scripts (pick-path, icon overlay)"
+check_opt_cmd rsvg-convert  "librsvg"        "needed only when regenerating icon theme overlay"
+check_opt_cmd kvantummanager "kvantum"       "Qt/Kvantum theme integration optional"
+check_opt_cmd qt6ct         "qt6ct"          "Qt6 style integration optional"
+check_opt_cmd xsettingsd    "xsettingsd"     "XWayland GTK theme sync optional"
+
+# Optional Hyprland plugins
+PLUGIN_DIR="${HOME}/.local/lib/hyprland"
+if [[ -f "${PLUGIN_DIR}/libhyprbars.so" || -f "/usr/lib/lumeos/plugins/libhyprbars.so" ]]; then
+  item_ok "hyprbars plugin" "installed"
+else
+  item_warn "hyprbars plugin" "not installed — macOS-style titlebars disabled (install with --with-plugins)"
+fi
+
+if [[ -f "${PLUGIN_DIR}/liblume-winanim.so" || -f "/usr/lib/lumeos/plugins/liblume-winanim.so" ]]; then
+  item_ok "lume-winanim plugin" "installed"
+else
+  item_warn "lume-winanim plugin" "not installed — genie minimize animation disabled (install with --with-plugins)"
+fi
+
+# --- 7. Icons, Fonts & XDG Portals ------------------------------------------
+
+section "Icons, Fonts & XDG Portals"
+
+ICONS_USER="${XDG_DATA_HOME:-$HOME/.local/share}/icons"
+if [[ -d "${ICONS_USER}/lume-tahoe-dark" ]]; then
+  item_ok "icon theme (lume-tahoe-dark)" "${ICONS_USER}/lume-tahoe-dark"
+elif [[ -d "/usr/share/icons/lume-tahoe-dark" ]]; then
+  item_ok "icon theme (lume-tahoe-dark)" "/usr/share/icons/lume-tahoe-dark"
+else
+  item_warn "icon theme (lume-tahoe-dark)" "not found (run install.sh --with-icons or scripts/setup-icons.sh)"
+fi
+
+if has_cmd fc-list; then
+  FC_CACHE="$(fc-list : family 2>/dev/null || true)"
+  check_font() {
+    local family="$1" pattern="$2" note="$3"
+    if printf '%s\n' "$FC_CACHE" | grep -iqE "$pattern"; then
+      item_ok "font: ${family}" "installed"
+    else
+      item_warn "font: ${family}" "missing — ${note}"
+    fi
+  }
+  check_font "Inter"                   '^Inter($|,| )'                  "UI typography fallback"
+  check_font "Adwaita Sans"            'Adwaita Sans'                   "recommended UI font (adwaita-fonts)"
+  check_font "JetBrainsMono Nerd Font" 'JetBrainsMono.*Nerd|JetBrains Mono' "terminal & tray glyphs"
+  check_font "Material Symbols"        'Material Symbols'               "shell icon glyphs (ttf-material-symbols-variable)"
+else
+  item_warn "fontconfig (fc-list)" "not installed; cannot verify fonts"
+fi
+
+PORTAL_USER="${XDG_DATA_HOME:-$HOME/.local/share}/xdg-desktop-portal/portals/lume-files.portal"
+PORTAL_SYS="/usr/share/xdg-desktop-portal/portals/lume-files.portal"
+if [[ -f "$PORTAL_USER" ]]; then
+  item_ok "lume-files.portal" "$PORTAL_USER"
+elif [[ -f "$PORTAL_SYS" ]]; then
+  item_ok "lume-files.portal" "$PORTAL_SYS"
+else
+  item_warn "lume-files.portal" "not installed (native FileChooser portal disabled)"
+fi
+
+if has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+  XDP_STATE="$(systemctl --user is-active xdg-desktop-portal.service 2>/dev/null || true)"
+  if [[ "$XDP_STATE" == "active" ]]; then
+    item_ok "xdg-desktop-portal" "active"
+  else
+    item_warn "xdg-desktop-portal" "state=${XDP_STATE:-inactive}"
+  fi
+fi
+
+# --- 8. Configuration -------------------------------------------------------
+
+section "Configuration"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos"
+SETTINGS_FILE="${CONFIG_DIR}/settings.json"
+
+if [[ -f "$SETTINGS_FILE" ]]; then
+  JSON_VALID=0
+  if has_cmd python3; then
+    if python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d, dict) else 1)' "$SETTINGS_FILE" 2>/dev/null; then
+      JSON_VALID=1
+    fi
+  elif has_cmd jq; then
+    if jq -e 'type == "object"' "$SETTINGS_FILE" >/dev/null 2>&1; then
+      JSON_VALID=1
+    fi
+  else
+    JSON_VALID=2
+  fi
+
+  if [[ "$JSON_VALID" -eq 1 ]]; then
+    item_ok "settings.json" "valid JSON object (${SETTINGS_FILE})"
+  elif [[ "$JSON_VALID" -eq 2 ]]; then
+    item_warn "settings.json" "present (${SETTINGS_FILE}); install python3 or jq to validate JSON"
+  else
+    item_fail "settings.json" "invalid JSON or not a top-level object (${SETTINGS_FILE})"
+  fi
+else
+  item_warn "settings.json" "not found at ${SETTINGS_FILE} (will be created on install/first run)"
+fi
+
+if [[ -d "${CONFIG_DIR}/hypr" ]]; then
+  item_ok "Hyprland preset" "${CONFIG_DIR}/hypr"
+else
+  item_warn "Hyprland preset" "not installed in ${CONFIG_DIR}/hypr (optional: install.sh --with-hypr)"
+fi
+
+# --- Summary ----------------------------------------------------------------
+
+section "Summary"
+
+if [[ "$MARKDOWN" -eq 1 ]]; then
+  printf '**Result:** %d passed · %d warnings/optional · %d missing/errors\n' "$OK_COUNT" "$WARN_COUNT" "$FAIL_COUNT"
+else
+  printf '  %s%d passed%s · %s%d warnings/optional%s · %s%d missing/errors%s\n' \
+    "${C_GREEN}" "$OK_COUNT" "${C_RESET}" \
+    "${C_YELLOW}" "$WARN_COUNT" "${C_RESET}" \
+    "${C_RED}" "$FAIL_COUNT" "${C_RESET}"
+fi
+
+if [[ "$STRICT" -eq 1 && "$FAIL_COUNT" -gt 0 ]]; then
+  exit 1
+fi
+exit 0

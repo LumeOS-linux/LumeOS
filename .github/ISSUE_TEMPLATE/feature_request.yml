@@ -1,0 +1,55 @@
+name: Feature Request
+description: Suggest a new capability, workflow improvement, or UI refinement for LumeOS.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea that would make LumeOS sharper, faster, or more cohesive? Tell us about the problem you are trying to solve! For open-ended brainstorming, consider starting a thread in [GitHub Discussions](https://github.com/gabrielrieger8-cmyk/LumeOS/discussions).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Area / Component
+      options:
+        - Shell (lume-bar / Dock / Control Center / Overview)
+        - Launcher (lume-launcher-ui / lume-launcherd)
+        - System Settings (lume-settings)
+        - Native Apps (files / term / edit / player / viewer / calc / monitor)
+        - Hyprland Config & Plugins (lume-winanim / lume-decor / hyprbars)
+        - Theming & Typography (GTK / Qt / libcosmic / cryoglyph)
+        - Installer / Packaging / Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What workflow friction or missing capability are you running into?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this feature working in LumeOS.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any existing tools, settings, or workarounds you have tried.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Willingness to Contribute
+      options:
+        - label: I would be interested in helping implement or test this feature.

@@ -1,0 +1,60 @@
+# Upstream Attribution & Vendored Patches
+
+LumeOS vendors 10 upstream Rust crates under `third_party/` so that the entire desktop shell and 10-app suite build reproducibly against a single unified `libcosmic` / `iced` / `wgpu` rendering stack with zero external private dependencies.
+
+Every upstream license is preserved verbatim in its corresponding `third_party/<crate>/` directory.
+
+---
+
+## Summary Table
+
+| Vendored Directory | Upstream Repository | Base Version / Commit | Upstream License | Patch Summary |
+| :--- | :--- | :--- | :--- | :--- |
+| [`third_party/libcosmic`](libcosmic) | [`pop-os/libcosmic`](https://github.com/pop-os/libcosmic) *(+ embedded `iced`)* | `v1.0.0` (based on `be7937d`) | `MPL-2.0` *(embedded `iced`: `MIT`)* | Native Wayland backdrop blur (`ext-background-effect-v1`), macOS-calibrated smooth scroll physics, straight-alpha SVG upload, Wayland clipboard persistence on window close, optical text tracking, thin overlay scrollbars, bounded popover dropdowns with beak arrow, `Motion` widget, `mouse_area` exit fixes, and logical layer-surface sizing. |
+| [`third_party/cosmic-text`](cosmic-text) | [`pop-os/cosmic-text`](https://github.com/pop-os/cosmic-text) | `v0.19.0` (`c24886c`) | `MIT OR Apache-2.0` | Persistent on-disk cache for system font faces and variable weight axes, single-pass weight-axis reading, last-line ellipsize fix, and globally unhinted swash rasterization (`hint(false)`) for smooth optical stems across `1×` and fractional display scales. |
+| [`third_party/cryoglyph`](cryoglyph) | [`iced-rs/cryoglyph`](https://github.com/iced-rs/cryoglyph) | `v0.1.0` (`e429a02`) | `MIT OR Apache-2.0 OR Zlib` | CoreText / Ghostty-inspired luminance-aware gamma compensation and stem darkening in `src/shader.wgsl` for both sRGB (`ColorMode::Web`: `0.78` dark ink → `0.72` light ink) and Linear (`ColorMode::Accurate`: `0.60` → `1.0`) framebuffers. |
+| [`third_party/cosmic-term`](cosmic-term) | [`pop-os/cosmic-term`](https://github.com/pop-os/cosmic-term) | `v1.12.0` (`epoch-1.12.0`, `92b3fb5`) | `GPL-3.0-only` | Exposes terminal backend as a Rust library (`src/lib.rs`), adds dedicated selection cell colors, Kitty-style cursor trail and fading blink animation, and ensures clicks focus the terminal even while mouse reporting mode is active. |
+| [`third_party/cosmic-files`](cosmic-files) | [`pop-os/cosmic-files`](https://github.com/pop-os/cosmic-files) | `v1.12.0` (`epoch-1.12.0`, `f120c0c`) | `GPL-3.0-only` | Exposes backend modules publicly via `src/lib.rs` so `lume-files` (and `lume-term`'s file dialogs) consume GVFS, `io_uring`, thumbnails, operations, and directory models as a shared Rust library. |
+| [`third_party/cosmic-player`](cosmic-player) | [`pop-os/cosmic-player`](https://github.com/pop-os/cosmic-player) | `v1.12.0` (`epoch-1.12.0`, `eb64fd1`) | `GPL-3.0-only` | Exposes the GStreamer `playbin` backend and `iced_video_player` re-exports as a Rust library (`src/lib.rs`) without pulling extra `libcosmic` portal features. |
+| [`third_party/cosmic-viewer`](cosmic-viewer) | [`pop-os/cosmic-viewer`](https://github.com/pop-os/cosmic-viewer) | `v1.12.0` (`master`, `5343598`) | `GPL-3.0-only` | Adds AVIF decoding through system `libheif` (`v1_17`) alongside existing HEIF/GIF/WebP/SVG loaders, consumed via its `viewer-core`, `viewer-canvas`, and `viewer-config` workspace crates. |
+| [`third_party/cosmic-edit`](cosmic-edit) | [`pop-os/cosmic-edit`](https://github.com/pop-os/cosmic-edit) | `v1.12.0` (`epoch-1.12.0` + `f1113c0`) | `GPL-3.0-only` | Exposes the editor tab, text box, and config backend as a library (`src/lib.rs`) and leaves `Ctrl+PageUp` / `Ctrl+PageDown` unhandled in `text_box` so the host app (`lume-edit`) can handle tab switching. |
+| [`third_party/iced_video_player`](iced_video_player) | [`wash2/iced_video_player`](https://github.com/wash2/iced_video_player) *(fork of [`jazzfool/iced_video_player`](https://github.com/jazzfool/iced_video_player))* | `v0.6.0` (`iced-rebase`, `2e82b6b`) | `MIT OR Apache-2.0` | Stops redundant display-rate redraws while paused, lowers audio-only redraw cadence to 4 Hz, and removes `RedrawRequest::At` timers so audio progress rides on the host app's tick. |
+| [`third_party/cosmic-calculator`](cosmic-calculator) | [`edfloreshz/cosmic-ext-calculator`](https://github.com/edfloreshz/cosmic-ext-calculator) | `v0.2.1` (`ab2b241`) | `GPL-3.0` | Splits the `qalc` wrapper and operator engine into a standalone library (`src/lib.rs`, crate `cosmic_ext_calculator`) with the upstream GUI gated behind an optional `app` feature so `lume-calc` imports the engine without duplicating `libcosmic`. |
+
+---
+
+## Detailed Patch Notes
+
+### 1. `third_party/libcosmic` (+ embedded `iced`)
+- **Wayland backdrop blur (`ext-background-effect-v1`):** Added `wayland::commands::blur` and per-window `ExtBackgroundEffectSurfaceV1` lifecycle management in `iced/winit` so windows and layer surfaces can declare hardware-blurred regions to Hyprland.
+- **Smooth scroll physics:** Calibrated wheel scrolling to a 40 px notch with a 120 ms glide curve and up to 2.5× momentum acceleration while keeping touchpad scrolling strictly 1:1.
+- **SVG & small-image rendering:** Uploaded rasterized SVGs with straight alpha to eliminate dark fringes on colored icons, avoided loading system fonts for SVGs without `<text>` elements, and resampled small raster images to exact physical pixels.
+- **Optical text tracking:** Added size-sensitive tracking adjustments in `iced/graphics/src/text.rs` and `paragraph.rs`.
+- **Wayland clipboard persistence:** Re-homed Wayland clipboard offers on window close in `iced/winit` so copied contents persist after closing an app.
+- **Widgets & polish:** Added `Motion` animation widget, thin overlay scrollbars (`Minimal` style), bounded dropdown popovers with pointer beak and consumer ink color, accurate `mouse_area` `on_exit` semantics (`CursorLeft` only), logical-size layer surfaces, and `visible_bounds` traversal fix.
+
+### 2. `third_party/cosmic-text`
+- **Disk font & weight cache:** Serializes discovered system font faces and variable `wght` axes to disk between runs and reads each face's weight axis once instead of once per `(family, weight)` query.
+- **Unhinted rasterization (`src/swash.rs`):** Sets `.hint(false)` globally in `swash_image` and `swash_outline_commands` so glyphs render with smooth, consistent stems across `1×` and fractional Wayland display scales.
+- **Layout fix:** Fixed last-line ellipsis truncation (`ellipsize`).
+
+### 3. `third_party/cryoglyph`
+- **Luminance-aware text shader (`src/shader.wgsl`):** Applies foreground-luminance-driven gamma curves to grayscale coverage masks:
+  - `ColorMode::Web` (sRGB framebuffer): `gamma = mix(0.78, 0.72, smoothstep(0.12, 0.88, fg_luma))`.
+  - `ColorMode::Accurate` (Linear framebuffer): `gamma = mix(1.0, 0.60, 1.0 - smoothstep(0.0, 0.65, fg_srgb_luma))`.
+
+### 4. `third_party/cosmic-{term,files,player,viewer,edit}` & `cosmic-calculator`
+- **Library exposure:** Minimal `src/lib.rs` entry points exposing upstream backend modules (`cosmic-files`, `cosmic-term`, `cosmic-player`, `cosmic-edit`, `cosmic-ext-calculator`) for consumption by `apps/lume-*`.
+- **Targeted enhancements:**
+  - `cosmic-term`: distinct selection colors, Kitty-style cursor trail and fading blink, click-to-focus in terminal mouse mode.
+  - `cosmic-viewer`: AVIF image decoding via system `libheif`.
+  - `cosmic-edit`: passes `Ctrl+PageUp` / `Ctrl+PageDown` through to the host window for tab navigation.
+
+### 5. `third_party/iced_video_player`
+- **Power & idle efficiency:** Eliminated unnecessary redraws when playback is paused and removed `RedrawRequest::At` high-frequency timers during audio-only playback.
+
+---
+
+## Upstreaming Policy
+
+LumeOS aims to keep `third_party/` patches small, well-isolated, and easy to rebase onto future upstream COSMIC and `iced` releases. Generic bug fixes and non-opinionated improvements (such as `libheif` AVIF decoding, Wayland clipboard persistence, paused-player redraw fixes, and `visible_bounds` fixes) are candidates for upstream PRs to their respective repositories.

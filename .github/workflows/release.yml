@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0-alpha) when triggered manually"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-publish:
+    name: Build & Publish Draft Release (x86_64-linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            nasm \
+            pkg-config \
+            clang \
+            libclang-dev \
+            gettext \
+            zstd \
+            libwayland-dev \
+            wayland-protocols \
+            libxkbcommon-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libegl-dev \
+            libvulkan-dev \
+            libudev-dev \
+            libdbus-1-dev \
+            libssl-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libglib2.0-dev \
+            libgtk-3-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libheif-dev \
+            libturbojpeg0-dev \
+            libzstd-dev \
+            qalc
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --workspace
+
+          for dir in apps/lume-launcherd apps/lume-cosmic-theme; do
+            if [ -f "$dir/Cargo.toml" ] && ! grep -q "\"$dir\"" Cargo.toml; then
+              echo "Building standalone release crate: $dir"
+              cargo build --release --manifest-path "$dir/Cargo.toml"
+            fi
+          done
+
+      - name: Package lumeos-x86_64-linux.tar.zst and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/lumeos-x86_64-linux"
+          rm -rf dist
+          mkdir -p \
+            "$STAGE/bin" \
+            "$STAGE/share/applications" \
+            "$STAGE/share/dbus-1/services" \
+            "$STAGE/share/xdg-desktop-portal/portals"
+
+          # Collect compiled release binaries from workspace & standalone crates
+          for bin_dir in target/release apps/lume-launcherd/target/release apps/lume-cosmic-theme/target/release; do
+            if [ -d "$bin_dir" ]; then
+              find "$bin_dir" -maxdepth 1 -type f -executable -name 'lume-*' -exec cp -v {} "$STAGE/bin/" \;
+            fi
+          done
+
+          # Collect .desktop, D-Bus service, and XDG Desktop Portal descriptors
+          find apps -path '*/data/*.desktop' -type f -exec cp -v {} "$STAGE/share/applications/" \;
+          find apps -path '*/data/*.service' -type f -exec cp -v {} "$STAGE/share/dbus-1/services/" \;
+          find apps -path '*/data/*.portal'  -type f -exec cp -v {} "$STAGE/share/xdg-desktop-portal/portals/" \;
+
+          # Copy scripts, systemd units, themes, Hyprland preset, installer, and core docs
+          for dir in scripts systemd themes hypr; do
+            if [ -d "$dir" ]; then
+              cp -a "$dir" "$STAGE/$dir"
+            fi
+          done
+
+          for f in install.sh LICENSE README.md CHANGELOG.md; do
+            if [ -f "$f" ]; then
+              cp -a "$f" "$STAGE/$f"
+            fi
+          done
+
+          if [ -f third_party/UPSTREAM.md ]; then
+            cp -a third_party/UPSTREAM.md "$STAGE/UPSTREAM.md"
+          fi
+
+          # Create compressed tarball and SHA256 checksums
+          tar --zstd -cf "dist/lumeos-x86_64-linux.tar.zst" -C dist "lumeos-x86_64-linux"
+          (
+            cd dist
+            sha256sum "lumeos-x86_64-linux.tar.zst" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Determine release tag and prerelease status
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v0.1.0-alpha"
+          fi
+
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "LumeOS ${{ steps.meta.outputs.tag }}"
+          draft: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/lumeos-x86_64-linux.tar.zst
+            dist/SHA256SUMS.txt

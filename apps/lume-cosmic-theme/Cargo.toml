@@ -1,0 +1,12 @@
+[package]
+name = "lume-cosmic-theme"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Writes the COSMIC theme (libcosmic apps: Files, Text Editor, Terminal, Player) from LumeOS's look"
+
+[dependencies]
+cosmic-theme = { workspace = true }
+cosmic-config = { workspace = true, features = ["macro"] }
+serde_json = "1"
+base64 = "0.22"

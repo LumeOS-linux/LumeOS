@@ -1,0 +1,266 @@
+//! Text styles: macOS's (Human Interface Guidelines, macOS built-in text
+//! styles), checked on Tahoe's own screens. Every lume text takes one of
+//! these, never a size or a weight of its own (`tests/text_tokens.rs` lists
+//! the ones that still do).
+//!
+//! Measured on macOS Tahoe (@2x screenshots against SF Pro 22.3 rendered):
+//! toolbar titles 15 Semibold (Title 3 emphasized), group titles 13 Semibold
+//! (Headline, which the HIG gives as Bold), rows, sidebars, menus and the menu
+//! bar 13 Regular (Body), descriptions and icon labels 12 (Callout), column
+//! headers, subtitles and dense table cells 11 (Subheadline), a sidebar's
+//! section title 11 Semibold, Settings' page header 22 Bold in SF Pro Display
+//! (Title 1 emphasized).
+//!
+//! Sizes are real pixels: SF Pro Text below 20, SF Pro Display from 20 up,
+//! as macOS switches. libcosmic's own presets (`widget::text::body`,
+//! `caption`, `heading`, `title1..4`) are not used: their 14/12/20 px times
+//! the 13/14 text scale gave 11.14 and 18.57.
+
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use cosmic::iced::font::{Family, Weight};
+use cosmic::iced::core::text::LineHeight;
+use cosmic::iced::{Font, Pixels};
+use cosmic::widget;
+
+/// The interface's monospace (paths, keys, hashes, values typed by hand).
+/// The terminal keeps the font its user picks.
+pub const MONO_FAMILY: &str = "SF Mono";
+const TEXT_FAMILY: &str = "SF Pro Text";
+const DISPLAY_FAMILY: &str = "SF Pro Display";
+
+/// A macOS text style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Style {
+    /// 26/32, Regular; emphasized Bold. Display.
+    LargeTitle,
+    /// 22/26, Regular; emphasized Bold. Display.
+    Title1,
+    /// 17/22, Regular; emphasized Bold.
+    Title2,
+    /// 15/20, Regular; emphasized Semibold (a window's title).
+    Title3,
+    /// 13/16, Semibold; emphasized Bold (a window's title over a subtitle).
+    Headline,
+    /// 13/16, Regular; emphasized Semibold.
+    Body,
+    /// 12/15, Regular; emphasized Semibold.
+    Callout,
+    /// 11/14, Regular; emphasized Semibold (a sidebar's section title).
+    Subheadline,
+    /// 10/13, Regular; emphasized Semibold.
+    Footnote,
+    /// 10/13, Regular; emphasized Medium.
+    Caption,
+}
+
+impl Style {
+    pub const ALL: [Style; 10] = [
+        Style::LargeTitle,
+        Style::Title1,
+        Style::Title2,
+        Style::Title3,
+        Style::Headline,
+        Style::Body,
+        Style::Callout,
+        Style::Subheadline,
+        Style::Footnote,
+        Style::Caption,
+    ];
+
+    /// (size, line height, weight, emphasized weight) at scale 1.
+    const fn spec(self) -> (f32, f32, Weight, Weight) {
+        match self {
+            Style::LargeTitle => (26.0, 32.0, Weight::Normal, Weight::Bold),
+            Style::Title1 => (22.0, 26.0, Weight::Normal, Weight::Bold),
+            Style::Title2 => (17.0, 22.0, Weight::Normal, Weight::Bold),
+            Style::Title3 => (15.0, 20.0, Weight::Normal, Weight::Semibold),
+            Style::Headline => (13.0, 16.0, Weight::Semibold, Weight::Bold),
+            Style::Body => (13.0, 16.0, Weight::Normal, Weight::Semibold),
+            Style::Callout => (12.0, 15.0, Weight::Normal, Weight::Semibold),
+            Style::Subheadline => (11.0, 14.0, Weight::Normal, Weight::Semibold),
+            Style::Footnote => (10.0, 13.0, Weight::Normal, Weight::Semibold),
+            Style::Caption => (10.0, 13.0, Weight::Normal, Weight::Medium),
+        }
+    }
+
+    /// The size, px.
+    pub fn size(self) -> f32 {
+        self.spec().0 * scale()
+    }
+
+    /// The line height, px (the HIG's leading).
+    pub fn line_height(self) -> f32 {
+        (self.spec().1 * scale()).round()
+    }
+
+    pub const fn weight(self) -> Weight {
+        self.spec().2
+    }
+
+    pub const fn emphasized_weight(self) -> Weight {
+        self.spec().3
+    }
+
+    /// SF Pro Display: macOS's switch, at 20 px.
+    pub const fn display(self) -> bool {
+        self.spec().0 >= 20.0
+    }
+
+    pub fn font(self) -> Font {
+        face(self.display(), self.weight())
+    }
+
+    pub fn font_emphasized(self) -> Font {
+        face(self.display(), self.emphasized_weight())
+    }
+
+    /// The interface's monospace, Regular (at this style's size, through [`mono`]).
+    pub fn font_mono(self) -> Font {
+        Font { family: Family::Name(MONO_FAMILY), weight: Weight::Normal, ..Font::DEFAULT }
+    }
+}
+
+/// The theme's family, or SF Pro Display in its place from 20 px up when the
+/// theme's is SF Pro Text.
+fn face(display: bool, weight: Weight) -> Font {
+    let base = cosmic::font::default();
+    let family = match base.family {
+        Family::Name(TEXT_FAMILY) if display => Family::Name(DISPLAY_FAMILY),
+        f => f,
+    };
+    Font { family, weight, ..base }
+}
+
+/// The user's text size over macOS's: the GNOME interface font in px (the
+/// one libcosmic's text scale reads) over Body's 13. 1 at "SF Pro Text 9.75".
+static SCALE: AtomicU32 = AtomicU32::new(0);
+
+pub fn scale() -> f32 {
+    match SCALE.load(Ordering::Relaxed) {
+        0 => 1.0,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// Set once at startup (`lume_ui::settings`).
+pub fn set_scale(scale: f32) {
+    if scale.is_finite() && (0.5..=3.0).contains(&scale) {
+        SCALE.store(scale.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// A text widget in `style`.
+pub type Text<'a> = widget::Text<'a, cosmic::Theme, cosmic::Renderer>;
+
+fn build<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style, font: Font) -> Text<'a> {
+    widget::text(s)
+        .size(Pixels(style.size()))
+        .line_height(LineHeight::Absolute(Pixels(style.line_height())))
+        .font(font)
+}
+
+/// `s` in `style`, at its regular weight.
+pub fn text<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style) -> Text<'a> {
+    build(s, style, style.font())
+}
+
+/// `s` in `style`, at its emphasized weight.
+pub fn emphasized<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style) -> Text<'a> {
+    build(s, style, style.font_emphasized())
+}
+
+/// `s` in `style`, emphasized or not.
+pub fn styled<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style, emphasized: bool) -> Text<'a> {
+    let font = if emphasized { style.font_emphasized() } else { style.font() };
+    build(s, style, font)
+}
+
+/// `s` in the interface's monospace, at `style`'s size.
+pub fn mono<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style) -> Text<'a> {
+    build(s, style, style.font_mono())
+}
+
+macro_rules! styles {
+    ($($name:ident => $style:ident),* $(,)?) => {$(
+        #[doc = concat!("`s` in [`Style::", stringify!($style), "`].")]
+        pub fn $name<'a>(s: impl Into<Cow<'a, str>> + 'a) -> Text<'a> {
+            text(s, Style::$style)
+        }
+    )*};
+}
+
+styles! {
+    large_title => LargeTitle,
+    title1 => Title1,
+    title2 => Title2,
+    title3 => Title3,
+    headline => Headline,
+    body => Body,
+    callout => Callout,
+    subheadline => Subheadline,
+    footnote => Footnote,
+    caption => Caption,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_styles_are_macos_s() {
+        let got: Vec<(f32, f32, u16)> = Style::ALL
+            .iter()
+            .map(|s| (s.spec().0, s.spec().1, weight_num(s.weight())))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (26.0, 32.0, 400),
+                (22.0, 26.0, 400),
+                (17.0, 22.0, 400),
+                (15.0, 20.0, 400),
+                (13.0, 16.0, 600),
+                (13.0, 16.0, 400),
+                (12.0, 15.0, 400),
+                (11.0, 14.0, 400),
+                (10.0, 13.0, 400),
+                (10.0, 13.0, 400),
+            ]
+        );
+        // Tahoe, measured: toolbar title, page header, sidebar section.
+        assert_eq!(weight_num(Style::Title3.emphasized_weight()), 600);
+        assert_eq!(weight_num(Style::Title1.emphasized_weight()), 700);
+        assert_eq!(weight_num(Style::Subheadline.emphasized_weight()), 600);
+    }
+
+    #[test]
+    fn display_from_twenty_px() {
+        let display: Vec<Style> = Style::ALL.into_iter().filter(|s| s.display()).collect();
+        assert_eq!(display, [Style::LargeTitle, Style::Title1]);
+    }
+
+    #[test]
+    fn whole_pixels_at_scale_one() {
+        for s in Style::ALL {
+            assert_eq!(s.size().fract(), 0.0, "{s:?}");
+            // SF Pro's ascent + descent is 1.19 em: Title 1's 26 on 22 is the tightest.
+            assert!(s.line_height() >= s.size() * 1.18, "{s:?}");
+        }
+    }
+
+    fn weight_num(w: Weight) -> u16 {
+        match w {
+            Weight::Thin => 100,
+            Weight::ExtraLight => 200,
+            Weight::Light => 300,
+            Weight::Normal => 400,
+            Weight::Medium => 500,
+            Weight::Semibold => 600,
+            Weight::Bold => 700,
+            Weight::ExtraBold => 800,
+            Weight::Black => 900,
+        }
+    }
+}

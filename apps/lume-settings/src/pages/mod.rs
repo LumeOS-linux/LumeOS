@@ -1,0 +1,160 @@
+//! The pages, one module each, all on the same contract:
+//!
+//! ```ignore
+//! pub struct Page { .. }
+//! #[derive(Debug, Clone)] pub enum Msg { .. }
+//! impl Page {
+//!     /// Built on the first visit (state, and the first read as a Task).
+//!     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>);
+//!     /// Every time the page comes on screen (refresh what may be stale).
+//!     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg>;
+//!     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg>;
+//!     /// The page's blocks (`widgets::page`); the window scrolls it and
+//!     /// keeps it within the page column.
+//!     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg>;
+//!     /// Only subscribed while the page is on screen and the window open:
+//!     /// nothing of a page runs while it is not seen.
+//!     pub fn subscription(&self) -> Subscription<Msg>;
+//! }
+//! ```
+//!
+//! A page touches only its own file: registering it is one line below,
+//! already there for all of them.
+
+use cosmic::Element;
+use cosmic::iced::{Subscription, Task};
+
+use crate::look::Look;
+use crate::sections::Section;
+use lume_settings_core::store::Store;
+
+/// What every page may read (and write: the store).
+pub struct Ctx {
+    pub store: Store,
+    pub look: Look,
+    /// Set by a page to send the window to another section (taken by the
+    /// window after the page's update).
+    pub goto: Option<Section>,
+}
+
+impl Ctx {
+    /// Writes a key of settings.json, logging a refused or failed write.
+    pub fn set(&mut self, key: &str, value: serde_json::Value) {
+        if let Err(e) = self.store.set(key, value) {
+            log::warn!("settings.json {key}: {e}");
+        }
+    }
+
+    /// Writes a single field inside an object of settings.json, logging on error.
+    pub fn set_in_object(&mut self, object_key: &str, field: &str, value: serde_json::Value) {
+        if let Err(e) = self.store.set_in_object(object_key, field, value) {
+            log::warn!("settings.json {object_key}.{field}: {e}");
+        }
+    }
+}
+
+macro_rules! pages {
+    ($($variant:ident => $module:ident),* $(,)?) => {
+        $(pub mod $module;)*
+
+        #[derive(Debug, Clone)]
+        pub enum PageMsg {
+            $($variant($module::Msg),)*
+        }
+
+        /// Every page, built on its first visit and kept.
+        #[derive(Default)]
+        pub struct Pages {
+            $($module: Option<$module::Page>,)*
+        }
+
+        impl Pages {
+            /// `section` comes on screen: built if new, else told it is shown.
+            pub fn show(&mut self, section: Section, ctx: &Ctx) -> Task<PageMsg> {
+                match section {
+                    $(Section::$variant => match &mut self.$module {
+                        Some(p) => p.shown(ctx).map(PageMsg::$variant),
+                        slot @ None => {
+                            let (p, task) = $module::Page::new(ctx);
+                            *slot = Some(p);
+                            task.map(PageMsg::$variant)
+                        }
+                    },)*
+                }
+            }
+
+            pub fn update(&mut self, msg: PageMsg, ctx: &mut Ctx) -> Task<PageMsg> {
+                match msg {
+                    $(PageMsg::$variant(m) => match &mut self.$module {
+                        Some(p) => p.update(m, ctx).map(PageMsg::$variant),
+                        None => Task::none(),
+                    },)*
+                }
+            }
+
+            pub fn view<'a>(&'a self, section: Section, ctx: &'a Ctx) -> Option<Element<'a, PageMsg>> {
+                match section {
+                    $(Section::$variant => self.$module.as_ref().map(|p| p.view(ctx).map(PageMsg::$variant)),)*
+                }
+            }
+
+            /// `section` goes off screen (another page, or the window hidden):
+            /// its subscription stops, so what lives on it ends here, and a
+            /// dialog it had open (a password typed, one revealed) goes.
+            pub fn left(&mut self, section: Section) {
+                match section {
+                    Section::Wifi => {
+                        if let Some(p) = &mut self.wifi {
+                            p.left();
+                        }
+                    }
+                    Section::Bluetooth => {
+                        if let Some(p) = &mut self.bluetooth {
+                            p.left();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            /// The window is going away (see `displays::Page::before_exit`).
+            pub fn before_exit(&self) {
+                if let Some(p) = &self.displays {
+                    p.before_exit();
+                }
+            }
+
+            pub fn subscription(&self, section: Section) -> Subscription<PageMsg> {
+                match section {
+                    $(Section::$variant => match &self.$module {
+                        Some(p) => p.subscription().map(PageMsg::$variant),
+                        None => Subscription::none(),
+                    },)*
+                }
+            }
+        }
+    };
+}
+
+pages! {
+    General => general,
+    Appearance => appearance,
+    Wallpapers => wallpapers,
+    Decorations => decorations,
+    Shortcuts => shortcuts,
+    Multitasking => multitasking,
+    Displays => displays,
+    Audio => audio,
+    Keyboard => keyboard,
+    Mouse => mouse,
+    Wifi => wifi,
+    Network => network,
+    Bluetooth => bluetooth,
+    Storage => storage,
+    Power => power,
+    DateTime => datetime,
+    Applications => applications,
+    Defaults => defaults,
+    Notifications => notifications,
+    About => about,
+}

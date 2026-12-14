@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.lumeos.Viewer
+Exec=/usr/bin/env lume-viewer

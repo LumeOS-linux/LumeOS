@@ -1,0 +1,20 @@
+[package]
+name = "lume-ui"
+description = "lume design system on libcosmic: lumeos's tokens and the widgets every lume app shares"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+log = "0.4"
+rustix = { version = "1", features = ["fs"] }
+serde_json = "1"
+# The portal's color-scheme, only where libcosmic reads it too (xdg-portal).
+ashpd = { version = "0.14", default-features = false, optional = true }
+
+[features]
+# An app whose libcosmic follows the desktop portal (its header bar and
+# widgets) enables this instead of libcosmic/xdg-portal: the Palette then
+# follows the same switch, never one without the other.
+xdg-portal = ["libcosmic/xdg-portal", "dep:ashpd"]

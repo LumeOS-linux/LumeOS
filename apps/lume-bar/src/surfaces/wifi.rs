@@ -1,0 +1,919 @@
+//! The Wi-Fi island (WifiIsland.qml + WifiView.qml + WifiNetworkRow.qml):
+//! radio switch, connected network with live kernel signal, captive portal
+//! sign-in row, nearby networks with honest manual scan, password modal, and
+//! a link to Wi-Fi Settings.
+
+use std::time::{Duration, Instant};
+
+use cosmic::Element;
+use cosmic::app::Task;
+use cosmic::iced::core::widget::Id as WidgetId;
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::widget::{Stack, text_input};
+use cosmic::iced::{
+    Alignment, Background, Border, Color, Event, Length, Padding, Shadow, Subscription, Vector, event, keyboard, mouse,
+};
+use cosmic::widget::{self, container, mouse_area, svg, text};
+use lume_shell_core::{captive, net, shell};
+use lume_ui::palette;
+use lume_ui::shell::{fast_wheel, row, switch};
+
+use crate::{Look, glyphs};
+
+use super::kit::{self, PAD};
+use super::{Cx, Screen, Shared, Surface, run};
+
+/// Maximum viewport height of the scrollable network list (`WifiView.qml`: `maxListH`).
+const MAX_LIST_H: f32 = 300.0;
+/// Minimum card height while the password modal is shown (`WifiView.qml`: 240).
+const MODAL_MIN_H: f32 = 240.0;
+/// Silent auto-scan cooldown on open (`WifiView.qml`: `autoScanCooldownMs`).
+const AUTO_SCAN_COOLDOWN: Duration = Duration::from_secs(120);
+/// Give-up window for the empty-list "Searching for networks…" state after radio-on.
+const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Spinner step interval matching `Spinner.qml` (8 spokes × 80 ms = 0.64 s/lap).
+const SPIN_STEP: Duration = Duration::from_millis(80);
+const PW_INPUT_ID: &str = "wifi-password-input";
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    /// New AP list from `net::watch_aps()` (or post-scan refresh).
+    Aps(Vec<net::Ap>),
+    /// Radio switch toggled in the header.
+    ToggleWifi(bool),
+    /// User pressed "Scan".
+    ScanClick,
+    /// Periodic retry while waiting for the first scan after radio-on.
+    ScanRetry,
+    /// `net::request_scan()` finished.
+    ScanDone(Result<(), String>),
+    /// 12 s give-up timer for `scan_wait` fired.
+    ScanWaitTimeout(u64),
+    /// Network row clicked `(ssid, secure)`.
+    RowClick(String, bool),
+    /// D-Bus lookup of whether a clicked secured SSID is already saved.
+    KnownChecked(String, bool),
+    /// Password text input changed.
+    PasswordChanged(String),
+    /// Submit password (Enter or Join button).
+    SubmitPassword,
+    /// Dismiss password modal (Cancel, backdrop click, or Escape).
+    CancelPassword,
+    /// `net::connect()` completed.
+    ConnectDone {
+        ssid: String,
+        used_password: bool,
+        result: Result<(), String>,
+    },
+    /// One-shot `captive::probe()` result on open.
+    CaptiveResult(Option<String>),
+    /// User pressed "Sign in to network…".
+    OpenPortal,
+    /// Scroll position update for top/bottom edge fade covers.
+    Scrolled(fast_wheel::Viewport),
+    /// 80 ms animation step for any visible spinner.
+    SpinTick,
+    /// User pressed "Wi-Fi Settings…".
+    OpenSettings,
+    /// Absorbs clicks inside the password dialog card.
+    Noop,
+}
+
+pub struct Wifi {
+    aps: Vec<net::Ap>,
+    /// Optimistic `(desired, before)` radio state until NM catches up.
+    wifi_override: Option<(bool, bool)>,
+    /// True while a `net::request_scan()` future is in flight (kept across
+    /// close/reopen so a second scan cannot pile on top of the live one).
+    scanning: bool,
+    /// Spinner shows only for a user-initiated scan (silent auto-scan hides it;
+    /// clicking Scan mid-silent-scan adopts it).
+    manual_scan: bool,
+    last_scan: Option<Instant>,
+    /// Radio just turned on and the AP cache is still empty.
+    scan_wait: bool,
+    scan_wait_epoch: u64,
+    /// Password modal target SSID (`None` = modal closed).
+    pending_ssid: Option<String>,
+    password: String,
+    connecting_ssid: Option<String>,
+    connect_error: bool,
+    /// Captive portal URL discovered by the one-shot probe on open.
+    portal_url: Option<String>,
+    scroll_vp: Option<fast_wheel::Viewport>,
+    spin_phase: u8,
+    animations: bool,
+}
+
+impl Default for Wifi {
+    fn default() -> Self {
+        Self {
+            aps: Vec::new(),
+            wifi_override: None,
+            scanning: false,
+            manual_scan: false,
+            last_scan: None,
+            scan_wait: false,
+            scan_wait_epoch: 0,
+            pending_ssid: None,
+            password: String::new(),
+            connecting_ssid: None,
+            connect_error: false,
+            portal_url: None,
+            scroll_vp: None,
+            spin_phase: 0,
+            animations: true,
+        }
+    }
+}
+
+impl Wifi {
+    fn wifi_enabled(&self, net_enabled: bool) -> bool {
+        match self.wifi_override {
+            Some((desired, before)) if net_enabled == before => desired,
+            _ => net_enabled,
+        }
+    }
+
+    fn show_scanning(&self) -> bool {
+        self.scanning && self.manual_scan
+    }
+
+    fn any_spinner_visible(&self) -> bool {
+        self.show_scanning()
+            || self.connecting_ssid.is_some()
+            || (self.scan_wait && self.aps.is_empty())
+    }
+
+    fn start_scan(&mut self, manual: bool) -> Task<Msg> {
+        if self.scanning {
+            // Clicking Scan while a silent auto-scan is already running adopts it.
+            if manual {
+                self.manual_scan = true;
+            }
+            return Task::none();
+        }
+        if !manual && self.last_scan.is_some_and(|t| t.elapsed() < AUTO_SCAN_COOLDOWN) {
+            return Task::none();
+        }
+        self.scanning = true;
+        self.manual_scan = manual;
+        cosmic::task::future(async { Msg::ScanDone(net::request_scan().await) })
+    }
+
+    fn start_connect(&mut self, ssid: String, password: Option<String>) -> Task<Msg> {
+        let used_password = password.is_some();
+        self.connecting_ssid = Some(ssid.clone());
+        self.connect_error = false;
+        cosmic::task::future(async move {
+            let result = net::connect(ssid.clone(), password).await;
+            Msg::ConnectDone { ssid, used_password, result }
+        })
+    }
+
+    fn cancel_password(&mut self) {
+        self.pending_ssid = None;
+        self.password.clear();
+        self.connect_error = false;
+    }
+
+    fn height_signature(&self) -> (usize, usize, bool, bool) {
+        let current = self.aps.iter().filter(|a| a.in_use).count();
+        (self.aps.len(), current, self.scan_wait, self.portal_url.is_some())
+    }
+}
+
+impl Surface for Wifi {
+    type Msg = Msg;
+    const NAMESPACE: &'static str = "lume_wifi_island";
+    const WIDTH: f32 = 300.0;
+
+    fn on_open(&mut self, shared: &Shared, _: &Screen) -> Task<Msg> {
+        self.animations = shared.animations;
+        self.wifi_override = None;
+        self.cancel_password();
+        self.portal_url = None;
+        self.scroll_vp = None;
+        if !shared.sv.net.wifi_enabled || !self.aps.is_empty() {
+            self.scan_wait = false;
+        }
+        let probe = if shared.sv.net.wifi_connected {
+            cosmic::task::future(async { Msg::CaptiveResult(captive::probe().await) })
+        } else {
+            Task::none()
+        };
+        let auto_scan = if shared.sv.net.wifi_enabled {
+            self.start_scan(false)
+        } else {
+            Task::none()
+        };
+        Task::batch([probe, auto_scan])
+    }
+
+    fn on_close(&mut self) {
+        self.cancel_password();
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
+        // The keyboard only while the password prompt shows (WifiIsland.qml
+        // switches keyboardFocus to OnDemand on `pendingSsid`), so an open
+        // island never takes typing away from the window under it.
+        let prompt = self.pending_ssid.is_some();
+        let task = self.handle(msg, cx);
+        if self.pending_ssid.is_some() != prompt {
+            cx.keyboard(self.pending_ssid.is_some());
+        }
+        task
+    }
+
+    fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
+        let look = &shared.look;
+        let net_state = &shared.sv.net;
+        let wifi_on = self.wifi_enabled(net_state.wifi_enabled);
+        let busy = self.connecting_ssid.is_some();
+
+        let mut col: Vec<Element<'a, Msg>> = Vec::new();
+
+        // Header: bold "Wi-Fi" title + compact switch.
+        col.push(
+            container(
+                widget::row::with_children(vec![
+                    container(kit::title("Wi-Fi", look.fg)).width(Length::Fill).into(),
+                    switch::switch(wifi_on, Msg::ToggleWifi, *look)
+                        .compact()
+                        .animated(shared.animations)
+                        .view(),
+                ])
+                .align_y(Alignment::Center),
+            )
+            .padding([0, PAD as u16])
+            .height(24)
+            .align_y(Alignment::Center)
+            .into(),
+        );
+        col.push(kit::gap(8.0));
+
+        if wifi_on {
+            col.push(section_divider(look));
+
+            if self.scan_wait && self.aps.is_empty() {
+                col.push(
+                    container(
+                        widget::row::with_children(vec![
+                            spinner_svg(13.0, look.fg_subtle, self.spin_phase),
+                            text("Searching for networks…")
+                                .size(11)
+                                .wrapping(Wrapping::None)
+                                .class(cosmic::style::Text::Color(look.fg_subtle))
+                                .into(),
+                        ])
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([0, PAD as u16])
+                    .height(32)
+                    .align_y(Alignment::Center)
+                    .into(),
+                );
+            } else {
+                let current_nets: Vec<&net::Ap> = self.aps.iter().filter(|a| a.in_use).collect();
+                let other_nets: Vec<&net::Ap> = self.aps.iter().filter(|a| !a.in_use).collect();
+
+                let mut list_items: Vec<Element<'a, Msg>> = Vec::new();
+
+                // Connected row takes the live kernel signal from the bar service
+                // so the pill and popup never disagree (WifiView.qml).
+                for ap in &current_nets {
+                    let sig = if net_state.wifi_connected { net_state.signal } else { ap.signal };
+                    let connecting = self.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
+                    list_items.push(network_row(look, ap, sig, connecting, !busy, self.spin_phase));
+                }
+
+                // Captive portal sign-in row (shown when one-shot probe detected a portal).
+                if self.portal_url.is_some() {
+                    list_items.push(
+                        row::row("Sign in to network…", *look)
+                            .icon(kit::icon("login", 16.0, look.fg))
+                            .on_press(Msg::OpenPortal)
+                            .view(),
+                    );
+                }
+
+                if !current_nets.is_empty() {
+                    list_items.push(kit::gap(6.0));
+                }
+
+                // Section header + Scan control (or spinner while a manual scan runs).
+                let heading = if current_nets.is_empty() { "Networks" } else { "Other Networks" };
+                let scan_ctrl: Element<'a, Msg> = if self.show_scanning() {
+                    spinner_svg(11.0, look.fg_subtle, self.spin_phase)
+                } else {
+                    mouse_area(
+                        container(
+                            text("Scan")
+                                .size(11)
+                                .font(cosmic::font::semibold())
+                                .wrapping(Wrapping::None)
+                                .class(cosmic::style::Text::Color(look.accent)),
+                        )
+                        .padding([3, 4]),
+                    )
+                    .interaction(mouse::Interaction::Pointer)
+                    .on_press(Msg::ScanClick)
+                    .into()
+                };
+                list_items.push(
+                    container(
+                        widget::row::with_children(vec![
+                            container(
+                                text(heading)
+                                    .size(11)
+                                    .font(cosmic::font::semibold())
+                                    .wrapping(Wrapping::None)
+                                    .class(cosmic::style::Text::Color(look.fg_subtle)),
+                            )
+                            .width(Length::Fill)
+                            .into(),
+                            scan_ctrl,
+                        ])
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([0, PAD as u16])
+                    .height(22)
+                    .align_y(Alignment::Center)
+                    .into(),
+                );
+
+                if other_nets.is_empty() {
+                    let muted = palette::over(look.card.bg, look.fg_subtle, 0.8);
+                    list_items.push(
+                        container(
+                            text(if self.show_scanning() { "Searching…" } else { "No other networks" })
+                                .size(11)
+                                .wrapping(Wrapping::None)
+                                .class(cosmic::style::Text::Color(muted)),
+                        )
+                        .padding([0, PAD as u16])
+                        .height(24)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    );
+                } else {
+                    for ap in &other_nets {
+                        let connecting = self.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
+                        list_items.push(network_row(look, ap, ap.signal, connecting, !busy, self.spin_phase));
+                    }
+                }
+
+                let scrolled = fast_wheel::fast_wheel(widget::column::with_children(list_items))
+                    .width(Length::Fill)
+                    .height(Length::Shrink)
+                    .step(80.0)
+                    .animations(shared.animations)
+                    .on_scroll(Msg::Scrolled);
+                let list_box = container(scrolled).width(Length::Fill).max_height(MAX_LIST_H);
+                col.push(row::hover_gate(list_box));
+            }
+        }
+
+        // Footer: hairline divider + "Wi-Fi Settings…".
+        col.push(kit::gap(4.0));
+        col.push(section_divider(look));
+        col.push(kit::gap(2.0));
+        col.push(kit::row_item(look, None, "Wi-Fi Settings…".into(), false, true, Msg::OpenSettings));
+        col.push(kit::gap(6.0));
+
+        let main_col = widget::column::with_children(col)
+            .padding(Padding { top: PAD, bottom: 0.0, left: 0.0, right: 0.0 })
+            .width(Length::Fill);
+
+        let Some(ssid) = &self.pending_ssid else {
+            return main_col.into();
+        };
+
+        // Ensure room for the centered password modal even when the list is short.
+        let base: Element<'a, Msg> = widget::row::with_children(vec![
+            widget::Space::new().width(0).height(MODAL_MIN_H).into(),
+            container(main_col).width(Length::Fill).into(),
+        ])
+        .width(Length::Fill)
+        .into();
+
+        let modal = self.password_modal(look, ssid, busy);
+        Stack::new().push(base).push(modal).width(Length::Fill).into()
+    }
+
+    fn subscription(&self, open: bool) -> Subscription<Msg> {
+        if !open {
+            return Subscription::none();
+        }
+        let mut subs = vec![Subscription::run(aps_stream)];
+        if self.pending_ssid.is_some() {
+            subs.push(event::listen_with(|ev, _, _| match ev {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Msg::CancelPassword),
+                _ => None,
+            }));
+        }
+        if self.animations && self.any_spinner_visible() {
+            subs.push(Subscription::run(spinner_stream));
+        }
+        if self.scan_wait && self.aps.is_empty() {
+            subs.push(Subscription::run(scan_retry_stream));
+        }
+        Subscription::batch(subs)
+    }
+}
+
+impl Wifi {
+    fn password_modal<'a>(&'a self, look: &Look, ssid: &'a str, busy: bool) -> Element<'a, Msg> {
+        // Decision surface stays opaque (`Theme.modalBg`: solid pill tone).
+        let modal_bg = Color { a: 1.0, ..look.pill };
+
+        let pw_input = text_input("Password", &self.password)
+            .id(WidgetId::new(PW_INPUT_ID))
+            .secure(true)
+            .on_input(Msg::PasswordChanged)
+            .on_submit(Msg::SubmitPassword)
+            .size(13)
+            .padding([7, 10])
+            .width(Length::Fill);
+
+        let mut dialog_items: Vec<Element<'a, Msg>> = vec![
+            text("Connect to")
+                .size(12)
+                .wrapping(Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into(),
+            container(
+                text(ssid)
+                    .size(14)
+                    .font(cosmic::font::semibold())
+                    .wrapping(Wrapping::None)
+                    .class(cosmic::style::Text::Color(look.fg)),
+            )
+            .width(Length::Fill)
+            .clip(true)
+            .into(),
+            pw_input.into(),
+        ];
+
+        if self.connect_error {
+            dialog_items.push(
+                text("Wrong password or connection failed. Try again.")
+                    .size(11)
+                    .wrapping(Wrapping::Word)
+                    .class(cosmic::style::Text::Color(look.danger))
+                    .into(),
+            );
+        }
+
+        let can_join = !self.password.is_empty() && !busy;
+        let cancel_bg = palette::over(modal_bg, look.fg, if look.dark { 0.08 } else { 0.07 });
+        let cancel_hover = look.hover;
+        let cancel_pressed = palette::over(modal_bg, look.fg, if look.dark { 0.14 } else { 0.16 });
+        let cancel_btn = modal_button(
+            "Cancel",
+            look.fg,
+            cancel_bg,
+            cancel_hover,
+            cancel_pressed,
+            Some(Msg::CancelPassword),
+        );
+
+        let join_label = if busy { "…" } else { "Join" };
+        let join_bg = if can_join {
+            look.accent
+        } else {
+            palette::over(modal_bg, look.accent, 0.5)
+        };
+        let join_hover = palette::over(look.accent, look.fg_on_accent, 0.08);
+        // A press darkens the accent in both modes.
+        let join_pressed = palette::over(look.accent, Color::BLACK, 0.16);
+        let join_fg = if can_join {
+            look.fg_on_accent
+        } else {
+            palette::over(join_bg, look.fg_on_accent, 0.7)
+        };
+        let join_btn = modal_button(
+            join_label,
+            join_fg,
+            join_bg,
+            join_hover,
+            join_pressed,
+            can_join.then_some(Msg::SubmitPassword),
+        );
+
+        dialog_items.push(
+            container(
+                widget::row::with_children(vec![
+                    widget::Space::new().width(Length::Fill).into(),
+                    cancel_btn,
+                    join_btn,
+                ])
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding(Padding { top: 5.0, bottom: 0.0, left: 0.0, right: 0.0 })
+            .width(Length::Fill)
+            .into(),
+        );
+
+        let shadow_color = Color { a: if look.dark { 0.50 } else { 0.18 }, ..look.card.shadow };
+        let edge = look.card.edge;
+        let card = mouse_area(
+            container(widget::column::with_children(dialog_items).spacing(8).width(Length::Fill))
+                .width(Self::WIDTH - 30.0)
+                .padding([14, 15])
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(modal_bg.into()),
+                    border: Border {
+                        radius: lume_ui::tokens::RADIUS_DIALOG.into(),
+                        width: 1.0,
+                        color: edge,
+                    },
+                    shadow: Shadow {
+                        color: shadow_color,
+                        offset: Vector::new(0.0, 8.0),
+                        blur_radius: 32.0,
+                    },
+                    ..Default::default()
+                }))),
+        )
+        .on_press(Msg::Noop);
+
+        // Transparent click-outside backdrop (no dim veil, matching WifiView.qml).
+        mouse_area(
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .on_press(Msg::CancelPassword)
+        .into()
+    }
+}
+
+fn focus_password() -> Task<Msg> {
+    widget::text_input::focus(WidgetId::new(PW_INPUT_ID))
+}
+
+/// Hairline divider with 4 px vertical air above and below (QML height 9).
+fn section_divider<'a>(look: &Look) -> Element<'a, Msg> {
+    container(kit::divider(look)).padding([4, 0]).width(Length::Fill).into()
+}
+
+/// One Wi-Fi network row (`WifiNetworkRow.qml`): signal gauge inside a 26 px
+/// disc (accent when connected), SSID, and trailing lock / checkmark or
+/// spinner + "Connecting…".
+fn network_row<'a>(
+    look: &Look,
+    ap: &net::Ap,
+    signal: u8,
+    connecting: bool,
+    enabled: bool,
+    spin_phase: u8,
+) -> Element<'a, Msg> {
+    let disc_bg = if ap.in_use {
+        look.accent
+    } else if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.08)
+    };
+    let sig_color = if ap.in_use { Color::WHITE } else { look.fg };
+    let disc = container(svg(glyphs::wifi(signal, sig_color)).width(15).height(15))
+        .width(28)
+        .height(28)
+        .center_x(28)
+        .center_y(28)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(disc_bg.into()),
+            border: Border { radius: 14.0.into(), ..Default::default() },
+            ..Default::default()
+        })));
+
+    let sub = if connecting {
+        "Connecting…"
+    } else if ap.in_use {
+        "Connected"
+    } else if ap.secure {
+        "Secured"
+    } else {
+        "Open network"
+    };
+    let label_lines: Vec<Element<'a, Msg>> = vec![
+        text(ap.ssid.clone())
+            .size(13)
+            .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg))
+            .into(),
+        text(sub)
+            .size(11)
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg_subtle))
+            .into(),
+    ];
+    let ssid_label = container(widget::column::with_children(label_lines).spacing(1))
+        .width(Length::Fill)
+        .clip(true);
+
+    let mut trail: Vec<Element<'a, Msg>> = Vec::new();
+    if connecting {
+        trail.push(spinner_svg(13.0, look.fg_subtle, spin_phase));
+        trail.push(
+            text("Connecting…")
+                .size(11)
+                .wrapping(Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into(),
+        );
+    } else {
+        if ap.secure {
+            trail.push(kit::icon("lock_fill", 13.0, look.fg_subtle));
+        }
+        if ap.in_use {
+            trail.push(kit::icon("checkmark_alt", 13.5, look.accent));
+        }
+    }
+
+    let mut row_items: Vec<Element<'a, Msg>> = vec![disc.into(), ssid_label.into()];
+    if !trail.is_empty() {
+        row_items.push(widget::row::with_children(trail).spacing(6).align_y(Alignment::Center).into());
+    }
+    let content = widget::row::with_children(row_items).spacing(10).align_y(Alignment::Center);
+
+    let (fg, hover, pressed) = (look.fg, look.card.row_hover, look.card.row_pressed);
+    let veil = move |bg: Option<Color>| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.border_radius = 10.0.into();
+        s.text_color = Some(fg);
+        s.icon_color = Some(fg);
+        s
+    };
+
+    let on_press = enabled.then(|| Msg::RowClick(ap.ssid.clone(), ap.secure));
+    container(
+        widget::button::custom(container(content).padding([0, 8]).height(44).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding(0)
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| veil(None)),
+                disabled: Box::new(move |_| veil(None)),
+                hovered: Box::new(move |_, _| veil(Some(hover))),
+                pressed: Box::new(move |_, _| veil(Some(pressed))),
+            })
+            .on_press_maybe(on_press),
+    )
+    .padding([0, 6])
+    .into()
+}
+
+/// 92 × 32 px modal action button (`WifiView.qml` `cancelBtn` / `connectBtn`).
+fn modal_button<'a>(
+    label: &'static str,
+    fg: Color,
+    bg: Color,
+    hover: Color,
+    pressed: Color,
+    on_press: Option<Msg>,
+) -> Element<'a, Msg> {
+    let style = move |fill: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(fill));
+        s.border_radius = 10.0.into();
+        s.text_color = Some(fg);
+        s.icon_color = Some(fg);
+        s
+    };
+    widget::button::custom(
+        container(text(label).size(12).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
+            .width(92)
+            .height(32)
+            .center_x(92)
+            .center_y(32),
+    )
+    .padding(0)
+    .class(cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| style(bg)),
+        disabled: Box::new(move |_| style(bg)),
+        hovered: Box::new(move |_, _| style(hover)),
+        pressed: Box::new(move |_, _| style(pressed)),
+    })
+    .on_press_maybe(on_press)
+    .into()
+}
+
+/// 8-spoke vector activity spinner (`Spinner.qml`), crisp at any scale.
+fn spinner_svg<'a>(size: f32, color: Color, phase: u8) -> Element<'a, Msg> {
+    let [r, g, b, _] = color.into_rgba8();
+    let hex = format!("#{r:02x}{g:02x}{b:02x}");
+    let w = (size * 0.15).max(2.0);
+    let h = size * 0.31;
+    let rx = w / 2.0;
+    let x = (size - w) / 2.0;
+    let y = size * 0.02;
+    let half = size / 2.0;
+    let mut body = String::with_capacity(512);
+    for i in 0..8u8 {
+        let lag = (phase + 8 - i) % 8;
+        let opacity = (1.0 - f32::from(lag) * (0.8 / 7.0)) * color.a;
+        let deg = u16::from(i) * 45;
+        body.push_str(&format!(
+            r#"<rect x="{x:.2}" y="{y:.2}" width="{w:.2}" height="{h:.2}" rx="{rx:.2}" fill="{hex}" fill-opacity="{opacity:.3}" transform="rotate({deg} {half:.2} {half:.2})"/>"#,
+        ));
+    }
+    let doc = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}">{body}</svg>"#
+    );
+    svg(svg::Handle::from_memory(doc.into_bytes())).width(size).height(size).into()
+}
+
+fn aps_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
+    cosmic::iced::stream::channel(4, async |mut out| {
+        use cosmic::iced::futures::{SinkExt, StreamExt};
+        let mut stream = net::watch_aps();
+        while let Some(aps) = stream.next().await {
+            if out.send(Msg::Aps(aps)).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+fn spinner_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        loop {
+            tokio::time::sleep(SPIN_STEP).await;
+            if out.send(Msg::SpinTick).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+fn scan_retry_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if out.send(Msg::ScanRetry).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+impl Wifi {
+    fn handle(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
+        match msg {
+            Msg::Aps(aps) => {
+                let before = self.height_signature();
+                self.aps = aps;
+                if !self.aps.is_empty() {
+                    self.scan_wait = false;
+                }
+                if self.height_signature() != before {
+                    cx.remeasure();
+                }
+            }
+            Msg::ToggleWifi(on) => {
+                let current_net = cx.shared.sv.net.wifi_enabled;
+                self.wifi_override = Some((on, current_net));
+                self.portal_url = None;
+                self.scan_wait_epoch = self.scan_wait_epoch.wrapping_add(1);
+                let epoch = self.scan_wait_epoch;
+                let timeout = if on {
+                    self.scan_wait = true;
+                    cosmic::task::future(async move {
+                        tokio::time::sleep(SCAN_WAIT_TIMEOUT).await;
+                        Msg::ScanWaitTimeout(epoch)
+                    })
+                } else {
+                    self.scan_wait = false;
+                    self.cancel_password();
+                    Task::none()
+                };
+                cx.remeasure();
+                return Task::batch([run(net::set_wifi(on)), timeout]);
+            }
+            Msg::ScanClick => {
+                return self.start_scan(true);
+            }
+            Msg::ScanRetry => {
+                if self.scan_wait && self.aps.is_empty() && self.wifi_enabled(cx.shared.sv.net.wifi_enabled) {
+                    return self.start_scan(true);
+                }
+            }
+            Msg::ScanDone(res) => {
+                if let Err(err) = &res {
+                    log::debug!("wifi scan: {err}");
+                }
+                self.scanning = false;
+                self.manual_scan = false;
+                self.last_scan = Some(Instant::now());
+                if res.is_ok() {
+                    return cosmic::task::future(async { Msg::Aps(net::access_points().await) });
+                }
+            }
+            Msg::ScanWaitTimeout(epoch) => {
+                if epoch == self.scan_wait_epoch && self.scan_wait {
+                    self.scan_wait = false;
+                    cx.remeasure();
+                }
+            }
+            Msg::RowClick(ssid, secure) => {
+                if self.connecting_ssid.is_some() {
+                    return Task::none();
+                }
+                if !secure {
+                    return self.start_connect(ssid, None);
+                }
+                return cosmic::task::future(async move {
+                    let known = net::is_known_ssid(&ssid).await;
+                    Msg::KnownChecked(ssid, known)
+                });
+            }
+            Msg::KnownChecked(ssid, known) => {
+                if self.connecting_ssid.is_some() || self.pending_ssid.is_some() {
+                    return Task::none();
+                }
+                if known {
+                    return self.start_connect(ssid, None);
+                }
+                self.pending_ssid = Some(ssid);
+                self.password.clear();
+                self.connect_error = false;
+                cx.remeasure();
+                return focus_password();
+            }
+            Msg::PasswordChanged(pw) => {
+                self.password = pw;
+            }
+            Msg::SubmitPassword => {
+                if self.password.is_empty() || self.connecting_ssid.is_some() {
+                    return Task::none();
+                }
+                let Some(ssid) = self.pending_ssid.clone() else { return Task::none() };
+                let pw = self.password.clone();
+                return self.start_connect(ssid, Some(pw));
+            }
+            Msg::CancelPassword => {
+                if self.pending_ssid.is_some() {
+                    self.cancel_password();
+                    cx.remeasure();
+                }
+            }
+            Msg::ConnectDone { ssid, used_password, result } => {
+                if self.connecting_ssid.as_deref() == Some(ssid.as_str()) {
+                    self.connecting_ssid = None;
+                }
+                match result {
+                    Ok(()) => {
+                        self.cancel_password();
+                        cx.remeasure();
+                        return cosmic::task::future(async { Msg::Aps(net::access_points().await) });
+                    }
+                    Err(err) => {
+                        log::warn!("wifi connect to {ssid:?} failed: {err}");
+                        self.pending_ssid = Some(ssid);
+                        self.connect_error = used_password;
+                        cx.remeasure();
+                        return focus_password();
+                    }
+                }
+            }
+            Msg::CaptiveResult(url) => {
+                if self.portal_url != url {
+                    self.portal_url = url;
+                    cx.remeasure();
+                }
+            }
+            Msg::OpenPortal => {
+                if let Some(url) = &self.portal_url {
+                    captive::open(url);
+                    cx.close();
+                }
+            }
+            Msg::Scrolled(vp) => {
+                self.scroll_vp = Some(vp);
+            }
+            Msg::SpinTick => {
+                self.spin_phase = (self.spin_phase + 1) % 8;
+            }
+            Msg::OpenSettings => {
+                cx.close();
+                shell::open_settings("wifi");
+            }
+            Msg::Noop => {}
+        }
+        Task::none()
+    }
+
+}

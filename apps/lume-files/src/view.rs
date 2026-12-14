@@ -1,0 +1,1684 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The folder on screen: list and grid, the breadcrumb, the status bar.
+//! Plain and opaque, lume-ui tokens; selection on the accent color, rows and
+//! cells on the selection radius.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use cosmic::iced::advanced::text;
+use cosmic::iced::widget::scrollable::{AbsoluteOffset, Viewport};
+use cosmic::iced::{Alignment, Background, Color, Length};
+use cosmic::widget;
+use cosmic::{Element, theme};
+use cosmic_files::item::Item;
+use cosmic_files::location::Location;
+
+use crate::Message;
+use crate::layout::{Layout, View};
+use crate::starred::Starred;
+use crate::tab::{self, Rename, Tab};
+use crate::viewprefs::{Column, Columns, Place, SortBy, SortSpec, ViewPrefs};
+
+/// Around the grid (Nautilus's `gridview` padding).
+const GRID_PAD: f32 = 18.0;
+/// Between the grid's cells.
+const GRID_GAP: f32 = 6.0;
+/// Inside a cell, and between its icon and its name.
+const GRID_CELL_PAD: f32 = 6.0;
+/// A line of a grid name.
+const GRID_LINE: f32 = 16.0;
+/// The distance between its baselines (whole pixels only at scale 1).
+const GRID_TEXT_LINE: f32 = 15.6;
+/// The margin at each side of a grid icon, for its emblems.
+const GRID_EMBLEMS_W: f32 = 18.0;
+/// GtkGridView's `max-columns` as Nautilus sets it.
+const GRID_MAX_COLUMNS: f32 = 20.0;
+
+/// PROVISIONAL (the look is the Gemini session's to give): a group's
+/// header in the list and the grid, as plain as it can be. Its height
+/// is what the rows' layout counts.
+pub const GROUP_HEADER_H: f32 = 30.0;
+
+/// A group's header (PROVISIONAL, see `GROUP_HEADER_H`).
+fn group_header<'a>(label: &str) -> Element<'a, Message> {
+    widget::container(
+        lume_ui::text::headline(label.to_string())
+            .wrapping(text::Wrapping::None)
+            .class(cosmic::style::Text::Custom(lume_ui::dim)),
+    )
+    .height(GROUP_HEADER_H)
+    .width(Length::Fill)
+    .padding([0.0, ROW_PAD_X + CELL_PAD])
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// The grid's columns for the width the items get, and each one's width: as
+/// many as fit, sharing the width in whole pixels (GtkGridView).
+fn grid_metrics(layout: &Layout, content_w: f32) -> (usize, f32) {
+    let room = (content_w - 2.0 * GRID_PAD + GRID_GAP).max(1.0);
+    let n = (room / (layout.grid_cell_w() + GRID_GAP)).floor().clamp(1.0, GRID_MAX_COLUMNS);
+    (n as usize, (room / n).floor() - GRID_GAP)
+}
+
+/// Grid columns for the width the items get.
+pub fn grid_columns(layout: &Layout, content_w: f32) -> usize {
+    grid_metrics(layout, content_w).0
+}
+
+/// Where the rows of `tab` are: the list's even, the grid's as tall as their
+/// longest name (one to three lines), measured once per listing and width.
+pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
+    use crate::rows::Rows;
+    use std::hash::{Hash, Hasher};
+    if tab.view == View::List {
+        let pitch = list_row_h(tab, layout);
+        let tree = tab.use_tree();
+        if tab.groups.is_empty() && !tree {
+            return Rows::even(tab.visible.len(), pitch, (LIST_PAD_TOP, LIST_PAD_BOTTOM));
+        }
+        // Each row (a position in `visible`) at its place: a header before
+        // each group's first one, the tree's "Loading…" or "Empty" row
+        // after its folder.
+        let mut heads = tab.groups.iter().map(|h| h.at).peekable();
+        let mut tops = Vec::with_capacity(tab.visible.len() + 1);
+        let mut y = 0.0;
+        for (pos, &i) in tab.visible.iter().enumerate() {
+            while heads.next_if(|&at| at <= pos).is_some() {
+                y += GROUP_HEADER_H;
+            }
+            tops.push(y);
+            y += pitch;
+            if tree
+                && let Some(item) = tab.items.get(i)
+                && item.metadata.is_dir()
+                && item.path_opt().is_some_and(|p| tab.folder_placeholder(p).is_some())
+            {
+                y += pitch;
+            }
+        }
+        tops.push(y);
+        return Rows::tops(tops.into(), (LIST_PAD_TOP, LIST_PAD_BOTTOM));
+    }
+    let pads = (GRID_PAD, GRID_PAD);
+    let columns = grid_columns(layout, content_w);
+    let names = || tab.visible.iter().filter_map(|&i| tab.items.get(i)).map(|item| item.display_name.as_str());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (columns, layout.grid_icon_draw.to_bits(), tab.visible.len()).hash(&mut h);
+    names().for_each(|n| n.hash(&mut h));
+    tab.groups.iter().for_each(|g| g.at.hash(&mut h));
+    let key = h.finish();
+    if let Some((k, tops)) = &*tab.grid_tops.borrow()
+        && *k == key
+    {
+        return Rows::tops(tops.clone(), pads);
+    }
+    let label_w = layout.grid_cell_w() - 2.0 * GRID_CELL_PAD;
+    let lines: Vec<u8> = names().map(|n| name_lines(n, label_w)).collect();
+    // A header before each group's first row.
+    let mut heads = tab.groups.iter().map(|h| h.at).peekable();
+    let starts = tab.grid_row_starts(columns);
+    let mut y = 0.0;
+    let mut tops = Vec::with_capacity(starts.len());
+    for pair in starts.windows(2) {
+        while heads.next_if(|&at| at <= pair[0]).is_some() {
+            y += GROUP_HEADER_H;
+        }
+        tops.push(y);
+        let lines = lines[pair[0]..pair[1]].iter().copied().max().unwrap_or(1);
+        y += layout.grid_icon_draw + 3.0 * GRID_CELL_PAD + f32::from(lines) * GRID_LINE + GRID_GAP;
+    }
+    tops.push(y);
+    // No gap after the last row.
+    if lines.is_empty() {
+        tops.clear();
+    } else if let Some(end) = tops.last_mut() {
+        *end -= GRID_GAP;
+    }
+    let tops: std::rc::Rc<[f32]> = tops.into();
+    *tab.grid_tops.borrow_mut() = Some((key, tops.clone()));
+    Rows::tops(tops, pads)
+}
+
+/// How many lines (1 to 3) a grid name takes in `w`.
+fn name_lines(name: &str, w: f32) -> u8 {
+    if advance_w(name) <= w - 1.0 {
+        return 1;
+    }
+    let h = paragraph(name, 14.0, GRID_LINE / cosmic::font::text_scale(), cosmic::font::default(), w).height;
+    (h / GRID_LINE).round().clamp(1.0, 3.0) as u8
+}
+
+/// The folder pane's fill: LumeOS window body (`#17191F` dark / `#F5F7FB` light,
+/// matching `docs/settings-lume.html` and `docs/topbar-tahoe.html`).
+pub fn content_bg(theme: &cosmic::Theme) -> Color {
+    if theme.cosmic().is_dark { Color::from_rgb8(0x17, 0x19, 0x1F) } else { Color::from_rgb8(0xF5, 0xF7, 0xFB) }
+}
+
+/// An opaque container class.
+pub fn fill(color: fn(&cosmic::Theme) -> Color) -> cosmic::style::Container<'static> {
+    cosmic::style::Container::Custom(Box::new(move |theme: &cosmic::Theme| {
+        cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(color(theme))),
+            text_color: Some(on_bg(theme)),
+            icon_color: Some(on_bg(theme)),
+            ..Default::default()
+        }
+    }))
+}
+
+fn on_bg(theme: &cosmic::Theme) -> Color {
+    theme.cosmic().on_bg_color().into()
+}
+
+/// A row's or cell's look: Nautilus's gray when selected (its views set the
+/// accent to #959595), else the hover tint
+/// at `hover` (animated by `motion::TabMotion::hover_alpha`, so the button's
+/// own instant hover change is not used).
+fn item_class(selected: bool, hover: f32, radius: f32) -> cosmic::style::Button {
+    let style = move |theme: &cosmic::Theme, hover: f32| {
+        let mut s = widget::button::Style::new();
+        let bg = if selected {
+            // LumeOS soft accent selection highlight (matches docs/topbar-tahoe.html Finder).
+            let mut c: Color = theme.cosmic().accent_color().into();
+            c.a = if theme.cosmic().is_dark { 0.28 } else { 0.24 };
+            Some(c)
+        } else if hover > 0.0 {
+            let mut c = on_bg(theme);
+            c.a = hover;
+            Some(c)
+        } else {
+            None
+        };
+        s.background = bg.map(Background::Color);
+        s.border_radius = radius.into();
+        s.text_color = Some(on_bg(theme));
+        s.icon_color = Some(on_bg(theme));
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, t| style(t, hover)),
+        disabled: Box::new(move |t| style(t, hover)),
+        hovered: Box::new(move |_, t| style(t, hover)),
+        pressed: Box::new(move |_, t| style(t, hover.max(0.09))),
+    }
+}
+
+fn size_text(item: &Item) -> String {
+    if item.metadata.is_dir() {
+        match item.metadata.children_count() {
+            Some(1) => "1 item".into(),
+            Some(n) => format!("{n} items"),
+            None => String::new(),
+        }
+    } else {
+        item.metadata.file_size().map(crate::units::size).unwrap_or_default()
+    }
+}
+
+fn dim_text<'a>(s: impl Into<std::borrow::Cow<'a, str>> + 'a) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    lume_ui::text::body(s).class(cosmic::style::Text::Custom(lume_ui::dim))
+}
+
+fn dim_cell<'a>(
+    s: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    width: f32,
+) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    dim_text(s)
+        .wrapping(text::Wrapping::None)
+        .ellipsize(text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)))
+        .width(width)
+}
+
+/// A column's cell (Nautilus's `.nautilus-view-cell`: 6 px at the sides),
+/// its text at the end for dates.
+fn padded_cell<'a>(cell: impl Into<Element<'a, Message>>, w: f32, right: bool) -> Element<'a, Message> {
+    widget::container(cell)
+        .width(w)
+        .padding([0.0, CELL_PAD, TEXT_LIFT, CELL_PAD])
+        .align_x(if right { Alignment::End } else { Alignment::Start })
+        .clip(true)
+        .into()
+}
+
+/// Under a row's text: centered, GTK sets it 1 px higher than iced.
+const TEXT_LIFT: f32 = 2.0;
+/// A cell's padding at each side.
+const CELL_PAD: f32 = 6.0;
+
+/// Date cell: relative date in the row, full date in a hover tooltip.
+fn date_cell<'a>(rel: &'a str, full: &'a str, width: f32, interactive: bool, right: bool) -> Element<'a, Message> {
+    let mut label = dim_cell(rel, width);
+    if right {
+        label = label.align_x(Alignment::End);
+    }
+    if !interactive || full.is_empty() {
+        label.into()
+    } else {
+        widget::tooltip(label, lume_ui::text::subheadline(full), widget::tooltip::Position::Top)
+            .delay(Duration::from_millis(350))
+            .into()
+    }
+}
+
+fn location_cell<'a>(item: &Item, base: &Location, w: f32) -> Element<'a, Message> {
+    let folder = tab::result_folder(item, base).unwrap_or_default();
+    dim_text(folder)
+        .wrapping(text::Wrapping::None)
+        .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(1)))
+        .width(w)
+        .into()
+}
+
+fn list_row_h(tab: &Tab, layout: &Layout) -> f32 {
+    if tab.is_search_results { layout.row_h.max(46.0) } else { layout.row_h }
+}
+
+/// The star column (its star 20 px before the row's end).
+const STAR_W: f32 = 31.0;
+/// The sort arrow beside its column's title, of the text color.
+const SORT_ARROW: f32 = 0.16;
+/// The column titles' row.
+const HEADER_ROW_H: f32 = 24.0;
+/// The list's margin at each side (rows start 8 px into the content).
+const LIST_PAD_X: f32 = 8.0;
+/// Above the first row and under the last (the listview's padding).
+const LIST_PAD_TOP: f32 = 16.0;
+const LIST_PAD_BOTTOM: f32 = 24.0;
+/// The corners of a selected row, and of a selected grid cell.
+const ROW_RADIUS: f32 = 9.0;
+const GRID_RADIUS: f32 = 12.0;
+/// A row's padding at each side.
+const ROW_PAD_X: f32 = 6.0;
+/// The strip at a column header's left edge that resizes the column, px.
+const RESIZE_GRIP_W: f32 = 6.0;
+
+/// Which columns exist where the tab is.
+pub fn place_of(tab: &Tab) -> Place {
+    if tab.showing_search() {
+        Place::Search
+    } else if !tab.is_starred() && tab.location.is_trash() {
+        Place::Trash
+    } else if matches!(tab.location, Location::Recents) {
+        Place::Recent
+    } else {
+        Place::Folder
+    }
+}
+
+/// One column's cell: its text at the column's width, dates at the right.
+fn column_cell<'a>(tab: &'a Tab, item: &'a Item, i: usize, col: Column, w: f32, interactive: bool) -> Element<'a, Message> {
+    let extra = || item.path_opt().and_then(|p| tab.extra_dates(p.as_path()));
+    let right = col.right_aligned();
+    let w_text = (w - 2.0 * CELL_PAD).max(0.0);
+    let text_cell = |s: String| -> Element<'a, Message> {
+        let t = dim_cell(s, w_text);
+        if right { t.align_x(Alignment::End).into() } else { t.into() }
+    };
+    let cell: Element<'a, Message> = match col {
+        Column::Size => text_cell(size_text(item)),
+        Column::Type => text_cell(tab::item_type_label(item).into_owned()),
+        Column::Owner => text_cell(tab::item_owner(item).into_owned()),
+        Column::Group => text_cell(tab::item_group(item).into_owned()),
+        Column::Permissions => text_cell(tab::item_permissions(item)),
+        Column::DetailedType => text_cell(item.mime.essence_str().to_string()),
+        Column::OriginalLocation => text_cell(tab::item_original_location(item)),
+        Column::Location => location_cell(item, &tab.location, w_text),
+        Column::Modified | Column::TrashedOn => {
+            let rel = tab.modified.get(i).map(String::as_str).unwrap_or("");
+            let full = tab.modified_full.get(i).map(String::as_str).unwrap_or("");
+            date_cell(rel, full, w_text, interactive, right)
+        }
+        Column::Created => {
+            let d = extra();
+            date_cell(
+                d.map_or("", |d| d.created.as_str()),
+                d.map_or("", |d| d.created_full.as_str()),
+                w_text,
+                interactive,
+                right,
+            )
+        }
+        Column::Accessed | Column::Recency => {
+            let d = extra();
+            date_cell(
+                d.map_or("", |d| d.accessed.as_str()),
+                d.map_or("", |d| d.accessed_full.as_str()),
+                w_text,
+                interactive,
+                right,
+            )
+        }
+    };
+    padded_cell(cell, w, right)
+}
+
+/// The bounds of `s` set at `size` (before the text scale) in `w`.
+fn paragraph(s: &str, size: f32, line: f32, font: cosmic::iced::Font, w: f32) -> cosmic::iced::Size {
+    use text::Paragraph as _;
+    <cosmic::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+        content: s,
+        bounds: cosmic::iced::Size::new(w, f32::INFINITY),
+        size: cosmic::font::text_px(size).into(),
+        line_height: text::LineHeight::Absolute(cosmic::font::text_px(line).into()),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: cosmic::iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: if w.is_finite() { text::Wrapping::WordOrGlyph } else { text::Wrapping::None },
+        ellipsize: text::Ellipsize::None,
+    })
+    .min_bounds()
+}
+
+/// The bounds of `s` set at `size` px (no text scale) in `w`.
+fn paragraph_px(s: &str, size: f32, line: f32, font: cosmic::iced::Font, w: f32) -> cosmic::iced::Size {
+    use text::Paragraph as _;
+    <cosmic::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+        content: s,
+        bounds: cosmic::iced::Size::new(w, f32::INFINITY),
+        size: size.into(),
+        line_height: text::LineHeight::Absolute(line.into()),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: cosmic::iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: if w.is_finite() { text::Wrapping::WordOrGlyph } else { text::Wrapping::None },
+        ellipsize: text::Ellipsize::None,
+    })
+    .min_bounds()
+}
+
+/// The width of `s` set at `size` px in the body font (a menu's label).
+pub(crate) fn label_w(s: &str, style: lume_ui::text::Style, emphasized: bool) -> f32 {
+    let font = if emphasized { style.font_emphasized() } else { style.font() };
+    styled_w(s, style, font)
+}
+
+/// [`label_w`] for Body's size in `font` (a menu's shortcut).
+pub(crate) fn label_w_in(s: &str, font: cosmic::iced::Font) -> f32 {
+    styled_w(s, lume_ui::text::Style::Body, font)
+}
+
+/// `s` on one line at `style`'s size (real px, as lume_ui::text sets it).
+fn styled_w(s: &str, style: lume_ui::text::Style, font: cosmic::iced::Font) -> f32 {
+    paragraph_px(s, style.size(), style.line_height(), font, f32::INFINITY).width.ceil()
+}
+
+/// Text measured as a cell (Body) or a column title (Subheadline,
+/// emphasized) sets it.
+fn text_w(s: &str, heading: bool) -> f32 {
+    use lume_ui::text::Style;
+    if heading { label_w(s, Style::Subheadline, true) } else { label_w(s, Style::Body, false) }
+}
+
+/// About the width of `s` as body text: its characters' widths added up
+/// (each shaped once), so a long listing finds its widest cell, and the
+/// names that fit in one line, without shaping every text.
+fn advance_w(s: &str) -> f32 {
+    thread_local! {
+        static ADVANCES: std::cell::RefCell<HashMap<char, f32>> = std::cell::RefCell::new(HashMap::new());
+    }
+    ADVANCES.with_borrow_mut(|known| {
+        s.chars()
+            .map(|c| {
+                *known.entry(c).or_insert_with(|| {
+                    // Ten in a row: a space alone measures nothing.
+                    let many: String = std::iter::once('|').chain(std::iter::repeat_n(c, 10)).chain(['|']).collect();
+                    let body = |s: &str| paragraph(s, 14.0, 21.0, cosmic::font::default(), f32::INFINITY).width;
+                    ((body(&many) - body("||")) / 10.0).max(0.0)
+                })
+            })
+            .sum()
+    })
+}
+
+/// A column's text in a row, for measuring (the cells show the same).
+fn cell_text<'a>(tab: &'a Tab, item: &'a Item, i: usize, col: Column) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    let extra = || item.path_opt().and_then(|p| tab.extra_dates(p));
+    Some(match col {
+        Column::Size => Cow::Owned(size_text(item)),
+        Column::Type => tab::item_type_label(item),
+        Column::Owner => Cow::Owned(tab::item_owner(item).into_owned()),
+        Column::Group => Cow::Owned(tab::item_group(item).into_owned()),
+        Column::Permissions => Cow::Owned(tab::item_permissions(item)),
+        Column::DetailedType => Cow::Borrowed(item.mime.essence_str()),
+        Column::OriginalLocation => Cow::Owned(tab::item_original_location(item)),
+        Column::Modified | Column::TrashedOn => Cow::Borrowed(tab.modified.get(i).map_or("", String::as_str)),
+        Column::Created => Cow::Owned(extra().map(|d| d.created.clone()).unwrap_or_default()),
+        Column::Accessed | Column::Recency => Cow::Owned(extra().map(|d| d.accessed.clone()).unwrap_or_default()),
+        Column::Location => return None,
+    })
+}
+
+/// The columns with their widths as GtkColumnView gives them until one is
+/// dragged: each as wide as its widest cell or its title (with the sort
+/// arrow), plus the cell's padding, over the rows shown. Measured once per
+/// listing.
+pub fn sized_columns(tab: &Tab, cols: Columns, sort: SortSpec) -> Columns {
+    use std::hash::{Hash, Hasher};
+    let place = place_of(tab);
+    let shown = cols.shown(place);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (tab.visible.len(), cols.visible_bits(), sort.by as u8).hash(&mut h);
+    for &i in &tab.visible {
+        let Some(item) = tab.items.get(i) else { continue };
+        item.metadata.file_size().hash(&mut h);
+        item.metadata.children_count().hash(&mut h);
+        tab.modified.get(i).map(String::len).hash(&mut h);
+    }
+    let key = h.finish();
+    let cached = tab.natural_widths.borrow().filter(|(k, _)| *k == key).map(|(_, w)| w);
+    let widths = cached.unwrap_or_else(|| {
+        let mut w = [0.0f32; crate::viewprefs::COLUMN_COUNT];
+        for &col in &shown {
+            let title = text_w(col.label(), true) + if sort.by == col.sort_by() { 7.0 + 14.0 } else { 0.0 };
+            let mut longest = (0.0, std::borrow::Cow::Borrowed(""));
+            for &i in &tab.visible {
+                let Some(text) = tab.items.get(i).and_then(|item| cell_text(tab, item, i, col)) else { continue };
+                let w = advance_w(&text);
+                if w > longest.0 {
+                    longest = (w, text);
+                }
+            }
+            let widest = if col == Column::Location {
+                col.default_width() - 2.0 * CELL_PAD
+            } else {
+                title.max(text_w(&longest.1, false))
+            };
+            w[col.index()] = widest + 2.0 * CELL_PAD;
+        }
+        *tab.natural_widths.borrow_mut() = Some((key, w));
+        w
+    });
+    shown
+        .into_iter()
+        .filter(|c| !cols.resized(*c))
+        .fold(cols, |cols, c| cols.with_natural(c, widths[c.index()].max(crate::viewprefs::MIN_COLUMN_W)))
+}
+
+fn push_column_cells<'a>(
+    mut row: widget::Row<'a, Message, cosmic::Theme, cosmic::Renderer>,
+    tab: &'a Tab,
+    item: &'a Item,
+    i: usize,
+    cols: Columns,
+    place: Place,
+    interactive: bool,
+) -> widget::Row<'a, Message, cosmic::Theme, cosmic::Renderer> {
+    for col in cols.shown(place) {
+        row = row.push(column_cell(tab, item, i, col, cols.width(col), interactive));
+    }
+    row
+}
+
+/// The column titles' row: GtkColumnView's header as Nautilus shows it,
+/// titles at 40 % of the text color, the sort arrow after the sorted one
+/// (up ascending), every title at the start of its column with a tight,
+/// vertically centered hover pill.
+fn list_header<'a>(sort: SortSpec, cols: Columns, place: Place) -> Element<'a, Message> {
+    let col_btn = |label: &'static str, key: SortBy| -> Element<'a, Message> {
+        let caption = lume_ui::text::emphasized(label, lume_ui::text::Style::Subheadline)
+            .wrapping(text::Wrapping::None)
+            .ellipsize(text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)));
+        let mut inner = widget::row::with_capacity(2).spacing(5).align_y(Alignment::Center).push(caption);
+        if sort.by == key {
+            let name = if sort.ascending { "pan-up-symbolic" } else { "pan-down-symbolic" };
+            inner = inner.push(crate::chrome::tinted(widget::icon::from_name(name).size(14), SORT_ARROW));
+        }
+        widget::button::custom(
+            widget::container(inner).height(Length::Fill).align_y(Alignment::Center),
+        )
+        .width(Length::Shrink)
+        .height(22.0)
+        .padding([0.0, 7.0])
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(|_, t| column_title_style(t, 0.0)),
+            disabled: Box::new(|t| column_title_style(t, 0.0)),
+            hovered: Box::new(|_, t| column_title_style(t, 0.07)),
+            pressed: Box::new(|_, t| column_title_style(t, 0.16)),
+        })
+        .on_press(Message::SortColumn(key))
+        .into()
+    };
+
+    let mut row = widget::row::with_capacity(16)
+        .push(
+            widget::container(col_btn("Name", SortBy::Name))
+                .width(Length::Fill)
+                .height(HEADER_ROW_H)
+                .align_y(Alignment::Center),
+        )
+        .align_y(Alignment::Center);
+    for col in cols.shown(place) {
+        let w = cols.width(col);
+        // The grip sits on the column's left edge, in the gap before it:
+        // dragging it left widens the column (the Name column gives way).
+        let grip = cosmic::iced::widget::mouse_area(widget::Space::new().width(RESIZE_GRIP_W).height(20.0))
+            .interaction(cosmic::iced::mouse::Interaction::ResizingHorizontally)
+            .on_press(Message::ColumnResizeStart(col));
+        let slot = widget::container(col_btn(col.label(), col.sort_by()))
+            .width(Length::Fixed((w - RESIZE_GRIP_W).max(0.0)))
+            .height(HEADER_ROW_H)
+            .align_y(Alignment::Center);
+        row = row.push(
+            widget::row::with_capacity(2)
+                .push(grip)
+                .push(slot)
+                .width(w)
+                .align_y(Alignment::Center),
+        );
+    }
+    row = row.push(widget::Space::new().width(STAR_W));
+
+    let bar = widget::container(row).padding([0.0, LIST_PAD_X + ROW_PAD_X, 0.0, LIST_PAD_X]);
+    cosmic_files::mouse_area::MouseArea::new(bar)
+        .on_right_press(|_| Message::ColumnsDialog(true))
+        .into()
+}
+
+/// The star column: an outline star on every row (Nautilus shows them all,
+/// dimmed), filled where starred.
+fn star_cell<'a>(item: &'a Item, starred: &Starred, _show_outline: bool, is_trash: bool) -> Element<'a, Message> {
+    let Some(path) = (!is_trash).then(|| item.path_opt()).flatten() else {
+        return widget::Space::new().width(STAR_W).into();
+    };
+    let is_starred = starred.contains(path);
+    let icon = if is_starred { "starred-symbolic" } else { "non-starred-symbolic" };
+    let alpha = if is_starred { 1.0 } else { crate::chrome::DIM };
+    let button = widget::button::custom(widget::icon::from_name(icon).size(16))
+        .width(24)
+        .height(24)
+        .padding(4)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, t| column_title_style_a(t, 0.0, alpha)),
+            disabled: Box::new(move |t| column_title_style_a(t, 0.0, alpha)),
+            hovered: Box::new(move |_, t| column_title_style_a(t, 0.07, 1.0)),
+            pressed: Box::new(move |_, t| column_title_style_a(t, 0.16, 1.0)),
+        })
+        .on_press(Message::StarToggle(vec![path.clone()]));
+    widget::container(button).width(STAR_W).align_x(Alignment::End).into()
+}
+
+fn column_title_style(theme: &cosmic::Theme, bg: f32) -> widget::button::Style {
+    column_title_style_a(theme, bg, crate::chrome::COLUMN_TITLE)
+}
+
+fn column_title_style_a(theme: &cosmic::Theme, bg: f32, fg: f32) -> widget::button::Style {
+    let mut s = widget::button::Style::new();
+    s.background = (bg > 0.0).then(|| Background::Color(crate::chrome::fg_a(theme, bg)));
+    s.border_radius = 7.0.into();
+    s.text_color = Some(crate::chrome::fg_a(theme, fg));
+    s.icon_color = Some(crate::chrome::icon_a(theme, fg));
+    s
+}
+
+fn grid_icon<'a>(
+    item: &'a Item,
+    size: u16,
+    px: f32,
+    scale: f32,
+    is_starred: bool,
+    on_screen: bool,
+) -> Element<'a, Message> {
+    let icon = crate::icons::item(item, size, px, scale, &item.icon_handle_grid, on_screen);
+    if !is_starred {
+        return icon;
+    }
+    // Nautilus's emblems: 16 px in the margin at the icon's right, at its top.
+    let star = crate::chrome::tinted(widget::icon::from_name("starred-symbolic").size(16), crate::chrome::DIM);
+    let margin = widget::container(star)
+        .width(GRID_EMBLEMS_W)
+        .align_x(Alignment::End)
+        .padding([crate::icons::MARGIN, 0.0, 0.0, 0.0]);
+    let beside = GRID_EMBLEMS_W - crate::icons::MARGIN;
+    widget::row::with_capacity(3)
+        .push(widget::Space::new().width(beside))
+        .push(icon)
+        .push(widget::container(margin).width(beside))
+        .into()
+}
+
+/// The inline rename/create field (macOS Finder style): compact height,
+/// crisp blue focus ring + subtle halo, keeping `widget::motion` always in the
+/// tree so finishing the reveal never drops keyboard focus or selection.
+fn rename_input<'a>(rename: &'a Rename) -> Element<'a, Message> {
+    let input = widget::text_input("", rename.text.as_str())
+        .id(rename.id.clone())
+        .double_click_select_delimiter('.')
+        .padding([2, 6])
+        .on_input(Message::RenameInput)
+        .on_submit(|_| Message::RenameSubmit)
+        .width(Length::Fill);
+    let ringed = widget::container(input)
+        .padding(1)
+        .width(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(|theme| {
+            let accent = cosmic::iced::Color::from(theme.cosmic().accent_color());
+            cosmic::iced::widget::container::Style {
+                border: cosmic::iced::Border {
+                    radius: 6.0.into(),
+                    width: 2.0,
+                    color: cosmic::iced::Color { a: 0.34, ..accent },
+                },
+                ..Default::default()
+            }
+        })));
+    let p = rename.opening(std::time::Instant::now()).clamp(0.0, 1.0);
+    crate::motion::fade_scale(ringed, p, 0.96 + 0.04 * p)
+}
+
+/// Indentation per tree nesting depth in list view, px.
+const TREE_INDENT_W: f32 = 20.0;
+/// Size of the folder disclosure button (and file alignment spacer), px.
+const DISCLOSURE_W: f32 = 16.0;
+
+fn tree_prefix<'a>(tab: &'a Tab, item: &'a Item, depth: u16, interactive: bool) -> Element<'a, Message> {
+    let disclosure: Element<'a, Message> = if item.metadata.is_dir() {
+        let path = item.path_opt().cloned();
+        // pan-end turned toward pan-down as the folder opens (the same
+        // glyph, so at rest it is exactly GTK's pan-down).
+        let turn = path.as_deref().map_or(0.0, |p| tab.disclosure_turn(p, std::time::Instant::now()));
+        let icon = widget::icon::from_name("pan-end-symbolic")
+            .size(16)
+            .icon()
+            .rotation(cosmic::iced::Rotation::Floating(cosmic::iced::Radians(turn * std::f32::consts::FRAC_PI_2)));
+        let icon = crate::chrome::tinted(icon, 1.0);
+        if interactive {
+            widget::button::custom(icon)
+                .width(DISCLOSURE_W)
+                .height(DISCLOSURE_W)
+                .padding(0)
+                .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_CTL))
+                .on_press_maybe(path.map(Message::ToggleExpand))
+                .into()
+        } else {
+            // `center` sets the size too: Fill here took the whole row's
+            // spare width and pushed a closing folder's icon far right.
+            widget::container(icon).center(DISCLOSURE_W).into()
+        }
+    } else {
+        widget::Space::new().width(DISCLOSURE_W).height(DISCLOSURE_W).into()
+    };
+    if depth == 0 {
+        disclosure
+    } else {
+        widget::row::with_capacity(2)
+            .push(widget::Space::new().width(f32::from(depth) * TREE_INDENT_W))
+            .push(disclosure)
+            .spacing(0)
+            .align_y(Alignment::Center)
+            .into()
+    }
+}
+
+/// The icon after its tree prefix, its shadow's margin over the prefix.
+fn after_prefix<'a>(prefix: Element<'a, Message>, icon: Element<'a, Message>) -> Element<'a, Message> {
+    widget::row::with_capacity(2)
+        .push(prefix)
+        .push(icon)
+        .spacing(-crate::icons::MARGIN)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn tree_placeholder_row<'a>(label: &'a str, depth: u16, row_h: f32) -> Element<'a, Message> {
+    let space = theme::spacing();
+    let indent = f32::from(depth) * TREE_INDENT_W + DISCLOSURE_W + f32::from(space.space_s);
+    widget::container(
+        widget::row::with_capacity(2)
+            .push(widget::Space::new().width(indent))
+            .push(dim_text(label))
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(row_h)
+    .padding([0, 12])
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn collapsing_item_row<'a>(
+    tab: &'a Tab,
+    layout: &Layout,
+    scale: f32,
+    cols: Columns,
+    idx: usize,
+    row_h: f32,
+) -> Element<'a, Message> {
+    let item = &tab.items[idx];
+    let icon = crate::icons::item(item, layout.list_icon, layout.list_icon_draw, scale, &item.icon_handle_list, true);
+    let row = widget::row::with_capacity(10)
+        .push(after_prefix(tree_prefix(tab, item, tab.item_depth(idx), false), icon))
+        .push(
+            widget::container(Item::list_display_name(item.display_name.as_str()))
+                .width(Length::Fill)
+                .padding([0.0, CELL_PAD, TEXT_LIFT, CELL_PAD - crate::icons::MARGIN]),
+        );
+    let row = push_column_cells(row, tab, item, idx, cols, place_of(tab), false)
+        .push(widget::Space::new().width(STAR_W))
+        .align_y(Alignment::Center);
+    widget::container(row)
+        .width(Length::Fill)
+        .height(row_h)
+        .padding([0.0, ROW_PAD_X])
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Clips an animating list row to `height` (while laying out its content at
+/// `full_height` so icons and labels never squash) and applies a short
+/// vertical translation `offset_y` inside the clip layer.
+mod list_anim {
+    use cosmic::Element;
+    use cosmic::iced::advanced::layout::{self, Layout};
+    use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
+    use cosmic::iced::advanced::{Clipboard, Renderer as _, Shell, mouse, overlay, renderer};
+    use cosmic::iced::{Event, Length, Rectangle, Size, Vector};
+
+    pub fn clip_reveal<'a, M: 'a>(
+        content: impl Into<Element<'a, M>>,
+        height: f32,
+        full_height: f32,
+        offset_y: f32,
+    ) -> Element<'a, M> {
+        Element::new(ClipReveal {
+            content: content.into(),
+            height: height.max(0.0),
+            full_height: full_height.max(0.0),
+            offset_y,
+        })
+    }
+
+    struct ClipReveal<'a, M> {
+        content: Element<'a, M>,
+        height: f32,
+        full_height: f32,
+        offset_y: f32,
+    }
+
+    impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for ClipReveal<'_, M> {
+        fn tag(&self) -> tree::Tag {
+            self.content.as_widget().tag()
+        }
+
+        fn state(&self) -> tree::State {
+            self.content.as_widget().state()
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            self.content.as_widget().children()
+        }
+
+        fn diff(&mut self, tree: &mut Tree) {
+            self.content.as_widget_mut().diff(tree);
+        }
+
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fixed(self.height))
+        }
+
+        fn layout(
+            &mut self,
+            tree: &mut Tree,
+            renderer: &cosmic::Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            let width = limits.resolve(Length::Fill, Length::Fixed(self.height), Size::ZERO).width;
+            let child_limits = layout::Limits::new(Size::ZERO, Size::new(width, self.full_height));
+            let child = self.content.as_widget_mut().layout(tree, renderer, &child_limits);
+            layout::Node::with_children(Size::new(width, self.height), vec![child])
+        }
+
+        fn operate(
+            &mut self,
+            tree: &mut Tree,
+            layout: Layout<'_>,
+            renderer: &cosmic::Renderer,
+            operation: &mut dyn Operation,
+        ) {
+            if let Some(child_layout) = layout.children().next() {
+                self.content.as_widget_mut().operate(
+                    tree,
+                    child_layout.with_virtual_offset(layout.virtual_offset()),
+                    renderer,
+                    operation,
+                );
+            }
+        }
+
+        fn update(
+            &mut self,
+            tree: &mut Tree,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &cosmic::Renderer,
+            clipboard: &mut dyn Clipboard,
+            shell: &mut Shell<'_, M>,
+            viewport: &Rectangle,
+        ) {
+            if self.height <= 0.5 {
+                return;
+            }
+            let Some(child_layout) = layout.children().next() else {
+                return;
+            };
+            let child_cursor =
+                if cursor.is_over(layout.bounds()) { cursor } else { mouse::Cursor::Unavailable };
+            self.content.as_widget_mut().update(
+                tree,
+                event,
+                child_layout.with_virtual_offset(layout.virtual_offset()),
+                child_cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+
+        fn mouse_interaction(
+            &self,
+            tree: &Tree,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+            renderer: &cosmic::Renderer,
+        ) -> mouse::Interaction {
+            if self.height <= 0.5 || !cursor.is_over(layout.bounds()) {
+                return mouse::Interaction::None;
+            }
+            let Some(child_layout) = layout.children().next() else {
+                return mouse::Interaction::None;
+            };
+            self.content.as_widget().mouse_interaction(
+                tree,
+                child_layout.with_virtual_offset(layout.virtual_offset()),
+                cursor,
+                viewport,
+                renderer,
+            )
+        }
+
+        fn draw(
+            &self,
+            tree: &Tree,
+            renderer: &mut cosmic::Renderer,
+            theme: &cosmic::Theme,
+            style: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+        ) {
+            if self.height <= 0.5 {
+                return;
+            }
+            let Some(clipped) = layout.bounds().intersection(viewport) else {
+                return;
+            };
+            if clipped.width <= 0.0 || clipped.height <= 0.0 {
+                return;
+            }
+            let Some(child_layout) = layout.children().next() else {
+                return;
+            };
+            let child_layout = child_layout.with_virtual_offset(layout.virtual_offset());
+            let child_cursor =
+                if cursor.is_over(clipped) { cursor } else { mouse::Cursor::Unavailable };
+            let draw_viewport = clipped.expand(self.offset_y.abs() + 2.0);
+            renderer.with_layer(clipped, |renderer| {
+                if self.offset_y.abs() > 0.01 {
+                    renderer.with_translation(Vector::new(0.0, self.offset_y), |renderer| {
+                        self.content.as_widget().draw(
+                            tree,
+                            renderer,
+                            theme,
+                            style,
+                            child_layout,
+                            child_cursor,
+                            &draw_viewport,
+                        );
+                    });
+                } else {
+                    self.content.as_widget().draw(
+                        tree,
+                        renderer,
+                        theme,
+                        style,
+                        child_layout,
+                        child_cursor,
+                        &draw_viewport,
+                    );
+                }
+            });
+        }
+
+        fn overlay<'b>(
+            &'b mut self,
+            tree: &'b mut Tree,
+            layout: Layout<'b>,
+            renderer: &cosmic::Renderer,
+            viewport: &Rectangle,
+            translation: Vector,
+        ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+            let child_layout = layout.children().next()?;
+            self.content.as_widget_mut().overlay(
+                tree,
+                child_layout.with_virtual_offset(layout.virtual_offset()),
+                renderer,
+                viewport,
+                translation,
+            )
+        }
+    }
+}
+
+fn list<'a>(
+    tab: &'a Tab,
+    starred: &Starred,
+    layout: &Layout,
+    scale: f32,
+    cols: Columns,
+    top_inset: f32,
+) -> Element<'a, Message> {
+    let row_h = list_row_h(tab, layout);
+    let tree = tab.use_tree();
+    let place = place_of(tab);
+    let now = tab.animating().then(std::time::Instant::now);
+    let clock = std::time::Instant::now();
+    // The first row on screen: the cascade counts from it.
+    let first_row = (tab.scroll_y / row_h.max(1.0)) as usize;
+    let on_screen = first_row..first_row + (tab.viewport_h.max(2160.0) / row_h.max(1.0)) as usize + 2;
+    let is_trash = !tab.is_starred() && tab.location.is_trash();
+    let mut column = widget::column::with_capacity(tab.visible.len() + tab.groups.len());
+    let mut heads = tab.groups.iter().peekable();
+    for (pos, &i) in tab.visible.iter().enumerate() {
+        while let Some(head) = heads.next_if(|h| h.at <= pos) {
+            column = column.push(group_header(&head.label));
+        }
+        let item = &tab.items[i];
+        let selected = tab.selected.contains(&pos);
+        let hovered = tab.hovered == Some(pos);
+        let renaming = tab.rename.as_ref().filter(|r| item.path_opt() == Some(&r.from));
+        let name: Element<'a, Message> = if let Some(rename) = renaming {
+            rename_input(rename)
+        } else if tab.is_search_results {
+            let mut col = widget::column::with_capacity(2)
+                .push(Item::list_display_name(item.display_name.as_str()))
+                .width(Length::Fill);
+            if let Some(dir) = tab::result_folder(item, &tab.location) {
+                col = col.push(
+                    lume_ui::text::subheadline(dir)
+                        .wrapping(text::Wrapping::None)
+                        .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(1)))
+                        .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                );
+            }
+            col.into()
+        } else {
+            Item::list_display_name(item.display_name.as_str()).width(Length::Fill).into()
+        };
+        // 6 px between the icon and the name (2 of them the icon's margin), a
+        // cell's padding after it.
+        let name = widget::container(name).width(Length::Fill).padding([0.0, CELL_PAD, TEXT_LIFT, CELL_PAD - crate::icons::MARGIN]);
+        let icon = crate::icons::item(
+            item,
+            layout.list_icon,
+            layout.list_icon_draw,
+            scale,
+            &item.icon_handle_list,
+            on_screen.contains(&pos),
+        );
+        let row = widget::row::with_capacity(10)
+            .push(if tree { after_prefix(tree_prefix(tab, item, tab.item_depth(i), true), icon) } else { icon })
+            .push(name);
+        let row = push_column_cells(row, tab, item, i, cols, place, true)
+            .push(star_cell(item, starred, hovered || selected, is_trash))
+            .align_y(Alignment::Center);
+        let button = widget::button::custom(row)
+            .width(Length::Fill)
+            .height(row_h - layout.row_gap)
+            .padding([0.0, ROW_PAD_X])
+            .class(item_class(selected, tab.motion.hover_alpha(pos, clock), ROW_RADIUS))
+            .on_press_maybe(renaming.is_none().then_some(Message::Click(pos)));
+        // The gap between rows (Nautilus's border-spacing) is half above
+        // and half below each row, inside its pitch.
+        let button = widget::container(button).height(row_h).padding([layout.row_gap / 2.0, 0.0]);
+        let mut entry: Element<'a, Message> = cosmic_files::mouse_area::MouseArea::new(button)
+            .on_enter(move || Message::Hover(pos))
+            .on_exit(move || Message::HoverExit(pos))
+            .on_right_press(move |point| Message::ContextItem(pos, point))
+            .on_right_press_window_position()
+            .into();
+        if let Some(now) = now
+            && let Some(tween) = item.path_opt().and_then(|p| tab.expand_tween(p))
+        {
+            let p = tween.reveal.value(now);
+            entry = list_anim::clip_reveal(entry, row_h * p, row_h, -(1.0 - p) * crate::anim::EXPAND_SLIDE);
+            entry = crate::motion::fade_rise(entry, tween.fade.value(now), 0.0);
+        }
+        if let Some((opacity, rise)) =
+            pos.checked_sub(first_row).and_then(|k| tab.motion.cascade_at(k, clock))
+        {
+            entry = crate::motion::fade_rise(entry, opacity, rise);
+        }
+        column = column.push(entry);
+
+        if tree
+            && item.metadata.is_dir()
+            && let Some(path) = item.path_opt()
+        {
+            if let Some(placeholder) = tab.folder_placeholder(path) {
+                column = column.push(tree_placeholder_row(
+                    placeholder,
+                    tab.item_depth(i).saturating_add(1),
+                    row_h,
+                ));
+            } else if let Some(branch) = tab
+                .collapsing_for(path)
+                .filter(|b| !b.tween.done(now.unwrap_or_else(std::time::Instant::now)))
+            {
+                // A branch whose time is up is never drawn, even before the
+                // next frame drops it.
+                let p = branch.tween.value(now.unwrap_or_else(std::time::Instant::now));
+                let h = row_h * p;
+                match &branch.content {
+                    crate::tab::CollapsingContent::Rows(indices) => {
+                        for &ci in indices {
+                            if ci < tab.items.len() {
+                                column = column.push(crate::motion::fade_rise(
+                                    list_anim::clip_reveal(
+                                        collapsing_item_row(tab, layout, scale, cols, ci, row_h),
+                                        h,
+                                        row_h,
+                                        -(1.0 - p) * crate::anim::EXPAND_SLIDE,
+                                    ),
+                                    p,
+                                    0.0,
+                                ));
+                            }
+                        }
+                    }
+                    crate::tab::CollapsingContent::Empty { depth } => {
+                        column = column.push(list_anim::clip_reveal(
+                            tree_placeholder_row("Empty", *depth, row_h),
+                            h,
+                            row_h,
+                            0.0,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    widget::container(column).padding([LIST_PAD_TOP + top_inset, LIST_PAD_X, LIST_PAD_BOTTOM, LIST_PAD_X]).into()
+}
+
+fn grid<'a>(
+    tab: &'a Tab,
+    starred: &Starred,
+    layout: &Layout,
+    content_w: f32,
+    scale: f32,
+    top_inset: f32,
+) -> Element<'a, Message> {
+    let (columns, column_w) = grid_metrics(layout, content_w);
+    let cell_w = layout.grid_cell_w();
+    // Centered in whole pixels, as GTK allocates.
+    let beside = ((column_w - cell_w) / 2.0).floor().max(0.0);
+    let at = self::rows(tab, layout, content_w);
+    let is_trash = !tab.is_starred() && tab.location.is_trash();
+    let clock = std::time::Instant::now();
+    let first_row = at.at(tab.scroll_y);
+    let on_screen = at.visible(tab.scroll_y, tab.viewport_h.max(1080.0));
+    let starts = tab.grid_row_starts(columns);
+    let mut heads = tab.groups.iter().peekable();
+    let mut rows = widget::column::with_capacity(starts.len() + tab.groups.len());
+    for (r, pair) in starts.windows(2).enumerate() {
+        let (first, end) = (pair[0], pair[1]);
+        while let Some(head) = heads.next_if(|h| h.at <= first) {
+            rows = rows.push(group_header(&head.label));
+        }
+        let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
+        let cell_h = at.top(r + 1) - at.top(r) - gap;
+        let mut row = widget::row::with_capacity(columns).spacing(GRID_GAP);
+        for (c, &i) in tab.visible[first..end].iter().enumerate() {
+            let pos = first + c;
+            let item = &tab.items[i];
+            let selected = tab.selected.contains(&pos);
+            let renaming = tab.rename.as_ref().filter(|r| item.path_opt() == Some(&r.from));
+            let name: Element<'a, Message> = match renaming {
+                Some(rename) => rename_input(rename),
+                None => Item::grid_display_name(item.display_name.as_str())
+                    .line_height(text::LineHeight::Absolute(GRID_TEXT_LINE.into()))
+                    .into(),
+            };
+            let is_starred = !is_trash && item.path_opt().is_some_and(|p| starred.contains(p));
+            let icon = grid_icon(item, layout.grid_icon, layout.grid_icon_draw, scale, is_starred, on_screen.contains(&r));
+            let cell = widget::column::with_capacity(2)
+                .push(icon)
+                .push(name)
+                .spacing(GRID_CELL_PAD - crate::icons::MARGIN)
+                .align_x(Alignment::Center)
+                .width(Length::Fill);
+            // As wide as its icon asks and as tall as its name, at the top
+            // middle of its column.
+            let button = widget::button::custom(cell)
+                .width(cell_w)
+                .padding([GRID_CELL_PAD - crate::icons::MARGIN, GRID_CELL_PAD, GRID_CELL_PAD, GRID_CELL_PAD])
+                .class(item_class(selected, tab.motion.hover_alpha(pos, clock), GRID_RADIUS))
+                .on_press_maybe(renaming.is_none().then_some(Message::Click(pos)));
+            let cell = cosmic_files::mouse_area::MouseArea::new(button)
+                .on_enter(move || Message::Hover(pos))
+                .on_exit(move || Message::HoverExit(pos))
+                .on_right_press(move |point| Message::ContextItem(pos, point))
+                .on_right_press_window_position();
+            row = row.push(widget::container(cell).width(column_w).height(cell_h).padding([0.0, 0.0, 0.0, beside]));
+        }
+        // The gap under each row is spaced by hand: the headers have none.
+        let row = widget::container(row).padding([0.0, 0.0, gap, 0.0]);
+        match r.checked_sub(first_row).and_then(|k| tab.motion.cascade_at(k, clock)) {
+            Some((opacity, rise)) => rows = rows.push(crate::motion::fade_rise(row, opacity, rise)),
+            None => rows = rows.push(row),
+        }
+    }
+    widget::container(rows).padding([GRID_PAD + top_inset, GRID_PAD, GRID_PAD, GRID_PAD]).into()
+}
+
+/// Tahoe Suave smooth cubic 8-stop top fade matching `lume-settings`:
+/// holds solid across the floating chrome (`hold`), then melts scrolling files
+/// smoothly into `content_bg` with zero divider line or hard bar edge.
+fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
+    let hold = hold.clamp(0.42, 0.78);
+    let span = (1.0 - hold).max(0.01);
+    let stop = move |t: f32| (hold + span * t).clamp(0.0, 1.0);
+    widget::container(widget::Space::new())
+        .width(Length::Fill)
+        .height(fade_h)
+        .class(cosmic::style::Container::Custom(Box::new(move |theme: &cosmic::Theme| {
+            let bg = content_bg(theme);
+            let at = |a: f32| Color { a: bg.a * a, ..bg };
+            let grad = cosmic::iced::Gradient::Linear(
+                cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI))
+                    .add_stop(0.00, at(1.00))
+                    .add_stop(hold, at(0.96))
+                    .add_stop(stop(0.17), at(0.93))
+                    .add_stop(stop(0.33), at(0.74))
+                    .add_stop(stop(0.50), at(0.50))
+                    .add_stop(stop(0.67), at(0.26))
+                    .add_stop(stop(0.83), at(0.07))
+                    .add_stop(1.00, at(0.00)),
+            );
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Gradient(grad)),
+                ..Default::default()
+            }
+        })))
+        .into()
+}
+
+/// The items of `tab`, scrolling; list or grid. A press on the empty space
+/// clears the selection, a right press there opens the folder's menu, and
+/// Ctrl+wheel zooms in/out without scrolling.
+#[allow(clippy::too_many_arguments)]
+pub fn items<'a>(
+    tab: &'a Tab,
+    starred: &Starred,
+    other: &'a crate::other::OtherLocations,
+    layout: &Layout,
+    content_w: f32,
+    scale: f32,
+    prefs: &ViewPrefs,
+    ctrl: bool,
+    top_inset: f32,
+    locked: bool,
+) -> Element<'a, Message> {
+    if tab.is_other_locations() && !tab.showing_search() {
+        return widget::container(other_locations(other))
+            .padding([top_inset, 0.0, 0.0, 0.0])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+    let cols = sized_columns(tab, prefs.columns, prefs.sort);
+    let on_wheel = move |delta: cosmic::iced::mouse::ScrollDelta| {
+        ctrl.then_some(Message::ZoomWheel(delta))
+    };
+    if tab.visible.is_empty() {
+        let is_network = matches!(tab.location, Location::Network(..));
+        let text = match (
+            tab.is_starred() && !tab.showing_search(),
+            tab.showing_search(),
+            is_network,
+            tab.loading,
+        ) {
+            (true, _, _, true) => "Loading…",
+            (true, _, _, false) => "No starred items",
+            (false, true, _, true) => "Searching…",
+            (false, true, _, false) => "No results",
+            (false, false, true, true) => "Loading…",
+            (false, false, true, false) => "No network locations",
+            (false, false, false, true) => "Loading…",
+            (false, false, false, false) => "Folder is empty",
+        };
+        return cosmic_files::mouse_area::MouseArea::new(
+            widget::container(dim_text(text))
+                .padding([top_inset, 0.0, 0.0, 0.0])
+                .center(Length::Fill),
+        )
+        .on_scroll(on_wheel)
+        .on_right_press(Message::ContextEmpty)
+        .on_right_press_window_position()
+        .into();
+    }
+    let list_inset = top_inset + HEADER_ROW_H;
+    let body = match tab.view {
+        View::List => list(tab, starred, layout, scale, cols, list_inset),
+        View::Grid => grid(tab, starred, layout, content_w, scale, top_inset),
+    };
+    // Intercept Ctrl+wheel inside the scrollable before it captures the wheel
+    // event to scroll; also attach outside for empty space below short lists.
+    let body = cosmic_files::mouse_area::MouseArea::new(body).on_scroll(on_wheel);
+    let tab_id = tab.id;
+    let scroll = lume_ui::shell::fast_wheel::fast_wheel(body)
+        .id(tab.scroll_id.clone())
+        .locked(locked)
+        .on_scroll(move |v: lume_ui::shell::fast_wheel::Viewport| Message::Scrolled(tab_id, v.absolute_offset().y, v.bounds().height))
+        .width(Length::Fill)
+        .height(Length::Fill);
+    let area = cosmic_files::mouse_area::MouseArea::new(scroll)
+        .on_scroll(on_wheel)
+        .on_press(|_| Message::EmptyClick)
+        .on_right_press(Message::ContextEmpty)
+        .on_right_press_window_position();
+    let shown: Element<'a, Message> = match tab.view {
+        View::List => {
+            let fade_h = list_inset + 34.0;
+            let hold = (top_inset + HEADER_ROW_H * 0.65) / fade_h;
+            let col_hdr = widget::container(list_header(prefs.sort, cols, place_of(tab)))
+                .padding([top_inset, 0.0, 0.0, 0.0])
+                .width(Length::Fill);
+            cosmic::iced::widget::stack![area, tahoe_top_fade(fade_h, hold), col_hdr]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+                .into()
+        }
+        View::Grid => {
+            // 84 px for single-tab (top_inset = 52 + 32 = 84), matching lume-settings Tahoe Suave.
+            let fade_h = top_inset + 32.0;
+            let hold = ((top_inset - 16.0).max(0.0) / fade_h).max(0.42);
+            cosmic::iced::widget::stack![area, tahoe_top_fade(fade_h, hold)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+                .into()
+        }
+    };
+    // Clean zero-ghost view swap: never stack the old List/Grid view under the new one
+    // (overlapping two dense file layouts causes visual ghosting). Keep `widget::motion`
+    // unconditionally in the tree so finishing the reveal never resets scroll/hover state.
+    let (opacity, scale) = match tab.motion.switch_at(std::time::Instant::now()) {
+        Some((_, _, p, _)) => (p.clamp(0.0, 1.0), 0.988 + 0.012 * p),
+        None => (1.0, 1.0),
+    };
+    widget::motion(shown).opacity(opacity).scale(scale).into()
+}
+
+/// The "Other Locations" overview: local volumes ("On This Computer"),
+/// network shares ("Networks"), and a "Connect to Server" bar at the bottom.
+fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, Message> {
+    let boxed = |rows: Vec<Element<'a, Message>>| -> Element<'a, Message> {
+        let n = rows.len();
+        let mut col = widget::column::with_capacity(n * 2);
+        for (i, r) in rows.into_iter().enumerate() {
+            col = col.push(r);
+            if i + 1 < n {
+                col = col.push(
+                    widget::container(widget::Space::new())
+                        .width(Length::Fill)
+                        .height(1)
+                        .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+                            let mut c = on_bg(t);
+                            c.a = 0.07;
+                            cosmic::iced::widget::container::Style {
+                                background: Some(Background::Color(c)),
+                                ..Default::default()
+                            }
+                        }))),
+                );
+            }
+        }
+        widget::container(col)
+            .width(Length::Fill)
+            .clip(true)
+            .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+                let c = t.cosmic();
+                let mut edge = on_bg(t);
+                edge.a = if c.is_dark { 0.08 } else { 0.06 };
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(Color {
+                        a: 1.0,
+                        ..c.primary(t.transparent).base.into()
+                    })),
+                    text_color: Some(on_bg(t)),
+                    icon_color: Some(on_bg(t)),
+                    border: cosmic::iced::Border {
+                        radius: lume_ui::tokens::RADIUS_GROUP.into(),
+                        width: 1.0,
+                        color: edge,
+                    },
+                    ..Default::default()
+                }
+            })))
+            .into()
+    };
+
+    let mut sections = widget::column::with_capacity(4).spacing(20).width(Length::Fill);
+
+    // "On This Computer"
+    let mut computer_rows = Vec::with_capacity(other.computer.len());
+    for entry in &other.computer {
+        let on_press = match &entry.target {
+            crate::other::EntryTarget::Go(loc) => Message::Go(loc.clone()),
+            crate::other::EntryTarget::Mount(key, item) => Message::Mount(*key, item.clone()),
+        };
+        let labels = widget::column::with_capacity(2)
+            .push(lume_ui::text::body(entry.name.as_str()))
+            .push(
+                lume_ui::text::subheadline(entry.subtitle.as_str())
+                    .class(cosmic::style::Text::Custom(lume_ui::dim)),
+            )
+            .spacing(2)
+            .width(Length::Fill);
+        let mut row = widget::row::with_capacity(4)
+            .push(widget::icon::icon(entry.icon.clone()).size(24))
+            .push(labels)
+            .spacing(12)
+            .align_y(Alignment::Center);
+        if let Some(usage) = entry.usage {
+            row = row.push(
+                lume_ui::text::subheadline(usage.summary())
+                    .class(cosmic::style::Text::Custom(lume_ui::dim)),
+            );
+        }
+        if let Some((key, item)) = &entry.eject {
+            row = row.push(
+                widget::button::custom(widget::icon::from_name("media-eject-symbolic").size(14))
+                    .padding(4)
+                    .class(lume_ui::flat_class(0.0, 6.0))
+                    .on_press(Message::Unmount(*key, item.clone())),
+            );
+        }
+        computer_rows.push(
+            widget::button::custom(row)
+                .width(Length::Fill)
+                .padding([10, 14])
+                .class(lume_ui::flat_class(0.0, 0.0))
+                .on_press(on_press)
+                .into(),
+        );
+    }
+    let computer_body: Element<'a, Message> = if computer_rows.is_empty() && other.loading {
+        widget::container(dim_text("Loading…")).padding([12, 4]).into()
+    } else {
+        boxed(computer_rows)
+    };
+    sections = sections.push(
+        widget::column::with_capacity(2)
+            .push(lume_ui::text::headline("On This Computer"))
+            .push(computer_body)
+            .spacing(8)
+            .width(Length::Fill),
+    );
+
+    // "Networks" (shown when the backend reports mounted or discovered shares).
+    if !other.networks.is_empty() {
+        let mut network_rows = Vec::with_capacity(other.networks.len());
+        for entry in &other.networks {
+            let on_press = match &entry.target {
+                crate::other::EntryTarget::Go(loc) => Message::Go(loc.clone()),
+                crate::other::EntryTarget::Mount(key, item) => Message::Mount(*key, item.clone()),
+            };
+            let mut labels = widget::column::with_capacity(2)
+                .push(lume_ui::text::body(entry.name.as_str()))
+                .spacing(2)
+                .width(Length::Fill);
+            if !entry.subtitle.is_empty() {
+                labels = labels.push(
+                    lume_ui::text::subheadline(entry.subtitle.as_str())
+                        .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                );
+            }
+            let mut row = widget::row::with_capacity(3)
+                .push(widget::icon::icon(entry.icon.clone()).size(24))
+                .push(labels)
+                .spacing(12)
+                .align_y(Alignment::Center);
+            if let Some((key, item)) = &entry.eject {
+                row = row.push(
+                    widget::button::custom(widget::icon::from_name("media-eject-symbolic").size(14))
+                        .padding(4)
+                        .class(lume_ui::flat_class(0.0, 6.0))
+                        .on_press(Message::Unmount(*key, item.clone())),
+                );
+            }
+            network_rows.push(
+                widget::button::custom(row)
+                    .width(Length::Fill)
+                    .padding([10, 14])
+                    .class(lume_ui::flat_class(0.0, 0.0))
+                    .on_press(on_press)
+                    .into(),
+            );
+        }
+        sections = sections.push(
+            widget::column::with_capacity(2)
+                .push(lume_ui::text::headline("Networks"))
+                .push(boxed(network_rows))
+                .spacing(8)
+                .width(Length::Fill),
+        );
+    }
+
+    let scroll = lume_ui::scroll::thin(
+        widget::container(widget::container(sections).max_width(720.0).width(Length::Fill))
+            .center_x(Length::Fill)
+            .padding([20, 24]),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let can_connect = !other.server_input.trim().is_empty() && other.connecting.is_none();
+    let connect_label = if other.connecting.is_some() { "Connecting…" } else { "Connect" };
+    let mut input = widget::text_input("smb://, sftp://, ftp://…", other.server_input.as_str())
+        .id(other.server_input_id.clone())
+        .on_input(Message::ConnectServerInput)
+        .width(Length::Fill);
+    if can_connect {
+        input = input.on_submit(|_| Message::ConnectServerSubmit);
+    }
+    let connect_row = widget::row::with_capacity(3)
+        .push(lume_ui::text::emphasized("Connect to Server", lume_ui::text::Style::Body))
+        .push(input)
+        .push(
+            widget::button::suggested(connect_label)
+                .on_press_maybe(can_connect.then_some(Message::ConnectServerSubmit)),
+        )
+        .spacing(12)
+        .align_y(Alignment::Center);
+    let footer = widget::container(
+        widget::container(connect_row).max_width(720.0).width(Length::Fill),
+    )
+    .center_x(Length::Fill)
+    .padding([12, 24])
+    .width(Length::Fill)
+    .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+        let c = t.cosmic();
+        cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(Color {
+                a: 1.0,
+                ..c.primary(t.transparent).base.into()
+            })),
+            text_color: Some(on_bg(t)),
+            icon_color: Some(on_bg(t)),
+            ..Default::default()
+        }
+    })));
+
+    widget::column::with_capacity(3)
+        .push(scroll)
+        .push(widget::divider::horizontal::light())
+        .push(footer)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+pub fn scroll_task(tab: &Tab, y: f32) -> cosmic::app::Task<Message> {
+    cosmic::iced::widget::scrollable::scroll_to(tab.scroll_id.clone(), AbsoluteOffset { x: None, y: Some(y) })
+}
+
+/// The breadcrumb: one flat button per folder from home (or /) down to the
+/// current one, the current one in bold. Recents and Trash: their name.
+pub fn breadcrumb<'a>(location: &Location, compact: bool) -> Element<'a, Message> {
+    let ancestors = location.ancestors();
+    if ancestors.is_empty() {
+        let name = match location {
+            Location::Recents => "Recent".to_string(),
+            Location::Trash => "Trash".to_string(),
+            other => other.title(),
+        };
+        return lume_ui::text::emphasized(name, lume_ui::text::Style::Body).into();
+    }
+    let n = ancestors.len();
+    let mut row = widget::row::with_capacity(n * 2).align_y(Alignment::Center).spacing(2);
+    for (k, (loc, name)) in ancestors.into_iter().rev().enumerate() {
+        let last = k + 1 == n;
+        if k > 0 {
+            row = row.push(dim_text("/"));
+        }
+        let label = if last {
+            lume_ui::text::emphasized(name, lume_ui::text::Style::Body)
+        } else {
+            lume_ui::text::body(name)
+        };
+        let pad: [u16; 2] = if compact { [2, 6] } else { [5, 10] };
+        row = row.push(
+            widget::button::custom(label)
+                .padding(pad)
+                .class(lume_ui::flat_class(if last && !compact { 0.06 } else { 0.0 }, lume_ui::tokens::RADIUS_CTL))
+                .on_press(Message::Go(loc)),
+        );
+    }
+    lume_ui::scroll::strip(row).into()
+}
+
+/// Bytes free on the filesystem of `path`.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    let st = rustix::fs::statvfs(path).ok()?;
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+/// Finder's bottom bar: the breadcrumb, then the item count and free space.
+pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
+    let count = match (tab.visible.len(), tab.selected.len()) {
+        (n, 0) => format!("{n} items"),
+        (n, s) => format!("{s} of {n} selected"),
+    };
+    let free = tab
+        .free
+        .map(|b| format!(", {} available", crate::units::size(b)))
+        .unwrap_or_default();
+    let crumb: Element<'a, Message> = if tab.is_starred() || tab.is_other_locations() {
+        lume_ui::text::emphasized(tab.title.as_str(), lume_ui::text::Style::Body).into()
+    } else {
+        breadcrumb(&tab.location, true)
+    };
+    widget::container(
+        widget::row::with_capacity(2)
+            .push(widget::container(crumb).width(Length::Fill))
+            .push(lume_ui::text::subheadline(format!("{count}{free}")).class(cosmic::style::Text::Custom(lume_ui::dim)))
+            .align_y(Alignment::Center)
+            .spacing(12),
+    )
+    .padding([3, 10])
+    .width(Length::Fill)
+    .into()
+}
+
+/// What is selected, as Nautilus words it in its floating bar.
+fn selection_text(tab: &Tab) -> Option<String> {
+    let (mut folders, mut inside) = (0usize, Some(0usize));
+    let (mut files, mut bytes) = (0usize, None::<u64>);
+    let mut first = None;
+    for item in tab.selected_items() {
+        first = first.or(Some(item.display_name.as_str()));
+        if item.metadata.is_dir() {
+            folders += 1;
+            inside = inside.zip(item.metadata.children_count()).map(|(a, b)| a + b);
+        } else {
+            files += 1;
+            if let Some(size) = item.metadata.file_size() {
+                bytes = Some(bytes.unwrap_or(0) + size);
+            }
+        }
+    }
+    let first = first?;
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let one = folders + files == 1;
+    let mut text = String::new();
+    if folders > 0 {
+        text += &if one { format!("“{first}” selected") } else { format!("{folders} folder{} selected", s(folders)) };
+        if let Some(n) = inside {
+            let of = if folders == 1 { "" } else { "a total of " };
+            text += &format!(" (containing {of}{n} item{})", s(n));
+        }
+    }
+    if files > 0 {
+        text += &if one {
+            format!("“{first}” selected")
+        } else if folders > 0 {
+            format!(", {files} other item{} selected", s(files))
+        } else {
+            format!("{files} items selected")
+        };
+        if let Some(bytes) = bytes {
+            text += &format!(" ({})", crate::units::size(bytes));
+        }
+    }
+    Some(text)
+}
+
+/// Nautilus's floating bar: what is selected, over the view's bottom right.
+pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
+    let text = lume_ui::text::body(selection_text(tab)?)
+        .wrapping(text::Wrapping::None)
+        .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(1)));
+    let bar = widget::container(text)
+        .height(26.0)
+        .padding([0.0, 11.0, 1.0, 11.0])
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+            let mut tint = crate::chrome::fg(t);
+            tint.a = 0.1 * tint.a;
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(crate::chrome::over(tint, content_bg(t)))),
+                text_color: Some(crate::chrome::fg(t)),
+                border: cosmic::iced::Border { radius: 12.0.into(), ..Default::default() },
+                ..Default::default()
+            }
+        })));
+    Some(
+        widget::container(bar)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::End)
+            .padding([4.0, 5.0, 4.0, 4.0])
+            .into(),
+    )
+}

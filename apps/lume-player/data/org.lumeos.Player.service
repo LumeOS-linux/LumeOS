@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.lumeos.Player
+Exec=/usr/bin/env lume-player

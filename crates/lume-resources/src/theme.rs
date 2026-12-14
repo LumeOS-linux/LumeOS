@@ -1,0 +1,161 @@
+//! Flat, opaque colors derived from [`lume_ui::palette::Palette`].
+//!
+//! Tokens absent from `Palette` use exact constants from `lumeos`'s
+//! `common/Theme.qml` / `services/Theme.qml` (named in comments). Translucent
+//! borders and veils are premixed opaque via [`palette::over`] so iced never
+//! blends straight-alpha strokes into dark rings.
+
+use cosmic::iced::Color;
+use lume_ui::palette::{self, Palette};
+
+/// `common/Theme.qml`: `warn` (dark).
+const WARN_DARK: Color = Color::from_rgb(1.0, 159.0 / 255.0, 10.0 / 255.0); // #FF9F0A
+/// `common/Theme.qml`: `warn` (light).
+const WARN_LIGHT: Color = Color::from_rgb(1.0, 149.0 / 255.0, 0.0); // #FF9500
+
+/// `services/Theme.qml`: `ccCardBg` (dark, opaque at shellAlpha = 1).
+const CC_CARD_DARK: Color = Color::from_rgb(0.15, 0.15, 0.17);
+/// `services/Theme.qml`: `ccCardBg` (light, opaque at shellAlpha = 1).
+const CC_CARD_LIGHT: Color = Color::WHITE;
+
+/// `services/Theme.qml`: `_darkButtonBg` (`common/Theme.qml`: `surfaceHigh`).
+const SURFACE_HIGH_DARK: Color = Color::from_rgb(0.22, 0.22, 0.24);
+/// `services/Theme.qml`: `_lightButtonBg` (`common/Theme.qml`: `surfaceHigh`).
+const SURFACE_HIGH_LIGHT: Color = Color::from_rgb(0.91, 0.91, 0.92);
+
+/// `services/Theme.qml`: `_settingsSidebarBase` (dark, used in `MetricTile.selBg`).
+const SIDEBAR_BASE_DARK: Color = Color::from_rgb(0.086, 0.086, 0.094);
+/// `services/Theme.qml`: `_settingsSidebarBase` / `settingsBg` (light, used in `MetricTile.selBg`).
+const SIDEBAR_BASE_LIGHT: Color = Color::from_rgb(0.99, 0.99, 0.99);
+
+/// `services/Theme.qml`: `fgOnAccent` (`common/Theme.qml`: `accentInk`).
+pub const ACCENT_INK: Color = Color::WHITE;
+
+/// `services/Theme.qml`: `ccPanelBg`, what the opened row's inset is mixed on
+/// in the QML whatever the view lies on (the island's card, the Monitor's window).
+const PANEL_DARK: Color = Color::from_rgb(0.07, 0.07, 0.08);
+const PANEL_LIGHT: Color = Color::from_rgb(0.97, 0.97, 0.97);
+
+/// Resolved flat colors for one frame of the resources view.
+#[derive(Debug, Clone, Copy)]
+pub struct Colors {
+    pub dark: bool,
+    pub surface: Color,
+    pub card: Color,
+    pub surface_high: Color,
+    pub surface_higher: Color,
+    pub fg: Color,
+    pub fg_subtle: Color,
+    pub fg_faint: Color,
+    pub accent: Color,
+    pub accent_soft: Color,
+    pub danger: Color,
+    pub danger_soft: Color,
+    pub warn: Color,
+    pub outline: Color,
+    pub row_veil: Color,
+    pub row_divider: Color,
+    pub inset_bg: Color,
+    pub tile_selected: Color,
+    pub tile_hover: Color,
+    pub tile_selected_hover: Color,
+    pub track_core: Color,
+}
+
+impl Colors {
+    pub fn from_palette(look: &Palette) -> Self {
+        let dark = look.dark;
+        // Flat opaque surface matching the host card's RGB.
+        let surface = Color { a: 1.0, ..look.card.bg };
+        let card = if dark { CC_CARD_DARK } else { CC_CARD_LIGHT };
+        let surface_high = if dark { SURFACE_HIGH_DARK } else { SURFACE_HIGH_LIGHT };
+        // `services/Theme.qml`: `buttonBgHover` matches `look.hover` exactly.
+        let surface_higher = Color { a: 1.0, ..look.hover };
+        let warn = if dark { WARN_DARK } else { WARN_LIGHT };
+        let sidebar_base = if dark { SIDEBAR_BASE_DARK } else { SIDEBAR_BASE_LIGHT };
+
+        let fg = look.fg;
+        let fg_subtle = look.fg_subtle;
+        // `common/Theme.qml`: `textFaint = Qt.alpha(fgSubtle, 0.7)`.
+        let fg_faint = palette::over(surface, fg_subtle, 0.7);
+
+        let overlay = |base: Color, a: f32| {
+            let ink = if dark { Color::WHITE } else { Color::BLACK };
+            palette::over(base, ink, if dark { a } else { a * 0.75 })
+        };
+
+        // `MetricTile.qml`: `selBg` mixes accent over `_settingsSidebarBase` at 0.32 dark / 0.22 light.
+        let tile_selected = palette::over(sidebar_base, look.accent, if dark { 0.32 } else { 0.22 });
+        let tile_hover = overlay(card, 0.09);
+        let tile_selected_hover = overlay(tile_selected, 0.09);
+
+        // `AppRow.qml` line 295: expanded inset slightly darker than the panel.
+        let panel = if dark { PANEL_DARK } else { PANEL_LIGHT };
+        let inset_bg = palette::over(panel, Color::BLACK, if dark { 0.20 } else { 0.03 });
+        // `AppRow.qml` line 283: 8 % white/black divider between rows.
+        let row_divider = palette::over(surface, if dark { Color::WHITE } else { Color::BLACK }, 0.08);
+
+        Self {
+            dark,
+            surface,
+            card,
+            surface_high,
+            surface_higher,
+            fg,
+            fg_subtle,
+            fg_faint,
+            accent: look.accent,
+            accent_soft: palette::over(card, look.accent, if dark { 0.20 } else { 0.14 }),
+            danger: look.danger,
+            danger_soft: palette::over(surface, look.danger, if dark { 0.14 } else { 0.10 }),
+            warn,
+            outline: overlay(surface, 0.14),
+            row_veil: overlay(surface, 0.045),
+            row_divider,
+            inset_bg,
+            tile_selected,
+            tile_hover,
+            tile_selected_hover,
+            track_core: palette::over(surface, fg, if dark { 0.08 } else { 0.06 }),
+        }
+    }
+
+    /// `common/Theme.qml::severity(level)`: accent by default, warn at 2, critical at 3.
+    pub fn severity(&self, level: u8) -> Color {
+        if level >= 3 {
+            self.danger
+        } else if level == 2 {
+            self.warn
+        } else {
+            self.accent
+        }
+    }
+
+    /// `common/Theme.qml::overlay(a)` composited opaque over `base`.
+    pub fn overlay(&self, base: Color, alpha: f32) -> Color {
+        let ink = if self.dark { Color::WHITE } else { Color::BLACK };
+        palette::over(base, ink, if self.dark { alpha } else { alpha * 0.75 })
+    }
+
+    /// Subtle tile/control outline (`services/Theme.qml`: `ccTileOutlineAlpha`,
+    /// 0.035 dark / 0.045 light, matching `lume_ui::shell::card::plate`).
+    pub fn cc_edge(&self, fill: Color) -> Color {
+        let ink = if self.dark { Color::WHITE } else { Color::BLACK };
+        palette::over(fill, ink, if self.dark { 0.06 } else { 0.07 })
+    }
+
+    /// Opaque approximation of `opacity: 0.45` for ended ("gone") rows.
+    pub fn dim_over(&self, base: Color, color: Color) -> Color {
+        palette::over(base, color, 0.45)
+    }
+
+    /// Lightens `c` by `factor` (e.g. `1.08` for Qt's `Qt.lighter(c, 1.08)`).
+    pub fn lighter(c: Color, factor: f32) -> Color {
+        Color {
+            r: (c.r * factor).min(1.0),
+            g: (c.g * factor).min(1.0),
+            b: (c.b * factor).min(1.0),
+            a: c.a,
+        }
+    }
+}

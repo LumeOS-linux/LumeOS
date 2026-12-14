@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The menu card every menu of the Files draws, as macOS Tahoe's Finder does
+//! (2026-12-11, the owner's pick for the suite): 24 pt rows, a 5 pt inset,
+//! the row under the pointer filled with the accent and lettered white (the
+//! shortcut too), shortcuts in grey on the right as Mac glyphs, submenus
+//! opening in cascade beside their row. Opaque: no glass.
+//!
+//! The pointer's row is kept by the menu's owner (`on_hover`), since the
+//! shortcut turns white with its row and a button's style cannot reach it.
+
+use std::borrow::Cow;
+
+use cosmic::Element;
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
+use cosmic::widget;
+
+use crate::Message;
+
+/// Tahoe's menu measures: the suite's (`lume_ui::tokens::menu`) and the
+/// Files' own few on top.
+pub mod metrics {
+    pub use lume_ui::tokens::menu::*;
+    /// The check (or icon) column, and its gap to the text.
+    pub const LEAD_W: f32 = ICON_COL;
+    pub const LEAD_GAP: f32 = ICON_GAP;
+    pub const SECTION_H: f32 = 20.0;
+    /// Between a label and its shortcut, at the least.
+    #[allow(dead_code)]
+    pub const ACCEL_GAP: f32 = 28.0;
+    /// Uniform fixed card width across all menus regardless of item label length.
+    pub const FIXED_W: f32 = 248.0;
+    /// The shortcuts' face, the Mac's: SF Pro Text has ⏎ ⌦ ⌃ ⇧ ⌥ (the
+    /// UI font has none, and its fallback drew a colour emoji).
+    pub const ACCEL_FONT: cosmic::iced::Font = cosmic::iced::Font::with_name("SF Pro Text");
+}
+use metrics::*;
+
+/// A submenu that opens in cascade beside its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sub {
+    SortBy,
+    GroupBy,
+    Share,
+    NewDocument,
+    OpenWith,
+}
+
+/// What the pointer did over a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hover {
+    /// Entered row `.0`; `.1` is the submenu that row opens, if any.
+    Enter(u8, Option<Sub>),
+    /// Left the card.
+    Exit,
+}
+
+/// One row of a card.
+pub enum Row<'a> {
+    Action {
+        label: Cow<'static, str>,
+        /// Optional macOS Tahoe SF Symbol shown in the leading icon column.
+        icon: Option<lume_ui::symbol::Symbol>,
+        accel: &'static str,
+        /// `None`: drawn dimmed and deaf.
+        message: Option<Message>,
+        /// A check in the state column: `Some(true)` checked.
+        check: Option<bool>,
+    },
+    /// Opens `sub` beside it (on click).
+    Sub {
+        label: &'static str,
+        icon: Option<lume_ui::symbol::Symbol>,
+        sub: Sub,
+        open: bool,
+    },
+    Section(&'static str),
+    Separator,
+    /// Anything else (the view menu's Icon Size row), `height` tall.
+    Widget(Element<'a, Message>, f32),
+}
+
+impl Row<'_> {
+    #[allow(dead_code)]
+    pub fn action(label: &'static str, accel: &'static str, message: Message) -> Self {
+        Row::Action { label: Cow::Borrowed(label), icon: None, accel, message: Some(message), check: None }
+    }
+
+    pub fn action_icon(
+        label: &'static str,
+        icon: lume_ui::symbol::Symbol,
+        accel: &'static str,
+        message: Message,
+    ) -> Self {
+        Row::Action { label: Cow::Borrowed(label), icon: Some(icon), accel, message: Some(message), check: None }
+    }
+
+    pub fn sub_icon(label: &'static str, icon: lume_ui::symbol::Symbol, sub: Sub, open: bool) -> Self {
+        Row::Sub { label, icon: Some(icon), sub, open }
+    }
+
+    pub fn disabled(label: &'static str, accel: &'static str) -> Self {
+        Row::Action { label: Cow::Borrowed(label), icon: None, accel, message: None, check: None }
+    }
+
+    pub fn check(label: &'static str, accel: &'static str, checked: bool, message: Message) -> Self {
+        Row::Action { label: Cow::Borrowed(label), icon: None, accel, message: Some(message), check: Some(checked) }
+    }
+
+    fn has_lead(&self) -> bool {
+        matches!(
+            self,
+            Row::Action { check: Some(_), .. }
+                | Row::Action { icon: Some(_), .. }
+                | Row::Sub { icon: Some(_), .. }
+        )
+    }
+}
+
+fn fg(theme: &cosmic::Theme) -> Color {
+    theme.cosmic().on_bg_color().into()
+}
+
+fn grey(theme: &cosmic::Theme) -> Color {
+    Color { a: 0.5, ..fg(theme) }
+}
+
+fn on_accent(theme: &cosmic::Theme) -> Color {
+    theme.cosmic().accent.on.into()
+}
+
+fn text<'a>(s: impl Into<Cow<'a, str>>, color: Color) -> widget::Text<'a, cosmic::Theme> {
+    let s: Cow<'a, str> = s.into();
+    lume_ui::text::body(s)
+        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+        .class(cosmic::style::Text::Color(color))
+}
+
+fn sf_glyph<'a>(s: lume_ui::symbol::Symbol, size: f32, weight: cosmic::iced::font::Weight, color: Color) -> Element<'a, Message> {
+    lume_ui::symbol::symbol(s, size, weight)
+        .class(cosmic::style::Text::Color(color))
+        .into()
+}
+
+/// Uniform fixed card width regardless of text length (long labels truncate cleanly).
+pub fn natural_width(_rows: &[Row<'_>]) -> f32 {
+    FIXED_W
+}
+
+/// How far down the card row `index` starts (for a cascade beside it).
+pub fn row_top(rows: &[Row<'_>], index: usize) -> f32 {
+    CARD_PAD
+        + rows
+            .iter()
+            .take(index)
+            .map(|row| match row {
+                Row::Separator => 2.0 * SEP_GAP + SEP_H,
+                Row::Section(_) => SECTION_H,
+                Row::Widget(_, h) => *h,
+                _ => ROW_H,
+            })
+            .sum::<f32>()
+}
+
+/// The card, `width` wide, with `hover` lit; `on_hover` reports the pointer.
+/// When `max_height` is `Some(h)`, the rows scroll inside `h` so the card
+/// never pushes a parent menu upward.
+pub fn card<'a>(
+    rows: Vec<Row<'a>>,
+    width: f32,
+    hover: Option<u8>,
+    on_hover: impl Fn(Hover) -> Message,
+) -> Element<'a, Message> {
+    card_capped(rows, width, hover, None, on_hover)
+}
+
+pub fn card_capped<'a>(
+    rows: Vec<Row<'a>>,
+    width: f32,
+    hover: Option<u8>,
+    max_height: Option<f32>,
+    on_hover: impl Fn(Hover) -> Message,
+) -> Element<'a, Message> {
+    let lead = rows.iter().any(Row::has_lead);
+    let theme = cosmic::theme::active();
+    let (fg, grey, on_accent) = (fg(&theme), grey(&theme), on_accent(&theme));
+    let mut column = widget::column::with_capacity(rows.len());
+    for (i, row) in rows.into_iter().enumerate() {
+        let lit = hover == Some(i as u8);
+        let opens = if let Row::Sub { sub, .. } = &row { Some(*sub) } else { None };
+        let el: Element<'a, Message> = match row {
+            Row::Separator => widget::container(
+                widget::container(widget::Space::new())
+                    .width(Length::Fill)
+                    .height(SEP_H)
+                    .class(cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| {
+                        cosmic::iced::widget::container::Style {
+                            background: Some(Background::Color(Color { a: 0.10, ..fg })),
+                            ..Default::default()
+                        }
+                    }))),
+            )
+            .padding([SEP_GAP, TEXT_PAD_L])
+            .into(),
+            Row::Section(title) => widget::container(
+                lume_ui::text::emphasized(title, lume_ui::text::Style::Subheadline)
+                    .class(cosmic::style::Text::Color(grey)),
+            )
+            .height(SECTION_H)
+            .align_y(Alignment::End)
+            .padding([0.0, TEXT_PAD_L, 3.0, TEXT_PAD_L])
+            .into(),
+            Row::Widget(el, height) => widget::container(el).height(height).width(Length::Fill).into(),
+            Row::Action { label, icon, accel, message, check } => {
+                let enabled = message.is_some();
+                let lit = lit && enabled;
+                let (fg_c, grey_c) = if lit {
+                    (on_accent, on_accent)
+                } else if enabled {
+                    (fg, grey)
+                } else {
+                    (grey, grey)
+                };
+                let mut line = widget::row::with_capacity(4).align_y(Alignment::Center);
+                if lead {
+                    let glyph: Element<'a, Message> = if check == Some(true) {
+                        sf_glyph(
+                            lume_ui::symbol::sym::CHECKMARK,
+                            11.5,
+                            cosmic::iced::font::Weight::Semibold,
+                            fg_c,
+                        )
+                    } else if let Some(s) = icon {
+                        sf_glyph(s, 13.5, cosmic::iced::font::Weight::Normal, fg_c)
+                    } else {
+                        widget::Space::new().into()
+                    };
+                    line = line.push(widget::container(glyph).width(LEAD_W).center_x(LEAD_W));
+                    line = line.push(widget::Space::new().width(LEAD_GAP));
+                }
+                line = line.push(widget::container(text(label, fg_c)).width(Length::Fill).clip(true));
+                if !accel.is_empty() {
+                    line = line.push(text(accel, grey_c).font(ACCEL_FONT));
+                }
+                // A choice made in place (a sort, a toggle) leaves the menu
+                // open, as the Finder's view options do.
+                let message = message.map(|m| match m {
+                    Message::MenuStay(inner) => *inner,
+                    m => Message::MenuAction(Box::new(m)),
+                });
+                lit_row(line.into(), lit, false, message)
+            }
+            Row::Sub { label, icon, sub, open } => {
+                // Only one solid accent row at a time: when a submenu is open
+                // while the pointer has moved elsewhere, show a soft neutral
+                // tint instead of double-blue ghosting.
+                let soft = open && !lit;
+                let fg_c = if lit { on_accent } else { fg };
+                let chev_c = if lit { on_accent } else { grey };
+                let mut line = widget::row::with_capacity(4).align_y(Alignment::Center);
+                if lead {
+                    let glyph: Element<'a, Message> = match icon {
+                        Some(s) => sf_glyph(s, 13.5, cosmic::iced::font::Weight::Normal, fg_c),
+                        None => widget::Space::new().into(),
+                    };
+                    line = line.push(widget::container(glyph).width(LEAD_W).center_x(LEAD_W));
+                    line = line.push(widget::Space::new().width(LEAD_GAP));
+                }
+                line = line
+                    .push(text(label, fg_c).width(Length::Fill))
+                    .push(sf_glyph(
+                        lume_ui::symbol::sym::CHEVRON_RIGHT,
+                        10.5,
+                        cosmic::iced::font::Weight::Semibold,
+                        chev_c,
+                    ));
+                lit_row(line.into(), lit, soft, Some(Message::MenuSubToggle(sub)))
+            }
+        };
+        column = column.push(widget::mouse_area(el).on_enter(on_hover(Hover::Enter(i as u8, opens))));
+    }
+    let body: Element<'a, Message> = match max_height {
+        Some(max_h) => widget::scrollable(column)
+            .height(Length::Fixed((max_h - 2.0 * CARD_PAD).max(ROW_H)))
+            .into(),
+        None => column.into(),
+    };
+    let card = widget::container(body)
+        .width(width)
+        .padding(CARD_PAD)
+        .class(cosmic::style::Container::Custom(Box::new(|theme: &cosmic::Theme| {
+            let cosmic = theme.cosmic();
+            let dark = cosmic.is_dark;
+            let fg: Color = cosmic.on_bg_color().into();
+            // Unified LumeOS popup surface: real Wayland `xdg_popup` gets native
+            // Hyprland Kawase blur (`decoration:blur:popups = true`) when Blur is on,
+            // and crisp opaque fill when Blur is off.
+            let surface = lume_ui::palette::PopupSurface::current(dark);
+            let bg = surface.bg;
+            let edge = if dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.14)
+            };
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Some(fg),
+                icon_color: Some(fg),
+                border: Border { radius: CARD_RADIUS.into(), width: 1.0, color: edge },
+                ..Default::default()
+            }
+        })));
+    // Presses and scroll wheel events over the menu keep it open and never scroll beneath.
+    widget::mouse_area(card)
+        .on_press(Message::None)
+        .on_right_press(Message::None)
+        .on_scroll(|_| Message::None)
+        .on_exit(on_hover(Hover::Exit))
+        .into()
+}
+
+/// A row's highlight: solid accent when `lit`, soft neutral tint when `soft`.
+fn lit_row<'a>(line: Element<'a, Message>, lit: bool, soft: bool, on_press: Option<Message>) -> Element<'a, Message> {
+    let row = widget::container(line)
+        .width(Length::Fill)
+        .height(ROW_H)
+        .align_y(Alignment::Center)
+        .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: TEXT_PAD_L })
+        .class(cosmic::style::Container::Custom(Box::new(move |theme: &cosmic::Theme| {
+            let bg = if lit {
+                Some(Background::Color(theme.cosmic().accent_color().into()))
+            } else if soft {
+                let mut c: Color = theme.cosmic().on_bg_color().into();
+                c.a = 0.08;
+                Some(Background::Color(c))
+            } else {
+                None
+            };
+            cosmic::iced::widget::container::Style {
+                background: bg,
+                border: Border { radius: HIGHLIGHT_RADIUS.into(), ..Default::default() },
+                ..Default::default()
+            }
+        })));
+    let area = widget::mouse_area(row);
+    match on_press {
+        Some(m) => area.on_press(m).into(),
+        None => area.into(),
+    }
+}

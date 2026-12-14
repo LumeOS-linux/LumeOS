@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync LumeOS accent color to GTK3, GTK4, and Kvantum
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lume-accent-sync

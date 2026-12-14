@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch LumeOS settings.json for libcosmic theme changes
+
+[Path]
+PathChanged=%h/.config/lumeos/settings.json
+Unit=lume-cosmic-theme.service
+
+[Install]
+WantedBy=default.target

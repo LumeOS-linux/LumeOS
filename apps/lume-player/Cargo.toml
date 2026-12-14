@@ -1,0 +1,17 @@
+[package]
+name = "lume-player"
+description = "lume player: video and music, lume frontend over the COSMIC Player backend (GStreamer playbin)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+cosmic-player.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
+log.workspace = true
+lume-ui.workspace = true
+url = "2"
+gstreamer-tag = "0.25"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }

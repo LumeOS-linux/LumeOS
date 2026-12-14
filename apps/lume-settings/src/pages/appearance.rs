@@ -1,0 +1,543 @@
+//! Appearance (AppearancePage.qml): dark mode and accent, transparency and
+//! blur, fonts, icon and cursor themes, animations.
+//!
+//! The shell's keys (accent, shell_opacity, blur_*, ui_font, *_animations)
+//! go to settings.json, which the shell watches and applies. GTK's go to
+//! gsettings, as the QML page does; the cursor to Hyprland too.
+
+use std::process::Command;
+
+use cosmic::Element;
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Subscription, Task};
+use cosmic::widget;
+use serde_json::json;
+
+use super::Ctx;
+use crate::look::{Look, parse_hex};
+use crate::widgets::{card, page, row, slider, switch_row};
+
+/// The accent swatches (the QML's list, in its order).
+const SWATCHES: [&str; 9] =
+    ["#0088FF", "#3E86BE", "#009688", "#4CAF50", "#FF7043", "#E53935", "#E91E63", "#7E57C2", "#607D8B"];
+const CURSOR_SIZES: [u32; 4] = [24, 32, 48, 64];
+
+/// What is read from the system once per visit.
+#[derive(Debug, Clone, Default)]
+pub struct System {
+    pub dark: bool,
+    pub fonts: Vec<String>,
+    pub icon_themes: Vec<String>,
+    pub cursor_themes: Vec<String>,
+    pub ui_font: String,
+    pub mono_font: String,
+    pub icon_theme: String,
+    pub cursor_theme: String,
+    pub cursor_size: u32,
+}
+
+pub struct Page {
+    sys: System,
+    /// The accent field being typed.
+    hex: String,
+    /// The transparency slider while dragged (written on release).
+    transparency: Option<f32>,
+    blur_level: Option<f32>,
+    cursor_sizes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Read(Box<System>),
+    Dark(bool),
+    Accent(&'static str),
+    HexInput(String),
+    HexSubmit,
+    Transparency(f32),
+    TransparencyDone,
+    Blur(bool),
+    BlurWindows(bool),
+    BlurLevel(f32),
+    BlurLevelDone,
+    UiFont(usize),
+    MonoFont(usize),
+    IconTheme(usize),
+    Cursor(usize),
+    CursorSize(usize),
+    Animations(&'static str, bool),
+}
+
+fn gsettings_get(key: &str) -> String {
+    Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", key])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_string())
+        .unwrap_or_default()
+}
+
+/// The whole desktop to light or dark, the way the shell does it:
+/// toggle-theme (gsettings + COSMIC's mode + kitty, Hyprland, Qt...).
+/// Without the script, at least the gsettings key.
+fn toggle_theme(dark: bool) {
+    let mode = if dark { "dark" } else { "light" };
+    let script = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/bin/toggle-theme");
+    match Command::new(&script).args(["-q", mode]).stdin(std::process::Stdio::null()).spawn() {
+        Ok(mut child) => {
+            // Reaped off the UI thread (it reloads Hyprland, takes a moment).
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => {
+            log::warn!("{}: {e}", script.display());
+            gsettings_set("color-scheme", if dark { "prefer-dark" } else { "prefer-light" });
+        }
+    }
+}
+
+fn gsettings_set(key: &str, value: &str) {
+    let _ = Command::new("gsettings").args(["set", "org.gnome.desktop.interface", key, value]).spawn();
+}
+
+/// "SF Pro Text 10" → "SF Pro Text".
+fn family(font: &str) -> String {
+    match font.rsplit_once(' ') {
+        Some((f, size)) if size.parse::<f32>().is_ok() => f.to_string(),
+        _ => font.to_string(),
+    }
+}
+
+/// Theme directories under the icon roots that hold `marker` (index.theme
+/// for icon themes, a cursors folder for cursor themes).
+fn themes(marker: &str) -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut out: Vec<String> = ["/usr/share/icons".to_string(), format!("{home}/.local/share/icons")]
+        .iter()
+        .filter_map(|root| std::fs::read_dir(root).ok())
+        .flat_map(|d| d.flatten())
+        .filter(|e| e.path().join(marker).exists())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn fonts() -> Vec<String> {
+    let raw = Command::new("fc-list")
+        .args([":", "family"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    // "Family,Alias" per face: the primary family, once.
+    let mut v: Vec<String> =
+        raw.lines().filter_map(|l| l.split(',').next()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    v.sort_by_key(|s| s.to_lowercase());
+    v.dedup();
+    v
+}
+
+fn read_system() -> System {
+    System {
+        dark: gsettings_get("color-scheme") == "prefer-dark",
+        fonts: fonts(),
+        icon_themes: themes("index.theme"),
+        cursor_themes: themes("cursors"),
+        ui_font: family(&gsettings_get("font-name")),
+        mono_font: family(&gsettings_get("monospace-font-name")),
+        icon_theme: gsettings_get("icon-theme"),
+        cursor_theme: gsettings_get("cursor-theme"),
+        cursor_size: gsettings_get("cursor-size").parse().unwrap_or(24),
+    }
+}
+
+fn read() -> Task<Msg> {
+    Task::future(async { Msg::Read(Box::new(tokio::task::spawn_blocking(read_system).await.unwrap_or_default())) })
+}
+
+fn index_of(list: &[String], v: &str) -> Option<usize> {
+    list.iter().position(|s| s == v)
+}
+
+impl Page {
+    pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
+        let page = Page {
+            sys: System { dark: ctx.look.dark, cursor_size: 24, ..Default::default() },
+            hex: ctx.store.str("accent", "").to_string(),
+            transparency: None,
+            blur_level: None,
+            cursor_sizes: CURSOR_SIZES.iter().map(u32::to_string).collect(),
+        };
+        (page, read())
+    }
+
+    pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        self.hex = ctx.store.str("accent", "").to_string();
+        read()
+    }
+
+    pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
+        match msg {
+            Msg::Read(sys) => self.sys = *sys,
+            Msg::Dark(on) => {
+                toggle_theme(on);
+                self.sys.dark = on;
+                ctx.look = Look::new(on, ctx.look.accent);
+            }
+            Msg::Accent(hex) => self.set_accent(hex, ctx),
+            Msg::HexInput(s) => self.hex = s,
+            Msg::HexSubmit => {
+                let t = self.hex.trim();
+                let t = if t.starts_with('#') { t.to_string() } else { format!("#{t}") };
+                if t.len() == 7 && parse_hex(&t).is_some() {
+                    self.set_accent(&t.to_uppercase(), ctx);
+                } else {
+                    self.hex = ctx.store.str("accent", "").to_string();
+                }
+            }
+            Msg::Transparency(v) => self.transparency = Some(v),
+            Msg::TransparencyDone => {
+                if let Some(v) = self.transparency.take() {
+                    let opacity = ((1.0 - v as f64 / 100.0).clamp(0.5, 1.0) * 100.0).round() / 100.0;
+                    // Only a real change is written, as the QML does: each
+                    // write rewrites settings.json, which the shell reloads.
+                    if (opacity - ctx.store.f64("shell_opacity", 1.0)).abs() > 0.001 {
+                        ctx.set("shell_opacity", json!(opacity));
+                    }
+                }
+            }
+            Msg::Blur(on) => ctx.set("blur_enabled", json!(on)),
+            Msg::BlurWindows(on) => ctx.set("blur_windows", json!(on)),
+            Msg::BlurLevel(v) => self.blur_level = Some(v),
+            Msg::BlurLevelDone => {
+                if let Some(v) = self.blur_level.take() {
+                    let level = v.round().clamp(1.0, 10.0) as i64;
+                    if level != ctx.store.i64("blur_intensity", 5) {
+                        ctx.set("blur_intensity", json!(level));
+                    }
+                }
+            }
+            Msg::UiFont(i) => {
+                if let Some(f) = self.sys.fonts.get(i).cloned() {
+                    ctx.set("ui_font", json!(f));
+                    // GTK wants "Family Size": 10, the system default.
+                    gsettings_set("font-name", &format!("{f} 10"));
+                    self.sys.ui_font = f;
+                }
+            }
+            Msg::MonoFont(i) => {
+                if let Some(f) = self.sys.fonts.get(i).cloned() {
+                    gsettings_set("monospace-font-name", &format!("{f} 10"));
+                    self.sys.mono_font = f;
+                }
+            }
+            Msg::IconTheme(i) => {
+                if let Some(t) = self.sys.icon_themes.get(i).cloned() {
+                    gsettings_set("icon-theme", &t);
+                    self.sys.icon_theme = t;
+                }
+            }
+            Msg::Cursor(i) => {
+                if let Some(t) = self.sys.cursor_themes.get(i).cloned() {
+                    self.sys.cursor_theme = t;
+                    self.apply_cursor();
+                }
+            }
+            Msg::CursorSize(i) => {
+                if let Some(&s) = CURSOR_SIZES.get(i) {
+                    self.sys.cursor_size = s;
+                    self.apply_cursor();
+                }
+            }
+            Msg::Animations(key, on) => ctx.set(key, json!(on)),
+        }
+        Task::none()
+    }
+
+    fn set_accent(&mut self, hex: &str, ctx: &mut Ctx) {
+        ctx.set("accent", json!(hex));
+        self.hex = hex.to_string();
+        if let Some(c) = parse_hex(hex) {
+            ctx.look = Look::new(ctx.look.dark, c);
+        }
+    }
+
+    fn apply_cursor(&self) {
+        let (theme, size) = (self.sys.cursor_theme.clone(), self.sys.cursor_size);
+        std::thread::spawn(move || {
+            let gs = |k: &str, v: &str| {
+                let _ = Command::new("gsettings").args(["set", "org.gnome.desktop.interface", k, v]).status();
+            };
+            gs("cursor-theme", &theme);
+            gs("cursor-size", &size.to_string());
+            let _ = Command::new("hyprctl").args(["setcursor", &theme, &size.to_string()]).status();
+        });
+    }
+
+    pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
+        let look = &ctx.look;
+        let store = &ctx.store;
+        let accent = store.str("accent", "");
+
+        // Theme visual cards (Light / Dark) + Accent color (matches docs/settings-lume.html).
+        let theme_cards = widget::row::with_children(vec![
+            theme_card("Light", false, !look.dark, look),
+            theme_card("Dark", true, look.dark, look),
+        ])
+        .spacing(12)
+        .width(Length::Fill);
+        let theme_block = widget::container(theme_cards).padding([6, 0]);
+
+        let swatches: Vec<Element<'a, Msg>> = SWATCHES
+            .iter()
+            .map(|&hex| swatch(hex, accent.eq_ignore_ascii_case(hex), look))
+            .collect();
+        let hex_field = crate::widgets::color_field(look.accent, self.hex.as_str(), Msg::HexInput, Msg::HexSubmit, look);
+        let accent_controls = widget::row::with_children(vec![
+            widget::row::with_children(swatches).spacing(7).align_y(Alignment::Center).into(),
+            hex_field,
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let accent_row = row(
+            "Accent color",
+            Some("Applied to selections, switches, sliders and highlights".into()),
+            accent_controls,
+            look,
+        );
+        let color = card(vec![theme_block.into(), accent_row], look);
+
+        // Transparency and blur: side-by-side compact sliders when blur is on
+        // (matching LumeOS compact paired-slider design, never full-row width).
+        let opacity = store.f64("shell_opacity", 1.0).clamp(0.5, 1.0) as f32;
+        let transparency = self.transparency.unwrap_or(((1.0 - opacity) * 100.0).round());
+        let blur = store.bool("blur_enabled", false);
+        let level = self.blur_level.unwrap_or(store.i64("blur_intensity", 5).clamp(1, 10) as f32);
+        let mut rows: Vec<Element<'a, Msg>> = Vec::with_capacity(4);
+        if blur {
+            let left_col = crate::widgets::slider_column(
+                "Shell transparency",
+                format!("{}%", transparency.round()),
+                slider(0.0..=50.0, transparency, 1.0, Msg::Transparency, Some(Msg::TransparencyDone), look),
+                "Opaque",
+                "50%",
+                look,
+            );
+            let right_col = crate::widgets::slider_column(
+                "Blur intensity",
+                format!("{}%", level.round() * 10.0),
+                slider(1.0..=10.0, level, 1.0, Msg::BlurLevel, Some(Msg::BlurLevelDone), look),
+                "Soft",
+                "Strong",
+                look,
+            );
+            rows.push(crate::widgets::slider_pair_row(left_col, right_col));
+        } else {
+            rows.push(slider_row(
+                "Shell transparency",
+                Some("Topbar, pills, popups, control center, launcher and dock"),
+                format!("{}%", transparency.round()),
+                slider(0.0..=50.0, transparency, 1.0, Msg::Transparency, Some(Msg::TransparencyDone), look),
+                look,
+            ));
+        }
+        rows.push(switch_row(
+            "Blur",
+            Some("Frosts the desktop behind the shell; shows through the transparency above".into()),
+            blur,
+            Msg::Blur,
+            look,
+        ));
+        if blur {
+            rows.push(switch_row(
+                "Blur behind windows",
+                Some("Translucent windows frost what is behind them; same intensity, more GPU".into()),
+                store.bool("blur_windows", false),
+                Msg::BlurWindows,
+                look,
+            ));
+        }
+        let transparency_card = card(rows, look);
+
+        // Fonts.
+        let ui_target = match store.str("ui_font", "") {
+            "" => self.sys.ui_font.as_str(),
+            f => f,
+        };
+        let fonts = card(
+            vec![
+                row("Interface", None, select(&self.sys.fonts, index_of(&self.sys.fonts, ui_target), Msg::UiFont, look), look),
+                row("Monospace", None, select(&self.sys.fonts, index_of(&self.sys.fonts, &self.sys.mono_font), Msg::MonoFont, look), look),
+            ],
+            look,
+        );
+
+        // Icons and cursor.
+        let icons = card(
+            vec![
+                row(
+                    "Icon theme",
+                    None,
+                    select(&self.sys.icon_themes, index_of(&self.sys.icon_themes, &self.sys.icon_theme), Msg::IconTheme, look),
+                    look,
+                ),
+                row(
+                    "Cursor",
+                    None,
+                    select(&self.sys.cursor_themes, index_of(&self.sys.cursor_themes, &self.sys.cursor_theme), Msg::Cursor, look),
+                    look,
+                ),
+                row(
+                    "Cursor size",
+                    None,
+                    select(&self.cursor_sizes, CURSOR_SIZES.iter().position(|&s| s == self.sys.cursor_size), Msg::CursorSize, look),
+                    look,
+                ),
+            ],
+            look,
+        );
+
+        // Animations.
+        let anim = [
+            ("shell_animations", "Shell", "Bar, control center, launcher and popup transitions"),
+            ("hypr_animations", "Windows (Hyprland)", "Window open, close, move and workspace transitions"),
+            ("gtk_animations", "GTK apps", "In-app animations of GTK / GNOME programs"),
+        ];
+        // Its own card: 14 px margins, rows 12 apart (the divider in the gap).
+        let animations = crate::widgets::card_spaced(
+            anim.into_iter()
+                .map(|(key, title, sub)| switch_row(title, Some(sub.into()), store.bool(key, true), move |on| Msg::Animations(key, on), look))
+                .collect(),
+            14.0,
+            12.0,
+            look,
+        );
+
+        page(vec![
+            crate::widgets::group_flush("Theme", color, look),
+            crate::widgets::group_gap("Transparency", transparency_card, 8.0, look),
+            crate::widgets::group_gap("Fonts", fonts, 8.0, look),
+            crate::widgets::group_gap("Icons & Cursor", icons, 8.0, look),
+            crate::widgets::group_gap("Animations", animations, 8.0, look),
+        ])
+    }
+
+    pub fn subscription(&self) -> Subscription<Msg> {
+        Subscription::none()
+    }
+}
+
+/// Visual Light/Dark theme thumbnail card matching `docs/settings-lume.html` `.theme-opt`.
+fn theme_card<'a>(label: &'a str, dark_opt: bool, active: bool, look: &Look) -> Element<'a, Msg> {
+    use cosmic::iced::font::Weight;
+    use cosmic::iced::gradient::Linear;
+    let (bg_a, bg_b, win_bg, win_edge) = if dark_opt {
+        (
+            Color::from_rgb8(0x1B, 0x22, 0x34),
+            Color::from_rgb8(0x0F, 0x13, 0x1C),
+            Color::from_rgba(0.133, 0.149, 0.188, 0.96),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+        )
+    } else {
+        (
+            Color::from_rgb8(0xC6, 0xDC, 0xFF),
+            Color::from_rgb8(0xE8, 0xEE, 0xF8),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.94),
+            Color::from_rgba(0.0, 0.0, 0.0, 0.09),
+        )
+    };
+    let mini_win = widget::container(widget::Space::new())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(win_bg)),
+            border: Border { radius: 6.0.into(), width: 1.0, color: win_edge },
+            shadow: cosmic::iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.22),
+                offset: cosmic::iced::Vector::new(0.0, 3.0),
+                blur_radius: 10.0,
+            },
+            ..Default::default()
+        })));
+    let border_col = if active { look.accent } else { look.card_edge };
+    let thumb = widget::container(mini_win)
+        .padding([18, 28, 16, 28])
+        .width(Length::Fill)
+        .height(92)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Gradient(cosmic::iced::Gradient::Linear(
+                Linear::new(cosmic::iced::Degrees(145.0)).add_stop(0.0, bg_a).add_stop(1.0, bg_b),
+            ))),
+            border: Border { radius: 10.0.into(), width: 2.0, color: border_col },
+            ..Default::default()
+        })));
+    let halo_col = if active { Color { a: 0.22, ..look.accent } } else { Color::TRANSPARENT };
+    let framed = widget::container(thumb)
+        .padding(2)
+        .width(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(halo_col)),
+            border: Border { radius: 12.0.into(), ..Default::default() },
+            ..Default::default()
+        })));
+    let ink = if active { look.fg } else { look.fg_subtle };
+    let weight = if active { Weight::Semibold } else { Weight::Medium };
+    let col = widget::column::with_children(vec![
+        framed.into(),
+        crate::widgets::text::<Msg>(label, 12.5, ink, weight).into(),
+    ])
+    .spacing(6)
+    .align_x(Alignment::Center)
+    .width(Length::Fill);
+    widget::mouse_area(col)
+        .interaction(cosmic::iced::mouse::Interaction::Pointer)
+        .on_press(Msg::Dark(dark_opt))
+        .into()
+}
+
+/// A round accent swatch (22 px) with an outer accent selection ring (matches `.swatch.active`).
+fn swatch<'a>(hex: &'static str, current: bool, look: &Look) -> Element<'a, Msg> {
+    let fill = parse_hex(hex).unwrap_or(Color::BLACK);
+    let accent = look.accent;
+    let dot = widget::container(widget::Space::new()).width(20).height(20).class(cosmic::style::Container::Custom(Box::new(
+        move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(fill)),
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+            },
+            ..Default::default()
+        },
+    )));
+    let ringed = widget::container(dot)
+        .padding(2)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            border: Border {
+                radius: 13.0.into(),
+                width: if current { 2.0 } else { 0.0 },
+                color: accent,
+            },
+            ..Default::default()
+        })));
+    widget::mouse_area(ringed)
+        .interaction(cosmic::iced::mouse::Interaction::Pointer)
+        .on_press(Msg::Accent(hex))
+        .into()
+}
+
+/// A dropdown of `options` (a placeholder dash while the list is empty).
+fn select<'a>(options: &'a [String], selected: Option<usize>, on: fn(usize) -> Msg, look: &Look) -> Element<'a, Msg> {
+    crate::widgets::select(options, selected, on, look)
+}
+
+fn slider_row<'a>(
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    value: String,
+    slider: impl Into<Element<'a, Msg>>,
+    look: &Look,
+) -> Element<'a, Msg> {
+    crate::widgets::slider_row(title, subtitle.map(Into::into), value, slider, 4.0, look)
+}

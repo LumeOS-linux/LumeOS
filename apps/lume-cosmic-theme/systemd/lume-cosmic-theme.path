@@ -1,0 +1,10 @@
+[Unit]
+Description=Re-apply the lume look to the COSMIC apps when the shell's accent or scheme changes
+
+[Path]
+PathChanged=%h/.config/lumeos/settings.json
+PathChanged=%h/.cache/lumeos/color-scheme
+Unit=lume-cosmic-theme.service
+
+[Install]
+WantedBy=default.target

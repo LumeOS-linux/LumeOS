@@ -1,0 +1,14 @@
+# Temporary / script-generated backups
+*.bak
+*.bak-*
+*.orig
+*.off
+*.pre-*
+*.tmp
+
+# Build artifacts
+*.so
+moc_*.cpp
+
+# User-specific data
+gtk-3.0/bookmarks

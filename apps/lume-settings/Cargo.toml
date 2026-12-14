@@ -1,0 +1,17 @@
+[package]
+name = "lume-settings"
+description = "lume Settings: the shell's settings window on our libcosmic"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+libcosmic.workspace = true
+lume-ui.workspace = true
+lume-settings-core = { path = "../../crates/lume-settings-core" }
+lume-shell-core = { path = "../../crates/lume-shell-core" }
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+serde_json = "1"
+log = "0.4"
+resvg = { version = "0.45", default-features = false }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

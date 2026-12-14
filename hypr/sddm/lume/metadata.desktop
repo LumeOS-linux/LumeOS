@@ -1,0 +1,11 @@
+[SddmGreeterTheme]
+Name=lume
+Description=LumeOS frosted glass login screen for SDDM (Qt6)
+Author=LumeOS Contributors
+Type=sddm-theme
+Version=1.0
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=lume
+Theme-API=2.0
+QtVersion=6

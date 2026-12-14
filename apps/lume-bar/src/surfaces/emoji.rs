@@ -1,0 +1,544 @@
+//! The emoji picker (modules/popouts/EmojiPicker.qml), like the macOS
+//! Character Viewer: an inset search field on top, the section's title over a
+//! 9-column grid, the categories at the BOTTOM, "Frequently Used" being the
+//! recents (~/.cache/lumeos/emoji-recents.json, the QML's file). A pick
+//! TYPES the emoji into the focused field (wtype) once the picker has given
+//! the keyboard back, without touching the clipboard (wl-copy without wtype).
+
+mod data;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use cosmic::Element;
+use cosmic::app::Task;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::event::{self, Event as IcedEvent};
+use cosmic::iced::keyboard::{self, Key, key::Named};
+use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
+use cosmic::iced::widget::text::LineHeight;
+use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Padding, Subscription, font::Weight, window};
+use cosmic::widget::{self, container, mouse_area, text};
+use lume_ui::shell::fast_wheel::{Viewport, fast_wheel};
+use serde::{Deserialize, Serialize};
+
+use self::data::{CATEGORIES, EMOJIS};
+use super::clipboard::picker::{Slide, font, kind_fg, label, line_px, search_style};
+use super::kit;
+use super::{Cx, Placement, Screen, Shared, Surface};
+use crate::Look;
+
+const COLUMNS: usize = 9;
+const CELL: f32 = 38.0;
+/// Draws as Qt's 26 px (Noto's bitmaps come out larger here).
+const GLYPH: f32 = 22.4;
+const MAX_ROWS: usize = 7;
+const HEADER_H: f32 = 52.0;
+const SECTION_H: f32 = 26.0;
+const GRID_H: f32 = MAX_ROWS as f32 * CELL + 10.0;
+const TABS_H: f32 = 42.0;
+const CARD_W: f32 = COLUMNS as f32 * CELL + 24.0;
+const CARD_H: f32 = HEADER_H + SECTION_H + GRID_H + TABS_H;
+const RECENTS_CAP: usize = 48;
+/// Rows drawn past the visible ones (the grid is virtual: 1715 emoji).
+const ROW_SLACK: usize = 3;
+/// Categories' glyphs (emoji-data.js CATEGORY_ICONS); slot 0 is the recents.
+const CATEGORY_ICONS: [&str; 9] =
+    ["mood", "waving_hand", "pets", "restaurant", "directions_car", "sports_esports", "lightbulb", "tag", "flag"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Recent {
+    e: String,
+    n: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Query(String),
+    Recents(Vec<Recent>),
+    Move(i32),
+    Hover(Option<usize>),
+    HoverTab(Option<i32>),
+    Activate(Option<usize>),
+    Category(i32),
+    Escape,
+    Scrolled(Viewport),
+    Frame,
+}
+
+/// One cell: the emoji and its name.
+#[derive(Clone, Copy)]
+struct Cell<'a> {
+    e: &'a str,
+    n: &'a str,
+}
+
+pub struct Emoji {
+    query: String,
+    selected: usize,
+    /// -1 = the recents, else an index into CATEGORIES.
+    cat: i32,
+    recents: Vec<Recent>,
+    loaded: bool,
+    hovered: Option<usize>,
+    hover_tab: Option<i32>,
+    viewport: Option<Viewport>,
+    slide: Slide,
+    search_id: widget::Id,
+    grid_id: widget::Id,
+}
+
+impl Default for Emoji {
+    fn default() -> Self {
+        Emoji {
+            query: String::new(),
+            selected: 0,
+            cat: 0,
+            recents: Vec::new(),
+            loaded: false,
+            hovered: None,
+            hover_tab: None,
+            viewport: None,
+            slide: Slide::default(),
+            search_id: widget::Id::unique(),
+            grid_id: widget::Id::unique(),
+        }
+    }
+}
+
+impl Surface for Emoji {
+    type Msg = Msg;
+    const NAMESPACE: &'static str = "lume_emoji";
+    const WIDTH: f32 = CARD_W;
+    const MAX_HEIGHT: f32 = CARD_H;
+    const PLACEMENT: Placement = Placement::Spotlight;
+    const KEYBOARD: bool = true;
+    const RADIUS: f32 = 18.0;
+    const SHORTCUT: Option<(&'static str, &'static str)> = Some(("emoji-toggle", "Emoji picker: show / hide"));
+
+    fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
+        self.query.clear();
+        self.selected = 0;
+        self.hovered = None;
+        self.slide.go(cell_at(0), false);
+        // Opens on the recents if there are any.
+        self.cat = if self.recents.is_empty() { 0 } else { -1 };
+        let mut tasks = vec![widget::text_input::focus(self.search_id.clone()), self.snap_top()];
+        if !self.loaded {
+            tasks.push(cosmic::task::future(async { Msg::Recents(load_recents().await) }));
+        }
+        Task::batch(tasks)
+    }
+
+    fn subscription(&self, open: bool) -> Subscription<Msg> {
+        if !open {
+            return Subscription::none();
+        }
+        if self.slide.running() {
+            return Subscription::batch([keyboard_subscription(), window::frames().map(|_| Msg::Frame)]);
+        }
+        keyboard_subscription()
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
+        // A new grid: the plate snaps, no slide.
+        let snap = matches!(msg, Msg::Query(_) | Msg::Recents(_) | Msg::Category(_));
+        let task = self.handle(msg, cx);
+        self.slide.go(cell_at(self.selected), cx.shared.animations && !snap);
+        task
+    }
+
+    fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
+        let look = &shared.look;
+        let results = self.results();
+        widget::column::with_children(vec![
+            self.header(look),
+            self.section(look, &results),
+            self.grid(look, &results),
+            self.tabs(look),
+        ])
+        .width(CARD_W)
+        .height(CARD_H)
+        .into()
+    }
+}
+
+impl Emoji {
+    fn handle(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
+        match msg {
+            Msg::Query(q) => {
+                self.query = q;
+                self.selected = 0;
+                return self.snap_top();
+            }
+            Msg::Recents(r) => {
+                self.loaded = true;
+                if self.recents.is_empty() && !r.is_empty() {
+                    self.recents = r;
+                    if self.query.trim().is_empty() && self.cat == 0 {
+                        self.cat = -1;
+                    }
+                }
+            }
+            Msg::Move(d) => {
+                let n = self.results().len();
+                if n > 0 {
+                    self.selected = (self.selected as i64 + d as i64).clamp(0, n as i64 - 1) as usize;
+                    return self.reveal_selected();
+                }
+            }
+            Msg::Hover(i) => {
+                self.hovered = i;
+                if let Some(i) = i {
+                    self.selected = i;
+                }
+            }
+            Msg::HoverTab(t) => self.hover_tab = t,
+            Msg::Activate(i) => {
+                let i = i.unwrap_or(self.selected);
+                let Some(cell) = self.results().get(i).copied() else { return Task::none() };
+                let (e, n) = (cell.e.to_string(), cell.n.to_string());
+                self.record(&e, &n);
+                cx.close();
+                let recents = self.recents.clone();
+                return super::run(async move {
+                    save_recents(&recents).await;
+                    // After the picker parks and the keyboard goes back to
+                    // the field (the exit plays first).
+                    tokio::time::sleep(Duration::from_millis(lume_ui::anim::EXIT + 220)).await;
+                    type_text(&e);
+                });
+            }
+            Msg::Category(c) => {
+                self.query.clear();
+                self.cat = c;
+                self.selected = 0;
+                return Task::batch([self.snap_top(), widget::text_input::focus(self.search_id.clone())]);
+            }
+            Msg::Escape => cx.close(),
+            Msg::Scrolled(vp) => self.viewport = Some(vp),
+            Msg::Frame => self.slide.tick(),
+        }
+        Task::none()
+    }
+
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    fn results(&self) -> Vec<Cell<'_>> {
+        if self.searching() {
+            let q = self.query.trim().to_lowercase();
+            return EMOJIS.iter().filter(|x| x.2.contains(&q) || x.1.contains(&q)).map(|x| Cell { e: x.0, n: x.1 }).collect();
+        }
+        if self.cat < 0 {
+            return self.recents.iter().map(|r| Cell { e: &r.e, n: &r.n }).collect();
+        }
+        let c = self.cat as u8;
+        EMOJIS.iter().filter(|x| x.3 == c).map(|x| Cell { e: x.0, n: x.1 }).collect()
+    }
+
+    fn record(&mut self, e: &str, n: &str) {
+        self.recents.retain(|r| r.e != e);
+        self.recents.insert(0, Recent { e: e.to_string(), n: n.to_string() });
+        self.recents.truncate(RECENTS_CAP);
+    }
+
+    fn snap_top(&self) -> Task<Msg> {
+        scrollable::snap_to(self.grid_id.clone(), scrollable::RelativeOffset::START.into())
+    }
+
+    fn reveal_selected(&self) -> Task<Msg> {
+        let Some(vp) = self.viewport else { return Task::none() };
+        let top = (self.selected / COLUMNS) as f32 * CELL;
+        let bottom = top + CELL;
+        let (cur, h) = (vp.offset(), vp.bounds().height);
+        let target = if top < cur {
+            top
+        } else if bottom > cur + h {
+            bottom - h
+        } else {
+            return Task::none();
+        };
+        scrollable::scroll_to(self.grid_id.clone(), AbsoluteOffset { x: None, y: Some(target.max(0.0)) })
+    }
+
+    // ===== view =====
+
+    fn header<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let input = widget::text_input::inline_input("Search", &self.query)
+            .id(self.search_id.clone())
+            .on_input(Msg::Query)
+            .on_submit(|_| Msg::Activate(None))
+            .on_tab(Msg::Move(1))
+            .size(13.0)
+            .line_height(LineHeight::Absolute(line_px(13.0).into()))
+            .style(search_style(look))
+            .padding(0)
+            .width(Length::Fill);
+        let dark = look.dark;
+        let bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.08) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.055) };
+        // Theme.controlBorder.
+        let line = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgb(0.85, 0.85, 0.87) };
+        let field = container(
+            widget::row::with_children(vec![
+                // Framework7 glyphs draw at 0.9 of their size (Theme.macIconScale).
+                container(kit::icon("search", 14.0, look.fg_subtle)).center(15).into(),
+                input.into(),
+            ])
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .padding(Padding { left: 9.0, right: 10.0, ..Padding::ZERO })
+        .height(30)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border { radius: 7.0.into(), width: 1.0, color: line },
+            ..Default::default()
+        })));
+        container(field)
+            .padding(Padding { left: 12.0, right: 12.0, top: HEADER_H - 30.0, bottom: 0.0 })
+            .height(HEADER_H)
+            .into()
+    }
+
+    fn section<'a>(&'a self, look: &Look, results: &[Cell<'a>]) -> Element<'a, Msg> {
+        let title = if self.searching() {
+            "Search Results"
+        } else if self.cat < 0 {
+            "Frequently Used"
+        } else {
+            CATEGORIES[self.cat as usize]
+        };
+        let name = results.get(self.selected).map(|c| c.n).unwrap_or("");
+        let row = widget::row::with_children(vec![
+            label(title, 11.0, look.fg_subtle).font(font(Weight::Semibold)).into(),
+            widget::Space::new().width(12).into(),
+            container(label(name, 11.0, kind_fg(look)).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))))
+            .width(Length::Fill)
+            .align_x(Alignment::End)
+            .into(),
+        ])
+        .align_y(Alignment::End);
+        container(row)
+            .padding(Padding { left: 16.0, right: 16.0, bottom: 3.0, top: 0.0 })
+            .height(SECTION_H)
+            .align_y(Alignment::End)
+            .into()
+    }
+
+    fn grid<'a>(&'a self, look: &Look, results: &[Cell<'a>]) -> Element<'a, Msg> {
+        if results.is_empty() {
+            let msg = if self.searching() {
+                "No emoji found"
+            } else if self.cat < 0 {
+                "No frequently used emoji yet"
+            } else {
+                ""
+            };
+            return container(label(msg, 13.0, look.fg_subtle))
+                .center(Length::Fill)
+                .height(GRID_H)
+                .into();
+        }
+        let dark = look.dark;
+        let sel = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
+        let hov = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.07) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
+        let rows_total = results.len().div_ceil(COLUMNS);
+        // Only the rows in view (and a few past it) are real widgets.
+        let (first, last) = match self.viewport {
+            Some(vp) => {
+                let a = (vp.offset() / CELL).floor() as usize;
+                let b = ((vp.offset() + vp.bounds().height) / CELL).ceil() as usize;
+                (a.saturating_sub(ROW_SLACK), (b + ROW_SLACK).min(rows_total))
+            }
+            None => (0, (MAX_ROWS + ROW_SLACK).min(rows_total)),
+        };
+        let mut col: Vec<Element<'a, Msg>> = Vec::new();
+        if first > 0 {
+            col.push(widget::Space::new().height(first as f32 * CELL).into());
+        }
+        for r in first..last {
+            let cells: Vec<Element<'a, Msg>> = (r * COLUMNS..((r + 1) * COLUMNS).min(results.len()))
+                .map(|i| {
+                    let veil = (i != self.selected && self.hovered == Some(i)).then_some(hov);
+                    let glyph = text(results[i].e).size(GLYPH).font(Font::with_name("Noto Color Emoji"));
+                    let plate = container(glyph).center(CELL - 4.0).class(cosmic::style::Container::Custom(Box::new(move |_| {
+                        container::Style {
+                            background: veil.map(Background::Color),
+                            border: Border { radius: 8.0.into(), ..Default::default() },
+                            ..Default::default()
+                        }
+                    })));
+                    mouse_area(container(plate).center(CELL))
+                        .on_press(Msg::Activate(Some(i)))
+                        .on_enter(Msg::Hover(Some(i)))
+                        .on_exit(Msg::Hover(None))
+                        .into()
+                })
+                .collect();
+            col.push(widget::row::with_children(cells).height(CELL).into());
+        }
+        if last < rows_total {
+            col.push(widget::Space::new().height((rows_total - last) as f32 * CELL).into());
+        }
+        // The selection plate slides under the cells.
+        let (x, y) = self.slide.at();
+        let plate = container(widget::Space::new().width(CELL - 4.0).height(CELL - 4.0)).class(
+            cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(sel)),
+                border: Border { radius: 8.0.into(), ..Default::default() },
+                ..Default::default()
+            })),
+        );
+        let under = container(plate).padding(Padding { left: x, top: y, right: 0.0, bottom: 0.0 });
+        let layers = cosmic::iced::widget::Stack::new()
+            .push(widget::column::with_children(col).width(COLUMNS as f32 * CELL))
+            .push_under(under);
+        let wheel = fast_wheel(layers)
+            .id(self.grid_id.clone())
+            .on_scroll(Msg::Scrolled)
+            .step(CELL)
+            .height(Length::Fill);
+        container(wheel)
+            .padding(Padding { top: 2.0, bottom: 8.0, left: (CARD_W - COLUMNS as f32 * CELL) / 2.0, right: 0.0 })
+            .height(GRID_H)
+            .into()
+    }
+
+    fn tabs<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let dark = look.dark;
+        let sel = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
+        let hov = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.07) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
+        let slots: Vec<Element<'a, Msg>> = (-1..CATEGORIES.len() as i32)
+            .map(|c| {
+                // Searching sweeps every category: no tab is current.
+                let current = !self.searching() && self.cat == c;
+                let (icon, size) = if c < 0 { ("clock", 15.0) } else { (CATEGORY_ICONS[c as usize], 17.0) };
+                let veil = if current {
+                    Some(sel)
+                } else if self.hover_tab == Some(c) {
+                    Some(hov)
+                } else {
+                    None
+                };
+                // 1 px up: where the icon fonts' baseline puts them.
+                let disc = container(kit::icon(icon, size, if current { look.accent } else { look.fg_subtle }))
+                    .padding(Padding { bottom: 2.0, ..Padding::ZERO })
+                    .center(28)
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                        background: veil.map(Background::Color),
+                        border: Border { radius: 14.0.into(), ..Default::default() },
+                        ..Default::default()
+                    })));
+                mouse_area(container(disc).width(Length::Fill).height(30).center_x(Length::Fill).center_y(30))
+                    .on_press(Msg::Category(c))
+                    .on_enter(Msg::HoverTab(Some(c)))
+                    .on_exit(Msg::HoverTab(None))
+                    .into()
+            })
+            .collect();
+        let divider = look.card.divider;
+        let rule = container(container(widget::Space::new().width(Length::Fill).height(1)).class(
+            cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(divider)),
+                ..Default::default()
+            })),
+        ))
+        .padding(Padding { left: 12.0, right: 12.0, ..Padding::ZERO });
+        widget::column::with_children(vec![
+            rule.into(),
+            container(widget::row::with_children(slots))
+                .padding(Padding { left: 10.0, right: 10.0, top: 1.0, bottom: 0.0 })
+                .height(TABS_H - 1.0)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .into()
+    }
+}
+
+/// The plate's corner in the grid for cell `i`.
+fn cell_at(i: usize) -> (f32, f32) {
+    ((i % COLUMNS) as f32 * CELL + 2.0, (i / COLUMNS) as f32 * CELL + 2.0)
+}
+
+fn recents_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/lumeos/emoji-recents.json")
+}
+
+async fn load_recents() -> Vec<Recent> {
+    // A missing or broken file starts empty, quietly.
+    match tokio::fs::read_to_string(recents_path()).await {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+async fn save_recents(r: &[Recent]) {
+    let path = recents_path();
+    if let Some(dir) = path.parent() {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
+    let Ok(json) = serde_json::to_string(r) else { return };
+    let tmp = path.with_extension("json.tmp");
+    if tokio::fs::write(&tmp, json).await.is_ok() {
+        let _ = tokio::fs::rename(&tmp, &path).await;
+    }
+}
+
+/// Types `s` into the focused field (wtype); without wtype, onto the clipboard.
+fn type_text(s: &str) {
+    let has_wtype = std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("wtype").is_file()));
+    // Out of the bar's cgroup: the wl-copy outlives a restart of the bar.
+    if has_wtype {
+        lume_shell_core::detached::launch("wtype", ["--", s]);
+    } else {
+        lume_shell_core::detached::launch("sh", ["-c", "printf %s \"$1\" | wl-copy", "sh", s]);
+    }
+}
+
+fn keyboard_subscription() -> Subscription<Msg> {
+    event::listen_with(|ev, status, _| {
+        let IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = ev else { return None };
+        let ctrl = modifiers.control();
+        let cols = COLUMNS as i32;
+        match key.as_ref() {
+            Key::Named(Named::Escape) => Some(Msg::Escape),
+            Key::Named(Named::ArrowDown) => Some(Msg::Move(cols)),
+            Key::Named(Named::ArrowUp) => Some(Msg::Move(-cols)),
+            Key::Named(Named::ArrowRight) => Some(Msg::Move(1)),
+            Key::Named(Named::ArrowLeft) => Some(Msg::Move(-1)),
+            Key::Named(Named::Tab) if status == event::Status::Ignored || modifiers.shift() => {
+                Some(Msg::Move(if modifiers.shift() { -1 } else { 1 }))
+            }
+            Key::Named(Named::Enter) if status == event::Status::Ignored => Some(Msg::Activate(None)),
+            Key::Character("j") if ctrl => Some(Msg::Move(cols)),
+            Key::Character("k") if ctrl => Some(Msg::Move(-cols)),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_and_search() {
+        assert_eq!(EMOJIS.len(), 1715);
+        assert!(EMOJIS.iter().all(|x| (x.3 as usize) < CATEGORIES.len()));
+        let e = Emoji { query: "grinning".into(), ..Emoji::default() };
+        assert!(e.results().iter().any(|c| c.e == "😀"));
+        let mut e = Emoji::default();
+        e.record("😀", "grinning face");
+        e.record("🎉", "party popper");
+        e.record("😀", "grinning face");
+        assert_eq!(e.recents.iter().map(|r| r.e.as_str()).collect::<Vec<_>>(), ["😀", "🎉"]);
+        e.cat = -1;
+        assert_eq!(e.results().len(), 2);
+    }
+}

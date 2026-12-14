@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch LumeOS settings.json for accent color changes
+
+[Path]
+PathChanged=%h/.config/lumeos/settings.json
+Unit=lume-accent-sync.service
+
+[Install]
+WantedBy=default.target

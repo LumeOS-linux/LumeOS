@@ -1,0 +1,1121 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! lume-settings: the shell's Settings as a window of its own, the port of
+//! lumeos's modules/settings (SettingsWindow.qml and its pages).
+//!
+//! A GNOME Files-style window: a sidebar with the sections in three groups
+//! (search toggle, title and "⋯" menu on top; search by label and keyword),
+//! and the page pane (back/forward, the section's title, close). Pages are
+//! built on their first visit and only run while on screen (see `pages`).
+//!
+//! It reads and writes the shell's settings.json (lume-settings-core
+//! `store`); the QML shell watches the file and applies.
+//!
+//!   lume-settings [SECTION]   open (or raise) at SECTION (appearance, about...)
+//!   lume-settings --close     close a running one
+//!   lume-settings --status    "shown <section>" of a running one
+
+mod icons;
+mod instance;
+mod look;
+mod profile;
+mod pages;
+mod sections;
+mod select;
+mod widgets;
+
+use std::time::Duration;
+
+use cosmic::app::{Core, Settings, Task};
+use cosmic::iced::font::Weight;
+use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+use cosmic::iced::widget::Stack;
+use cosmic::iced::{self, Alignment, Background, Border, Color, Event, Length, Size, Subscription, event, window};
+use cosmic::widget;
+use cosmic::{Application, ApplicationExt, Element, executor};
+use lume_settings_core::store::{self, Store};
+
+use instance::Request;
+use look::Look;
+use pages::{Ctx, PageMsg, Pages};
+use sections::{Info, Section};
+use widgets::text;
+
+const APP_ID: &str = "org.lumeos.Settings";
+/// LumeOS Settings geometry: full-bleed straight Sequoia sidebar (248 px,
+/// matches docs/settings-lume.html), subtle 1px vertical divider, 31 px search.
+const SIDEBAR_INSET: f32 = 0.0;
+const SIDEBAR_W: f32 = 248.0;
+const SEARCH_H: f32 = 31.0;
+const ITEM_H: f32 = 32.0;
+const NAV_PAD_X: f32 = 10.0;
+const STRIP_H: f32 = 54.0;
+const PAGE_TOP: f32 = 0.0;
+
+fn main() -> cosmic::iced::Result {
+    let arg = std::env::args().nth(1);
+    let request = match arg.as_deref() {
+        Some("-h" | "--help") => {
+            println!("usage: lume-settings [SECTION | prewarm | --close | --status]");
+            return Ok(());
+        }
+        // prewarm (the bar, after boot): start hidden when nobody runs it.
+        Some("prewarm") => "prewarm".to_string(),
+        Some("--close") => "close".to_string(),
+        Some("--status") => "status".to_string(),
+        Some(s) => format!("open {s}"),
+        None => "open".to_string(),
+    };
+    let prewarm = request == "prewarm";
+    // A running instance is warm already: prewarm asks it nothing.
+    if let Some(answer) = instance::forward(if prewarm { "status" } else { &request }) {
+        if request == "status" {
+            println!("{answer}");
+        }
+        return Ok(());
+    }
+    icons::set_dropdown_check();
+    match request.as_str() {
+        "close" => return Ok(()),
+        "status" => {
+            println!("not running");
+            return Ok(());
+        }
+        _ => {}
+    }
+    if !instance::claim() {
+        // Lost the race to another start: hand it the request.
+        if !prewarm {
+            instance::forward(&request);
+        }
+        return Ok(());
+    }
+    let section = arg.as_deref().and_then(Section::from_id).unwrap_or(Section::Appearance);
+    // No main window: the window comes and goes (show, hide) while the
+    // process stays, warm, for the next open.
+    let settings = Settings::default().no_main_window(true).exit_on_close(false);
+    let flags = Flags { section, hidden: prewarm };
+    let result = cosmic::app::run::<App>(lume_ui::settings(settings), flags);
+    instance::release();
+    result
+}
+
+struct Flags {
+    section: Section,
+    /// Started by prewarm: no window, the pages built.
+    hidden: bool,
+}
+
+/// The window's size and its least (the QML's).
+const WINDOW_SIZE: Size = Size::new(1100.0, 720.0);
+const WINDOW_MIN: Size = Size::new(900.0, 600.0);
+
+#[derive(Debug, Clone)]
+enum Message {
+    Select(Section),
+    Back,
+    Forward,
+    Query(String),
+    SearchSubmit,
+    Drag,
+    /// The compositor asks the window to go (Super+Q, the title bar's ×), or
+    /// its surface ended.
+    CloseRequested(window::Id),
+    Key(Key, Modifiers),
+    Page(PageMsg),
+    Instance(Request),
+    StoreChanged,
+    /// The shell's look changed (light/dark, accent): lume_ui::theme.
+    Palette(lume_ui::palette::Palette),
+    /// Window traffic lights (LumeOS Coral / Blue / Teal).
+    Lights(lume_ui::lights::Event),
+    SelectOpen(select::OpenRequest),
+    SelectHover(Option<usize>),
+    SelectPick(usize),
+    SelectClose,
+    Scale(f32),
+    Frame,
+    Demo(Demo),
+    Nop,
+}
+
+struct App {
+    core: Core,
+    /// The window, while it is up.
+    win: Option<window::Id>,
+    /// Currently open Wayland `xdg_popup` for a LumeSelect dropdown.
+    select_popup: Option<select::PopupState>,
+    ctx: Ctx,
+    pages: Pages,
+    section: Section,
+    back: Vec<Section>,
+    forward: Vec<Section>,
+    query: String,
+    demo_scroll: Option<usize>,
+    /// The account row: the user's name (passwd) and initials.
+    account: (String, String),
+    lights: lume_ui::lights::State,
+}
+
+static PAGE_SCROLL: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(|| widget::Id::new("settings-page"));
+
+/// One step of the profiling demo (LUME_SETTINGS_DEMO): page changes, then
+/// a long scroll, then the window closes and the marks are written.
+#[derive(Debug, Clone)]
+enum Demo {
+    Page(usize),
+    Scroll(usize),
+    End,
+}
+
+const DEMO_PAGES: [Section; 8] = [
+    Section::Keyboard,
+    Section::Wifi,
+    Section::Displays,
+    Section::About,
+    Section::Appearance,
+    Section::Power,
+    Section::Mouse,
+    Section::Shortcuts,
+];
+/// Down and back, 9 px a frame of the monitor.
+const DEMO_SCROLL_STEPS: usize = 360;
+
+/// The local user for the account row: the name from passwd's GECOS (its
+/// first field), else the login; and its initials (two at most).
+fn account() -> (String, String) {
+    let login = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default();
+    let gecos = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|p| {
+            p.lines()
+                .map(|l| l.split(':').collect::<Vec<_>>())
+                .find(|f| f.len() > 4 && f[0] == login)
+                .map(|f| f[4].split(',').next().unwrap_or("").trim().to_string())
+        })
+        .unwrap_or_default();
+    let raw = if gecos.is_empty() { login } else { gecos };
+    let mut chars = raw.chars();
+    let name = match chars.next() {
+        Some(first) if first.is_lowercase() => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        _ => raw,
+    };
+    let initials = name.split_whitespace().take(2).filter_map(|w| w.chars().next()).flat_map(char::to_uppercase).collect();
+    (name, initials)
+}
+
+fn later(ms: u64, msg: Message) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        msg
+    })
+}
+
+static SEARCH_ID: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(|| widget::Id::new("settings-search"));
+
+/// The window's own selector in Lua (Hyprland 0.57 dispatches).
+fn lua_for_window(body: &str) -> String {
+    format!(
+        "function() for _, w in ipairs(hl.get_windows()) do if w.class == '{APP_ID}' then local sel = 'address:' .. w.address {body} end end end"
+    )
+}
+
+/// Brings the window to the workspace being looked at, focuses and raises
+/// it and puts the cursor on it (an open on an open window, as the QML's
+/// `open()` does).
+fn raise_task() -> Task<Message> {
+    let body = "local ws = hl.get_active_workspace() \
+        if ws and w.workspace and w.workspace.id ~= ws.id then \
+        hl.dispatch(hl.dsp.window.move({window=sel, workspace=ws.id, follow=false})) end \
+        hl.dispatch(hl.dsp.focus({window=sel})) \
+        hl.dispatch(hl.dsp.window.alter_zorder({mode='top', window=sel})) \
+        hl.timer(function() local v = hl.get_window(sel) \
+        if v and v.at and v.size then hl.dispatch(hl.dsp.cursor.move({\
+        x=math.floor(v.at.x + v.size.x / 2), y=math.floor(v.at.y + v.size.y / 2)})) end \
+        end, {timeout=60, type='oneshot'})";
+    let expr = lua_for_window(body);
+    cosmic::task::future(async move {
+        lume_shell_core::hypr::dispatch(&expr).await;
+        Message::Nop
+    })
+}
+
+/// Opened from the launcher, the window maps while the launcher's layer
+/// still holds the keyboard, and focus goes back to the previous window when
+/// that layer unmaps: shortly after mapping, take it (the QML's focusKick).
+fn focus_kick() -> Task<Message> {
+    let body = "hl.dispatch(hl.dsp.focus({window=sel})) \
+        hl.dispatch(hl.dsp.window.alter_zorder({mode='top', window=sel})) \
+        hl.dispatch(hl.dsp.cursor.move({x=math.floor(w.at.x + w.size.x / 2), y=math.floor(w.at.y + w.size.y / 2)}))";
+    let expr = format!(
+        "function() local a = hl.get_active_window() if a and a.class == '{APP_ID}' then return end ({})() end",
+        lua_for_window(body)
+    );
+    cosmic::task::future(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        lume_shell_core::hypr::dispatch(&expr).await;
+        Message::Nop
+    })
+}
+
+fn store_changes() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(1, async |mut out| {
+        use iced::futures::SinkExt;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let path = store::default_path();
+            if let Err(e) = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
+                let _ = tx.send(());
+            }) {
+                log::warn!("watching {}: {e}", path.display());
+            }
+        });
+        while rx.recv().await.is_some() {
+            if out.send(Message::StoreChanged).await.is_err() {
+                break;
+            }
+        }
+        std::future::pending().await
+    })
+}
+
+impl App {
+    /// Whether the sidebar lists `section` itself (General's pages only
+    /// while a search finds them).
+    fn listed(&self, section: Section) -> bool {
+        sections::filtered(&self.query).iter().any(|(_, v)| v.iter().any(|i| i.section == section))
+    }
+
+    fn animating(&self) -> bool {
+        self.demo_scroll.is_some()
+    }
+
+    fn refresh_look(&mut self) {
+        let accent = self.ctx.store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
+        self.ctx.look = Look::read(accent.as_deref());
+    }
+
+    fn set_status(&self) {
+        let state = if self.win.is_some() { "shown" } else { "hidden" };
+        *instance::STATUS.lock().unwrap() = format!("{state} {}", self.section.info().id);
+    }
+
+    /// Maps the window over the warm process, on `section` when given. A
+    /// fresh opening starts as a cold start would: no history, no search.
+    fn show(&mut self, section: Option<Section>) -> Task<Message> {
+        if self.win.is_some() {
+            let go = match section {
+                Some(s) => self.go(s, true),
+                None => Task::none(),
+            };
+            return Task::batch([go, raise_task()]);
+        }
+        profile::mark("open");
+        if let Some(s) = section {
+            self.section = s;
+        }
+        self.back = self.section.parent().into_iter().collect();
+        self.forward.clear();
+        self.query.clear();
+        let (id, opened) = window::open(window::Settings {
+            size: WINDOW_SIZE,
+            min_size: Some(WINDOW_MIN),
+            // No frame of our own: Hyprland's title bar (hyprbars) is the window's.
+            decorations: false,
+            exit_on_close_request: false,
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: APP_ID.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        self.win = Some(id);
+        self.set_status();
+        Task::batch([
+            opened.map(|_| cosmic::Action::App(Message::Nop)),
+            window::scale_factor(id).map(|s| cosmic::Action::App(Message::Scale(s))),
+            self.set_window_title("Settings".into(), id),
+            self.show_page(),
+            focus_kick(),
+        ])
+    }
+
+    fn close_select_popup(&mut self) -> Task<Message> {
+        select::set_active_select(None);
+        match self.select_popup.take() {
+            Some(pop) => cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(pop.id),
+            None => Task::none(),
+        }
+    }
+
+    /// Unmaps the window; the process and its pages stay.
+    fn hide(&mut self) -> Task<Message> {
+        let popup_close = self.close_select_popup();
+        let Some(id) = self.win.take() else {
+            return popup_close;
+        };
+        self.pages.left(self.section);
+        self.pages.before_exit();
+        self.set_status();
+        profile::flush();
+        Task::batch([popup_close, window::close(id)])
+    }
+
+    /// Goes to `section`, recording history unless moving along it.
+    fn go(&mut self, section: Section, record: bool) -> Task<Message> {
+        if section == self.section {
+            return self.close_select_popup();
+        }
+        let popup_close = self.close_select_popup();
+        if record {
+            self.back.push(self.section);
+            // Into a page of General from elsewhere: General sits between
+            // (Back leads there, as in the Tahoe's General › About).
+            if let Some(parent) = section.parent().filter(|&p| p != self.section) {
+                self.back.push(parent);
+            }
+            self.forward.clear();
+        }
+        self.pages.left(self.section);
+        // The Mac swaps panes at once, without a slide.
+        self.section = section;
+        self.set_status();
+        Task::batch([popup_close, self.show_page()])
+    }
+
+    fn show_page(&mut self) -> Task<Message> {
+        self.pages
+            .show(self.section, &self.ctx)
+            .map(|m| cosmic::Action::App(Message::Page(m)))
+    }
+
+    fn open_search(&mut self) -> Task<Message> {
+        widget::text_input::focus(SEARCH_ID.clone())
+    }
+
+    fn close_search(&mut self) {
+        self.query.clear();
+    }
+
+
+
+    // ---- view pieces ------------------------------------------------------
+
+    /// A sidebar row (matches settings-lume.html `.s-nav-item`): 22 px squircle
+    /// icon (translucent white plate when active), 13 px Medium/Semibold label,
+    /// subtle hover plate on inactive items, accent pill with soft shadow when active.
+    fn sidebar_item(&self, info: &'static Info) -> Element<'_, Message> {
+        let look = self.ctx.look;
+        let active = info.section == self.section || (info.section == self.section.sidebar_row() && !self.listed(self.section));
+        let ink = if active { Color::WHITE } else { look.fg };
+        let weight = if active { Weight::Semibold } else { Weight::Medium };
+        let label = text::<Message>(info.label, 13.0, ink, weight).wrapping(iced::widget::text::Wrapping::None);
+        let content = widget::row::with_children(vec![
+            widgets::tile_state(info, 24.0, 6.5, look.dark, active),
+            label.into(),
+        ])
+        .spacing(9)
+        .align_y(Alignment::Center);
+        let accent = look.accent;
+        let row = widget::container(content)
+            .width(Length::Fill)
+            .height(ITEM_H)
+            .padding([0, 8])
+            .align_y(Alignment::Center)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: active.then_some(Background::Color(accent)),
+                border: Border { radius: 9.0.into(), ..Default::default() },
+                shadow: if active {
+                    iced::Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.16),
+                        offset: iced::Vector::new(0.0, 2.0),
+                        blur_radius: 8.0,
+                    }
+                } else {
+                    iced::Shadow::default()
+                },
+                ..Default::default()
+            })));
+        let item: Element<'_, Message> = if active {
+            row.into()
+        } else {
+            widgets::hover_bg(row, Color::from_rgba(0.50, 0.53, 0.59, 0.12), 9.0)
+        };
+        widget::mouse_area(item)
+            .interaction(iced::mouse::Interaction::Pointer)
+            .on_press(Message::Select(info.section))
+            .into()
+    }
+
+    /// LumeOS account card at the top of the sidebar (matches settings-lume.html `.s-profile`).
+    fn account_row(&self) -> Element<'_, Message> {
+        use lume_ui::symbol::{sym, symbol};
+        let look = self.ctx.look;
+        let (name, initials) = (&self.account.0, &self.account.1);
+        let avatar = widgets::squircle_gradient(
+            0x2563EB,
+            0x14B8A6,
+            34.0,
+            text::<Message>(initials.as_str(), 14.0, Color::WHITE, Weight::Bold).into(),
+        );
+        let names = widget::column::with_children(vec![
+            text::<Message>(name.as_str(), 13.0, look.fg, Weight::Semibold).wrapping(iced::widget::text::Wrapping::None).into(),
+            text::<Message>("LumeOS 1.0 · Hyprland", 11.0, look.fg_subtle, Weight::Normal).into(),
+        ])
+        .spacing(1)
+        .width(Length::Fill);
+        let chev = symbol(sym::CHEVRON_RIGHT, 10.5, Weight::Semibold)
+            .class(cosmic::style::Text::Color(Color { a: 0.45, ..look.fg }));
+        let inner = widget::row::with_children(vec![avatar.into(), names.into(), chev.into()])
+            .spacing(10)
+            .align_y(Alignment::Center);
+        let (bg, edge) = (look.card_bg, look.card_edge);
+        let card = widget::container(inner)
+            .width(Length::Fill)
+            .padding([8, 9])
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border { radius: 11.0.into(), width: 1.0, color: edge },
+                ..Default::default()
+            })));
+        widget::container(
+            widget::mouse_area(card)
+                .interaction(iced::mouse::Interaction::Pointer)
+                .on_press(Message::Select(Section::About)),
+        )
+        .padding([11.0, 12.0, 10.0, 12.0])
+        .into()
+    }
+
+    /// The search field (matches settings-lume.html `.s-search`: 31 px, 11 px radius).
+    fn search_field(&self) -> Element<'_, Message> {
+        use lume_ui::symbol::{sym, symbol};
+        let look = self.ctx.look;
+        let subtle = Color { a: 0.45, ..look.fg };
+        let line = widgets::line_px(12.5);
+        let input = widget::text_input("Search settings…", &self.query)
+            .style(widgets::field_style(widgets::FieldEdge::Capsule, &look))
+            .size(12.5)
+            .line_height(iced::widget::text::LineHeight::Absolute(line.into()))
+            .padding(0)
+            .width(Length::Fill)
+            .id(SEARCH_ID.clone())
+            .on_input(Message::Query)
+            .on_submit(|_| Message::SearchSubmit);
+        let mut row = widget::row::with_capacity(3)
+            .push(symbol(sym::MAGNIFYINGGLASS, 12.0, Weight::Medium).class(cosmic::style::Text::Color(subtle)))
+            .push(input)
+            .spacing(7)
+            .align_y(Alignment::Center);
+        if !self.query.is_empty() {
+            row = row.push(
+                widget::button::custom(symbol(sym::XMARK_CIRCLE_FILL, 13.0, Weight::Normal).class(cosmic::style::Text::Color(subtle)))
+                    .padding(0)
+                    .class(cosmic::style::Button::Text)
+                    .on_press(Message::Query(String::new())),
+            );
+        }
+        let (bg, edge) = (look.sidebar_search, look.card_edge);
+        let capsule = widget::container(row)
+            .height(SEARCH_H)
+            .width(Length::Fill)
+            .padding([0, 10])
+            .align_y(Alignment::Center)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border { radius: 11.0.into(), width: 1.0, color: edge },
+                ..Default::default()
+            })));
+        widget::container(capsule).padding([0.0, 12.0]).into()
+    }
+
+    fn sidebar(&self) -> Element<'_, Message> {
+        let look = self.ctx.look;
+        // Top header band: LumeOS window controls + brand pill (matches `.win-lights`).
+        let brand = text::<Message>("LumeOS Settings", 10.5, Color { a: 0.42, ..look.fg }, Weight::Semibold);
+        let top_bar = widget::row::with_children(vec![
+            lume_ui::lights::view(self.lights, look.dark, Message::Lights),
+            widget::Space::new().width(Length::Fill).into(),
+            brand.into(),
+        ])
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        let top = widget::mouse_area(
+            widget::container(top_bar).padding([14.0, 14.0, 11.0, 14.0]).width(Length::Fill),
+        )
+        .on_press(Message::Drag);
+
+        let mut col = widget::column::with_capacity(4).push(top).push(self.search_field());
+        let searching = !self.query.trim().is_empty();
+        if !searching {
+            col = col.push(self.account_row());
+        } else {
+            col = col.push(widget::Space::new().height(10));
+        }
+
+        let groups = sections::filtered(&self.query);
+        let mut nav = widget::column::with_capacity(groups.len() * 2 + 1).spacing(2);
+        if groups.is_empty() {
+            nav = nav.push(
+                widget::container(text::<Message>("No Results", 12.5, look.fg_subtle, Weight::Normal))
+                    .center_x(Length::Fill)
+                    .padding([16, 0, 0, 0]),
+            );
+        }
+        for (gi, (_, items)) in groups.into_iter().enumerate() {
+            if gi > 0 {
+                // Crisp 1 px group separator matching `.s-nav-sep`.
+                nav = nav.push(
+                    widget::container(widgets::fill(look.row_divider, Length::Fill, 1))
+                        .padding([6, 8])
+                        .width(Length::Fill),
+                );
+            }
+            for item in items {
+                nav = nav.push(self.sidebar_item(item));
+            }
+        }
+        let list = lume_ui::shell::fast_wheel::fast_wheel(
+            widget::container(nav).padding([2.0, NAV_PAD_X, 14.0, NAV_PAD_X]).width(Length::Fill),
+        )
+        .locked(self.select_popup.is_some())
+        .height(Length::Fill);
+        col = col.push(list);
+
+        // Full-bleed straight Sequoia sidebar with a crisp 1 px right divider.
+        let bg = look.sidebar_bg;
+        let panel = widget::container(col.height(Length::Fill))
+            .width(SIDEBAR_W)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                ..Default::default()
+            })));
+        widget::row::with_children(vec![
+            panel.into(),
+            widgets::fill(look.edge, 1, Length::Fill),
+        ])
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn content(&self) -> Element<'_, Message> {
+        use lume_ui::symbol::{sym, symbol};
+        let look = self.ctx.look;
+        let nav_btn = |s, on: bool, msg: Message| -> Element<'_, Message> {
+            let c = if on { look.fg } else { Color { a: 0.30, ..look.fg } };
+            let glyph = widget::container(symbol(s, 11.5, Weight::Semibold).class(cosmic::style::Text::Color(c)))
+                .width(26)
+                .height(24)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center);
+            if on {
+                widget::mouse_area(widgets::hover_bg(glyph, look.control_hover, 12.0))
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .on_press(msg)
+                    .into()
+            } else {
+                glyph.into()
+            }
+        };
+        // LumeOS `.nav-group` floating pill capsule (exact match to docs/settings-lume.html).
+        let (nav_bg, nav_edge, dark) = (
+            if look.dark { Color::from_rgb8(0x25, 0x28, 0x32) } else { Color::WHITE },
+            look.card_edge,
+            look.dark,
+        );
+        let nav = widget::container(
+            widget::row::with_children(vec![
+                nav_btn(sym::CHEVRON_LEFT, !self.back.is_empty(), Message::Back),
+                nav_btn(sym::CHEVRON_RIGHT, !self.forward.is_empty(), Message::Forward),
+            ])
+            .spacing(1)
+            .align_y(Alignment::Center),
+        )
+        .height(30)
+        .padding([0, 3])
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(nav_bg)),
+            border: Border { radius: 15.0.into(), width: 1.0, color: nav_edge },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.28 } else { 0.07 }),
+                offset: iced::Vector::new(0.0, 2.0),
+                blur_radius: 6.0,
+            },
+            ..Default::default()
+        })));
+
+        let title: Element<'_, Message> = if let Some(parent) = self.section.parent() {
+            let parent_btn = widget::mouse_area(
+                text::<Message>(parent.info().label, 17.0, look.fg_subtle, Weight::Medium)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .interaction(iced::mouse::Interaction::Pointer)
+            .on_press(Message::Select(parent));
+            let sep = symbol(sym::CHEVRON_RIGHT, 11.0, Weight::Medium)
+                .class(cosmic::style::Text::Color(Color { a: 0.40, ..look.fg }));
+            let cur = text::<Message>(self.section.info().label, 17.0, look.fg, Weight::Semibold)
+                .wrapping(iced::widget::text::Wrapping::None);
+            widget::row::with_children(vec![parent_btn.into(), sep.into(), cur.into()])
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+        } else {
+            text::<Message>(self.section.info().label, 17.0, look.fg, Weight::Semibold)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into()
+        };
+
+        let strip = widget::row::with_children(vec![
+            nav.into(),
+            title,
+            widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).on_press(Message::Drag).into(),
+        ])
+        .spacing(12)
+        .height(STRIP_H)
+        .align_y(Alignment::Center)
+        .padding([0.0, 24.0, 0.0, 24.0 - SIDEBAR_INSET]);
+        let header = widget::column::with_children(vec![
+            widget::mouse_area(strip).on_press(Message::Drag).into(),
+            widgets::fill(look.row_divider, Length::Fill, 1),
+        ]);
+
+        let page: Element<'_, Message> = match self.pages.view(self.section, &self.ctx) {
+            Some(v) => v.map(Message::Page),
+            None => widget::Space::new().into(),
+        };
+        let page = widget::container(page).max_width(widgets::PAGE_MAX_W).width(Length::Fill);
+        let page = widget::container(page).center_x(Length::Fill);
+        let body = lume_ui::shell::fast_wheel::fast_wheel(
+            widget::container(page).padding([PAGE_TOP + 2.0, 26.0, 32.0, 26.0 - SIDEBAR_INSET]).width(Length::Fill),
+        )
+        .id(PAGE_SCROLL.clone())
+        .locked(self.select_popup.is_some())
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        widget::column::with_children(vec![header.into(), body.into()]).width(Length::Fill).height(Length::Fill).into()
+    }
+}
+
+impl Application for App {
+    type Executor = executor::Default;
+    type Flags = Flags;
+    type Message = Message;
+    const APP_ID: &'static str = APP_ID;
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
+        let section = flags.section;
+        core.window.content_container = false;
+        core.window.show_headerbar = false;
+        let store = Store::open(store::default_path());
+        let accent = store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
+        let look = Look::read(accent.as_deref());
+        let mut app = App {
+            core,
+            win: None,
+            select_popup: None,
+            ctx: Ctx { store, look, goto: None },
+            pages: Pages::default(),
+            section,
+            // A page inside General opened by name (deep link) goes back to
+            // General, as General › About.
+            back: section.parent().into_iter().collect(),
+            forward: Vec::new(),
+            query: String::new(),
+            demo_scroll: None,
+            account: account(),
+            lights: lume_ui::lights::State::default(),
+        };
+        app.set_status();
+        icons::warm_named();
+        let start = if flags.hidden {
+            // Every page built and read once, so the first open shows one
+            // ready (each refreshes itself when shown).
+            let tasks: Vec<_> = sections::ALL
+                .iter()
+                .map(|i| app.pages.show(i.section, &app.ctx).map(|m| cosmic::Action::App(Message::Page(m))))
+                .collect();
+            Task::batch(tasks)
+        } else {
+            app.show(Some(section))
+        };
+        let demo = if profile::demo() { later(1500, Message::Demo(Demo::Page(0))) } else { Task::none() };
+        (app, Task::batch([start, demo]))
+    }
+
+    /// Light/dark (COSMIC's mode file, written by toggle-theme, or the
+    /// portal's color-scheme) and theme edits: repainted live.
+    fn system_theme_update(&mut self, _keys: &[&'static str], theme: &cosmic::cosmic_theme::Theme) -> Task<Message> {
+        let accent = self.ctx.store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
+        self.ctx.look = Look::from_theme(theme, accent.as_deref());
+        Task::none()
+    }
+
+    /// Transparent surface clear color so Wayland `xdg_popup` dropdowns keep
+    /// clean rounded corners for Hyprland Kawase blur while the main window
+    /// paints its own `look.content_bg`.
+    fn style(&self) -> Option<iced::theme::Style> {
+        Some(iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            text_color: self.ctx.look.fg,
+            icon_color: self.ctx.look.fg,
+        })
+    }
+
+    /// The window's surface ended (libcosmic calls this): the state follows.
+    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
+        Some(Message::CloseRequested(id))
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Select(s) => {
+                // Picking a result ends the search (the Mac keeps the field
+                // with the result selected; the list returns whole).
+                self.close_search();
+                return self.go(s, true);
+            }
+            Message::Back => {
+                if let Some(s) = self.back.pop() {
+                    self.forward.push(self.section);
+                    return self.go(s, false);
+                }
+            }
+            Message::Forward => {
+                if let Some(s) = self.forward.pop() {
+                    self.back.push(self.section);
+                    return self.go(s, false);
+                }
+            }
+            Message::Query(q) => self.query = q,
+            Message::SearchSubmit => {
+                let first = sections::filtered(&self.query).into_iter().next().and_then(|(_, v)| v.first().map(|i| i.section));
+                if let Some(s) = first {
+                    self.close_search();
+                    return self.go(s, true);
+                }
+            }
+            Message::Drag => {
+                if let Some(id) = self.win {
+                    return window::drag(id);
+                }
+            }
+            Message::CloseRequested(id) => {
+                if self.select_popup.as_ref().is_some_and(|p| p.id == id) {
+                    select::set_active_select(None);
+                    self.select_popup = None;
+                    return cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(id);
+                }
+                if self.win == Some(id) {
+                    return self.hide();
+                }
+            }
+            Message::Key(key, mods) => {
+                if let Some(pop) = &mut self.select_popup {
+                    let scroll_to = |id: widget::Id, y: f32| {
+                        iced::widget::scrollable::scroll_to(
+                            id,
+                            iced::widget::scrollable::AbsoluteOffset { x: Some(0.0), y: Some(y) },
+                        )
+                    };
+                    match key {
+                        Key::Named(Named::Escape) => return self.close_select_popup(),
+                        Key::Named(Named::ArrowDown) => {
+                            let n = pop.labels.len();
+                            if n > 0 {
+                                let next = pop.hovered.or(pop.selected).map_or(0, |i| (i + 1).min(n - 1));
+                                pop.hovered = Some(next);
+                                return scroll_to(pop.scroll_id.clone(), pop.scroll_offset_for(next));
+                            }
+                            return Task::none();
+                        }
+                        Key::Named(Named::ArrowUp) => {
+                            let next = pop.hovered.or(pop.selected).map_or(0, |i| i.saturating_sub(1));
+                            pop.hovered = Some(next);
+                            return scroll_to(pop.scroll_id.clone(), pop.scroll_offset_for(next));
+                        }
+                        Key::Named(Named::Home) if !pop.labels.is_empty() => {
+                            pop.hovered = Some(0);
+                            return scroll_to(pop.scroll_id.clone(), 0.0);
+                        }
+                        Key::Named(Named::End) if !pop.labels.is_empty() => {
+                            let last = pop.labels.len() - 1;
+                            pop.hovered = Some(last);
+                            return scroll_to(pop.scroll_id.clone(), pop.scroll_offset_for(last));
+                        }
+                        Key::Named(Named::PageDown) if !pop.labels.is_empty() => {
+                            let last = pop.labels.len() - 1;
+                            let next = pop.hovered.or(pop.selected).map_or(0, |i| (i + 8).min(last));
+                            pop.hovered = Some(next);
+                            return scroll_to(pop.scroll_id.clone(), pop.scroll_offset_for(next));
+                        }
+                        Key::Named(Named::PageUp) if !pop.labels.is_empty() => {
+                            let next = pop.hovered.or(pop.selected).map_or(0, |i| i.saturating_sub(8));
+                            pop.hovered = Some(next);
+                            return scroll_to(pop.scroll_id.clone(), pop.scroll_offset_for(next));
+                        }
+                        Key::Named(Named::Enter) => {
+                            if let Some(idx) = pop.hovered.or(pop.selected) {
+                                return self.update(Message::SelectPick(idx));
+                            }
+                            return self.close_select_popup();
+                        }
+                        Key::Named(Named::Backspace) => {
+                            pop.backspace_typeahead();
+                            return Task::none();
+                        }
+                        Key::Character(ref c)
+                            if !mods.control()
+                                && !mods.alt()
+                                && !mods.logo()
+                                && !c.is_empty()
+                                && c.chars().all(|ch| !ch.is_control())
+                                && (c.as_str() != " " || !pop.typeahead.is_empty()) =>
+                        {
+                            if let Some(idx) = pop.type_char(c.as_str(), std::time::Instant::now()) {
+                                return scroll_to(pop.scroll_id.clone(), pop.scroll_offset_for(idx));
+                            }
+                            return Task::none();
+                        }
+                        _ => return Task::none(),
+                    }
+                }
+                match key {
+                    Key::Named(Named::Escape) => {
+                        if !self.query.is_empty() {
+                            self.close_search();
+                        } else {
+                            return self.hide();
+                        }
+                    }
+                    Key::Character(c) if mods.control() && c.as_str().eq_ignore_ascii_case("f") => return self.open_search(),
+                    _ => {}
+                }
+            }
+            Message::Page(m) => {
+                let task = self.pages.update(m, &mut self.ctx).map(|m| cosmic::Action::App(Message::Page(m)));
+                return match self.ctx.goto.take() {
+                    Some(s) => Task::batch([task, self.go(s, true)]),
+                    None => task,
+                };
+            }
+            Message::Instance(req) => match req {
+                Request::Open(id) => return self.show(Section::from_id(&id)),
+                Request::Close => return self.hide(),
+                Request::Status => {}
+            },
+            Message::Palette(p) => {
+                let flip = p.dark != self.ctx.look.dark || p.dark != cosmic::theme::active().cosmic().is_dark;
+                self.ctx.look = Look::new(p.dark, p.accent);
+                if flip {
+                    let theme = if p.dark { cosmic::theme::system_dark() } else { cosmic::theme::system_light() };
+                    return cosmic::command::set_theme(theme);
+                }
+            }
+            Message::StoreChanged => {
+                if let Err(e) = self.ctx.store.reload() {
+                    log::warn!("{e}");
+                }
+                self.refresh_look();
+            }
+            Message::Lights(e) => match self.lights.update(e) {
+                Some(lume_ui::lights::Light::Close) => return self.hide(),
+                Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
+                Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
+                None => {}
+            },
+            Message::SelectOpen(req) => {
+                let Some(parent) = self.win else {
+                    return Task::none();
+                };
+                let close_old = self.close_select_popup();
+                let popup_id = window::Id::unique();
+                let settings = select::popup_settings(parent, popup_id, &req);
+                let initial_sel = req.selected;
+                let active_id = req.select_id;
+                let state = select::PopupState::new(popup_id, req);
+                let scroll_task = initial_sel.map_or_else(Task::none, |idx| {
+                    iced::widget::scrollable::scroll_to(
+                        state.scroll_id.clone(),
+                        iced::widget::scrollable::AbsoluteOffset {
+                            x: Some(0.0),
+                            y: Some(state.scroll_offset_for(idx)),
+                        },
+                    )
+                });
+                select::set_active_select(Some(active_id));
+                self.select_popup = Some(state);
+                let open = cosmic::iced::platform_specific::shell::commands::popup::get_popup(settings);
+                return Task::batch([close_old, open.chain(scroll_task)]);
+            }
+            Message::SelectHover(hovered) => {
+                if let Some(pop) = &mut self.select_popup {
+                    pop.hovered = hovered;
+                }
+            }
+            Message::SelectPick(idx) => {
+                select::set_active_select(None);
+                if let Some(pop) = self.select_popup.take() {
+                    select::put_result(pop.select_id, idx);
+                    let close = cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(pop.id);
+                    if let Some(parent) = self.win {
+                        return Task::batch([close, window::gain_focus(parent)]);
+                    }
+                    return close;
+                }
+            }
+            Message::SelectClose => {
+                return self.close_select_popup();
+            }
+            Message::Scale(scale) => {
+                lume_ui::scroll::set_display_scale(scale);
+            }
+            Message::Frame => {
+                if let Some(i) = self.demo_scroll {
+                    return self.update(Message::Demo(Demo::Scroll(i)));
+                }
+            }
+            Message::Demo(step) => match step {
+                Demo::Page(i) if i < DEMO_PAGES.len() => {
+                    profile::mark("page");
+                    return Task::batch([self.go(DEMO_PAGES[i], true), later(700, Message::Demo(Demo::Page(i + 1)))]);
+                }
+                Demo::Page(_) => {
+                    profile::mark("scroll-start");
+                    self.demo_scroll = Some(0);
+                }
+                Demo::Scroll(i) if i < DEMO_SCROLL_STEPS => {
+                    let dy = if i < DEMO_SCROLL_STEPS / 2 { 9.0 } else { -9.0 };
+                    let by = iced::widget::scrollable::scroll_by(
+                        PAGE_SCROLL.clone(),
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: dy },
+                    );
+                    self.demo_scroll = Some(i + 1);
+                    return by;
+                }
+                Demo::Scroll(_) => {
+                    self.demo_scroll = None;
+                    profile::mark("scroll-end");
+                    return later(300, Message::Demo(Demo::End));
+                }
+                Demo::End => {
+                    profile::flush();
+                    // The bench waits for the process to end.
+                    return iced::exit();
+                }
+            },
+            Message::Nop => {}
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        // No main window: the window goes through view_window.
+        widget::Space::new().into()
+    }
+
+    fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if let Some(pop) = &self.select_popup
+            && pop.id == id
+        {
+            let shell_opacity = self.ctx.store.f64("shell_opacity", 1.0).clamp(0.5, 1.0) as f32;
+            let blur_enabled = self.ctx.store.bool("blur_enabled", false);
+            return select::popup_view(pop, &self.ctx.look, shell_opacity, blur_enabled, Message::SelectHover, Message::SelectPick);
+        }
+        if self.win != Some(id) {
+            return widget::Space::new().into();
+        }
+        profile::mark("view");
+        let look = self.ctx.look;
+        let main: Element<'_, Message> = widget::container(
+            widget::row::with_children(vec![self.sidebar(), self.content()]).width(Length::Fill).height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(look.content_bg)),
+            text_color: Some(look.fg),
+            ..Default::default()
+        })))
+        .into();
+        profile::mark("view-end");
+        let main = match profile::demo_pointer() {
+            Some(at) => widgets::demo_pointer(main, at),
+            None => main,
+        };
+        let main: Element<'_, Message> = if self.select_popup.is_some() {
+            Stack::new()
+                .push(main)
+                .push(
+                    widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
+                        .on_press(Message::SelectClose)
+                        .on_right_press(Message::SelectClose)
+                        .on_middle_press(Message::SelectClose)
+                        .on_scroll(|_| Message::Nop),
+                )
+                .into()
+        } else {
+            main
+        };
+        // Draw marks around the whole window: under it and over it.
+        let main: Element<'_, Message> = if profile::on() {
+            Stack::new()
+                .push(main)
+                .push(profile::probe("layout-end", "draw-end"))
+                .push_under(profile::probe("layout", "draw-start"))
+                .into()
+        } else {
+            main
+        };
+        main
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            Subscription::run(instance::requests).map(Message::Instance),
+            Subscription::run(store_changes),
+            lume_ui::theme::subscription().map(Message::Palette),
+            lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
+            if self.select_popup.is_some() {
+                event::listen_with(|event, _, _| match event {
+                    Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                        Some(Message::Key(key, modifiers))
+                    }
+                    _ => None,
+                })
+            } else {
+                event::listen_with(|event, status, _| match (event, status) {
+                    (Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }), event::Status::Ignored) => {
+                        Some(Message::Key(key, modifiers))
+                    }
+                    // Esc must also leave the search field, which captures keys.
+                    (Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), modifiers, .. }), _) => {
+                        Some(Message::Key(Key::Named(Named::Escape), modifiers))
+                    }
+                    _ => None,
+                })
+            },
+            // The compositor's close (Super+Q, the title bar's ×, or popup_done): with
+            // exit_on_close_request off, libcosmic hands on_close_requested
+            // only the surface's end, never this request.
+            event::listen_with(|event, _, id| match event {
+                Event::Window(window::Event::CloseRequested | window::Event::Closed) => Some(Message::CloseRequested(id)),
+                Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
+                _ => None,
+            }),
+            if self.animating() { window::frames().map(|_| Message::Frame) } else { Subscription::none() },
+            // Hidden, the pages cost nothing.
+            if self.win.is_some() { self.pages.subscription(self.section).map(Message::Page) } else { Subscription::none() },
+            if self.win.is_some() { Subscription::run(select::requests).map(Message::SelectOpen) } else { Subscription::none() },
+        ])
+    }
+}

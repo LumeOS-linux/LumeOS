@@ -1,0 +1,27 @@
+[package]
+name = "lume-files"
+description = "lume files: lume frontend over the COSMIC Files backend (scanning, file operations, mime apps, thumbnails, mounts, trash)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+cosmic-files.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "time"] }
+log.workspace = true
+lume-ui.workspace = true
+# Set Desktop Picture: the Settings' Wallpapers page's way (wallpaper.sh).
+lume-settings-core = { path = "../../crates/lume-settings-core" }
+compio = { version = "0.19", default-features = false, features = ["runtime"] }
+notify-debouncer-full = "0.7"
+dirs = "7"
+open = "5"
+url = "2"
+rustix = { version = "1", features = ["fs"] }
+# The icons with their shadow composed (icons.rs): the version iced draws with.
+resvg = { version = "0.45", default-features = false }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

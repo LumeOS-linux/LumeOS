@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Browse and manage files
+Icon=system-file-manager
+Exec=lume-files %U
+Terminal=false
+MimeType=inode/directory;x-scheme-handler/file;
+Categories=System;FileManager;
+StartupNotify=true
+StartupWMClass=org.lumeos.Files

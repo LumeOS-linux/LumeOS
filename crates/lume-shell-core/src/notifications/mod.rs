@@ -1,0 +1,314 @@
+//! The notification daemon (`org.freedesktop.Notifications`) and the
+//! shell's view of it: the history, the app each notification belongs to,
+//! the history grouped by app and the toasts, one pill per app.
+//!
+//! The port of the QML shell's `services/Notifications.qml`. The pieces:
+//! - [`apps`]: WHICH APP a notification came from (desktop entries, Chromium
+//!   web apps by the site's host, PWAs, the TMPDIR tag) and the text helpers;
+//! - [`model`]: the history and the toasts as plain data, no I/O, tested;
+//! - `server`: the D-Bus side, which feeds the model and runs its effects;
+//! - [`activate`]: a click takes you to the app's window.
+//!
+//! WHICH APP is not what the fields say: almost every notification here
+//! comes from a Chromium web app (`--app=` launchers), all of them sent as
+//! app_name "Google Chrome" with Chrome's temp logo. Advertising the
+//! `x-kde-origin-name` capability makes Chromium send the site's host as a
+//! hint; the host maps to the installed web app through its StartupWMClass.
+//! That resolved key groups toasts and history and is what per-app muting
+//! (`muted_apps` in the shell's settings) stores.
+
+pub mod activate;
+pub mod apps;
+pub mod model;
+mod server;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{mpsc, watch};
+
+pub use server::{Handle, Options, start};
+
+/// The shell's notification service, for the bar's `services!` list, which
+/// subscribes to it only while settings.json `rust_owns` lists the
+/// `notifications` piece (docs/pieces.md): the server on the real bus name,
+/// queued until the QML shell lets go, with the Settings mirror. Dropping
+/// the receiver (the piece handed back) stops it and releases the name.
+/// `LUME_NOTIFICATIONS_BUS` runs it on another name instead, to preview
+/// beside the QML server (`gdbus call --dest <name>`; notify-send does not
+/// reach it), without the mirror.
+pub fn spawn() -> watch::Receiver<State> {
+    let opts = match std::env::var("LUME_NOTIFICATIONS_BUS") {
+        Ok(name) if !name.is_empty() => Options { bus_name: name, mirror: None },
+        _ => Options::default(),
+    };
+    let handle = start(opts);
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    *live = Some(Live { out: handle.out.clone(), commands: handle.commands.clone() });
+    handle.state
+}
+
+/// The running service's ends for frontends; a sender keeps nothing alive.
+struct Live {
+    out: watch::Sender<State>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
+/// Another receiver of the service [`spawn`] started (None before it, or
+/// once it stopped): a frontend that must act on changes, not only draw
+/// them. Holding it keeps the server running: drop it with the piece.
+pub fn watch() -> Option<watch::Receiver<State>> {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.as_ref().map(|l| l.out.subscribe())
+}
+
+/// The server behind `out` stopped: frontends find none until the next start.
+pub(crate) fn stopped(out: &watch::Sender<State>) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if live.as_ref().is_some_and(|l| l.out.same_channel(out)) {
+        *live = None;
+    }
+}
+
+/// A frontend's request to the service started by [`spawn`] (nothing when it
+/// does not run).
+pub fn send(cmd: Command) {
+    if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = live.commands.send(cmd);
+    }
+}
+
+/// A notification's id in the history. The server's ids are positive (u32);
+/// a FROZEN copy (what the history keeps of a notification the app closed
+/// or replaced) has a negative one, never handed out by the server.
+pub type Id = i64;
+
+/// A hint's value, as far as the shell reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hint {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+    /// Anything else (byte arrays, structs): present, not read.
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Urgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
+}
+
+impl Urgency {
+    pub fn from_byte(b: u8) -> Urgency {
+        match b {
+            0 => Urgency::Low,
+            2 => Urgency::Critical,
+            _ => Urgency::Normal,
+        }
+    }
+}
+
+/// The sender's picture (an avatar, a site's image, a screenshot): the
+/// `image-data` / `image-path` hints, else the legacy `icon_data`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Image {
+    #[default]
+    None,
+    /// An image file (an `image-path` that is a path or a file:// URL).
+    File(PathBuf),
+    /// An `image-path` that is a themed icon name (libnotify's `-i name`).
+    Icon(String),
+    /// RGBA, straight alpha.
+    Pixels { width: u32, height: u32, rgba: Arc<Vec<u8>> },
+}
+
+/// The app a notification belongs to, resolved once on arrival
+/// (`apps::Index::info`, the QML's `info(n)`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AppInfo {
+    /// Groups the toasts and the history; what `muted_apps` stores.
+    pub key: String,
+    pub name: String,
+    /// An `Icon=` value: a theme icon name or an absolute path.
+    pub icon: String,
+    /// The site's host, for a browser notification; empty otherwise.
+    pub host: String,
+    /// The desktop entry, when one was found (focus and launch read it).
+    pub entry: Option<Arc<apps::Entry>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Notification {
+    pub id: Id,
+    pub app_name: String,
+    /// As sent (a theme name, a path or a file:// URL).
+    pub app_icon: String,
+    pub summary: String,
+    /// As sent: may carry markup and, from a browser that ignored the
+    /// origin hint, the host as its first line. Pills read `apps::plain_body`.
+    pub body: String,
+    /// The `desktop-entry` hint, without ".desktop".
+    pub desktop_entry: String,
+    /// (identifier, label) pairs, in the order sent.
+    pub actions: Vec<(String, String)>,
+    pub hints: BTreeMap<String, Hint>,
+    pub urgency: Urgency,
+    /// Toast only: never enters the history.
+    pub transient: bool,
+    /// Survives its action being invoked (otherwise invoking closes it).
+    pub resident: bool,
+    pub image: Image,
+    /// How long its toast stays, ms, as the app asked; 0 or less: the
+    /// shell's default (5 s).
+    pub expire_timeout: i32,
+    /// Arrival, ms since the Unix epoch; a replace with new text gets a new one.
+    pub received_at: i64,
+    /// A frozen copy: the app closed it (or replaced its text). No actions
+    /// reach the app any more; clicking it still focuses the app's window.
+    pub frozen: bool,
+    pub app: AppInfo,
+}
+
+impl Notification {
+    pub fn hint_str(&self, k: &str) -> Option<&str> {
+        match self.hints.get(k) {
+            Some(Hint::Str(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn hint_bool(&self, k: &str) -> bool {
+        matches!(self.hints.get(k), Some(Hint::Bool(true)))
+    }
+
+    /// The shell's screenshot results (common/Shot.qml): "image", "text",
+    /// "error"; "" for everything else.
+    pub fn shot_kind(&self) -> &str {
+        if self.app_name == "Screenshot" { self.hint_str("x-lume-shot").unwrap_or("") } else { "" }
+    }
+
+    /// The file of an image screenshot result.
+    pub fn shot_path(&self) -> &str {
+        if self.shot_kind() == "image" { self.hint_str("image-path").unwrap_or("") } else { "" }
+    }
+
+    /// A screenshot saved to its folder (not the runtime copy).
+    pub fn shot_saved(&self) -> bool {
+        !self.shot_path().is_empty() && self.hint_bool("x-lume-shot-saved")
+    }
+
+    /// "#RRGGBB" of a colour picker result; None for everything else.
+    pub fn color(&self) -> Option<String> {
+        if self.app_name != "Color Picker" {
+            return None;
+        }
+        let c = self.hint_str("x-lume-color")?;
+        (c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()))
+            .then(|| c.to_ascii_uppercase())
+    }
+
+    /// An entry the shell posted for itself (common/Notifs.qml).
+    pub fn is_local(&self) -> bool {
+        self.hint_str("x-lume-local").is_some_and(|s| !s.is_empty())
+    }
+
+    /// What decides a re-toast on replace: summary and body.
+    pub fn text_key(&self) -> String {
+        format!("{}\u{0}{}", self.summary, self.body)
+    }
+}
+
+/// One toast pill: one app's notifications, newest first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Popup {
+    pub key: String,
+    /// The monitor it shows on: the one focused when the app last notified.
+    pub screen: String,
+    /// Newest first, at most 20.
+    pub members: Vec<Arc<Notification>>,
+    /// How many joined the pill (not capped).
+    pub count: u32,
+    /// When it last got one (ms): eviction picks the least recently active.
+    pub touched: i64,
+}
+
+/// One history group: an app's notifications, newest first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub key: String,
+    pub name: String,
+    pub icon: String,
+    pub members: Vec<Arc<Notification>>,
+}
+
+/// Everything the frontends read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct State {
+    /// The server holds its bus name (another daemon may own it).
+    pub owner: bool,
+    /// Do not disturb: no toasts (the history still fills). In memory only.
+    pub dnd: bool,
+    /// A screen freeze is up: screenshot results go to the history only.
+    pub shot_toasts_held: bool,
+    /// The history, newest first, at most 50.
+    pub list: Vec<Arc<Notification>>,
+    /// The toasts, newest app first, at most 3.
+    pub popups: Vec<Popup>,
+    /// Per popup key, the screens holding it open (hovered or expanded).
+    pub holds: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl State {
+    /// The history grouped by app, ordered by each group's newest member.
+    pub fn groups(&self) -> Vec<Group> {
+        let mut out: Vec<Group> = Vec::new();
+        for n in &self.list {
+            match out.iter_mut().find(|g| g.key == n.app.key) {
+                Some(g) => g.members.push(n.clone()),
+                None => out.push(Group {
+                    key: n.app.key.clone(),
+                    name: n.app.name.clone(),
+                    icon: n.app.icon.clone(),
+                    members: vec![n.clone()],
+                }),
+            }
+        }
+        out
+    }
+
+    pub fn is_held(&self, key: &str) -> bool {
+        self.holds.get(key).is_some_and(|s| !s.is_empty())
+    }
+}
+
+/// What the frontends ask of the service.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// The X of one notification: out of the history and its toast, and
+    /// closed on the server.
+    Dismiss(Id),
+    /// The X of a history group.
+    DismissGroup(String),
+    ClearAll,
+    /// A click: the "default" action, then the app's window is focused.
+    Activate(Id),
+    /// One of the notification's own buttons.
+    InvokeAction(Id, String),
+    SetDnd(bool),
+    /// A toast pill goes (its notifications stay in the history).
+    DismissPopup(String),
+    /// One notification leaves its pill only (the expanded pill's X).
+    DropPopupMember(String, Id),
+    /// A screen's toast is being read (hovered or expanded) or not.
+    HoldPopup { key: String, screen: String, held: bool },
+    /// A screen freeze starts or ends (Shot): screenshot toasts held back.
+    HoldShotToasts(bool),
+    /// The results that name this file (the runtime copy was overwritten).
+    DismissShotsOf(String),
+}

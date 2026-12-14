@@ -1,0 +1,826 @@
+//! The D-Bus side: `org.freedesktop.Notifications` on the session bus (or a
+//! private one), feeding the model and running its effects.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use serde::Serialize;
+use tokio::sync::{mpsc, watch};
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::{OwnedValue, Value};
+
+use crate::hypr::publish;
+
+use super::model::{CLOSED, Effect, Model};
+use super::{Command, Hint, Image, Notification, State, Urgency, activate, apps};
+
+const PATH: &str = "/org/freedesktop/Notifications";
+
+/// Capabilities advertised to senders. Chromium requires `body` and `actions`
+/// to use D-Bus notifications at all, and `x-kde-origin-name` makes it attach
+/// the site's host as a hint.
+const CAPABILITIES: &[&str] = &["body", "body-markup", "actions", "icon-static", "x-kde-origin-name"];
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The bus name to own. The real one belongs to the QML shell until the
+    /// switch: tests use another.
+    pub bus_name: String,
+    /// The mirror the Settings app reads ({dnd, apps}); None writes none.
+    pub mirror: Option<PathBuf>,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+        Options {
+            bus_name: "org.freedesktop.Notifications".into(),
+            mirror: Some(PathBuf::from(format!("{runtime}/lumeos-notif-state.json"))),
+        }
+    }
+}
+
+pub struct Handle {
+    /// The service's state. The server runs while a receiver of it (this one
+    /// or a [`Handle::watch`] clone) is alive; the last one dropped stops it
+    /// and lets go of its bus name.
+    pub state: watch::Receiver<State>,
+    pub commands: mpsc::UnboundedSender<Command>,
+    /// Screenshot notifications clicked by the user: path to open.
+    pub shot_open: mpsc::UnboundedReceiver<String>,
+    /// Hands out more receivers without keeping the server alive itself.
+    pub out: watch::Sender<State>,
+}
+
+/// Starts the notification server on the caller's tokio runtime. It stops
+/// when every receiver of `Handle::state` is gone: its tasks end, the bus
+/// name is released (the QML shell, queued, takes it back).
+pub fn start(opts: Options) -> Handle {
+    // Inside: the model's publications (the mirror reads them). Outside: a
+    // copy for the frontends, whose receivers alone keep the server alive.
+    let (tx, mut inner) = watch::channel(State::default());
+    let (out, state) = watch::channel(State::default());
+    let (commands, cmd_rx) = mpsc::unbounded_channel();
+    let (shot_tx, shot_open) = mpsc::unbounded_channel();
+
+    let model = Arc::new(Mutex::new(Model::new()));
+    let active_conn: Arc<Mutex<Option<zbus::Connection>>> = Arc::new(Mutex::new(None));
+
+    let mut tasks = Vec::new();
+    if let Some(path) = opts.mirror.clone() {
+        let mirror_rx = tx.subscribe();
+        tasks.push(tokio::spawn(mirror_loop(path, mirror_rx)));
+    }
+    {
+        let model = model.clone();
+        let tx = tx.clone();
+        let shot_tx = shot_tx.clone();
+        let active_conn = active_conn.clone();
+        tasks.push(tokio::spawn(command_loop(cmd_rx, model, tx, shot_tx, active_conn)));
+    }
+    let bus_name = opts.bus_name.clone();
+    tasks.push(tokio::spawn(dbus_loop(opts.bus_name, model, tx, shot_tx, active_conn.clone())));
+
+    // The bridge: copies the state out and, once nobody reads it, stops
+    // everything and gives the name back at once (not when the bus notices
+    // the socket closing).
+    let bridge = out.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = bridge.closed() => break,
+                res = inner.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    bridge.send_replace(inner.borrow_and_update().clone());
+                }
+            }
+        }
+        super::stopped(&bridge);
+        for t in &tasks {
+            t.abort();
+        }
+        let conn = active_conn.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(conn) = conn {
+            if let Err(err) = conn.release_name(bus_name.as_str()).await {
+                log::warn!("notifications release {bus_name}: {err}");
+            }
+            let _ = conn.object_server().remove::<NotificationServer, _>(PATH).await;
+        }
+        log::info!("notifications: server stopped, {bus_name} released");
+    });
+
+    Handle { state, commands, shot_open, out }
+}
+
+// ===== D-Bus interface =====
+
+struct NotificationServer {
+    model: Arc<Mutex<Model>>,
+    index: Arc<apps::Index>,
+    tx: watch::Sender<State>,
+    shot_tx: mpsc::UnboundedSender<String>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl NotificationServer {
+    fn get_capabilities(&self) -> Vec<&'static str> {
+        CAPABILITIES.to_vec()
+    }
+
+    fn get_server_information(&self) -> (&'static str, &'static str, &'static str, &'static str) {
+        ("lumeos", "lume", env!("CARGO_PKG_VERSION"), "1.2")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn notify(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        app_name: String,
+        replaces_id: u32,
+        app_icon: String,
+        summary: String,
+        body: String,
+        actions: Vec<String>,
+        hints: HashMap<String, OwnedValue>,
+        expire_timeout: i32,
+    ) -> u32 {
+        let mut n = build_notification(app_name, app_icon, summary, body, actions, &hints);
+        n.expire_timeout = expire_timeout;
+        n.app = self.index.info(&n);
+        let muted = muted_apps();
+        let screen = focused_monitor().await;
+        let now = now_ms();
+        let (id, fx) = {
+            let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            m.notify(n, replaces_id, now, &muted, &screen)
+        };
+        run_effects(Some(conn), &self.shot_tx, fx).await;
+        publish_current(&self.model, &self.tx);
+        id
+    }
+
+    async fn close_notification(&self, #[zbus(connection)] conn: &zbus::Connection, id: u32) {
+        let fx = {
+            let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            m.close(id, CLOSED)
+        };
+        run_effects(Some(conn), &self.shot_tx, fx).await;
+        publish_current(&self.model, &self.tx);
+    }
+
+    #[zbus(signal)]
+    async fn notification_closed(emitter: &SignalEmitter<'_>, id: u32, reason: u32) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn action_invoked(emitter: &SignalEmitter<'_>, id: u32, action_key: &str) -> zbus::Result<()>;
+}
+
+// ===== tasks =====
+
+async fn dbus_loop(
+    bus_name: String,
+    model: Arc<Mutex<Model>>,
+    tx: watch::Sender<State>,
+    shot_tx: mpsc::UnboundedSender<String>,
+    active_conn: Arc<Mutex<Option<zbus::Connection>>>,
+) {
+    let index = Arc::new(tokio::task::spawn_blocking(apps::Index::load).await.unwrap_or_default());
+
+    loop {
+        let conn = match zbus::Connection::session().await {
+            Ok(c) => c,
+            Err(err) => {
+                log::warn!("notifications session bus: {err}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+
+        let iface = NotificationServer {
+            model: model.clone(),
+            index: index.clone(),
+            tx: tx.clone(),
+            shot_tx: shot_tx.clone(),
+        };
+        // Serve the object BEFORE requesting the bus name so calls arriving
+        // the moment ownership transfers never hit an empty object server.
+        if let Err(err) = conn.object_server().at(PATH, iface).await {
+            log::warn!("notifications serve {PATH}: {err}");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+
+        let dbus = match zbus::fdo::DBusProxy::new(&conn).await {
+            Ok(p) => p,
+            Err(err) => {
+                log::warn!("notifications DBusProxy: {err}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        // Subscribe before RequestName so an immediate NameAcquired cannot be missed.
+        let (mut acquired, mut lost) = match (dbus.receive_name_acquired().await, dbus.receive_name_lost().await) {
+            (Ok(a), Ok(l)) => (a, l),
+            (Err(err), _) | (_, Err(err)) => {
+                log::warn!("notifications name streams: {err}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+
+        *active_conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
+
+        // Queue without DoNotQueue and without ReplaceExisting: wait quietly
+        // until the current owner (e.g. Quickshell) lets go.
+        let flags = std::iter::empty::<zbus::fdo::RequestNameFlags>().collect();
+        match conn.request_name_with_flags(bus_name.as_str(), flags).await {
+            Ok(reply) => {
+                let owned = matches!(
+                    reply,
+                    zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner
+                );
+                set_owner(&model, &tx, owned);
+            }
+            Err(err) => {
+                log::warn!("notifications request_name {bus_name}: {err}");
+                *active_conn.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                set_owner(&model, &tx, false);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        }
+
+        loop {
+            tokio::select! {
+                msg = acquired.next() => match msg {
+                    Some(sig) => {
+                        if let Ok(args) = sig.args() && args.name.as_str() == bus_name {
+                            set_owner(&model, &tx, true);
+                        }
+                    }
+                    None => break,
+                },
+                msg = lost.next() => match msg {
+                    Some(sig) => {
+                        if let Ok(args) = sig.args() && args.name.as_str() == bus_name {
+                            set_owner(&model, &tx, false);
+                        }
+                    }
+                    None => break,
+                },
+            }
+        }
+
+        *active_conn.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        set_owner(&model, &tx, false);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn command_loop(
+    mut rx: mpsc::UnboundedReceiver<Command>,
+    model: Arc<Mutex<Model>>,
+    tx: watch::Sender<State>,
+    shot_tx: mpsc::UnboundedSender<String>,
+    active_conn: Arc<Mutex<Option<zbus::Connection>>>,
+) {
+    while let Some(cmd) = rx.recv().await {
+        let now = now_ms();
+        let fx = {
+            let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
+            m.command(cmd, now)
+        };
+        let conn = active_conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        run_effects(conn.as_ref(), &shot_tx, fx).await;
+        publish_current(&model, &tx);
+    }
+}
+
+async fn run_effects(
+    conn: Option<&zbus::Connection>,
+    shot_tx: &mpsc::UnboundedSender<String>,
+    fx: Vec<Effect>,
+) {
+    if fx.is_empty() {
+        return;
+    }
+    let emitter = conn.and_then(|c| {
+        SignalEmitter::new(c, PATH)
+            .map_err(|err| log::warn!("notifications signal emitter: {err}"))
+            .ok()
+    });
+    for effect in fx {
+        match effect {
+            Effect::Closed { id, reason } => {
+                if let Some(em) = &emitter
+                    && let Err(err) = NotificationServer::notification_closed(em, id, reason).await
+                {
+                    log::warn!("notifications NotificationClosed({id}, {reason}): {err}");
+                }
+            }
+            Effect::ActionInvoked { id, action } => {
+                if let Some(em) = &emitter
+                    && let Err(err) = NotificationServer::action_invoked(em, id, &action).await
+                {
+                    log::warn!("notifications ActionInvoked({id}, {action}): {err}");
+                }
+            }
+            Effect::Focus(target) => {
+                // Delay a beat so the app switches its tab/view first.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    activate::focus(target).await;
+                });
+            }
+            Effect::ShotOpen(path) => {
+                let _ = shot_tx.send(path);
+            }
+        }
+    }
+}
+
+fn publish_current(model: &Mutex<Model>, tx: &watch::Sender<State>) {
+    let m = model.lock().unwrap_or_else(|e| e.into_inner());
+    publish(tx, m.state());
+}
+
+fn set_owner(model: &Mutex<Model>, tx: &watch::Sender<State>, owner: bool) {
+    let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
+    m.set_owner(owner);
+    publish(tx, m.state());
+}
+
+// ===== settings mirror =====
+
+#[derive(Serialize)]
+struct Mirror {
+    dnd: bool,
+    apps: Vec<MirrorApp>,
+}
+
+#[derive(Serialize)]
+struct MirrorApp {
+    key: String,
+    name: String,
+    icon: String,
+}
+
+fn mirror_text(state: &State) -> String {
+    let mirror = Mirror {
+        dnd: state.dnd,
+        apps: state
+            .groups()
+            .into_iter()
+            .map(|g| MirrorApp { key: g.key, name: g.name, icon: g.icon })
+            .collect(),
+    };
+    let mut s = serde_json::to_string(&mirror).unwrap_or_default();
+    s.push('\n');
+    s
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+fn write_mirror(path: &Path, text: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        log::warn!("notifications mirror mkdir {}: {err}", parent.display());
+        return;
+    }
+    let tmp = tmp_path(path);
+    if let Err(err) = std::fs::write(&tmp, text) {
+        log::warn!("notifications mirror write {}: {err}", tmp.display());
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        log::warn!("notifications mirror rename {}: {err}", path.display());
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Writes `{dnd, apps}` atomically once at start and on every change,
+/// debounced over 300 ms, with no timer running at rest.
+async fn mirror_loop(path: PathBuf, mut rx: watch::Receiver<State>) {
+    let mut last: Option<String> = None;
+    let mut pending = mirror_text(&rx.borrow_and_update());
+
+    loop {
+        let mut deadline = Box::pin(tokio::time::sleep(Duration::from_millis(300)));
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    if last.as_deref() != Some(pending.as_str()) {
+                        write_mirror(&path, &pending);
+                        last = Some(pending.clone());
+                    }
+                    break;
+                }
+                res = rx.changed() => {
+                    if res.is_err() {
+                        if last.as_deref() != Some(pending.as_str()) {
+                            write_mirror(&path, &pending);
+                        }
+                        return;
+                    }
+                    let next = mirror_text(&rx.borrow_and_update());
+                    if next != pending {
+                        pending = next;
+                        deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(300));
+                    }
+                }
+            }
+        }
+
+        loop {
+            if rx.changed().await.is_err() {
+                return;
+            }
+            let next = mirror_text(&rx.borrow_and_update());
+            if last.as_deref() != Some(next.as_str()) {
+                pending = next;
+                break;
+            }
+        }
+    }
+}
+
+// ===== Notify parsing =====
+
+fn build_notification(
+    app_name: String,
+    app_icon: String,
+    summary: String,
+    body: String,
+    actions: Vec<String>,
+    raw_hints: &HashMap<String, OwnedValue>,
+) -> Notification {
+    let mut pairs = Vec::with_capacity(actions.len() / 2);
+    let mut it = actions.into_iter();
+    while let (Some(k), Some(v)) = (it.next(), it.next()) {
+        pairs.push((k, v));
+    }
+
+    let hints: BTreeMap<String, Hint> = raw_hints.iter().map(|(k, v)| (k.clone(), hint_from_value(v))).collect();
+
+    let urgency = match hints.get("urgency") {
+        Some(Hint::Int(n)) => u8::try_from(*n).map(Urgency::from_byte).unwrap_or(Urgency::Normal),
+        _ => Urgency::Normal,
+    };
+
+    let desktop_entry = match hints.get("desktop-entry") {
+        Some(Hint::Str(s)) => strip_desktop(s),
+        _ => String::new(),
+    };
+
+    let transient = hint_flag(&hints, "transient");
+    let resident = hint_flag(&hints, "resident");
+    let image = parse_image(raw_hints);
+
+    Notification {
+        app_name,
+        app_icon,
+        summary,
+        body,
+        desktop_entry,
+        actions: pairs,
+        hints,
+        urgency,
+        transient,
+        resident,
+        image,
+        ..Notification::default()
+    }
+}
+
+fn unwrap_value<'a>(mut v: &'a Value<'a>) -> &'a Value<'a> {
+    while let Value::Value(inner) = v {
+        v = inner;
+    }
+    v
+}
+
+fn hint_from_value(v: &Value<'_>) -> Hint {
+    match unwrap_value(v) {
+        Value::Str(s) => Hint::Str(s.to_string()),
+        Value::Bool(b) => Hint::Bool(*b),
+        Value::U8(n) => Hint::Int(*n as i64),
+        Value::I16(n) => Hint::Int(*n as i64),
+        Value::U16(n) => Hint::Int(*n as i64),
+        Value::I32(n) => Hint::Int(*n as i64),
+        Value::U32(n) => Hint::Int(*n as i64),
+        Value::I64(n) => Hint::Int(*n),
+        Value::U64(n) => Hint::Int(i64::try_from(*n).unwrap_or(i64::MAX)),
+        _ => Hint::Other,
+    }
+}
+
+fn hint_flag(hints: &BTreeMap<String, Hint>, key: &str) -> bool {
+    match hints.get(key) {
+        Some(Hint::Bool(b)) => *b,
+        Some(Hint::Int(n)) => *n != 0,
+        _ => false,
+    }
+}
+
+fn strip_desktop(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 8 && b[b.len() - 8..].eq_ignore_ascii_case(b".desktop") {
+        s[..s.len() - 8].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_image(raw: &HashMap<String, OwnedValue>) -> Image {
+    raw.get("image-data")
+        .and_then(|v| parse_pixels(v))
+        .or_else(|| raw.get("image_data").and_then(|v| parse_pixels(v)))
+        .or_else(|| raw.get("image-path").and_then(|v| parse_image_path(v)))
+        .or_else(|| raw.get("image_path").and_then(|v| parse_image_path(v)))
+        .or_else(|| raw.get("icon_data").and_then(|v| parse_pixels(v)))
+        .unwrap_or(Image::None)
+}
+
+fn parse_pixels(v: &Value<'_>) -> Option<Image> {
+    let Value::Structure(s) = unwrap_value(v) else { return None };
+    let [w, h, stride, has_alpha, bits, channels, data] = s.fields() else { return None };
+    let (Value::I32(w), Value::I32(h), Value::I32(stride)) = (unwrap_value(w), unwrap_value(h), unwrap_value(stride))
+    else {
+        return None;
+    };
+    let Value::Bool(has_alpha) = unwrap_value(has_alpha) else { return None };
+    let (Value::I32(bits), Value::I32(channels)) = (unwrap_value(bits), unwrap_value(channels)) else { return None };
+    let Value::Array(arr) = unwrap_value(data) else { return None };
+    let mut bytes = Vec::with_capacity(arr.len());
+    for elem in arr.inner() {
+        let Value::U8(b) = unwrap_value(elem) else { return None };
+        bytes.push(*b);
+    }
+    pixels_to_rgba(*w, *h, *stride, *has_alpha, *bits, *channels, &bytes)
+}
+
+fn pixels_to_rgba(
+    width: i32,
+    height: i32,
+    rowstride: i32,
+    has_alpha: bool,
+    bits: i32,
+    channels: i32,
+    data: &[u8],
+) -> Option<Image> {
+    if width <= 0 || height <= 0 || rowstride <= 0 || bits != 8 {
+        return None;
+    }
+    // Reject absurd dimensions before allocating.
+    if width > 8192 || height > 8192 {
+        return None;
+    }
+    if !matches!((channels, has_alpha), (3, false) | (4, true) | (4, false)) {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let stride = rowstride as usize;
+    let ch = channels as usize;
+    let row_bytes = w.checked_mul(ch)?;
+    if stride < row_bytes {
+        return None;
+    }
+    // GdkPixbuf allows the last row to omit trailing rowstride padding.
+    let min_len = (h - 1).checked_mul(stride)?.checked_add(row_bytes)?;
+    if data.len() < min_len {
+        return None;
+    }
+    let out_len = w.checked_mul(h)?.checked_mul(4)?;
+    let mut rgba = Vec::with_capacity(out_len);
+    for y in 0..h {
+        let start = y * stride;
+        let row = &data[start..start + row_bytes];
+        match (ch, has_alpha) {
+            (4, true) => rgba.extend_from_slice(row),
+            (4, false) => {
+                for px in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            (3, false) => {
+                for px in row.chunks_exact(3) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Some(Image::Pixels { width: width as u32, height: height as u32, rgba: Arc::new(rgba) })
+}
+
+fn parse_image_path(v: &Value<'_>) -> Option<Image> {
+    let Value::Str(s) = unwrap_value(v) else { return None };
+    let s = s.as_str();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+        let rest = &s[7..];
+        let rest = rest.strip_prefix("localhost").filter(|r| r.starts_with('/')).unwrap_or(rest);
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(Image::File(percent_decode_path(rest)));
+    }
+    if s.starts_with('/') {
+        return Some(Image::File(PathBuf::from(s)));
+    }
+    Some(Image::Icon(s.to_string()))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(s: &str) -> PathBuf {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+// ===== environment helpers =====
+
+fn muted_apps() -> Vec<String> {
+    crate::shell::settings()
+        .and_then(|v| v.get("muted_apps")?.as_array().cloned())
+        .map(|a| a.into_iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+async fn focused_monitor() -> String {
+    let Ok(raw) = crate::hypr::request("j/monitors").await else { return String::new() };
+    let Ok(list) = serde_json::from_str::<Vec<crate::hypr::Monitor>>(&raw) else { return String::new() };
+    list.into_iter().find(|m| m.focused).map(|m| m.name).unwrap_or_default()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifications::AppInfo;
+    use zbus::zvariant::StructureBuilder;
+
+    fn owned<T: Into<Value<'static>>>(v: T) -> OwnedValue {
+        OwnedValue::try_from(v.into()).unwrap()
+    }
+
+    fn pixel_struct(w: i32, h: i32, stride: i32, alpha: bool, bits: i32, ch: i32, data: Vec<u8>) -> OwnedValue {
+        let s = StructureBuilder::new()
+            .add_field(w)
+            .add_field(h)
+            .add_field(stride)
+            .add_field(alpha)
+            .add_field(bits)
+            .add_field(ch)
+            .add_field(data)
+            .build()
+            .unwrap();
+        OwnedValue::try_from(Value::Structure(s)).unwrap()
+    }
+
+    #[test]
+    fn hints_and_flags_parse_all_integer_types() {
+        let mut raw = HashMap::new();
+        raw.insert("urgency".into(), owned(2i32));
+        raw.insert("desktop-entry".into(), owned("org.gnome.Nautilus.DESKTOP"));
+        raw.insert("transient".into(), owned(1u8));
+        raw.insert("resident".into(), owned(true));
+        raw.insert("u16".into(), owned(42u16));
+        raw.insert("i64".into(), owned(-7i64));
+        raw.insert("f64".into(), owned(3.5f64));
+
+        let n = build_notification(
+            "App".into(),
+            "icon".into(),
+            "Sum".into(),
+            "Body".into(),
+            vec!["default".into(), "Open".into(), "reply".into(), "Reply".into(), "dangling".into()],
+            &raw,
+        );
+        assert_eq!(n.actions, vec![("default".into(), "Open".into()), ("reply".into(), "Reply".into())]);
+        assert_eq!(n.urgency, Urgency::Critical);
+        assert_eq!(n.desktop_entry, "org.gnome.Nautilus");
+        assert!(n.transient);
+        assert!(n.resident);
+        assert_eq!(n.hints.get("u16"), Some(&Hint::Int(42)));
+        assert_eq!(n.hints.get("i64"), Some(&Hint::Int(-7)));
+        assert_eq!(n.hints.get("f64"), Some(&Hint::Other));
+    }
+
+    #[test]
+    fn pixels_respect_rowstride_and_channels_and_reject_bad_data() {
+        // 2x2 RGB with 8-byte rowstride (2 bytes padding on row 0; last row unpadded).
+        let rgb = vec![
+            1, 2, 3, 4, 5, 6, 99, 99, // row 0 + padding
+            7, 8, 9, 10, 11, 12, // row 1 (no trailing padding)
+        ];
+        let img = pixels_to_rgba(2, 2, 8, false, 8, 3, &rgb);
+        assert_eq!(
+            img,
+            Some(Image::Pixels {
+                width: 2,
+                height: 2,
+                rgba: Arc::new(vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]),
+            })
+        );
+
+        // 1x1 RGBA
+        assert_eq!(
+            pixels_to_rgba(1, 1, 4, true, 8, 4, &[10, 20, 30, 40]),
+            Some(Image::Pixels { width: 1, height: 1, rgba: Arc::new(vec![10, 20, 30, 40]) })
+        );
+
+        // Bad inputs → None
+        assert_eq!(pixels_to_rgba(0, 1, 4, true, 8, 4, &[0; 4]), None);
+        assert_eq!(pixels_to_rgba(2, 2, 4, true, 8, 4, &[0; 16]), None); // stride < w * ch
+        assert_eq!(pixels_to_rgba(1, 1, 4, true, 16, 4, &[0; 8]), None); // bits != 8
+        assert_eq!(pixels_to_rgba(1, 1, 3, true, 8, 3, &[0; 3]), None); // alpha with 3 ch
+        assert_eq!(pixels_to_rgba(1, 2, 4, true, 8, 4, &[0; 7]), None); // truncated
+    }
+
+    #[test]
+    fn image_precedence_and_paths() {
+        let px = pixel_struct(1, 1, 4, true, 8, 4, vec![1, 2, 3, 4]);
+        let mut raw = HashMap::new();
+        raw.insert("icon_data".into(), pixel_struct(1, 1, 4, true, 8, 4, vec![9, 9, 9, 9]));
+        raw.insert("image_path".into(), owned("dialog-information"));
+        assert_eq!(parse_image(&raw), Image::Icon("dialog-information".into()));
+
+        raw.insert("image-path".into(), owned("file:///tmp/my%20pic%20%C3%A9.png"));
+        assert_eq!(parse_image(&raw), Image::File(PathBuf::from("/tmp/my pic é.png")));
+
+        raw.insert("image-data".into(), px);
+        assert_eq!(
+            parse_image(&raw),
+            Image::Pixels { width: 1, height: 1, rgba: Arc::new(vec![1, 2, 3, 4]) }
+        );
+
+        // file://localhost and absolute path
+        assert_eq!(
+            parse_image_path(&Value::from("file://localhost/var/tmp/a%20b.png")),
+            Some(Image::File(PathBuf::from("/var/tmp/a b.png")))
+        );
+        assert_eq!(
+            parse_image_path(&Value::from("/tmp/plain.png")),
+            Some(Image::File(PathBuf::from("/tmp/plain.png")))
+        );
+    }
+
+    #[test]
+    fn mirror_json_matches_qml_key_order() {
+        let mut state = State::default();
+        assert_eq!(mirror_text(&state), "{\"dnd\":false,\"apps\":[]}\n");
+
+        state.dnd = true;
+        state.list.push(Arc::new(Notification {
+            id: 1,
+            app: AppInfo { key: "teams".into(), name: "Teams".into(), icon: "teams-icon".into(), ..AppInfo::default() },
+            ..Notification::default()
+        }));
+        assert_eq!(
+            mirror_text(&state),
+            "{\"dnd\":true,\"apps\":[{\"key\":\"teams\",\"name\":\"Teams\",\"icon\":\"teams-icon\"}]}\n"
+        );
+        assert_eq!(tmp_path(Path::new("/run/user/1000/state.json")), PathBuf::from("/run/user/1000/state.json.tmp"));
+    }
+}

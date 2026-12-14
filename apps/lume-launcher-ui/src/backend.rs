@@ -1,0 +1,194 @@
+//! Sockets: our own control socket (toggle/open/close/quit), the
+//! lume-launcherd search socket, and Hyprland's request socket.
+
+use std::io::Write;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cosmic::iced::futures::{SinkExt, Stream};
+use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+use crate::Message;
+
+#[derive(Debug, Clone)]
+pub struct BackendTx(pub UnboundedSender<String>);
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Response {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub rows: Vec<Row>,
+    #[serde(default)]
+    pub ms: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Row {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub sub: String,
+    #[serde(rename = "iconFile")]
+    pub icon_file: Option<String>,
+    pub id: Option<String>,
+    pub path: Option<String>,
+    #[serde(rename = "isDir")]
+    pub is_dir: Option<bool>,
+    pub address: Option<String>,
+}
+
+fn runtime_dir() -> String {
+    std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())
+}
+
+pub fn control_socket() -> String {
+    format!("{}/lume-launcher-ui.sock", runtime_dir())
+}
+
+fn launcherd_socket() -> String {
+    format!("{}/lume-launcher.sock", runtime_dir())
+}
+
+/// True when another instance already answers on the control socket.
+pub fn already_running() -> bool {
+    StdUnixStream::connect(control_socket()).is_ok()
+}
+
+/// `lume-launcher-ui toggle` and friends: one line to the daemon, or start it.
+pub fn client_command(cmd: &str) {
+    match StdUnixStream::connect(control_socket()) {
+        Ok(mut s) => {
+            let _ = s.write_all(format!("{cmd}\n").as_bytes());
+        }
+        Err(_) if cmd == "toggle" || cmd == "open" => {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new("setsid")
+                    .arg("-f")
+                    .arg(exe)
+                    .arg("--open")
+                    .stdin(std::process::Stdio::null())
+                    .status();
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Control socket server: every line received becomes `Message::Ipc`.
+pub fn ipc_server() -> impl Stream<Item = Message> {
+    cosmic::iced::stream::channel(16, async |mut out| {
+        let path = control_socket();
+        let _ = std::fs::remove_file(&path);
+        let listener = match UnixListener::bind(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[lume-launcher-ui] cannot bind {path}: {e}");
+                return;
+            }
+        };
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { continue };
+            let mut lines = BufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let _ = out.send(Message::Ipc(line)).await;
+            }
+        }
+    })
+}
+
+/// lume-launcherd client. Hands the UI a sender for request lines, then
+/// forwards every answer. Reconnects (and starts the daemon) when it goes away.
+pub fn worker() -> impl Stream<Item = Message> {
+    cosmic::iced::stream::channel(64, async |mut out| {
+        let (tx, mut rx) = unbounded_channel::<String>();
+        let _ = out.send(Message::BackendReady(BackendTx(tx))).await;
+        let mut started = false;
+        loop {
+            let stream = match UnixStream::connect(launcherd_socket()).await {
+                Ok(s) => {
+                    started = false;
+                    s
+                }
+                Err(_) => {
+                    if !started {
+                        started = true;
+                        start_launcherd();
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+            };
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            // lume-launcherd starts with a "Settings" of its own, the QML
+            // panel (gone); org.lumeos.Settings.desktop is the only one now.
+            if w.write_all(b"{\"id\":0,\"op\":\"shell_entries\",\"entries\":[]}\n").await.is_err() {
+                continue;
+            }
+            let _ = out.send(Message::BackendConnected).await;
+            loop {
+                tokio::select! {
+                    req = rx.recv() => {
+                        let Some(req) = req else { return };
+                        if w.write_all(format!("{req}\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    line = lines.next_line() => {
+                        match line {
+                            Ok(Some(line)) => {
+                                if let Ok(resp) = serde_json::from_str::<Response>(&line) {
+                                    if resp.id != 0 {
+                                        let _ = out.send(Message::Results(Arc::new(resp))).await;
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+}
+
+fn start_launcherd() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let bin = format!("{home}/.local/bin/lume-launcherd");
+    let _ = std::process::Command::new("setsid")
+        .arg("-f")
+        .arg(bin)
+        .arg("serve")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// One Hyprland dispatch over the request socket (no hyprctl process).
+pub fn hypr_dispatch(args: &str) -> std::io::Result<()> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
+    let mut s = StdUnixStream::connect(format!("{}/hypr/{sig}/.socket.sock", runtime_dir()))?;
+    s.write_all(format!("dispatch {args}").as_bytes())?;
+    let mut buf = [0u8; 256];
+    let _ = std::io::Read::read(&mut s, &mut buf);
+    Ok(())
+}
+
+/// One Hyprland request (`j/monitors`, ...) and its whole answer.
+pub fn hypr_request(req: &str) -> std::io::Result<String> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
+    let mut s = StdUnixStream::connect(format!("{}/hypr/{sig}/.socket.sock", runtime_dir()))?;
+    s.write_all(req.as_bytes())?;
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut s, &mut out)?;
+    Ok(out)
+}

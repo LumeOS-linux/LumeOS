@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Text Editor
+Comment=Edit text files
+Icon=accessories-text-editor
+Exec=lume-edit %U
+Terminal=false
+MimeType=text/plain;application/x-zerosize;
+Categories=Utility;TextEditor;
+StartupNotify=true
+StartupWMClass=org.lumeos.Edit
+Keywords=text;editor;plaintext;write;

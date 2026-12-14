@@ -1,0 +1,54 @@
+[package]
+name = "cosmic-ext-calculator"
+version = "0.2.1"
+edition = "2024"
+license = "GPL-3.0"
+
+# lume: the calculator engine (the qalc wrapper and the operators) is also a
+# library, src/lib.rs, built with no default features: libcosmic and the
+# rest of the app only come with the `app` feature, which the binary needs.
+[lib]
+name = "cosmic_ext_calculator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cosmic-ext-calculator"
+path = "src/main.rs"
+required-features = ["app"]
+
+[features]
+default = ["app"]
+app = ["dep:libcosmic", "dep:i18n-embed", "dep:i18n-embed-fl", "dep:open", "dep:rust-embed", "dep:tracing", "dep:tracing-subscriber"]
+
+[dependencies]
+i18n-embed-fl = { version = "0.8", optional = true }
+open = { version = "5.3.0", optional = true }
+rust-embed = { version = "8.3.0", optional = true }
+semver = "1.0.27"
+serde = { version = "1.0.208", features = ["derive"] }
+tracing = { version = "0.1.41", optional = true }
+tracing-subscriber = { version = "0.3.20", features = ["env-filter"], optional = true }
+
+# See https://github.com/pop-os/libcosmic/blob/master/Cargo.toml for available features.
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+optional = true
+features = [
+    # About widget for the app
+    "about",
+    # Support creating additional application windows.
+    "multi-window",
+    # On app startup, focuses an existing instance if the app is already open
+    "single-instance",
+    # Uses tokio as the executor for the runtime
+    "tokio",
+    # Windowing support for X11, Windows, Mac, & Redox
+    "winit",
+    # GPU-accelerated rendering
+    "wgpu",
+]
+
+[dependencies.i18n-embed]
+version = "0.14"
+optional = true
+features = ["fluent-system", "desktop-requester"]
