@@ -1,0 +1,31 @@
+[package]
+name = "lume-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lumed"
+path = "src/bin/lumed.rs"
+
+[[bin]]
+name = "lume-ctl"
+path = "src/bin/lume-ctl.rs"
+
+[dependencies]
+lume-protocol = { path = "../lume-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+rustls = { version = "0.23", features = ["ring"] }
+futures-util.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+lume-relay = { path = "../lume-relay" }

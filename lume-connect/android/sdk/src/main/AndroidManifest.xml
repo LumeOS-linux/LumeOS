@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Satellite apps importing lume-sdk automatically declare this signature permission
+         and package visibility query for com.lume.connect. -->
+    <uses-permission android:name="com.lume.connect.permission.BRIDGE" />
+
+    <queries>
+        <package android:name="com.lume.connect" />
+    </queries>
+</manifest>

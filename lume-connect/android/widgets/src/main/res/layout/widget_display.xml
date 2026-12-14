@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:paddingVertical="4dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/bg_widget_glass"
+        android:gravity="center_vertical"
+        android:orientation="vertical"
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="12dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="10dp"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:fontFamily="sans-serif-medium"
+                android:text="Tela"
+                android:textColor="#EBF2F6FC"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/display_status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-medium"
+                android:text="1080p • 120 Hz"
+                android:textColor="#B8E2E8F0"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:layout_marginBottom="8dp"
+            android:background="@drawable/bg_seg_track"
+            android:orientation="horizontal"
+            android:padding="3.5dp">
+
+            <TextView
+                android:id="@+id/btn_720p"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_marginEnd="3dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_seg_idle"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:text="720p"
+                android:textColor="#B8E2E8F0"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/btn_1080p"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_marginEnd="3dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_seg_active"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:text="1080p"
+                android:textColor="#F8FAFF"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/btn_3k"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="@drawable/bg_seg_idle"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:text="3K"
+                android:textColor="#B8E2E8F0"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:background="@drawable/bg_seg_track"
+            android:orientation="horizontal"
+            android:padding="3.5dp">
+
+            <TextView
+                android:id="@+id/btn_60hz"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_marginEnd="3dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_seg_idle"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:text="60 Hz"
+                android:textColor="#B8E2E8F0"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/btn_120hz"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="@drawable/bg_seg_active"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:text="120 Hz"
+                android:textColor="#F8FAFF"
+                android:textSize="13sp" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

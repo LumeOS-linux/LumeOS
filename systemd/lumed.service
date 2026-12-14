@@ -1,0 +1,13 @@
+[Unit]
+Description=Lume Connect desktop daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lumed
+EnvironmentFile=-%h/.config/lume-connect/env
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

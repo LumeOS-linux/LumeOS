@@ -1,0 +1,401 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use lume_protocol::{Message, PeerInfo};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{RwLock, mpsc};
+use tokio::time::interval;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tracing::{debug, info, warn};
+
+const PING_INTERVAL_SECS: u64 = 25;
+const HELLO_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Clone)]
+pub struct RelayState {
+    token: Arc<String>,
+    peers: Arc<RwLock<HashMap<String, ConnectedPeer>>>,
+    next_conn_id: Arc<AtomicU64>,
+}
+
+struct ConnectedPeer {
+    conn_id: u64,
+    info: PeerInfo,
+    tx: mpsc::UnboundedSender<WsMessage>,
+}
+
+impl RelayState {
+    pub fn new(token: String) -> Self {
+        Self {
+            token: Arc::new(token),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    async fn snapshot_online(&self) -> Vec<PeerInfo> {
+        let peers = self.peers.read().await;
+        let mut list: Vec<PeerInfo> = peers.values().map(|p| p.info.clone()).collect();
+        list.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        list
+    }
+
+    async fn broadcast_devices(&self) {
+        let msg = Message::Devices {
+            online: self.snapshot_online().await,
+        };
+        if let Ok(raw) = serde_json::to_string(&msg) {
+            let peers = self.peers.read().await;
+            for peer in peers.values() {
+                let _ = peer.tx.send(WsMessage::Text(raw.clone().into()));
+            }
+        }
+    }
+
+    async fn route(&self, sender_id: &str, mut msg: Message) {
+        msg.stamp_from(sender_id);
+        let Ok(raw) = serde_json::to_string(&msg) else {
+            return;
+        };
+        let peers = self.peers.read().await;
+        if let Some(target_id) = msg.target() {
+            if let Some(target) = peers.get(target_id) {
+                let _ = target.tx.send(WsMessage::Text(raw.into()));
+            } else if let Some(rid) = msg.request_id() {
+                // Fast-fail RPC requests when target device is offline.
+                if let Some(sender) = peers.get(sender_id) {
+                    let err = Message::Error {
+                        code: "peer_offline".into(),
+                        msg: format!("target '{target_id}' is offline (rid={rid})"),
+                    };
+                    if let Ok(err_raw) = serde_json::to_string(&err) {
+                        let _ = sender.tx.send(WsMessage::Text(err_raw.into()));
+                    }
+                }
+            }
+        } else {
+            for (id, peer) in peers.iter() {
+                if id != sender_id {
+                    let _ = peer.tx.send(WsMessage::Text(raw.clone().into()));
+                }
+            }
+        }
+    }
+}
+
+pub async fn run_server(listener: TcpListener, token: String) -> std::io::Result<()> {
+    let state = RelayState::new(token);
+    loop {
+        let (stream, addr) = listener.accept().await?;
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_connection(stream, addr, state).await {
+                debug!(%addr, error = %e, "connection closed");
+            }
+        });
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    addr: SocketAddr,
+    state: RelayState,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let ws = tokio_tungstenite::accept_async(stream).await?;
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    // First frame MUST be Hello with valid token within timeout.
+    let first = tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_SECS), ws_rx.next())
+        .await
+        .map_err(|_| "hello timeout")?
+        .ok_or("closed before hello")??;
+
+    let first_text = match first {
+        WsMessage::Text(t) => t.to_string(),
+        _ => return Err("expected text hello frame".into()),
+    };
+
+    let (device_id, info) = match serde_json::from_str::<Message>(&first_text)? {
+        Message::Hello {
+            token,
+            device_id,
+            name,
+            role,
+            capabilities,
+            ..
+        } => {
+            if !constant_time_eq(token.as_bytes(), state.token.as_bytes()) {
+                let err = serde_json::to_string(&Message::Error {
+                    code: "unauthorized".into(),
+                    msg: "invalid token".into(),
+                })?;
+                let _ = ws_tx.send(WsMessage::Text(err.into())).await;
+                return Err("invalid token".into());
+            }
+            if device_id.trim().is_empty() {
+                return Err("empty device_id".into());
+            }
+            let info = PeerInfo {
+                device_id: device_id.clone(),
+                name,
+                role,
+                capabilities,
+                paused: false,
+            };
+            (device_id, info)
+        }
+        _ => return Err("first frame must be hello".into()),
+    };
+
+    let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut rx) = mpsc::unbounded_channel::<WsMessage>();
+
+    // Register peer — immediately evicting any stale/zombie connection with the same device_id!
+    {
+        let mut peers = state.peers.write().await;
+        if let Some(old) = peers.insert(
+            device_id.clone(),
+            ConnectedPeer {
+                conn_id,
+                info,
+                tx: tx.clone(),
+            },
+        ) {
+            warn!(%device_id, old_conn = old.conn_id, new_conn = conn_id, "replacing stale session");
+            let _ = old.tx.send(WsMessage::Close(None));
+        }
+    }
+
+    info!(%device_id, %addr, conn_id, "peer connected");
+
+    // Send welcome with current online list and notify everyone else.
+    let welcome = Message::Welcome {
+        peer_id: "lume-relay".into(),
+        online: state.snapshot_online().await,
+    };
+    let _ = tx.send(WsMessage::Text(serde_json::to_string(&welcome)?.into()));
+    state.broadcast_devices().await;
+
+    // Writer task + periodic keepalive ping.
+    let write_task = tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(PING_INTERVAL_SECS));
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = rx.recv() => {
+                    match maybe_msg {
+                        Some(WsMessage::Close(frame)) => {
+                            let _ = ws_tx.send(WsMessage::Close(frame)).await;
+                            break;
+                        }
+                        Some(msg) => {
+                            if ws_tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = ticker.tick() => {
+                    let ping = Message::Ping { ts: chrono::Utc::now().timestamp_millis() };
+                    if let Ok(raw) = serde_json::to_string(&ping)
+                        && ws_tx.send(WsMessage::Text(raw.into())).await.is_err() {
+                            break;
+                        }
+                }
+            }
+        }
+    });
+
+    // Reader loop.
+    while let Some(frame) = ws_rx.next().await {
+        match frame {
+            Ok(WsMessage::Text(text)) => match serde_json::from_str::<Message>(&text) {
+                Ok(Message::Ping { ts }) => {
+                    if let Ok(raw) = serde_json::to_string(&Message::Pong { ts }) {
+                        let _ = tx.send(WsMessage::Text(raw.into()));
+                    }
+                }
+                Ok(Message::Pong { .. }) => {}
+                Ok(Message::Hello { .. }) => {}
+                Ok(msg) => state.route(&device_id, msg).await,
+                Err(e) => warn!(%device_id, error = %e, "invalid message json"),
+            },
+            Ok(WsMessage::Ping(payload)) => {
+                let _ = tx.send(WsMessage::Pong(payload));
+            }
+            Ok(WsMessage::Close(_)) => break,
+            Ok(_) => {}
+            Err(e) => {
+                debug!(%device_id, error = %e, "ws read error");
+                break;
+            }
+        }
+    }
+
+    write_task.abort();
+
+    // Only remove from map if we are still the active connection for this device_id.
+    let removed = {
+        let mut peers = state.peers.write().await;
+        if peers.get(&device_id).is_some_and(|p| p.conn_id == conn_id) {
+            peers.remove(&device_id);
+            true
+        } else {
+            false
+        }
+    };
+
+    if removed {
+        info!(%device_id, conn_id, "peer disconnected");
+        state.broadcast_devices().await;
+    }
+
+    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lume_protocol::{ClipKind, DeviceRole, content_hash};
+
+    async fn connect_peer(
+        addr: SocketAddr,
+        token: &str,
+        device_id: &str,
+        role: DeviceRole,
+    ) -> (
+        futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            WsMessage,
+        >,
+        futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+    ) {
+        let url = format!("ws://{addr}");
+        let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        let hello = Message::Hello {
+            token: token.into(),
+            device_id: device_id.into(),
+            name: device_id.into(),
+            role,
+            capabilities: vec!["clipboard".into()],
+            version: 1,
+        };
+        tx.send(WsMessage::Text(serde_json::to_string(&hello).unwrap().into()))
+            .await
+            .unwrap();
+        // Expect Welcome
+        let frame = rx.next().await.unwrap().unwrap();
+        let msg: Message = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+        assert!(matches!(msg, Message::Welcome { .. }));
+        (tx, rx)
+    }
+
+    #[tokio::test]
+    async fn routes_messages_and_replaces_stale_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(run_server(listener, "secret123".into()));
+
+        let (mut pc_tx, mut pc_rx) =
+            connect_peer(addr, "secret123", "desktop", DeviceRole::Desktop).await;
+        let (_phone_old_tx, mut phone_old_rx) =
+            connect_peer(addr, "secret123", "phone", DeviceRole::Android).await;
+
+        // Reconnect phone with a fresh session — old session must be evicted immediately.
+        let (mut phone_tx, mut phone_rx) =
+            connect_peer(addr, "secret123", "phone", DeviceRole::Android).await;
+
+        // Send a targeted ShellReq from desktop -> phone and ensure the NEW phone receives it.
+        let req = Message::ShellReq {
+            rid: "req-1".into(),
+            from: String::new(),
+            to: "phone".into(),
+            command: "echo ok".into(),
+            timeout_ms: 5000,
+        };
+        pc_tx
+            .send(WsMessage::Text(serde_json::to_string(&req).unwrap().into()))
+            .await
+            .unwrap();
+
+        let received = loop {
+            let f = tokio::time::timeout(Duration::from_secs(2), phone_rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let m: Message = serde_json::from_str(&f.into_text().unwrap()).unwrap();
+            if let Message::ShellReq { .. } = m {
+                break m;
+            }
+        };
+        assert_eq!(received.request_id(), Some("req-1"));
+
+        // Send broadcast clip from phone -> desktop.
+        let clip = Message::Clip {
+            from: String::new(),
+            to: None,
+            kind: ClipKind::Text,
+            text: Some("ping-clip".into()),
+            mime: None,
+            data_b64: None,
+            hash: content_hash(b"ping-clip"),
+            secret: false,
+        };
+        phone_tx
+            .send(WsMessage::Text(serde_json::to_string(&clip).unwrap().into()))
+            .await
+            .unwrap();
+
+        let got_clip = loop {
+            let f = tokio::time::timeout(Duration::from_secs(2), pc_rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let m: Message = serde_json::from_str(&f.into_text().unwrap()).unwrap();
+            if let Message::Clip { text, from, .. } = m {
+                break (from, text);
+            }
+        };
+        assert_eq!(got_clip, ("phone".into(), Some("ping-clip".into())));
+
+        // Verify old phone session received a close frame (evicted).
+        let old_evicted = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(frame)) = phone_old_rx.next().await {
+                if matches!(frame, WsMessage::Close(_)) {
+                    return true;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap();
+        assert!(old_evicted);
+
+        srv.abort();
+    }
+}

@@ -1,0 +1,189 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use lume_desktop::{default_runtime_dir, send_local_request};
+use lume_protocol::{BtOp, LocalRequest, RadioKind};
+
+#[derive(Parser, Debug)]
+#[command(name = "lume-ctl", about = "CLI client for lumed (lume-connect)")]
+struct Cli {
+    #[arg(long, env = "LUME_SOCKET")]
+    socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum RadioArg {
+    Wifi,
+    Data,
+    Airplane,
+}
+
+impl From<RadioArg> for RadioKind {
+    fn from(r: RadioArg) -> Self {
+        match r {
+            RadioArg::Wifi => RadioKind::Wifi,
+            RadioArg::Data => RadioKind::Data,
+            RadioArg::Airplane => RadioKind::Airplane,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum BtOpArg {
+    List,
+    State,
+    Connect,
+    Disconnect,
+    Religa,
+}
+
+impl From<BtOpArg> for BtOp {
+    fn from(o: BtOpArg) -> Self {
+        match o {
+            BtOpArg::List => BtOp::List,
+            BtOpArg::State => BtOp::State,
+            BtOpArg::Connect => BtOp::Connect,
+            BtOpArg::Disconnect => BtOp::Disconnect,
+            BtOpArg::Religa => BtOp::Religa,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Show daemon status and connected devices.
+    Status,
+    /// List online devices.
+    Devices,
+    /// Run a uid=2000 shell command on an Android device (replaces SSH + rish).
+    Exec {
+        device: String,
+        #[arg(long, default_value_t = 15000)]
+        timeout_ms: u64,
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Read phone status (battery, Wi-Fi, cell, radios), or toggle a radio.
+    PhoneStatus {
+        device: String,
+        #[arg(long, value_enum)]
+        set: Option<RadioArg>,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Bluetooth operations on an Android device (replaces BtCtl over SSH).
+    Bt {
+        device: String,
+        #[arg(value_enum)]
+        op: BtOpArg,
+        #[arg(long)]
+        mac: Option<String>,
+        #[arg(long, default_value_t = 8000)]
+        wait_ms: u64,
+        #[arg(long, default_value_t = 3)]
+        rounds: u32,
+        #[arg(long, default_value_t = 0)]
+        strong_ms: u64,
+        #[arg(long, default_value_t = false)]
+        hold: bool,
+    },
+    /// Switch shared Bluetooth headset to target device (pc | phone | tablet).
+    Fone { target: String },
+    /// Push text to clipboard across devices.
+    Clip {
+        text: String,
+        #[arg(long)]
+        secret: bool,
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Publish a JSON event onto the modular satellite bus.
+    Bus {
+        topic: String,
+        payload_json: String,
+        #[arg(long)]
+        to: Option<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let sock = cli
+        .socket
+        .unwrap_or_else(|| default_runtime_dir().join("lume-connect.sock"));
+
+    let req = match cli.cmd {
+        Command::Status => LocalRequest::Status,
+        Command::Devices => LocalRequest::Devices,
+        Command::Exec {
+            device,
+            timeout_ms,
+            command,
+        } => LocalRequest::Exec {
+            device,
+            command: command.join(" "),
+            timeout_ms,
+        },
+        Command::PhoneStatus { device, set, state } => match (set, state) {
+            (Some(radio), Some(val)) => {
+                let enabled = matches!(val.to_ascii_lowercase().as_str(), "on" | "1" | "true");
+                LocalRequest::RadioSet {
+                    device,
+                    radio: radio.into(),
+                    enabled,
+                }
+            }
+            _ => LocalRequest::PhoneStatus { device },
+        },
+        Command::Bt {
+            device,
+            op,
+            mac,
+            wait_ms,
+            rounds,
+            strong_ms,
+            hold,
+        } => LocalRequest::Bt {
+            device,
+            op: op.into(),
+            mac,
+            wait_ms,
+            rounds,
+            strong_ms,
+            hold,
+        },
+        Command::Fone { target } => LocalRequest::HeadsetSwitch { target },
+        Command::Clip { text, secret, to } => LocalRequest::ClipSend { text, secret, to },
+        Command::Bus {
+            topic,
+            payload_json,
+            to,
+        } => {
+            let payload = match serde_json::from_str(&payload_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("invalid JSON payload: {e}");
+                    std::process::exit(2);
+                }
+            };
+            LocalRequest::BusPublish { topic, payload, to }
+        }
+    };
+
+    match send_local_request(&sock, &req).await {
+        Ok(resp) => {
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            if !resp.ok {
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("error talking to lumed ({}): {e}", sock.display());
+            std::process::exit(1);
+        }
+    }
+}

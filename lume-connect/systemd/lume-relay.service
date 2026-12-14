@@ -1,0 +1,16 @@
+[Unit]
+Description=Lume Connect WebSocket relay
+After=network-online.target
+
+[Service]
+Type=simple
+User=lume-relay
+ExecStart=/usr/local/bin/lume-relay --bind 127.0.0.1:4781 --token-file /etc/lume-connect/token
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

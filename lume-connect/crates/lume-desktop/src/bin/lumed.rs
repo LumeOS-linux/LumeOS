@@ -1,0 +1,86 @@
+use std::path::PathBuf;
+
+use clap::Parser;
+use lume_desktop::{DaemonConfig, default_runtime_dir, run_daemon};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser, Debug)]
+#[command(name = "lumed", about = "Lume Connect desktop daemon")]
+struct Args {
+    #[arg(long, env = "LUME_DEVICE_ID", default_value = "desktop")]
+    device_id: String,
+
+    #[arg(long, env = "LUME_DEVICE_NAME", default_value = "Desktop")]
+    device_name: String,
+
+    #[arg(long, env = "LUME_TOKEN")]
+    token: Option<String>,
+
+    #[arg(long, env = "LUME_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
+
+    /// Direct WebSocket listener for Tailscale / Bluetooth PAN.
+    #[arg(long, env = "LUME_DIRECT_BIND", default_value = "0.0.0.0:4780")]
+    direct_bind: String,
+
+    /// Optional VPS WebSocket/TLS relay URL (e.g. wss://relay.example.com/ws).
+    #[arg(long, env = "LUME_RELAY_URL")]
+    relay_url: Option<String>,
+
+    /// Local Unix socket path for lume-ctl and local integrations.
+    #[arg(long, env = "LUME_SOCKET")]
+    socket: Option<PathBuf>,
+
+    /// Path to write online device state JSON.
+    #[arg(long, env = "LUME_STATE_FILE")]
+    state_file: Option<PathBuf>,
+
+    /// Optional Bluetooth MAC of shared headset (e.g. wireless earbuds).
+    #[arg(long, env = "LUME_HEADSET_MAC")]
+    headset_mac: Option<String>,
+}
+
+#[tokio::main]
+#[allow(deprecated)]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let args = Args::parse();
+    let token = match (args.token, args.token_file) {
+        (Some(t), _) => t.trim().to_string(),
+        (None, Some(path)) => std::fs::read_to_string(path)?.trim().to_string(),
+        (None, None) => {
+            let default_path = std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(".config/lume-connect/token"))
+                .unwrap_or_else(|_| PathBuf::from("/etc/lume-connect/token"));
+            std::fs::read_to_string(&default_path)
+                .map_err(|e| format!("failed to read token from {}: {e}", default_path.display()))?
+                .trim()
+                .to_string()
+        }
+    };
+
+    let rt = default_runtime_dir();
+    let cfg = DaemonConfig {
+        device_id: args.device_id,
+        device_name: args.device_name,
+        token,
+        direct_bind: if args.direct_bind.is_empty() {
+            None
+        } else {
+            Some(args.direct_bind)
+        },
+        relay_url: args.relay_url.filter(|s| !s.trim().is_empty()),
+        socket_path: args.socket.unwrap_or_else(|| rt.join("lume-connect.sock")),
+        state_file: args
+            .state_file
+            .unwrap_or_else(|| rt.join("lume-devices.json")),
+        headset_mac: args.headset_mac.filter(|s| !s.trim().is_empty()),
+        enable_clipboard_watcher: true,
+    };
+
+    run_daemon(cfg).await
+}

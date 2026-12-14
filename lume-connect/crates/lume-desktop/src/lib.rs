@@ -1,0 +1,976 @@
+pub mod clipboard;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use clipboard::{ClipboardManager, spawn_wayland_watcher};
+use futures_util::{SinkExt, StreamExt};
+use lume_protocol::{
+    BtOp, ClipKind, DeviceRole, LocalRequest, LocalResponse, Message, PeerInfo, content_hash,
+};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::time::interval;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+const PING_INTERVAL_SECS: u64 = 25;
+
+#[derive(Clone)]
+pub struct DaemonConfig {
+    pub device_id: String,
+    pub device_name: String,
+    pub token: String,
+    pub direct_bind: Option<String>,
+    pub relay_url: Option<String>,
+    pub socket_path: PathBuf,
+    pub state_file: PathBuf,
+    pub headset_mac: Option<String>,
+    pub enable_clipboard_watcher: bool,
+}
+
+struct DirectPeer {
+    conn_id: u64,
+    info: PeerInfo,
+    tx: mpsc::UnboundedSender<WsMessage>,
+}
+
+#[derive(Clone)]
+pub struct DaemonState {
+    cfg: Arc<DaemonConfig>,
+    direct_peers: Arc<RwLock<HashMap<String, DirectPeer>>>,
+    relay_peers: Arc<RwLock<HashMap<String, PeerInfo>>>,
+    relay_tx: Arc<RwLock<Option<mpsc::UnboundedSender<WsMessage>>>>,
+    pending_rpc: Arc<RwLock<HashMap<String, oneshot::Sender<Message>>>>,
+    next_conn_id: Arc<AtomicU64>,
+    clipboard: Arc<ClipboardManager>,
+}
+
+impl DaemonState {
+    pub fn new(cfg: DaemonConfig) -> Self {
+        let rt_dir = cfg
+            .state_file
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(default_runtime_dir);
+        let self_device_id = cfg.device_id.clone();
+        Self {
+            cfg: Arc::new(cfg),
+            direct_peers: Arc::new(RwLock::new(HashMap::new())),
+            relay_peers: Arc::new(RwLock::new(HashMap::new())),
+            relay_tx: Arc::new(RwLock::new(None)),
+            pending_rpc: Arc::new(RwLock::new(HashMap::new())),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
+            clipboard: Arc::new(ClipboardManager::new(rt_dir, self_device_id)),
+        }
+    }
+
+    pub async fn online_devices(&self) -> Vec<PeerInfo> {
+        let mut merged: HashMap<String, PeerInfo> = HashMap::new();
+        {
+            let rp = self.relay_peers.read().await;
+            for (k, v) in rp.iter() {
+                if k != &self.cfg.device_id {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        {
+            let dp = self.direct_peers.read().await;
+            for (k, v) in dp.iter() {
+                merged.insert(k.clone(), v.info.clone());
+            }
+        }
+        let mut list: Vec<PeerInfo> = merged.into_values().collect();
+        list.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        list
+    }
+
+    async fn persist_state_file(&self) {
+        let online = self.online_devices().await;
+        let relay_connected = self.relay_tx.read().await.is_some();
+        let payload = json!({
+            "device_id": self.cfg.device_id,
+            "relay_connected": relay_connected,
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+            "online": online,
+        });
+        if let Ok(raw) = serde_json::to_string_pretty(&payload) {
+            let tmp = self.cfg.state_file.with_extension("json.tmp");
+            if let Some(parent) = tmp.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            if tokio::fs::write(&tmp, raw).await.is_ok() {
+                let _ = tokio::fs::rename(&tmp, &self.cfg.state_file).await;
+            }
+        }
+        if self.cfg.enable_clipboard_watcher {
+            self.clipboard
+                .write_hub_compat(&self.cfg.device_id, &online)
+                .await;
+        }
+    }
+
+    /// Sends a message to a specific target (preferring direct WS over VPS relay),
+    /// or broadcasts to all connected peers if `target` is None.
+    pub async fn send_message(&self, mut msg: Message) -> Result<(), String> {
+        msg.stamp_from(&self.cfg.device_id);
+        let raw = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
+
+        if let Some(target_id) = msg.target() {
+            {
+                let dp = self.direct_peers.read().await;
+                if let Some(peer) = dp.get(target_id) {
+                    return peer
+                        .tx
+                        .send(WsMessage::Text(raw.into()))
+                        .map_err(|_| format!("direct channel closed for {target_id}"));
+                }
+            }
+            {
+                let rp = self.relay_peers.read().await;
+                let rtx = self.relay_tx.read().await;
+                if rp.contains_key(target_id)
+                    && let Some(tx) = rtx.as_ref()
+                {
+                    return tx
+                        .send(WsMessage::Text(raw.into()))
+                        .map_err(|_| "relay channel closed".to_string());
+                }
+            }
+            Err(format!("device '{target_id}' is offline"))
+        } else {
+            let mut sent = false;
+            {
+                let dp = self.direct_peers.read().await;
+                for peer in dp.values() {
+                    if peer.tx.send(WsMessage::Text(raw.clone().into())).is_ok() {
+                        sent = true;
+                    }
+                }
+            }
+            {
+                let rtx = self.relay_tx.read().await;
+                if let Some(tx) = rtx.as_ref()
+                    && tx.send(WsMessage::Text(raw.into())).is_ok()
+                {
+                    sent = true;
+                }
+            }
+            if sent {
+                Ok(())
+            } else {
+                Err("no connected devices".into())
+            }
+        }
+    }
+
+    pub async fn rpc_call(&self, msg: Message, timeout: Duration) -> Result<Message, String> {
+        let rid = msg
+            .request_id()
+            .ok_or_else(|| "message has no rid".to_string())?
+            .to_string();
+        let (tx, rx) = oneshot::channel();
+        {
+            self.pending_rpc.write().await.insert(rid.clone(), tx);
+        }
+
+        if let Err(e) = self.send_message(msg).await {
+            self.pending_rpc.write().await.remove(&rid);
+            return Err(e);
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err("rpc channel cancelled".into()),
+            Err(_) => {
+                self.pending_rpc.write().await.remove(&rid);
+                Err(format!("rpc timeout after {}ms", timeout.as_millis()))
+            }
+        }
+    }
+
+    async fn handle_incoming_message(&self, msg: Message) {
+        if let Some(rid) = msg.request_id()
+            && matches!(
+                msg,
+                Message::ShellRes { .. }
+                    | Message::PhoneStatusRes { .. }
+                    | Message::RadioSetRes { .. }
+                    | Message::BtRes { .. }
+                    | Message::HeadsetState { .. }
+            )
+        {
+            if let Some(waiter) = self.pending_rpc.write().await.remove(rid) {
+                let _ = waiter.send(msg);
+                return;
+            }
+        }
+
+        match msg {
+            Message::Devices { online } => {
+                let mut rp = self.relay_peers.write().await;
+                rp.clear();
+                for p in online {
+                    if p.device_id != self.cfg.device_id {
+                        rp.insert(p.device_id.clone(), p);
+                    }
+                }
+                drop(rp);
+                self.persist_state_file().await;
+            }
+            Message::ClipIncoming {
+                from, kind, size, ..
+            } => {
+                debug!(%from, ?kind, size, "incoming clip notification");
+                self.clipboard.record_incoming(&from, kind, size).await;
+            }
+            Message::Clip {
+                from,
+                kind,
+                text,
+                mime,
+                data_b64,
+                hash,
+                secret,
+                ..
+            } => {
+                info!(%from, ?kind, %hash, secret, "received clip from peer");
+                self.clipboard
+                    .apply_remote_clip(&from, kind, text, mime, data_b64, hash.clone(), secret)
+                    .await;
+                let ack = Message::ClipAck {
+                    from: self.cfg.device_id.clone(),
+                    to: Some(from),
+                    hash,
+                    delivered_to: vec![self.cfg.device_id.clone()],
+                    reason: None,
+                };
+                let _ = self.send_message(ack).await;
+            }
+            Message::HeadsetSwitchReq {
+                rid, from, target, ..
+            } => {
+                let state = self.clone();
+                tokio::spawn(async move {
+                    let res = state.orchestrate_headset_switch(&target, Some(rid)).await;
+                    let _ = state.send_message(res).await;
+                    debug!(%from, %target, "handled headset switch request");
+                });
+            }
+            Message::Bus {
+                from,
+                topic,
+                payload,
+                ..
+            } => {
+                info!(%from, %topic, %payload, "received bus event");
+            }
+            Message::Error { code, msg } => {
+                warn!(%code, %msg, "remote error");
+            }
+            _ => {}
+        }
+    }
+
+    async fn orchestrate_headset_switch(&self, target: &str, rid: Option<String>) -> Message {
+        let started = std::time::Instant::now();
+        let Some(mac) = self.cfg.headset_mac.clone() else {
+            return Message::HeadsetState {
+                rid,
+                ok: false,
+                with: String::new(),
+                battery: None,
+                moving: None,
+                error: Some("LUME_HEADSET_MAC not configured on lumed".into()),
+                ms: started.elapsed().as_millis() as u64,
+            };
+        };
+
+        let peers = self.online_devices().await;
+        let android_peers: Vec<String> = peers
+            .into_iter()
+            .filter(|p| p.role == DeviceRole::Android)
+            .map(|p| p.device_id)
+            .collect();
+
+        // 1. Release on all Android peers except target (using strong mode + hold).
+        let mut held_peers = Vec::new();
+        for dev in &android_peers {
+            if dev == target {
+                continue;
+            }
+            let req = Message::BtReq {
+                rid: Uuid::new_v4().to_string(),
+                from: self.cfg.device_id.clone(),
+                to: dev.clone(),
+                op: BtOp::Disconnect,
+                mac: Some(mac.clone()),
+                wait_ms: 8000,
+                rounds: 1,
+                strong_ms: 2000,
+                hold: true,
+            };
+            if self.rpc_call(req, Duration::from_secs(15)).await.is_ok() {
+                held_peers.push(dev.clone());
+            }
+        }
+
+        // 2. Disconnect on PC if target != desktop.
+        if target != "pc" && target != self.cfg.device_id {
+            let _ = tokio::process::Command::new("bluetoothctl")
+                .args(["disconnect", &mac])
+                .output()
+                .await;
+        }
+
+        // 3. Connect on target.
+        let mut battery = None;
+        let (ok, error) = if target == "pc" || target == self.cfg.device_id {
+            let out = tokio::process::Command::new("bluetoothctl")
+                .args(["connect", &mac])
+                .output()
+                .await;
+            match out {
+                Ok(o) if o.status.success() => (true, None),
+                Ok(o) => (
+                    false,
+                    Some(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+                ),
+                Err(e) => (false, Some(e.to_string())),
+            }
+        } else {
+            let req = Message::BtReq {
+                rid: Uuid::new_v4().to_string(),
+                from: self.cfg.device_id.clone(),
+                to: target.to_string(),
+                op: BtOp::Connect,
+                mac: Some(mac.clone()),
+                wait_ms: 8000,
+                rounds: 3,
+                strong_ms: 0,
+                hold: false,
+            };
+            match self.rpc_call(req, Duration::from_secs(30)).await {
+                Ok(Message::BtRes {
+                    ok,
+                    battery: b,
+                    error,
+                    ..
+                }) => {
+                    battery = b;
+                    (ok, error)
+                }
+                Ok(_) => (false, Some("unexpected response".into())),
+                Err(e) => (false, Some(e)),
+            }
+        };
+
+        // 4. Re-enable Bluetooth on any Android peer that held it off during handoff.
+        for dev in held_peers {
+            let req = Message::BtReq {
+                rid: Uuid::new_v4().to_string(),
+                from: self.cfg.device_id.clone(),
+                to: dev,
+                op: BtOp::Religa,
+                mac: Some(mac.clone()),
+                wait_ms: 5000,
+                rounds: 1,
+                strong_ms: 0,
+                hold: false,
+            };
+            let _ = self.send_message(req).await;
+        }
+
+        Message::HeadsetState {
+            rid,
+            ok,
+            with: if ok {
+                target.to_string()
+            } else {
+                String::new()
+            },
+            battery,
+            moving: None,
+            error,
+            ms: started.elapsed().as_millis() as u64,
+        }
+    }
+
+    pub async fn handle_local_request(&self, req: LocalRequest) -> LocalResponse {
+        match req {
+            LocalRequest::Status => LocalResponse::ok(json!({
+                "device_id": self.cfg.device_id,
+                "relay_connected": self.relay_tx.read().await.is_some(),
+                "online": self.online_devices().await,
+            })),
+            LocalRequest::Devices => LocalResponse::ok(json!({
+                "online": self.online_devices().await,
+            })),
+            LocalRequest::Exec {
+                device,
+                command,
+                timeout_ms,
+            } => {
+                let msg = Message::ShellReq {
+                    rid: Uuid::new_v4().to_string(),
+                    from: self.cfg.device_id.clone(),
+                    to: device,
+                    command,
+                    timeout_ms,
+                };
+                match self
+                    .rpc_call(msg, Duration::from_millis(timeout_ms + 3000))
+                    .await
+                {
+                    Ok(Message::ShellRes {
+                        ok,
+                        exit_code,
+                        stdout,
+                        ms,
+                        ..
+                    }) => LocalResponse::ok(json!({
+                        "ok": ok,
+                        "exit_code": exit_code,
+                        "stdout": stdout,
+                        "ms": ms,
+                    })),
+                    Ok(other) => LocalResponse::err(format!("unexpected reply: {other:?}")),
+                    Err(e) => LocalResponse::err(e),
+                }
+            }
+            LocalRequest::PhoneStatus { device } => {
+                let msg = Message::PhoneStatusReq {
+                    rid: Uuid::new_v4().to_string(),
+                    from: self.cfg.device_id.clone(),
+                    to: device,
+                };
+                match self.rpc_call(msg, Duration::from_secs(10)).await {
+                    Ok(Message::PhoneStatusRes {
+                        ok,
+                        status,
+                        error,
+                        ms,
+                        ..
+                    }) => {
+                        if ok {
+                            LocalResponse::ok(json!({ "status": status, "ms": ms }))
+                        } else {
+                            LocalResponse::err(error.unwrap_or_else(|| "phone_status failed".into()))
+                        }
+                    }
+                    Ok(other) => LocalResponse::err(format!("unexpected reply: {other:?}")),
+                    Err(e) => LocalResponse::err(e),
+                }
+            }
+            LocalRequest::RadioSet {
+                device,
+                radio,
+                enabled,
+            } => {
+                let msg = Message::RadioSetReq {
+                    rid: Uuid::new_v4().to_string(),
+                    from: self.cfg.device_id.clone(),
+                    to: device,
+                    radio,
+                    enabled,
+                };
+                match self.rpc_call(msg, Duration::from_secs(10)).await {
+                    Ok(Message::RadioSetRes { ok, error, .. }) => {
+                        if ok {
+                            LocalResponse::ok(json!({ "ok": true }))
+                        } else {
+                            LocalResponse::err(error.unwrap_or_else(|| "radio_set failed".into()))
+                        }
+                    }
+                    Ok(other) => LocalResponse::err(format!("unexpected reply: {other:?}")),
+                    Err(e) => LocalResponse::err(e),
+                }
+            }
+            LocalRequest::Bt {
+                device,
+                op,
+                mac,
+                wait_ms,
+                rounds,
+                strong_ms,
+                hold,
+            } => {
+                let msg = Message::BtReq {
+                    rid: Uuid::new_v4().to_string(),
+                    from: self.cfg.device_id.clone(),
+                    to: device,
+                    op,
+                    mac,
+                    wait_ms,
+                    rounds,
+                    strong_ms,
+                    hold,
+                };
+                match self
+                    .rpc_call(msg, Duration::from_millis(wait_ms.saturating_mul(rounds as u64).max(15_000) + 5_000))
+                    .await
+                {
+                    Ok(reply @ Message::BtRes { .. }) => {
+                        LocalResponse::ok(serde_json::to_value(reply).unwrap_or_default())
+                    }
+                    Ok(other) => LocalResponse::err(format!("unexpected reply: {other:?}")),
+                    Err(e) => LocalResponse::err(e),
+                }
+            }
+            LocalRequest::HeadsetSwitch { target } => {
+                let reply = self.orchestrate_headset_switch(&target, None).await;
+                LocalResponse::ok(serde_json::to_value(reply).unwrap_or_default())
+            }
+            LocalRequest::ClipSend { text, secret, to } => {
+                let hash = content_hash(text.as_bytes());
+                let msg = Message::Clip {
+                    from: self.cfg.device_id.clone(),
+                    to,
+                    kind: ClipKind::Text,
+                    text: Some(text),
+                    mime: None,
+                    data_b64: None,
+                    hash: hash.clone(),
+                    secret,
+                };
+                match self.send_message(msg).await {
+                    Ok(()) => LocalResponse::ok(json!({ "sent": true, "hash": hash })),
+                    Err(e) => LocalResponse::err(e),
+                }
+            }
+            LocalRequest::BusPublish { topic, payload, to } => {
+                let msg = Message::Bus {
+                    from: self.cfg.device_id.clone(),
+                    to,
+                    topic,
+                    payload,
+                };
+                match self.send_message(msg).await {
+                    Ok(()) => LocalResponse::ok(json!({ "published": true })),
+                    Err(e) => LocalResponse::err(e),
+                }
+            }
+        }
+    }
+}
+
+pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let state = DaemonState::new(cfg.clone());
+    state.persist_state_file().await;
+
+    if cfg.enable_clipboard_watcher {
+        spawn_wayland_watcher(state.clone(), state.clipboard.clone());
+    }
+
+    // 1. Direct WS listener (Tailscale / Bluetooth PAN).
+    if let Some(bind_addr) = cfg.direct_bind.clone() {
+        let listener = TcpListener::bind(&bind_addr).await?;
+        info!(bind = %bind_addr, "lumed direct WS listening");
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, addr)) => {
+                        let s = st.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_direct_ws(stream, addr, s).await {
+                                debug!(%addr, error = %e, "direct peer closed");
+                            }
+                        });
+                    }
+                    Err(e) => warn!(error = %e, "direct accept error"),
+                }
+            }
+        });
+    }
+
+    // 2. Outbound VPS WSS Relay client (auto-reconnecting).
+    if let Some(relay_url) = cfg.relay_url.clone() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            run_relay_uplink(relay_url, st).await;
+        });
+    }
+
+    // 3. Local Unix socket server for lume-ctl and local integrations.
+    run_unix_ipc(&cfg.socket_path, state).await?;
+    Ok(())
+}
+
+async fn handle_direct_ws(
+    stream: TcpStream,
+    addr: SocketAddr,
+    state: DaemonState,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let ws = tokio_tungstenite::accept_async(stream).await?;
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    let first = tokio::time::timeout(Duration::from_secs(10), ws_rx.next())
+        .await
+        .map_err(|_| "hello timeout")?
+        .ok_or("closed before hello")??;
+    let first_text = match first {
+        WsMessage::Text(t) => t.to_string(),
+        _ => return Err("expected text hello".into()),
+    };
+
+    let (device_id, info) = match serde_json::from_str::<Message>(&first_text)? {
+        Message::Hello {
+            token,
+            device_id,
+            name,
+            role,
+            capabilities,
+            ..
+        } => {
+            if token != state.cfg.token {
+                let err = serde_json::to_string(&Message::Error {
+                    code: "unauthorized".into(),
+                    msg: "invalid token".into(),
+                })?;
+                let _ = ws_tx.send(WsMessage::Text(err.into())).await;
+                return Err("unauthorized".into());
+            }
+            (
+                device_id.clone(),
+                PeerInfo {
+                    device_id,
+                    name,
+                    role,
+                    capabilities,
+                    paused: false,
+                },
+            )
+        }
+        _ => return Err("first frame must be hello".into()),
+    };
+
+    let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut rx) = mpsc::unbounded_channel::<WsMessage>();
+
+    {
+        let mut dp = state.direct_peers.write().await;
+        if let Some(old) = dp.insert(
+            device_id.clone(),
+            DirectPeer {
+                conn_id,
+                info,
+                tx: tx.clone(),
+            },
+        ) {
+            let _ = old.tx.send(WsMessage::Close(None));
+        }
+    }
+    info!(%device_id, %addr, "direct peer connected");
+    state.persist_state_file().await;
+
+    let welcome = Message::Welcome {
+        peer_id: state.cfg.device_id.clone(),
+        online: state.online_devices().await,
+    };
+    let _ = tx.send(WsMessage::Text(serde_json::to_string(&welcome)?.into()));
+
+    let write_task = tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(PING_INTERVAL_SECS));
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = rx.recv() => match maybe_msg {
+                    Some(WsMessage::Close(f)) => { let _ = ws_tx.send(WsMessage::Close(f)).await; break; }
+                    Some(m) => if ws_tx.send(m).await.is_err() { break; },
+                    None => break,
+                },
+                _ = ticker.tick() => {
+                    let ping = Message::Ping { ts: chrono::Utc::now().timestamp_millis() };
+                    if let Ok(raw) = serde_json::to_string(&ping)
+                        && ws_tx.send(WsMessage::Text(raw.into())).await.is_err() {
+                            break;
+                        }
+                }
+            }
+        }
+    });
+
+    while let Some(frame) = ws_rx.next().await {
+        match frame {
+            Ok(WsMessage::Text(text)) => match serde_json::from_str::<Message>(&text) {
+                Ok(Message::Ping { ts }) => {
+                    if let Ok(raw) = serde_json::to_string(&Message::Pong { ts }) {
+                        let _ = tx.send(WsMessage::Text(raw.into()));
+                    }
+                }
+                Ok(Message::Pong { .. }) | Ok(Message::Hello { .. }) => {}
+                Ok(mut msg) => {
+                    msg.stamp_from(&device_id);
+                    state.handle_incoming_message(msg).await;
+                }
+                Err(e) => warn!(%device_id, error = %e, "invalid json from direct peer"),
+            },
+            Ok(WsMessage::Close(_)) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    write_task.abort();
+    {
+        let mut dp = state.direct_peers.write().await;
+        if dp.get(&device_id).is_some_and(|p| p.conn_id == conn_id) {
+            dp.remove(&device_id);
+        }
+    }
+    info!(%device_id, "direct peer disconnected");
+    state.persist_state_file().await;
+    Ok(())
+}
+
+async fn run_relay_uplink(url: String, state: DaemonState) {
+    let mut backoff = 2u64;
+    loop {
+        match tokio_tungstenite::connect_async(&url).await {
+            Ok((ws, _)) => {
+                info!(%url, "connected to lume-relay");
+                backoff = 2;
+                let (mut ws_tx, mut ws_rx) = ws.split();
+                let (tx, mut rx) = mpsc::unbounded_channel::<WsMessage>();
+
+                let hello = Message::Hello {
+                    token: state.cfg.token.clone(),
+                    device_id: state.cfg.device_id.clone(),
+                    name: state.cfg.device_name.clone(),
+                    role: DeviceRole::Desktop,
+                    capabilities: vec!["clipboard".into(), "bt".into(), "bus".into()],
+                    version: lume_protocol::PROTOCOL_VERSION,
+                };
+                if let Ok(raw) = serde_json::to_string(&hello) {
+                    let _ = tx.send(WsMessage::Text(raw.into()));
+                }
+
+                *state.relay_tx.write().await = Some(tx.clone());
+                state.persist_state_file().await;
+
+                let write_task = tokio::spawn(async move {
+                    while let Some(m) = rx.recv().await {
+                        if ws_tx.send(m).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                while let Some(frame) = ws_rx.next().await {
+                    match frame {
+                        Ok(WsMessage::Text(text)) => match serde_json::from_str::<Message>(&text) {
+                            Ok(Message::Ping { ts }) => {
+                                if let Ok(raw) = serde_json::to_string(&Message::Pong { ts }) {
+                                    let _ = tx.send(WsMessage::Text(raw.into()));
+                                }
+                            }
+                            Ok(Message::Welcome { online, .. }) => {
+                                let mut rp = state.relay_peers.write().await;
+                                rp.clear();
+                                for p in online {
+                                    if p.device_id != state.cfg.device_id {
+                                        rp.insert(p.device_id.clone(), p);
+                                    }
+                                }
+                                drop(rp);
+                                state.persist_state_file().await;
+                            }
+                            Ok(msg) => state.handle_incoming_message(msg).await,
+                            Err(e) => warn!(error = %e, "invalid json from relay"),
+                        },
+                        Ok(WsMessage::Close(_)) => break,
+                        Ok(_) => {}
+                        Err(e) => {
+                            warn!(error = %e, "relay read error");
+                            break;
+                        }
+                    }
+                }
+
+                write_task.abort();
+                *state.relay_tx.write().await = None;
+                state.relay_peers.write().await.clear();
+                state.persist_state_file().await;
+                warn!(%url, "disconnected from lume-relay");
+            }
+            Err(e) => {
+                warn!(%url, error = %e, retry_s = backoff, "failed to connect to lume-relay");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(30);
+    }
+}
+
+async fn run_unix_ipc(socket_path: &Path, state: DaemonState) -> std::io::Result<()> {
+    if let Some(parent) = socket_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let _ = tokio::fs::remove_file(socket_path).await;
+    let listener = UnixListener::bind(socket_path)?;
+    info!(socket = %socket_path.display(), "lumed local IPC listening");
+
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let st = state.clone();
+        tokio::spawn(async move {
+            let _ = handle_unix_client(stream, st).await;
+        });
+    }
+}
+
+async fn handle_unix_client(stream: UnixStream, state: DaemonState) -> std::io::Result<()> {
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let mut line = String::new();
+    if reader.read_line(&mut line).await? == 0 {
+        return Ok(());
+    }
+    let resp = match serde_json::from_str::<LocalRequest>(line.trim()) {
+        Ok(req) => state.handle_local_request(req).await,
+        Err(e) => LocalResponse::err(format!("invalid request: {e}")),
+    };
+    let out = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".into());
+    w.write_all(out.as_bytes()).await?;
+    w.write_all(b"\n").await?;
+    w.flush().await
+}
+
+pub fn default_runtime_dir() -> PathBuf {
+    std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+pub async fn send_local_request(
+    socket_path: &Path,
+    req: &LocalRequest,
+) -> Result<LocalResponse, Box<dyn std::error::Error>> {
+    let stream = UnixStream::connect(socket_path).await?;
+    let (r, mut w) = stream.into_split();
+    let raw = serde_json::to_string(req)?;
+    w.write_all(raw.as_bytes()).await?;
+    w.write_all(b"\n").await?;
+    w.flush().await?;
+
+    let mut reader = BufReader::new(r);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    Ok(serde_json::from_str(line.trim())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn end_to_end_unix_ipc_to_mock_android_via_relay() {
+        // 1. Start lume-relay on ephemeral port.
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let relay_task = tokio::spawn(lume_relay::run_server(relay_listener, "tok".into()));
+
+        // 2. Start lumed connected to that relay + Unix socket in temp dir.
+        let tmp_dir = std::env::temp_dir().join(format!("lume-test-{}", Uuid::new_v4()));
+        let sock = tmp_dir.join("lume.sock");
+        let state_file = tmp_dir.join("lume-devices.json");
+        let cfg = DaemonConfig {
+            device_id: "desktop".into(),
+            device_name: "Desktop".into(),
+            token: "tok".into(),
+            direct_bind: None,
+            relay_url: Some(format!("ws://{relay_addr}")),
+            socket_path: sock.clone(),
+            state_file,
+            headset_mac: None,
+            enable_clipboard_watcher: false,
+        };
+        let daemon_task = tokio::spawn(async move {
+            let _ = run_daemon(cfg).await;
+        });
+
+        // 3. Connect a mock Android peer ("phone") that answers ShellReq.
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}"))
+            .await
+            .unwrap();
+        let (mut atx, mut arx) = ws.split();
+        let hello = Message::Hello {
+            token: "tok".into(),
+            device_id: "phone".into(),
+            name: "Android Phone".into(),
+            role: DeviceRole::Android,
+            capabilities: vec!["shell".into()],
+            version: 1,
+        };
+        atx.send(WsMessage::Text(serde_json::to_string(&hello).unwrap().into()))
+            .await
+            .unwrap();
+
+        let android_task = tokio::spawn(async move {
+            while let Some(Ok(WsMessage::Text(t))) = arx.next().await {
+                if let Ok(Message::ShellReq { rid, from, command, .. }) = serde_json::from_str(&t) {
+                    let reply = Message::ShellRes {
+                        rid,
+                        from: "phone".into(),
+                        to: from,
+                        ok: true,
+                        exit_code: 0,
+                        stdout: format!("ran: {command}"),
+                        ms: 7,
+                    };
+                    let _ = atx
+                        .send(WsMessage::Text(serde_json::to_string(&reply).unwrap().into()))
+                        .await;
+                }
+            }
+        });
+
+        // Wait briefly for socket + relay registration.
+        for _ in 0..40 {
+            if sock.exists() {
+                if let Ok(resp) = send_local_request(&sock, &LocalRequest::Devices).await {
+                    if resp
+                        .data
+                        .as_ref()
+                        .and_then(|d| d["online"].as_array())
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 4. Call Exec through local Unix socket and verify roundtrip!
+        let res = send_local_request(
+            &sock,
+            &LocalRequest::Exec {
+                device: "phone".into(),
+                command: "whoami".into(),
+                timeout_ms: 5000,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(res.ok, "expected ok response, got {res:?}");
+        let data = res.data.unwrap();
+        assert_eq!(data["stdout"], "ran: whoami");
+        assert_eq!(data["exit_code"], 0);
+
+        android_task.abort();
+        daemon_task.abort();
+        relay_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

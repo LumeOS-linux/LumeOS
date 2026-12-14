@@ -1,0 +1,19 @@
+/target
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/build/
+android/local.properties
+android/*/build/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.properties.local
+.idea/
+*.iml
+
+# Runtime / secrets
+*.token
+.env

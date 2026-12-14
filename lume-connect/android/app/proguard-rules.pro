@@ -1,0 +1,4 @@
+-keep class com.lume.connect.shizuku.** { *; }
+-keep class com.lume.connect.bridge.** { *; }
+-keep class com.lume.connect.sdk.** { *; }
+-keep class rikka.shizuku.** { *; }

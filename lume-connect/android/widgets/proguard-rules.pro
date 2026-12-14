@@ -1,0 +1,2 @@
+-keep class com.lume.widgets.** { *; }
+-keep class com.lume.connect.sdk.** { *; }

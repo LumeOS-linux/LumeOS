@@ -1,0 +1,23 @@
+package com.lume.connect.shizuku;
+
+import com.lume.connect.shizuku.ILumeClipboardCallback;
+
+interface ILumeShellService {
+    void destroy() = 16777114;
+
+    String exec(String command) = 1;
+    int getUid() = 2;
+
+    // Clipboard (uid=2000 com.android.shell READ_CLIPBOARD_IN_BACKGROUND)
+    boolean startClipboardMonitor(ILumeClipboardCallback callback) = 3;
+    void stopClipboardMonitor() = 4;
+    boolean setClipboardText(String text, boolean secret) = 5;
+    byte[] readContentUri(String uriString) = 6;
+
+    // Bluetooth (uid=2000 BLUETOOTH_PRIVILEGED - Buds 3 Pro switching)
+    String btListJson() = 7;
+    String btOpJson(String op, String mac, int waitMs, int rounds, int strongMs, boolean hold) = 8;
+
+    // Instant Phone Status (replaces 2.5s phone-status.py SSH polling)
+    String readPhoneStatusJson() = 9;
+}

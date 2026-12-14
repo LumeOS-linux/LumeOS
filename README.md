@@ -88,6 +88,7 @@ Powered by upstream System76 COSMIC backends consumed cleanly as Rust libraries 
   - **Patched `hyprbars`** — Titlebar buttons with opposite-side placement support.
 - **`themes/`** — Coordinated Light & Dark styles for GTK3, GTK4/`libadwaita`, Qt6/Kvantum (`KvLibadwaita`), `xsettingsd`, `toggle-theme`, and accent synchronization.
 - **`scripts/`** — Icon pipeline (`setup-icons.sh`, `fetch-app-icons.sh`, `normalize-theme-icons.py`) and diagnostics (`lume-doctor`).
+- **`lume-connect/`** — Optional Android ↔ Linux companion bridge (Rust desktop daemon `lumed` + `lume-ctl`, standalone WebSocket relay `lume-relay`, systemd unit [`systemd/lumed.service`](systemd/lumed.service), Android companion app, AIDL SDK, and home-screen widgets) for bidirectional Wayland clipboard sync, Bluetooth headset handoff, and phone telemetry. See [`lume-connect/README.md`](lume-connect/README.md).
 
 ---
 
