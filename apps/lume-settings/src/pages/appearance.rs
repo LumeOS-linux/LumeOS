@@ -8,6 +8,8 @@
 use std::process::Command;
 
 use cosmic::Element;
+use cosmic::iced::font::Weight;
+use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Subscription, Task};
 use cosmic::widget;
 use serde_json::json;
@@ -15,12 +17,16 @@ use serde_json::json;
 use super::Ctx;
 use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::{Look, parse_hex};
-use crate::widgets::{card, page, row, slider, switch_row};
+use crate::widgets::{FONT_ROW, FONT_SUB, RADIUS_TOOLBAR, SLIDER_COMPACT_W, card, page, row, slider, switch_row};
 
 /// The accent swatches (the QML's list, in its order).
 const SWATCHES: [&str; 9] =
     ["#0088FF", "#3E86BE", "#009688", "#4CAF50", "#FF7043", "#E53935", "#E91E63", "#7E57C2", "#607D8B"];
 const CURSOR_SIZES: [u32; 4] = [24, 32, 48, 64];
+const TEXT_SIZE_MIN: f32 = 10.5;
+const TEXT_SIZE_MAX: f32 = 18.0;
+const TEXT_SIZE_DEFAULT: f32 = 13.0;
+const TEXT_SIZE_STEP: f32 = 0.5;
 /// Temporarily locks shell transparency and blur controls OFF while blur &
 /// transparency are being reworked.
 const BLUR_TRANSPARENCY_LOCKED: bool = true;
@@ -67,6 +73,7 @@ pub enum Msg {
     BlurLevelDone,
     UiFont(usize),
     MonoFont(usize),
+    TextSize(f32),
     IconTheme(usize),
     Cursor(usize),
     CursorSize(usize),
@@ -161,6 +168,42 @@ fn read_system() -> System {
 
 fn read() -> Task<Msg> {
     Task::future(async { Msg::Read(Box::new(tokio::task::spawn_blocking(read_system).await.unwrap_or_default())) })
+}
+
+/// Snap a UI text size in px to the nearest `0.5 px` increment.
+fn snap_half(px: f32) -> f32 {
+    (px * 2.0).round() / 2.0
+}
+
+/// Convert UI text size in px (at 96 dpi) to GNOME points rounded to 0.125 pt
+/// (`12.5 px -> 9.375`, `13 px -> 9.75`, `14 px -> 10.5`, `16 px -> 12`).
+fn px_to_pt(px: f32) -> f32 {
+    (px * 0.75 * 8.0).round() / 8.0
+}
+
+fn ui_font_size_px(store: &lume_settings_core::store::Store) -> f32 {
+    snap_half(
+        store
+            .f64("ui_font_size", f64::from(TEXT_SIZE_DEFAULT))
+            .clamp(f64::from(TEXT_SIZE_MIN), f64::from(TEXT_SIZE_MAX)) as f32,
+    )
+}
+
+fn text_size_label(px: f32) -> String {
+    let px = snap_half(px);
+    let num = if (px - px.round()).abs() < 0.01 {
+        format!("{}", px.round() as i32)
+    } else {
+        format!("{px:.1}")
+    };
+    let pct = (((px - TEXT_SIZE_DEFAULT) / TEXT_SIZE_DEFAULT) * 100.0).round() as i32;
+    if pct == 0 {
+        format!("{num} px (Default)")
+    } else if pct > 0 {
+        format!("{num} px (+{pct}%)")
+    } else {
+        format!("{num} px ({pct}%)")
+    }
 }
 
 fn index_of(list: &[String], v: &str) -> Option<usize> {
@@ -270,16 +313,33 @@ impl Page {
             }
             Msg::UiFont(i) => {
                 if let Some(f) = self.sys.fonts.get(i).cloned() {
+                    let pt = px_to_pt(ui_font_size_px(&ctx.store));
                     ctx.set("ui_font", json!(f));
-                    // GTK wants "Family Size": 10, the system default.
-                    gsettings_set("font-name", &format!("{f} 10"));
+                    gsettings_set("font-name", &format!("{f} {pt}"));
                     self.sys.ui_font = f;
                 }
             }
             Msg::MonoFont(i) => {
                 if let Some(f) = self.sys.fonts.get(i).cloned() {
-                    gsettings_set("monospace-font-name", &format!("{f} 10"));
+                    let pt = px_to_pt(ui_font_size_px(&ctx.store));
+                    gsettings_set("monospace-font-name", &format!("{f} {pt}"));
                     self.sys.mono_font = f;
+                }
+            }
+            Msg::TextSize(v) => {
+                let px = snap_half(v).clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX);
+                lume_ui::text::set_scale(px / TEXT_SIZE_DEFAULT);
+                let prev = ui_font_size_px(&ctx.store);
+                if (px - prev).abs() >= 0.25 || ctx.store.get("ui_font_size").is_none() {
+                    ctx.set("ui_font_size", json!(f64::from(px)));
+                    let ui_font = match ctx.store.str("ui_font", "") {
+                        "" => self.sys.ui_font.as_str(),
+                        f => f,
+                    };
+                    if !ui_font.is_empty() {
+                        let pt = px_to_pt(px);
+                        gsettings_set("font-name", &format!("{ui_font} {pt}"));
+                    }
                 }
             }
             Msg::IconTheme(i) => {
@@ -447,10 +507,73 @@ impl Page {
             "" => self.sys.ui_font.as_str(),
             f => f,
         };
+        let text_px = ui_font_size_px(store);
+        let text_size_header = widget::row::with_children(vec![
+            crate::widgets::text::<Msg>("Text size", FONT_ROW, look.fg, Weight::Medium)
+                .wrapping(Wrapping::None)
+                .into(),
+            crate::widgets::text::<Msg>(text_size_label(text_px), FONT_SUB, look.fg_subtle, Weight::Medium)
+                .wrapping(Wrapping::None)
+                .into(),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let text_size_left = widget::column::with_children(vec![
+            text_size_header.into(),
+            crate::widgets::text::<Msg>(
+                "Scales interface text across LumeOS apps",
+                FONT_SUB,
+                look.fg_subtle,
+                Weight::Normal,
+            )
+            .into(),
+        ])
+        .spacing(2);
+        let text_size_row = widget::row::with_children(vec![
+            widget::container(text_size_left).width(Length::Fill).into(),
+            widget::container(slider(TEXT_SIZE_MIN..=TEXT_SIZE_MAX, text_px, TEXT_SIZE_STEP, Msg::TextSize, None, look))
+                .width(Length::Fixed(SLIDER_COMPACT_W))
+                .into(),
+        ])
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let preview_bg = if look.dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.04)
+        } else {
+            Color::from_rgba(0.059, 0.090, 0.165, 0.035)
+        };
+        let preview_edge = look.card_edge;
+        let preview_strip = widget::container(
+            widget::column::with_children(vec![
+                lume_ui::text::headline("Headline — Quick brown fox")
+                    .class(cosmic::style::Text::Color(look.fg))
+                    .into(),
+                lume_ui::text::body("Body — Interface labels, descriptions and controls scale together.")
+                    .class(cosmic::style::Text::Color(look.fg))
+                    .into(),
+                lume_ui::text::caption("Caption — Secondary metadata, timestamps and helper text.")
+                    .class(cosmic::style::Text::Color(look.fg_subtle))
+                    .into(),
+            ])
+            .spacing(4)
+            .width(Length::Fill),
+        )
+        .padding([10, 12])
+        .width(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(preview_bg)),
+            border: Border { radius: RADIUS_TOOLBAR.into(), width: 1.0, color: preview_edge },
+            ..Default::default()
+        })));
+
         let fonts = card(
             vec![
                 row("Interface", None, select(&self.sys.fonts, index_of(&self.sys.fonts, ui_target), Msg::UiFont, look), look),
                 row("Monospace", None, select(&self.sys.fonts, index_of(&self.sys.fonts, &self.sys.mono_font), Msg::MonoFont, look), look),
+                text_size_row.into(),
+                preview_strip.into(),
             ],
             look,
         );
@@ -512,7 +635,6 @@ impl Page {
 
 /// Visual Light/Dark theme thumbnail card matching `docs/settings-lume.html` `.theme-opt`.
 fn theme_card<'a>(label: &'a str, dark_opt: bool, active: bool, look: &Look) -> Element<'a, Msg> {
-    use cosmic::iced::font::Weight;
     use cosmic::iced::gradient::Linear;
     let (bg_a, bg_b, win_bg, win_edge) = if dark_opt {
         (
@@ -622,4 +744,28 @@ fn slider_row<'a>(
     look: &Look,
 ) -> Element<'a, Msg> {
     crate::widgets::slider_row(title, subtitle.map(Into::into), value, slider, 4.0, look)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{px_to_pt, text_size_label};
+
+    #[test]
+    fn text_size_pt_conversion_and_labels() {
+        assert_eq!(px_to_pt(12.5), 9.375);
+        assert_eq!(px_to_pt(13.0), 9.75);
+        assert_eq!(px_to_pt(14.0), 10.5);
+        assert_eq!(px_to_pt(16.0), 12.0);
+        assert_eq!(format!("{}", px_to_pt(12.5)), "9.375");
+        assert_eq!(format!("{}", px_to_pt(13.0)), "9.75");
+        assert_eq!(format!("{}", px_to_pt(14.0)), "10.5");
+        assert_eq!(format!("{}", px_to_pt(16.0)), "12");
+
+        assert_eq!(text_size_label(13.0), "13 px (Default)");
+        assert_eq!(text_size_label(12.5), "12.5 px (-4%)");
+        assert_eq!(text_size_label(14.0), "14 px (+8%)");
+        assert_eq!(text_size_label(12.0), "12 px (-8%)");
+        assert_eq!(text_size_label(10.5), "10.5 px (-19%)");
+        assert_eq!(text_size_label(18.0), "18 px (+38%)");
+    }
 }

@@ -20,10 +20,10 @@ use cosmic::iced::widget::canvas::{
     gradient::Linear as CanvasLinear,
     path::Arc,
 };
-use cosmic::iced::widget::text::{Alignment as TextAlign, Wrapping};
+use cosmic::iced::widget::text::Alignment as TextAlign;
 use cosmic::iced::{
-    Alignment, Background, Border, Color, Event, Length, Pixels, Point, Radians, Rectangle, Shadow,
-    Size, Subscription, Task, Vector, mouse, window,
+    Alignment, Background, Border, Color, Event, Length, Pixels, Point, Radians, Rectangle, Size,
+    Subscription, Task, mouse, window,
 };
 use cosmic::widget;
 use serde_json::{Map, Value, json};
@@ -518,104 +518,16 @@ impl Page {
 
     /// Clean Tahoe segmented tab bar at the top of the page.
     fn tab_switcher<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let dark = look.dark;
-        let seg = |title: &'static str, tab: Tab| -> Element<'a, Msg> {
-            let active = self.tab == tab;
-            let ink = if active { look.fg } else { look.fg_subtle };
-            let pill_bg = if active {
-                Some(if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.13) } else { Color::WHITE })
-            } else {
-                None
-            };
-            let hover_bg = if active {
-                pill_bg
-            } else {
-                Some(if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.06) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.04) })
-            };
-            let border_col = if active {
-                if dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-                } else {
-                    Color::from_rgba(0.059, 0.090, 0.165, 0.12)
-                }
-            } else {
-                Color::TRANSPARENT
-            };
-            let shadow = if active {
-                Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.32 } else { 0.09 }),
-                    offset: Vector::new(0.0, 1.5),
-                    blur_radius: 5.0,
-                }
-            } else {
-                Shadow::default()
-            };
-            let make = move |bg: Option<Color>| {
-                let mut s = widget::button::Style::new();
-                s.background = bg.map(Background::Color);
-                s.border_radius = 8.5.into();
-                s.border_width = if active { 1.0 } else { 0.0 };
-                s.border_color = border_col;
-                s.text_color = Some(ink);
-                s.icon_color = Some(ink);
-                s
-            };
-            let btn = widget::button::custom(
-                widget::container(
-                    text::<Msg>(title, 13.0, ink, if active { Weight::Semibold } else { Weight::Medium })
-                        .wrapping(Wrapping::None),
-                )
-                .width(Length::Fill)
-                .height(34)
-                .align_x(cosmic::iced::alignment::Horizontal::Center)
-                .align_y(cosmic::iced::alignment::Vertical::Center),
-            )
-            .width(Length::Fill)
-            .padding(0)
-            .on_press(Msg::Tab(tab))
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| make(pill_bg)),
-                disabled: Box::new(move |_| make(pill_bg)),
-                hovered: Box::new(move |_, _| make(hover_bg)),
-                pressed: Box::new(move |_, _| make(hover_bg)),
-            });
-            if active {
-                widget::container(btn)
-                    .width(Length::FillPortion(1))
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
-                        border: Border { radius: 8.5.into(), ..Default::default() },
-                        shadow,
-                        ..Default::default()
-                    })))
-                    .into()
-            } else {
-                widget::container(btn).width(Length::FillPortion(1)).into()
-            }
-        };
-
-        let track_bg = if dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.065)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.055)
-        };
-        let track_edge = look.card_edge;
-        widget::container(
-            widget::row::with_children(vec![
-                seg("Focus & Hover", Tab::Focus),
-                seg("Decorations & Glass", Tab::Decorations),
-            ])
-            .spacing(3)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
+        widgets::segmented_control(
+            &[
+                (Tab::Focus, "Focus & Hover"),
+                (Tab::Decorations, "Decorations & Glass"),
+            ],
+            self.tab,
+            Msg::Tab,
+            true,
+            look,
         )
-        .padding(3)
-        .width(Length::Fill)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(track_bg)),
-            border: Border { radius: 11.0.into(), width: 1.0, color: track_edge },
-            ..Default::default()
-        })))
-        .into()
     }
 
     fn focus_blocks<'a>(&'a self, look: &Look) -> Vec<Element<'a, Msg>> {

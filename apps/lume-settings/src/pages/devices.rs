@@ -20,8 +20,8 @@ use lume_ui::symbol::{Symbol, sym, symbol};
 use super::Ctx;
 use crate::look::{Look, mix};
 use crate::widgets::{
-    self, FieldEdge, RADIUS_CTL, accent_button, button_class, card, card_pad, group, line_px,
-    page, plain, row, select, small_button, stepper, switch_row, text, text_button, text_field,
+    self, FieldEdge, RADIUS_CTL, button_class, card, card_pad, group, line_px, page, plain, row,
+    select, small_button, stepper, switch_row, text, text_button, text_field,
 };
 
 const MODAL_IN_MS: f32 = 220.0;
@@ -763,7 +763,7 @@ impl Page {
     }
 
     fn top_bar<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let tabs = segmented_tabs(
+        let tabs = widgets::segmented_control(
             &[
                 (Tab::Connect, "Lume Connect"),
                 (Tab::CrossDevice, "Cross-Device"),
@@ -771,13 +771,12 @@ impl Page {
             ],
             self.tab,
             Msg::SelectTab,
+            false,
             look,
         );
 
-        let pair_btn = text_button("+ Pair Device")
+        let pair_btn = widgets::toolbar_button("+ Pair Device")
             .filled()
-            .height(38.0)
-            .radius(widgets::RADIUS_SQUIRCLE)
             .view(Some(Msg::OpenPairModal), look);
 
         widget::row::with_children(vec![
@@ -869,7 +868,9 @@ impl Page {
                     .align_x(cosmic::iced::alignment::Horizontal::Center)
                     .into(),
                     widget::Space::new().height(4).into(),
-                    accent_button("+ Pair Device", Some(Msg::OpenPairModal), look),
+                    text_button("+ Pair Device")
+                        .filled()
+                        .view(Some(Msg::OpenPairModal), look),
                 ])
                 .spacing(6)
                 .align_x(Alignment::Center)
@@ -984,10 +985,11 @@ impl Page {
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
-        let anc_seg = segmented_tabs(
+        let anc_seg = widgets::segmented_control(
             &[(1_i32, "ANC On"), (2_i32, "Ambient"), (0_i32, "Off")],
             if self.buds.noise_mode >= 0 { self.buds.noise_mode } else { 0 },
             Msg::BudsNoise,
+            false,
             look,
         );
         let anc_row = row(
@@ -1206,7 +1208,9 @@ impl Page {
                     .align_x(cosmic::iced::alignment::Horizontal::Center)
                     .into(),
                     widget::Space::new().height(4).into(),
-                    accent_button("+ Add Folder", Some(Msg::OpenAddFolderModal), look),
+                    text_button("+ Add Folder")
+                        .filled()
+                        .view(Some(Msg::OpenAddFolderModal), look),
                 ])
                 .spacing(6)
                 .align_x(Alignment::Center)
@@ -1730,68 +1734,6 @@ fn transport_card<'a>(
             pressed: Box::new(move |_, _| mk(bg_hover)),
         })
         .on_press(on_press)
-        .into()
-}
-
-fn segmented_tabs<'a, T: Copy + PartialEq + 'static>(
-    options: &[(T, &'static str)],
-    current: T,
-    on_pick: impl Fn(T) -> Msg + Copy + 'static,
-    look: &Look,
-) -> Element<'a, Msg> {
-    let items: Vec<Element<'a, Msg>> = options
-        .iter()
-        .map(|&(val, caption)| {
-            let active = current == val;
-            let bg = look.card_bg;
-            let hover = look.control_hover;
-            let fg = if active { look.fg } else { look.fg_subtle };
-            let fg_active = look.fg;
-            let mk = move |h: bool| {
-                let mut s = widget::button::Style::new();
-                s.border_radius = 8.5.into();
-                s.background = if active {
-                    Some(Background::Color(bg))
-                } else if h {
-                    Some(Background::Color(hover))
-                } else {
-                    None
-                };
-                s.text_color = Some(if active || h { fg_active } else { fg });
-                s
-            };
-            widget::button::custom(
-                widget::container(
-                    text::<Msg>(caption, 12.5, fg, if active { Weight::Semibold } else { Weight::Medium })
-                        .wrapping(Wrapping::None),
-                )
-                .height(32.0)
-                .padding([0, 14])
-                .align_x(cosmic::iced::alignment::Horizontal::Center)
-                .align_y(cosmic::iced::alignment::Vertical::Center),
-            )
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| mk(false)),
-                disabled: Box::new(move |_| mk(false)),
-                hovered: Box::new(move |_, _| mk(true)),
-                pressed: Box::new(move |_, _| mk(true)),
-            })
-            .on_press(on_pick(val))
-            .into()
-        })
-        .collect();
-    let track_bg = look.control_bg;
-    let track_edge = look.card_edge;
-    widget::container(widget::row::with_children(items).spacing(3).align_y(Alignment::Center))
-        .padding(3)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| {
-            cosmic::iced::widget::container::Style {
-                background: Some(track_bg.into()),
-                border: Border { radius: widgets::RADIUS_SQUIRCLE.into(), width: 1.0, color: track_edge },
-                ..Default::default()
-            }
-        })))
         .into()
 }
 

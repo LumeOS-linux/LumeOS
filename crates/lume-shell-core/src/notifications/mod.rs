@@ -244,14 +244,33 @@ impl Notification {
             })
     }
 
-    /// Explicit interactive action buttons (excluding `default` and `inline-reply`).
+    /// Browser boilerplate notification settings action (e.g. Chrome/Firefox's
+    /// generic `"Settings"` / `"Configurações"` button), kept separate so it
+    /// does not clutter `button_actions()`.
+    pub fn settings_action(&self) -> Option<(&str, &str)> {
+        if self.frozen {
+            return None;
+        }
+        self.actions
+            .iter()
+            .find(|(k, label)| !label.trim().is_empty() && is_settings_noise(k, label))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    /// Explicit interactive action buttons (excluding `default`, `inline-reply`,
+    /// and generic browser boilerplate `"Settings"` / `"Configurações"` actions).
     pub fn button_actions(&self) -> Vec<(&str, &str)> {
         if self.frozen {
             return Vec::new();
         }
         self.actions
             .iter()
-            .filter(|(k, label)| !k.eq_ignore_ascii_case("default") && k != "inline-reply" && !label.trim().is_empty())
+            .filter(|(k, label)| {
+                !k.eq_ignore_ascii_case("default")
+                    && k != "inline-reply"
+                    && !label.trim().is_empty()
+                    && !is_settings_noise(k, label)
+            })
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect()
     }
@@ -381,4 +400,50 @@ pub enum Command {
     HoldShotToasts(bool),
     /// The results that name this file (the runtime copy was overwritten).
     DismissShotsOf(String),
+}
+
+fn is_settings_noise(key: &str, label: &str) -> bool {
+    let k = key.trim();
+    let l = label.trim();
+    k.eq_ignore_ascii_case("settings")
+        || l.eq_ignore_ascii_case("settings")
+        || l.to_lowercase() == "configurações"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_actions(actions: &[(&str, &str)]) -> Notification {
+        Notification {
+            id: 1,
+            actions: actions.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+            ..Notification::default()
+        }
+    }
+
+    #[test]
+    fn button_actions_filters_browser_settings_noise() {
+        let chrome_wa = with_actions(&[("default", "Open"), ("settings", "Settings")]);
+        assert!(chrome_wa.button_actions().is_empty());
+        assert_eq!(chrome_wa.settings_action(), Some(("settings", "Settings")));
+
+        let pt_br = with_actions(&[("default", "Abrir"), ("open-prefs", "Configurações")]);
+        assert!(pt_br.button_actions().is_empty());
+        assert_eq!(pt_br.settings_action(), Some(("open-prefs", "Configurações")));
+
+        let mixed = with_actions(&[
+            ("default", "Open"),
+            ("join", "Join Call"),
+            ("snooze", "Snooze 5m"),
+            ("settings", "Settings"),
+        ]);
+        assert_eq!(mixed.button_actions(), vec![("join", "Join Call"), ("snooze", "Snooze 5m")]);
+        assert_eq!(mixed.settings_action(), Some(("settings", "Settings")));
+
+        let mut frozen = mixed.clone();
+        frozen.frozen = true;
+        assert!(frozen.button_actions().is_empty());
+        assert!(frozen.settings_action().is_none());
+    }
 }

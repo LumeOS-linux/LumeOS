@@ -30,7 +30,7 @@ use lume_ui::text::{self as ui_text, Style as TextStyle};
 use super::notifications::pill::{self, CLOSE_OVERHANG, Msgs, Opts, PILL_H, Tokens};
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
 
-const WIDTH: f32 = 344.0 + CLOSE_OVERHANG;
+const WIDTH: f32 = pill::CARD_W + CLOSE_OVERHANG;
 const SIDE: f32 = 10.0;
 const BLEED: f32 = 32.0;
 /// Between two groups; inside each box, so it collapses with the toast.
@@ -835,5 +835,28 @@ mod tests {
         t.state.popups.clear();
         t.sync(now);
         assert!(t.toasts.is_empty());
+    }
+
+    #[test]
+    fn toast_card_width_matches_canonical_card_w() {
+        assert_eq!(WIDTH - CLOSE_OVERHANG, pill::CARD_W);
+        assert_eq!(pill::CARD_W, 400.0);
+
+        let now = Instant::now();
+        let mut action_n = Notification {
+            id: 2,
+            actions: vec![("join".into(), "Join Call".into())],
+            app: AppInfo { key: "cal".into(), ..AppInfo::default() },
+            ..Notification::default()
+        };
+        let p = Popup { key: "cal".into(), screen: "DP-1".into(), members: vec![Arc::new(action_n.clone())], count: 1, touched: 1 };
+        let mut t = with(vec![p]);
+        t.sync(now);
+        let h = t.body_h("cal", &t.toasts["cal"], now);
+        assert_eq!(h, pill::card_height(&action_n));
+
+        // Removing real actions (or leaving only Settings noise) drops the footer height.
+        action_n.actions = vec![("settings".into(), "Settings".into())];
+        assert_eq!(pill::card_height(&action_n), PILL_H + CLOSE_OVERHANG);
     }
 }

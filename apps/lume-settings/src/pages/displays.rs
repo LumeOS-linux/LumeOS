@@ -32,8 +32,8 @@ use serde_json::json;
 use super::Ctx;
 use crate::look::Look;
 use crate::widgets::{
-    self, RADIUS_CTL, RADIUS_GROUP, RADIUS_SQUIRCLE, card, card_flush, fill, group, label, plain,
-    row, slider, slider_row, switch, switch_row, text,
+    self, RADIUS_CTL, RADIUS_GROUP, card, card_flush, fill, group, label, plain, row, slider,
+    slider_row, switch, switch_row, text,
 };
 use lume_settings_core::shell_ipc;
 use lume_settings_core::store::Store;
@@ -66,17 +66,6 @@ pub fn request_dock_tab() {
 pub enum DisplaysTab {
     Monitors,
     DockAndEdges,
-}
-
-impl DisplaysTab {
-    const ALL: [Self; 2] = [Self::Monitors, Self::DockAndEdges];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Monitors => "Monitors & Arrangement",
-            Self::DockAndEdges => "Dock & Edge Zones",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -856,90 +845,16 @@ impl Page {
     }
 
     fn tab_switcher<'a>(&'a self, look: &'a Look) -> Element<'a, Msg> {
-        let dark = look.dark;
-        let buttons: Vec<Element<'a, Msg>> = DisplaysTab::ALL
-            .into_iter()
-            .map(|tab| {
-                let active = self.tab == tab;
-                let bg = if dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.13)
-                } else {
-                    Color::WHITE
-                };
-                let hover = look.control_hover;
-                let edge = look.card_edge;
-                let fg = if active { look.fg } else { look.fg_subtle };
-                let fg_active = look.fg;
-
-                let mk = move |hovered: bool| {
-                    let mut s = widget::button::Style::new();
-                    s.border_radius = 8.5.into();
-                    s.background = if active {
-                        Some(Background::Color(bg))
-                    } else if hovered {
-                        Some(Background::Color(hover))
-                    } else {
-                        None
-                    };
-                    if active {
-                        s.border_width = 1.0;
-                        s.border_color = edge;
-                    }
-                    s.text_color = Some(if active || hovered { fg_active } else { fg });
-                    s
-                };
-
-                widget::button::custom(
-                    container(
-                        text::<Msg>(
-                            tab.label(),
-                            12.5,
-                            fg,
-                            if active { Weight::Semibold } else { Weight::Medium },
-                        )
-                        .wrapping(Wrapping::None),
-                    )
-                    .width(Length::Fill)
-                    .height(34.0)
-                    .padding([0, 12])
-                    .align_x(Horizontal::Center)
-                    .align_y(Vertical::Center),
-                )
-                .width(Length::FillPortion(1))
-                .padding(0)
-                .class(cosmic::style::Button::Custom {
-                    active: Box::new(move |_, _| mk(false)),
-                    disabled: Box::new(move |_| mk(false)),
-                    hovered: Box::new(move |_, _| mk(true)),
-                    pressed: Box::new(move |_, _| mk(true)),
-                })
-                .on_press(Msg::SelectTab(tab))
-                .into()
-            })
-            .collect();
-
-        let track_bg = look.search_bg;
-        let track_edge = look.card_edge;
-        container(
-            widget::row::with_children(buttons)
-                .spacing(3)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
+        widgets::segmented_control(
+            &[
+                (DisplaysTab::Monitors, "Monitors & Arrangement"),
+                (DisplaysTab::DockAndEdges, "Dock & Edge Zones"),
+            ],
+            self.tab,
+            Msg::SelectTab,
+            true,
+            look,
         )
-        .padding(3)
-        .width(Length::Fill)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| {
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(track_bg)),
-                border: Border {
-                    radius: RADIUS_SQUIRCLE.into(),
-                    width: 1.0,
-                    color: track_edge,
-                },
-                ..Default::default()
-            }
-        })))
-        .into()
     }
 
     fn arrangement<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
@@ -1824,7 +1739,7 @@ impl Page {
             ));
         }
 
-        let pos_seg = dock_position_segmented(
+        let pos_seg = widgets::segmented_control(
             &[
                 (DockPosition::Bottom, "Bottom"),
                 (DockPosition::Left, "Left Sidebar"),
@@ -1832,12 +1747,13 @@ impl Page {
             ],
             dock_cfg.primary_position,
             Msg::DockPrimaryPosition,
+            true,
             look,
         );
         rows.push(row(
             "Primary display Dock position",
             Some("Choose Bottom or turn the primary Dock into a vertical Sidebar when a display sits below it".into()),
-            container(pos_seg).width(Length::Fixed(300.0)),
+            container(pos_seg).width(Length::Fixed(310.0)),
             look,
         ));
 
@@ -1850,13 +1766,14 @@ impl Page {
         ));
 
         if dock_cfg.auto_sidebar_below {
-            let side_seg = dock_position_segmented(
+            let side_seg = widgets::segmented_control(
                 &[
                     (DockPosition::Left, "Left Sidebar"),
                     (DockPosition::Right, "Right Sidebar"),
                 ],
                 dock_cfg.auto_sidebar_side,
                 Msg::DockAutoSidebarSide,
+                true,
                 look,
             );
             rows.push(row(
@@ -1925,98 +1842,6 @@ impl Page {
         // elsewhere: re-read (over the socket, no process) every 2 s.
         Subscription::batch([release, cosmic::iced::time::every(Duration::from_secs(2)).map(|_| Msg::Refresh)])
     }
-}
-
-fn dock_position_segmented<'a>(
-    options: &[(DockPosition, &'static str)],
-    current: DockPosition,
-    on_pick: impl Fn(DockPosition) -> Msg + Copy + 'static,
-    look: &Look,
-) -> Element<'a, Msg> {
-    let dark = look.dark;
-    let items: Vec<Element<'a, Msg>> = options
-        .iter()
-        .map(|&(pos, caption)| {
-            let active = current == pos;
-            let bg = if dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.13)
-            } else {
-                Color::WHITE
-            };
-            let hover = look.control_hover;
-            let edge = look.card_edge;
-            let fg = if active { look.fg } else { look.fg_subtle };
-            let fg_active = look.fg;
-
-            let mk = move |hovered: bool| {
-                let mut s = widget::button::Style::new();
-                s.border_radius = 8.5.into();
-                s.background = if active {
-                    Some(Background::Color(bg))
-                } else if hovered {
-                    Some(Background::Color(hover))
-                } else {
-                    None
-                };
-                if active {
-                    s.border_width = 1.0;
-                    s.border_color = edge;
-                }
-                s.text_color = Some(if active || hovered { fg_active } else { fg });
-                s
-            };
-
-            widget::button::custom(
-                container(
-                    text::<Msg>(
-                        caption,
-                        12.0,
-                        fg,
-                        if active { Weight::Semibold } else { Weight::Medium },
-                    )
-                    .wrapping(Wrapping::None),
-                )
-                .width(Length::Fill)
-                .height(34.0)
-                .padding([0, 8])
-                .align_x(Horizontal::Center)
-                .align_y(Vertical::Center),
-            )
-            .width(Length::FillPortion(1))
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| mk(false)),
-                disabled: Box::new(move |_| mk(false)),
-                hovered: Box::new(move |_, _| mk(true)),
-                pressed: Box::new(move |_, _| mk(true)),
-            })
-            .on_press(on_pick(pos))
-            .into()
-        })
-        .collect();
-
-    let track_bg = look.search_bg;
-    let track_edge = look.card_edge;
-    container(
-        widget::row::with_children(items)
-            .spacing(3)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-    )
-    .padding(3)
-    .width(Length::Fill)
-    .class(cosmic::style::Container::Custom(Box::new(move |_| {
-        cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(track_bg)),
-            border: Border {
-                radius: RADIUS_SQUIRCLE.into(),
-                width: 1.0,
-                color: track_edge,
-            },
-            ..Default::default()
-        }
-    })))
-    .into()
 }
 
 // =============================================================================

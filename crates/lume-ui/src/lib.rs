@@ -554,6 +554,20 @@ pub fn card_style(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Sty
     }
 }
 
+/// Parse `"ui_font_size"` from a `settings.json` object into a text scale over
+/// macOS's 13 px body (`10.5..=18.0` px clamped, divided by `13.0`).
+fn parse_saved_text_scale(val: &serde_json::Value) -> Option<f32> {
+    let raw = val.get("ui_font_size")?.as_f64()?;
+    raw.is_finite().then(|| (raw.clamp(10.5, 18.0) as f32) / 13.0)
+}
+
+/// The saved text scale over macOS's 13 px body from
+/// `~/.config/lumeos/settings.json`'s `"ui_font_size"` (clamped to
+/// `10.5..=18.0`, divided by `13.0`). Returns `None` if unset or unreadable.
+pub fn saved_text_scale() -> Option<f32> {
+    theme::settings().as_ref().and_then(parse_saved_text_scale)
+}
+
 /// The text scale that makes libcosmic's text the size of GNOME's.
 ///
 /// libcosmic's body text is 14 px; our fork (branch lume) scales every text
@@ -581,14 +595,19 @@ pub fn gnome_interface_px() -> Option<f32> {
     (6.0..=40.0).contains(&px).then_some(px)
 }
 
-/// Startup for every lume app: text the size of GNOME's, the interface at
-/// its own size (not the COSMIC_SCALE the COSMIC apps share).
+/// Startup for every lume app: uses `~/.config/lumeos/settings.json`'s
+/// `"ui_font_size"` first, falling back to GNOME's interface font size, and
+/// keeps the interface itself at scale 1.0 (not the COSMIC_SCALE shared by
+/// COSMIC apps).
 pub fn settings(settings: cosmic::app::Settings) -> cosmic::app::Settings {
-    if let Some(px) = gnome_interface_px() {
+    if let Some(scale) = saved_text_scale() {
         // libcosmic's own widgets (buttons, fields) over its 14 px body;
         // lume's text styles over macOS's 13.
-        cosmic::font::set_text_scale(px / 14.0);
-        text::set_scale(px / 13.0);
+        cosmic::font::set_text_scale(scale * 13.0 / 14.0);
+        text::set_scale(scale);
+    } else if let Some(cosmic_scale) = gnome_text_scale() {
+        cosmic::font::set_text_scale(cosmic_scale);
+        text::set_scale(cosmic_scale * 14.0 / 13.0);
     }
     settings.scale_factor(1.0)
 }
@@ -989,5 +1008,22 @@ pub fn circle_button<'a, M: Clone + 'static>(icon: widget::icon::Handle, on_pres
         .class(flat_class(0.0, t::CIRCLE_RADIUS))
         .on_press_maybe(on_press)
         .into()
+}
+
+#[cfg(test)]
+mod saved_scale_tests {
+    use super::parse_saved_text_scale;
+    use serde_json::json;
+
+    #[test]
+    fn parses_and_clamps_ui_font_size() {
+        assert_eq!(parse_saved_text_scale(&json!({})), None);
+        assert_eq!(parse_saved_text_scale(&json!({"ui_font_size": "14"})), None);
+        assert!((parse_saved_text_scale(&json!({"ui_font_size": 13.0})).unwrap() - 1.0).abs() < 1e-6);
+        assert!((parse_saved_text_scale(&json!({"ui_font_size": 14.0})).unwrap() - (14.0 / 13.0)).abs() < 1e-6);
+        assert!((parse_saved_text_scale(&json!({"ui_font_size": 12.5})).unwrap() - (12.5 / 13.0)).abs() < 1e-6);
+        assert!((parse_saved_text_scale(&json!({"ui_font_size": 6.0})).unwrap() - (10.5 / 13.0)).abs() < 1e-6);
+        assert!((parse_saved_text_scale(&json!({"ui_font_size": 42.0})).unwrap() - (18.0 / 13.0)).abs() < 1e-6);
+    }
 }
 

@@ -118,8 +118,8 @@ impl<'a, M: Clone + 'static> Stepper<'a, M> {
         );
         let fg = if self.enabled { p.fg } else { palette::over(p.card.bg, p.fg, t::DISABLED_TEXT) };
 
-        // LumeOS elevated squircle stepper (matches `docs/settings-lume.html` `.stepper`):
-        // `[ − | value | + ]` on a light crisp 30 px squircle-radius plate with soft shadow.
+        // LumeOS elevated squircle stepper (matches uniform 28 px / 9 px Settings controls):
+        // `[ − | value | + ]` on a light crisp 28 px squircle plate with soft shadow.
         let value_view = container(
             crate::text::styled(label, crate::text::Style::Callout, true)
                 .wrapping(Wrapping::None)
@@ -127,7 +127,7 @@ impl<'a, M: Clone + 'static> Stepper<'a, M> {
         )
         .padding([0.0, 7.0])
         .width(Length::Shrink)
-        .height(24.0)
+        .height(22.0)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
 
@@ -152,7 +152,7 @@ impl<'a, M: Clone + 'static> Stepper<'a, M> {
             Color::from_rgba(0.039, 0.078, 0.149, 0.06)
         };
         let sep = || {
-            container(widget::Space::new().width(1).height(14)).class(cosmic::style::Container::Custom(Box::new(
+            container(widget::Space::new().width(1).height(12)).class(cosmic::style::Container::Custom(Box::new(
                 move |_| container::Style { background: Some(Background::Color(sep_color)), ..Default::default() },
             )))
         };
@@ -168,12 +168,12 @@ impl<'a, M: Clone + 'static> Stepper<'a, M> {
         .align_y(Alignment::Center);
 
         container(inner)
-            .height(30.0)
+            .height(28.0)
             .padding([2.0, 3.0])
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(Background::Color(plate_bg)),
-                border: Border { radius: 11.0.into(), width: 1.0, color: plate_edge },
+                border: Border { radius: 9.0.into(), width: 1.0, color: plate_edge },
                 shadow: cosmic::iced::Shadow {
                     color: shadow_color,
                     offset: cosmic::iced::Vector::new(0.0, 1.0),
@@ -204,7 +204,7 @@ fn step_button<'a, M: Clone + 'static>(
     let make_style = move |bg: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = bg.map(Background::Color);
-        s.border_radius = 8.0.into();
+        s.border_radius = 6.5.into();
         s.icon_color = Some(ink);
         s.text_color = Some(ink);
         s
@@ -216,8 +216,8 @@ fn step_button<'a, M: Clone + 'static>(
         .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(ink) })));
 
     widget::button::custom(container(icon).center_x(Length::Fill).center_y(Length::Fill))
-        .width(24.0)
-        .height(24.0)
+        .width(22.0)
+        .height(22.0)
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| make_style(None)),

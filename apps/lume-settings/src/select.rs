@@ -31,7 +31,7 @@ use crate::look::Look;
 use crate::widgets::{plain, text as styled_text};
 
 const MENU_PAD: f32 = 5.0;
-const ROW_H: f32 = 30.0;
+const ROW_H: f32 = crate::widgets::ROW_CTL_H;
 const ROW_GAP: f32 = 1.0;
 const MENU_RADIUS: f32 = 13.0;
 const ROW_RADIUS: f32 = 8.0;
@@ -39,8 +39,8 @@ const CHECK_COL_W: f32 = 14.0;
 /// Uniform fixed width for every dropdown popup regardless of option text.
 const MENU_W: f32 = 224.0;
 const MAX_MENU_H: f32 = 320.0;
-const TRIGGER_FONT_SIZE: f32 = 13.5;
-const FONT_SIZE: f32 = 13.0;
+const TRIGGER_FONT_SIZE: f32 = crate::widgets::FONT_CTL;
+const FONT_SIZE: f32 = crate::widgets::FONT_ROW;
 const TYPEAHEAD_TIMEOUT: Duration = Duration::from_millis(700);
 
 const CHEVRON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="12" viewBox="0 0 12 14" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 5.2L6 2.4L8.8 5.2"/><path d="M3.2 8.8L6 11.6L8.8 8.8"/></svg>"##;
@@ -403,8 +403,8 @@ where
             .spacing(8)
             .align_y(Alignment::Center),
     )
-    .height(30)
-    .padding(Padding { top: 4.0, right: 4.0, bottom: 4.0, left: 10.0 })
+    .height(crate::widgets::ROW_CTL_H)
+    .padding(Padding { top: 3.0, right: 3.0, bottom: 3.0, left: 10.0 })
     .align_y(Alignment::Center)
     .into();
 

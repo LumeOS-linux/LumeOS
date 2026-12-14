@@ -654,14 +654,10 @@ impl Page {
             widgets::TOOLBAR_H,
             look,
         );
-        let add_btn = text_button("+ New Shortcut")
+        let add_btn = widgets::toolbar_button("+ New Shortcut")
             .filled()
-            .height(widgets::TOOLBAR_H)
-            .radius(widgets::RADIUS_SQUIRCLE)
             .view(Some(Msg::OpenNewModal), look);
-        let reset_all_btn = text_button("Reset All")
-            .height(widgets::TOOLBAR_H)
-            .radius(widgets::RADIUS_SQUIRCLE)
+        let reset_all_btn = widgets::toolbar_button("Reset All")
             .view(has_overrides.then_some(Msg::ResetAll), look);
 
         let toolbar = widget::row::with_children(vec![search, add_btn, reset_all_btn])
@@ -780,7 +776,6 @@ impl Page {
                 .into(),
                 text_button("Open keybinds.lua")
                     .glyph("arrow_up_right_square")
-                    .height(26.0)
                     .view(Some(Msg::OpenEditor), look),
             ])
             .spacing(12)

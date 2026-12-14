@@ -144,7 +144,9 @@ pub fn scale() -> f32 {
     }
 }
 
-/// Set once at startup (`lume_ui::settings`).
+/// Update the global text scale (at startup from `lume_ui::settings` or live
+/// at runtime when the user changes `Text size` in Settings). Stored in an
+/// `AtomicU32` so the next frame picks up the new scale immediately.
 pub fn set_scale(scale: f32) {
     if scale.is_finite() && (0.5..=3.0).contains(&scale) {
         SCALE.store(scale.to_bits(), Ordering::Relaxed);

@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::Ctx;
 use crate::look::Look;
-use crate::widgets::{card, group, page, row, switch_row, text};
+use crate::widgets::{self, card, group, page, row, switch_row, text};
 
 const ORB_META: &[(&str, &str, Color)] = &[
     ("media", "Mídia", Color::from_rgb(1.0, 0.42, 0.39)),
@@ -282,16 +282,25 @@ impl Page {
         }
 
         // ---- Aparência e Física ----
-        let attach_seg = segmented(
+        let attach_seg = widgets::segmented_control(
             &[("floating", "Floating"), ("notch", "Notch")],
             if style.eq_ignore_ascii_case("notch") { "notch" } else { "floating" },
             |k| Msg::SetStr("island_style", k),
+            false,
             look,
         );
-        let phys_seg = segmented(
+        let active_physics = if physics.eq_ignore_ascii_case("snappy") {
+            "snappy"
+        } else if physics.eq_ignore_ascii_case("reduced") {
+            "reduced"
+        } else {
+            "ios"
+        };
+        let phys_seg = widgets::segmented_control(
             &[("ios", "iOS Liquid"), ("snappy", "Snappy"), ("reduced", "Reduce Motion")],
-            physics,
+            active_physics,
             |k| Msg::SetStr("island_physics", k),
+            false,
             look,
         );
 
@@ -322,7 +331,13 @@ impl Page {
         blocks.push(group("Aparência e Física", appearance_card, look));
 
         // ---- Comportamento e Orbs ----
-        let max_orbs_seg = segmented_u8(&[0, 1, 2, 3, 4], max_orbs, Msg::SetMaxOrbs, look);
+        let max_orbs_seg = widgets::segmented_control(
+            &[(0_u8, "0"), (1, "1"), (2, "2"), (3, "3"), (4, "4")],
+            max_orbs,
+            Msg::SetMaxOrbs,
+            false,
+            look,
+        );
 
         let (left_orbs, right_orbs) = match (&self.live_left, &self.live_right) {
             (Some(l), Some(r)) => (l.clone(), r.clone()),
@@ -335,10 +350,11 @@ impl Page {
         } else {
             "both"
         };
-        let orb_side_seg = segmented(
+        let orb_side_seg = widgets::segmented_control(
             &[("left", "Esquerda"), ("both", "Ambos"), ("right", "Direita")],
             preset_active,
             Msg::OrbPreset,
+            false,
             look,
         );
 
@@ -619,114 +635,4 @@ impl Page {
             Subscription::none()
         }
     }
-}
-
-fn segmented<'a>(
-    options: &[(&'static str, &'static str)],
-    current: &str,
-    on_pick: impl Fn(&'static str) -> Msg + Copy + 'static,
-    look: &Look,
-) -> Element<'a, Msg> {
-    let items: Vec<Element<'a, Msg>> = options
-        .iter()
-        .map(|&(key, label)| {
-            let active = current.eq_ignore_ascii_case(key);
-            let bg = look.card_bg;
-            let hover = look.control_hover;
-            let fg = if active { look.fg } else { look.fg_subtle };
-            let fg_active = look.fg;
-            let mk = move |h: bool| {
-                let mut s = widget::button::Style::new();
-                s.border_radius = 6.0.into();
-                s.background = if active {
-                    Some(Background::Color(bg))
-                } else if h {
-                    Some(Background::Color(hover))
-                } else {
-                    None
-                };
-                s.text_color = Some(if active || h { fg_active } else { fg });
-                s
-            };
-            widget::button::custom(
-                container(text::<Msg>(label, 12.0, fg, if active { Weight::Semibold } else { Weight::Normal }))
-                    .padding([4, 10])
-                    .align_y(Alignment::Center),
-            )
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| mk(false)),
-                disabled: Box::new(move |_| mk(false)),
-                hovered: Box::new(move |_, _| mk(true)),
-                pressed: Box::new(move |_, _| mk(true)),
-            })
-            .on_press(on_pick(key))
-            .into()
-        })
-        .collect();
-    let track_bg = look.control_bg;
-    let track_edge = look.card_edge;
-    container(widget::row::with_children(items).spacing(2).align_y(Alignment::Center))
-        .padding(2)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(track_bg.into()),
-            border: Border { radius: 8.0.into(), width: 1.0, color: track_edge },
-            ..Default::default()
-        })))
-        .into()
-}
-
-fn segmented_u8<'a>(
-    options: &[u8],
-    current: u8,
-    on_pick: impl Fn(u8) -> Msg + Copy + 'static,
-    look: &Look,
-) -> Element<'a, Msg> {
-    let items: Vec<Element<'a, Msg>> = options
-        .iter()
-        .map(|&n| {
-            let active = current == n;
-            let bg = look.card_bg;
-            let hover = look.control_hover;
-            let fg = if active { look.fg } else { look.fg_subtle };
-            let fg_active = look.fg;
-            let mk = move |h: bool| {
-                let mut s = widget::button::Style::new();
-                s.border_radius = 6.0.into();
-                s.background = if active {
-                    Some(Background::Color(bg))
-                } else if h {
-                    Some(Background::Color(hover))
-                } else {
-                    None
-                };
-                s.text_color = Some(if active || h { fg_active } else { fg });
-                s
-            };
-            widget::button::custom(
-                container(text::<Msg>(n.to_string(), 12.0, fg, if active { Weight::Semibold } else { Weight::Normal }))
-                    .padding([4, 10])
-                    .align_y(Alignment::Center),
-            )
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| mk(false)),
-                disabled: Box::new(move |_| mk(false)),
-                hovered: Box::new(move |_, _| mk(true)),
-                pressed: Box::new(move |_, _| mk(true)),
-            })
-            .on_press(on_pick(n))
-            .into()
-        })
-        .collect();
-    let track_bg = look.control_bg;
-    let track_edge = look.card_edge;
-    container(widget::row::with_children(items).spacing(2).align_y(Alignment::Center))
-        .padding(2)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(track_bg.into()),
-            border: Border { radius: 8.0.into(), width: 1.0, color: track_edge },
-            ..Default::default()
-        })))
-        .into()
 }

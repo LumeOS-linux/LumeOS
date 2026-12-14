@@ -15,7 +15,7 @@ use std::f32::consts::PI;
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
-use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::border::Radius;
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::canvas::gradient::Linear;
@@ -39,8 +39,8 @@ use lume_shell_core::hypr;
 use super::Ctx;
 use crate::look::Look;
 use crate::widgets::{
-    self, RADIUS_GROUP, RADIUS_SQUIRCLE, card, card_flush, group_title, page, slider,
-    slider_row, small_button, switch_row, text, text_button,
+    self, RADIUS_GROUP, RADIUS_TOOLBAR, card, card_flush, group_title, page, slider, slider_row,
+    small_button, switch_row, text, text_button,
 };
 
 const STAGE_H: f32 = 210.0;
@@ -62,24 +62,6 @@ pub enum Scene {
 }
 
 impl Scene {
-    const ALL: [Scene; 5] = [
-        Scene::Open,
-        Scene::Move,
-        Scene::Genie,
-        Scene::Workspace,
-        Scene::Popup,
-    ];
-
-    fn tab_label(self) -> &'static str {
-        match self {
-            Scene::Open => "Open / Close",
-            Scene::Move => "Move (Spring)",
-            Scene::Genie => "Minimize (Genie)",
-            Scene::Workspace => "Workspaces",
-            Scene::Popup => "Popups",
-        }
-    }
-
     fn tuning_heading(self) -> &'static str {
         match self {
             Scene::Open => "Open / Close Tuning (Bézier Curve)",
@@ -560,75 +542,19 @@ impl Page {
     // 1. Live Preview Stage Card
     // -------------------------------------------------------------------------
     fn stage_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let dark = look.dark;
-        let tabs: Vec<Element<'a, Msg>> = Scene::ALL
-            .iter()
-            .map(|&sc| {
-                let active = self.scene == sc;
-                let bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.13) } else { Color::WHITE };
-                let hover = look.control_hover;
-                let fg = if active { look.fg } else { look.fg_subtle };
-                let fg_active = look.fg;
-                let mk = move |h: bool| {
-                    let mut s = widget::button::Style::new();
-                    s.border_radius = 8.5.into();
-                    s.background = if active {
-                        Some(Background::Color(bg))
-                    } else if h {
-                        Some(Background::Color(hover))
-                    } else {
-                        None
-                    };
-                    s.text_color = Some(if active || h { fg_active } else { fg });
-                    s
-                };
-                widget::button::custom(
-                    container(
-                        text::<Msg>(
-                            sc.tab_label(),
-                            12.0,
-                            fg,
-                            if active { Weight::Semibold } else { Weight::Medium },
-                        )
-                        .wrapping(Wrapping::None),
-                    )
-                    .width(Length::Fill)
-                    .height(32.0)
-                    .padding([0, 6])
-                    .align_x(Horizontal::Center)
-                    .align_y(Vertical::Center),
-                )
-                .width(Length::FillPortion(1))
-                .padding(0)
-                .class(cosmic::style::Button::Custom {
-                    active: Box::new(move |_, _| mk(false)),
-                    disabled: Box::new(move |_| mk(false)),
-                    hovered: Box::new(move |_, _| mk(true)),
-                    pressed: Box::new(move |_, _| mk(true)),
-                })
-                .on_press(Msg::SelectScene(sc))
-                .into()
-            })
-            .collect();
-
-        let track_bg = look.search_bg;
-        let track_edge = look.card_edge;
-        let scene_bar: Element<'a, Msg> = container(
-            widget::row::with_children(tabs)
-                .spacing(3)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-        )
-        .padding(3)
-        .width(Length::Fill)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| {
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(track_bg)),
-                border: Border { radius: RADIUS_SQUIRCLE.into(), width: 1.0, color: track_edge },
-                ..Default::default()
-            }
-        })))
-        .into();
+        let scene_bar = widgets::segmented_control(
+            &[
+                (Scene::Open, "Open / Close"),
+                (Scene::Move, "Move (Spring)"),
+                (Scene::Genie, "Minimize (Genie)"),
+                (Scene::Workspace, "Workspaces"),
+                (Scene::Popup, "Popups"),
+            ],
+            self.scene,
+            Msg::SelectScene,
+            true,
+            look,
+        );
 
         let stage_prog = StageCanvas {
             scene: self.scene,
@@ -667,18 +593,14 @@ impl Page {
             })));
 
         // Playback controls sit cleanly in the stage footer so tabs never crowd them.
-        let loop_btn = {
-            let b = text_button("↻ Loop").height(28.0).radius(9.0);
-            if self.loop_mode { b.filled() } else { b }.view(Some(Msg::ToggleLoop), look)
-        };
-        let slow_btn = {
-            let b = text_button("0.25× Slow-Mo").height(28.0).radius(9.0);
-            if self.slow_mo { b.filled() } else { b }.view(Some(Msg::ToggleSlowMo), look)
-        };
-        let replay_btn = text_button("▶ Replay")
+        let loop_btn = widgets::toolbar_button("↻ Loop")
+            .filled_if(self.loop_mode)
+            .view(Some(Msg::ToggleLoop), look);
+        let slow_btn = widgets::toolbar_button("0.25× Slow-Mo")
+            .filled_if(self.slow_mo)
+            .view(Some(Msg::ToggleSlowMo), look);
+        let replay_btn = widgets::toolbar_button("▶ Replay")
             .filled()
-            .height(28.0)
-            .radius(9.0)
             .view(Some(Msg::Replay), look);
 
         let caption_bg = look.content_bg;
@@ -709,7 +631,7 @@ impl Page {
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
             cosmic::iced::widget::container::Style {
                 background: Some(Background::Color(caption_bg)),
-                border: Border { radius: RADIUS_SQUIRCLE.into(), width: 1.0, color: caption_edge },
+                border: Border { radius: RADIUS_TOOLBAR.into(), width: 1.0, color: caption_edge },
                 ..Default::default()
             }
         })));
@@ -931,8 +853,6 @@ impl Page {
         .on_press(Msg::ToggleLuaPreview);
 
         let copy_btn = text_button(if self.copied_lua { "Copied" } else { "Copy Lua" })
-            .height(26.0)
-            .radius(8.0)
             .view(Some(Msg::CopyLua), look);
 
         let header = widget::row::with_children(vec![

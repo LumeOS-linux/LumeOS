@@ -27,13 +27,13 @@ use self::pill::{CLOSE_OVERHANG, Msgs, Opts, Tokens};
 use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface};
 
-const PAD_H: f32 = 16.0;
+const PAD_H: f32 = 12.0;
 const HEADER_H: f32 = 30.0;
 const GROUP_HEADER_H: f32 = 28.0;
 const ROW_SPACING: f32 = 6.0;
-const WIDTH: f32 = 384.0;
-/// The body's width in a card.
-const BODY_W: f32 = WIDTH - 2.0 * PAD_H - CLOSE_OVERHANG - 38.0 - 11.0 - 28.0;
+const WIDTH: f32 = pill::CARD_W + 2.0 * PAD_H;
+/// The body's width in a card (`CARD_W` minus horizontal padding `2×11`, icon `34`, and gap `9`).
+const BODY_W: f32 = pill::CARD_W - pill::ICON_SIZE - 9.0 - 22.0;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -465,7 +465,7 @@ impl Surface for NotificationCenter {
         );
 
         let list = container(widget::column::with_children(sections).spacing(10).width(Length::Fill))
-            .padding(Padding { top: 8.0, right: PAD_H, bottom: 24.0, left: PAD_H })
+            .padding(Padding { top: 8.0, right: PAD_H, bottom: 24.0, left: PAD_H - CLOSE_OVERHANG })
             .width(Length::Fill);
         let max_h = self.card_h.max(360.0);
         let scroll_content = fast_wheel(list).height(Length::Shrink).animations(shared.animations);
@@ -961,16 +961,31 @@ fn nc_ctrl_style(bg: Color, fg: Color) -> widget::button::Style {
     }
 }
 
-/// Whether a body wraps past two lines at the card's width (13 px text,
+/// Whether a body wraps past two lines at the card's width (12 px Callout text,
 /// ~6.3 px a character): the QML measured a hidden twin; iced lays out in
-/// the view, so the estimate decides only whether the chevron shows.
+/// the view, so the estimate decides only whether the expand chevron shows.
 fn needs_more_lines(body: &str) -> bool {
     let non_empty_lines: Vec<&str> = body.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
     if non_empty_lines.len() >= 2 {
-        // Any multi-paragraph body benefits from "Ver mais" to reveal full formatted lines.
+        // Any multi-paragraph body benefits from expanding to reveal full formatted lines.
         return true;
     }
-    let per_line = (BODY_W / 6.8).floor().max(1.0) as usize;
+    let per_line = (BODY_W / 6.3).floor().max(1.0) as usize;
     let lines: usize = non_empty_lines.iter().map(|l| l.chars().count().div_ceil(per_line).max(1)).sum();
     lines > 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn center_inner_card_width_matches_canonical_card_w() {
+        assert_eq!(PAD_H, 12.0);
+        assert_eq!(WIDTH, 424.0);
+        let list_inner_w = WIDTH - (PAD_H - CLOSE_OVERHANG) - PAD_H;
+        let card_visual_w = list_inner_w - CLOSE_OVERHANG;
+        assert_eq!(card_visual_w, pill::CARD_W);
+        assert_eq!(BODY_W, 335.0);
+    }
 }

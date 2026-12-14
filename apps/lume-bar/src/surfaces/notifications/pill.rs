@@ -1,22 +1,20 @@
-//! Unified macOS Tahoe notification card shared by Toasts and the Notification Center.
+//! Unified Ultra Compact 400 px notification card shared 1:1 by Quick Toasts
+//! and the Notification Center.
 //!
-//! Strict 4-zone anatomy across 100% of notifications (zero layout exceptions):
-//! - **Zone 0 (hover-only)**: floating 22×22 circular `×` button overhanging the
+//! Consistent 4-zone anatomy across 100% of notifications:
+//! - **Zone 0 (hover-only)**: floating 20×20 circular `×` button overhanging the
 //!   top-left corner (`-6, -6`), so close controls never steal horizontal text width.
-//! - **Zone 1 (fixed 38×38 left)**: app squircle (`r=9.5`) or circular contact
-//!   avatar with a 16×16 mini app badge bottom-right. Even screenshots and color
-//!   picker notifications keep their icon here so every card aligns vertically.
-//! - **Zone 2 (center)**: 13px Semibold title + 11px timestamp top-right, 13px
-//!   Regular body (2 lines collapsed, full when expanded), plus optional subtle
-//!   stack count hint (`+N notificações`).
-//! - **Zone 3 (right optional)**:
-//!   - **3A**: compact pill button (`Show`, `Abrir`, …) when a notification has
-//!     exactly 1 action.
-//!   - **3B**: 44×44 rounded (`r=10`) media thumbnail (screenshot preview) or
-//!     color swatch.
-//! - **Zone 4 (lower tinted action band)**: equal-width pill buttons inside the
-//!   same rounded card for 2+ freedesktop actions, Screenshot (`Abrir / Pasta /
-//!   Lixeira`), or Color Picker (`HEX / RGB / HSL`).
+//! - **Zone 1 (fixed 34×34 left)**: app squircle (`r=9`) or circular contact
+//!   avatar with a 15×15 mini app badge bottom-right.
+//! - **Zone 2 (center, 100% remaining width)**: 13px Bold title + subtle `· AppName`
+//!   + 11px timestamp top-right, 12px Regular body (2 lines collapsed, full when
+//!   expanded), plus optional subtle stack count hint (`+N notificações`). Action
+//!   buttons NEVER sit beside the body text.
+//! - **Zone 3 (right optional)**: 42×42 rounded (`r=8`) media thumbnail
+//!   (screenshot preview) or color swatch.
+//! - **Zone 4 (compact bottom action strip)**: equal-width 24px action buttons
+//!   inside the same rounded card whenever the notification has 1+ real actions,
+//!   Screenshot (`Abrir / Pasta / Lixeira`), or Color Picker (`HEX / RGB / HSL`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,24 +31,29 @@ use lume_ui::text::{self as ui_text, Style as TextStyle};
 
 use crate::{Look, symbols};
 
-/// Main upper band height (collapsed): generous breathing room for 13px title + 2 body lines.
-pub const PILL_H: f32 = 78.0;
-/// Lower tinted action band height (when `has_footer(n)` is true).
-pub const FOOTER_H: f32 = 44.0;
+/// Canonical inner card width shared 1:1 by Quick Toasts and Notification Center.
+pub const CARD_W: f32 = 400.0;
+/// Main upper band height (Ultra Compact: 9+9 px padding + 16 px title + 2 px gap + 30 px 2-line body).
+pub const PILL_H: f32 = 68.0;
+/// Lower action strip height (1 px crisp divider + compact 24 px buttons).
+pub const FOOTER_H: f32 = 36.0;
 /// Top and left overhang reserved around the card so the floating top-left `×`
-/// button (`22×22` at `-6, -6`) renders cleanly without clipping.
+/// button (`20×20` at `-6, -6`) renders cleanly without clipping.
 pub const CLOSE_OVERHANG: f32 = 6.0;
-pub const RADIUS: f32 = 19.0;
+pub const RADIUS: f32 = 16.0;
 
-const ICON: f32 = 38.0;
-const ICON_INNER: f32 = 20.0;
-const ICON_RADIUS: f32 = 9.5;
-const MEDIA_THUMB: f32 = 44.0;
-const MEDIA_RADIUS: f32 = 10.0;
-const CLOSE_SIZE: f32 = 22.0;
+pub const ICON_SIZE: f32 = 34.0;
+const ICON_INNER: f32 = 18.0;
+const ICON_RADIUS: f32 = 9.0;
+const MAIN_PAD_V: f32 = 9.0;
+const MAIN_PAD_H: f32 = 11.0;
+const MAIN_GAP: f32 = 9.0;
+const MEDIA_THUMB: f32 = 42.0;
+const MEDIA_RADIUS: f32 = 8.0;
+const CLOSE_SIZE: f32 = 20.0;
 
-pub const PEEK_H: f32 = 7.0;
-pub const PEEK_H2: f32 = 13.0;
+pub const PEEK_H: f32 = 6.0;
+pub const PEEK_H2: f32 = 11.0;
 pub const PEEK_INSET: f32 = 11.0;
 pub const PEEK_INSET2: f32 = 22.0;
 
@@ -116,9 +119,9 @@ pub struct Msgs<M> {
     pub shot: Option<Box<dyn Fn(&'static str) -> M>>,
 }
 
-/// Whether this notification renders Zone 4 (the lower tinted action band).
+/// Whether this notification renders Zone 4 (the compact bottom action strip).
 pub fn has_footer(n: &Notification) -> bool {
-    n.color().is_some() || !n.shot_path().is_empty() || n.button_actions().len() >= 2
+    n.color().is_some() || !n.shot_path().is_empty() || !n.button_actions().is_empty()
 }
 
 /// Inner card height (excluding `CLOSE_OVERHANG`), used to align stacked back blades.
@@ -160,9 +163,8 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     let is_shot = color.is_none() && !shot_path.is_empty();
     let expanded = o.expanded && color.is_none() && !is_shot;
     let btn_actions = n.button_actions();
-    let footer_present = has_footer(n);
 
-    // ===== ZONE 1: Fixed 38×38 left icon slot =====
+    // ===== ZONE 1: Fixed 34×34 left icon slot =====
     let left_icon: Element<'a, M> = if let Some((_, (r, g, b))) = &color {
         color_app_icon(Color::from_rgb8(*r, *g, *b), look)
     } else if is_shot {
@@ -171,32 +173,57 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         icon_slot(n, look, t, o.bg)
     };
 
-    // ===== ZONE 2: Center text column =====
+    // ===== ZONE 2: Center text column (100% remaining card width) =====
     let title_str = if let Some((hex, _)) = &color {
         format!("{hex} copiado")
     } else {
         apps::title(n)
     };
+    let app_label = if !n.app.name.trim().is_empty() {
+        n.app.name.trim()
+    } else {
+        n.app_name.trim()
+    };
+    let show_app_sub = !app_label.is_empty() && !app_label.eq_ignore_ascii_case(title_str.trim());
+
     let title_el = if color.is_some() {
         ui_text::mono(title_str, TextStyle::Body)
-            .font(Font { weight: cosmic::iced::font::Weight::Semibold, ..TextStyle::Body.font_mono() })
+            .font(Font { weight: cosmic::iced::font::Weight::Bold, ..TextStyle::Body.font_mono() })
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
             .class(cosmic::style::Text::Color(look.fg))
     } else {
-        ui_text::emphasized(title_str, TextStyle::Body)
+        ui_text::emphasized(title_str, TextStyle::Headline)
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
             .class(cosmic::style::Text::Color(if shot_failed(n) { look.danger } else { look.fg }))
     };
 
-    let head_items: Vec<Element<'a, M>> = vec![
-        container(title_el).width(Length::Fill).clip(true).into(),
+    let mut left_head: Vec<Element<'a, M>> = vec![title_el.into()];
+    if show_app_sub {
+        left_head.push(
+            ui_text::subheadline(format!("· {app_label}"))
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into(),
+        );
+    }
+    let left_head_row = widget::row::with_children(left_head).spacing(4).align_y(Alignment::Center);
+
+    let show_expand_chevron = !slot_count && (o.can_expand || expanded);
+    let mut head_items: Vec<Element<'a, M>> = vec![container(left_head_row).width(Length::Fill).clip(true).into()];
+    if show_expand_chevron {
+        if let Some(toggle_msg) = m.slot.clone() {
+            head_items.push(expand_chevron_btn(expanded, look, toggle_msg));
+        }
+    }
+    head_items.push(
         ui_text::subheadline(time_text(n.received_at))
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg_subtle))
             .into(),
-    ];
+    );
     let head_row = widget::row::with_children(head_items)
         .spacing(6)
         .align_y(Alignment::Center);
@@ -220,67 +247,22 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .join(" · ")
     };
 
-    let body_ink = if look.dark {
-        Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, 0.82)
-    } else {
-        Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, 0.80)
-    };
+    let body_ink = Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, 0.82);
 
     let mut text_col: Vec<Element<'a, M>> = vec![head_row.into()];
 
-    // Inline single-action pill (Zone 3A: e.g. "Show" on bottom-right of body)
-    let inline_action: Option<(&str, &str)> = if !footer_present && btn_actions.len() == 1 {
-        Some(btn_actions[0])
-    } else {
-        None
-    };
-    // Explicit macOS "Ver mais" / "Ver menos" pill for long or multi-line bodies.
-    let show_expand_pill = !slot_count && !footer_present && inline_action.is_none() && (o.can_expand || expanded);
-
-    if !body_text_str.is_empty() || inline_action.is_some() {
-        let mut body_row_items: Vec<Element<'a, M>> = Vec::new();
-        if !body_text_str.is_empty() {
-            let b = ui_text::body(body_text_str)
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .class(cosmic::style::Text::Color(body_ink));
-            let b = if expanded {
-                b
-            } else {
-                // Stacked cards also show "+N notificações" underneath, so cap body at 1 line.
-                let max_lines = if hint_factor > 0.5 { 1 } else { 2 };
-                b.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines)))
-            };
-            body_row_items.push(b.width(Length::Fill).into());
+    if !body_text_str.is_empty() {
+        let b = ui_text::callout(body_text_str)
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .class(cosmic::style::Text::Color(body_ink));
+        let b = if expanded {
+            b
         } else {
-            body_row_items.push(widget::Space::new().width(Length::Fill).into());
-        }
-        if let Some((key, label)) = inline_action {
-            let msg = m.invoke.as_deref().map(|f| f(key.to_string()));
-            body_row_items.push(inline_pill_button(label.to_string(), look, msg));
-        } else if show_expand_pill && !expanded {
-            if let Some(toggle_msg) = m.slot.clone() {
-                body_row_items.push(expand_toggle_pill(false, look, toggle_msg));
-            }
-        }
-        text_col.push(
-            widget::row::with_children(body_row_items)
-                .spacing(8)
-                .align_y(Alignment::End)
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-
-    if show_expand_pill && expanded {
-        if let Some(toggle_msg) = m.slot.clone() {
-            text_col.push(
-                container(expand_toggle_pill(true, look, toggle_msg))
-                    .width(Length::Fill)
-                    .padding(Padding { top: 4.0, ..Padding::ZERO })
-                    .align_x(Alignment::End)
-                    .into(),
-            );
-        }
+            // Stacked cards also show "+N notificações" underneath, so cap body at 1 line.
+            let max_lines = if hint_factor > 0.5 { 1 } else { 2 };
+            b.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines)))
+        };
+        text_col.push(b.width(Length::Fill).into());
     }
 
     if show_hint {
@@ -297,16 +279,16 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         if hint_factor < 0.995 {
             // Smoothly release the footnote line's height while it dissolves so
             // title + body glide softly into vertical center with zero snap.
-            let h = (14.0 * hint_factor).max(1.0);
+            let h = (13.0 * hint_factor).max(1.0);
             text_col.push(container(hint_text).height(h).clip(true).width(Length::Fill).into());
         } else {
             text_col.push(hint_text.into());
         }
     }
 
-    let center_block = widget::column::with_children(text_col).spacing(3).width(Length::Fill);
+    let center_block = widget::column::with_children(text_col).spacing(2).width(Length::Fill);
 
-    // ===== ZONE 3B: Optional 44×44 right media slot (Screenshot thumb / Color swatch) =====
+    // ===== ZONE 3: Optional 42×42 right media slot (Screenshot thumb / Color swatch) =====
     let mut main_items: Vec<Element<'a, M>> = vec![left_icon, center_block.into()];
     if let Some((_, (r, g, b))) = &color {
         main_items.push(right_color_swatch(Color::from_rgb8(*r, *g, *b), look));
@@ -315,9 +297,9 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     }
 
     let main_row = widget::row::with_children(main_items)
-        .spacing(11)
+        .spacing(MAIN_GAP)
         .align_y(if expanded { Alignment::Start } else { Alignment::Center })
-        .padding(Padding { top: 12.0, right: 14.0, bottom: 12.0, left: 14.0 });
+        .padding(Padding { top: MAIN_PAD_V, right: MAIN_PAD_H, bottom: MAIN_PAD_V, left: MAIN_PAD_H });
 
     let main_band: Element<'a, M> = if expanded {
         container(main_row).width(Length::Fill).into()
@@ -330,7 +312,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .into()
     };
 
-    // ===== ZONE 4: Optional lower tinted action band =====
+    // ===== ZONE 4: Optional compact bottom action strip =====
     let footer_el: Option<Element<'a, M>> = if let Some((hex, (r, g, b))) = color {
         let rgb = color_rgb(r, g, b);
         let hsl = color_hsl(r, g, b);
@@ -338,22 +320,19 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             footer_pill_button(
                 if o.color_copied == Some("HEX") { "Copiado ✓" } else { "HEX" }.to_string(),
                 look,
-                o.color_copied == Some("HEX"),
-                false,
+                if o.color_copied == Some("HEX") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HEX", hex)),
             ),
             footer_pill_button(
                 if o.color_copied == Some("RGB") { "Copiado ✓" } else { "RGB" }.to_string(),
                 look,
-                o.color_copied == Some("RGB"),
-                false,
+                if o.color_copied == Some("RGB") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("RGB", rgb)),
             ),
             footer_pill_button(
                 if o.color_copied == Some("HSL") { "Copiado ✓" } else { "HSL" }.to_string(),
                 look,
-                o.color_copied == Some("HSL"),
-                false,
+                if o.color_copied == Some("HSL") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HSL", hsl)),
             ),
         ];
@@ -362,37 +341,41 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let mut btns: Vec<Element<'a, M>> = vec![footer_pill_button(
             "Abrir".to_string(),
             look,
-            false,
-            false,
+            ActionTone::Primary,
             m.shot.as_deref().map(|f| f("open")),
         )];
         if n.shot_saved() {
             btns.push(footer_pill_button(
                 "Pasta".to_string(),
                 look,
-                false,
-                false,
+                ActionTone::Neutral,
                 m.shot.as_deref().map(|f| f("folder")),
             ));
             btns.push(footer_pill_button(
                 "Lixeira".to_string(),
                 look,
-                false,
-                true,
+                ActionTone::Danger,
                 m.shot.as_deref().map(|f| f("trash")),
             ));
         }
         Some(footer_band(btns, o.bg, look))
-    } else if btn_actions.len() >= 2 {
+    } else if !btn_actions.is_empty() {
         let btns: Vec<Element<'a, M>> = btn_actions
             .iter()
             .take(3)
-            .map(|(key, label)| {
+            .enumerate()
+            .map(|(idx, (key, label))| {
+                let tone = if is_destructive_action(key, label) {
+                    ActionTone::Danger
+                } else if idx == 0 {
+                    ActionTone::Primary
+                } else {
+                    ActionTone::Neutral
+                };
                 footer_pill_button(
                     (*label).to_string(),
                     look,
-                    false,
-                    false,
+                    tone,
                     m.invoke.as_deref().map(|f| f((*key).to_string())),
                 )
             })
@@ -458,12 +441,30 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     mouse_area(stacked).on_enter(m.enter).on_exit(m.exit).into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionTone {
+    Neutral,
+    Primary,
+    Danger,
+    Success,
+}
+
+fn is_destructive_action(key: &str, label: &str) -> bool {
+    const WORDS: &[&str] = &["lixeira", "trash", "delete", "excluir", "apagar", "remove", "discard"];
+    let k = key.trim().to_lowercase();
+    let l = label.trim().to_lowercase();
+    WORDS.contains(&k.as_str())
+        || WORDS.contains(&l.as_str())
+        || l.split_whitespace().any(|tok| WORDS.contains(&tok))
+}
+
 fn footer_band<'a, M: 'static>(btns: Vec<Element<'a, M>>, card_bg: Color, look: &Look) -> Element<'a, M> {
-    let tint = if look.dark {
-        Color::from_rgba(0.11, 0.12, 0.14, card_bg.a)
+    let veil = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.025)
     } else {
-        Color::from_rgba(0.918, 0.933, 0.953, card_bg.a)
+        Color::from_rgba(0.059, 0.090, 0.165, 0.025)
     };
+    let tint = over(card_bg, veil);
     let div_col = look.divider;
     let sep = container(widget::Space::new())
         .width(Length::Fill)
@@ -473,14 +474,14 @@ fn footer_band<'a, M: 'static>(btns: Vec<Element<'a, M>>, card_bg: Color, look: 
             ..Default::default()
         })));
     let row = widget::row::with_children(btns)
-        .spacing(8)
+        .spacing(6)
         .align_y(Alignment::Center)
         .width(Length::Fill);
     let band = container(
         widget::column::with_children(vec![
             sep.into(),
             container(row)
-                .padding(Padding { top: 7.0, right: 14.0, bottom: 8.0, left: 14.0 })
+                .padding(Padding { top: 5.0, right: 8.0, bottom: 6.0, left: 8.0 })
                 .width(Length::Fill)
                 .height(FOOTER_H - 1.0)
                 .align_y(Alignment::Center)
@@ -505,127 +506,78 @@ fn footer_band<'a, M: 'static>(btns: Vec<Element<'a, M>>, card_bg: Color, look: 
     band.into()
 }
 
-fn expand_toggle_pill<M: Clone + 'static>(expanded: bool, look: &Look, msg: M) -> Element<'static, M> {
+fn expand_chevron_btn<M: Clone + 'static>(expanded: bool, look: &Look, msg: M) -> Element<'static, M> {
     let rest = if look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+        Color::from_rgba(1.0, 1.0, 1.0, 0.09)
     } else {
         Color::from_rgba(0.059, 0.090, 0.165, 0.07)
     };
     let hover = if look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+        Color::from_rgba(1.0, 1.0, 1.0, 0.17)
     } else {
         Color::from_rgba(0.059, 0.090, 0.165, 0.13)
     };
-    let pressed = if look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.24)
-    } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.18)
-    };
-    let fg = look.fg;
-    let label = if expanded { "Ver menos" } else { "Ver mais" };
+    let fg = look.fg_subtle;
+    let hover_fg = look.fg;
     let icon = if expanded { "chevron_up" } else { "chevron_down" };
-    let content = container(
-        widget::row::with_children(vec![
-            ui_text::emphasized(label, TextStyle::Subheadline)
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .class(cosmic::style::Text::Color(fg))
-                .into(),
-            glyph(icon, 9.5, look.fg_subtle),
-        ])
-        .spacing(4)
-        .align_y(Alignment::Center),
-    )
-    .height(24.0)
-    .padding([0.0, 9.0])
-    .align_y(Alignment::Center);
 
-    widget::button::custom(content)
+    widget::button::custom(container(glyph(icon, 8.5, fg)).center(16))
         .padding(0)
-        .height(24.0)
+        .width(16)
+        .height(16)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| pill_btn_style(rest, fg)),
-            disabled: Box::new(move |_| pill_btn_style(rest, fg)),
-            hovered: Box::new(move |_, _| pill_btn_style(hover, fg)),
-            pressed: Box::new(move |_, _| pill_btn_style(pressed, fg)),
+            active: Box::new(move |_, _| action_btn_style(rest, fg, 999.0)),
+            disabled: Box::new(move |_| action_btn_style(rest, fg, 999.0)),
+            hovered: Box::new(move |_, _| action_btn_style(hover, hover_fg, 999.0)),
+            pressed: Box::new(move |_, _| action_btn_style(hover, hover_fg, 999.0)),
         })
         .on_press(msg)
-        .into()
-}
-
-fn inline_pill_button<M: Clone + 'static>(label: String, look: &Look, msg: Option<M>) -> Element<'static, M> {
-    let rest = if look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
-    } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.08)
-    };
-    let hover = if look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.21)
-    } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.14)
-    };
-    let pressed = if look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.28)
-    } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.20)
-    };
-    let fg = look.fg;
-    let content = container(
-        ui_text::emphasized(label, TextStyle::Callout)
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .class(cosmic::style::Text::Color(fg)),
-    )
-    .height(26.0)
-    .padding([0.0, 12.0])
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center);
-
-    widget::button::custom(content)
-        .padding(0)
-        .height(26.0)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| pill_btn_style(rest, fg)),
-            disabled: Box::new(move |_| pill_btn_style(rest, fg)),
-            hovered: Box::new(move |_, _| pill_btn_style(hover, fg)),
-            pressed: Box::new(move |_, _| pill_btn_style(pressed, fg)),
-        })
-        .on_press_maybe(msg)
         .into()
 }
 
 fn footer_pill_button<M: Clone + 'static>(
     label: String,
     look: &Look,
-    success: bool,
-    danger: bool,
+    tone: ActionTone,
     msg: Option<M>,
 ) -> Element<'static, M> {
-    let rest = if success {
-        look.success
-    } else if look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+    let neutral_rest = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.09)
     } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.08)
+        Color::from_rgba(0.059, 0.090, 0.165, 0.07)
     };
-    let hover = if success {
-        look.success
-    } else if danger {
-        look.danger
-    } else if look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.20)
+    let neutral_hover = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.16)
     } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.14)
+        Color::from_rgba(0.059, 0.090, 0.165, 0.13)
     };
-    let pressed = if danger { look.danger } else { hover };
-    let fg = if success { Color::WHITE } else { look.fg };
-    let hover_fg = if success || danger { Color::WHITE } else { look.fg };
+    let neutral_pressed = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.18)
+    };
+    let danger_hover = Color { a: if look.dark { 0.22 } else { 0.14 }, ..look.danger };
+
+    let (rest, hover, pressed, fg, hover_fg) = match tone {
+        ActionTone::Primary => (
+            look.accent_soft,
+            look.accent_soft_hover,
+            look.accent_soft_hover,
+            look.accent,
+            look.accent,
+        ),
+        ActionTone::Danger => (neutral_rest, danger_hover, danger_hover, look.danger, look.danger),
+        ActionTone::Success => (look.success, look.success, look.success, Color::WHITE, Color::WHITE),
+        ActionTone::Neutral => (neutral_rest, neutral_hover, neutral_pressed, look.fg, look.fg),
+    };
 
     let content = container(
-        ui_text::emphasized(label, TextStyle::Callout)
+        ui_text::emphasized(label, TextStyle::Subheadline)
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
     )
     .width(Length::Fill)
-    .height(28.0)
+    .height(24.0)
     .padding([0.0, 8.0])
     .align_x(Alignment::Center)
     .align_y(Alignment::Center);
@@ -633,21 +585,21 @@ fn footer_pill_button<M: Clone + 'static>(
     widget::button::custom(content)
         .padding(0)
         .width(Length::Fill)
-        .height(28.0)
+        .height(24.0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| pill_btn_style(rest, fg)),
-            disabled: Box::new(move |_| pill_btn_style(rest, fg)),
-            hovered: Box::new(move |_, _| pill_btn_style(hover, hover_fg)),
-            pressed: Box::new(move |_, _| pill_btn_style(pressed, hover_fg)),
+            active: Box::new(move |_, _| action_btn_style(rest, fg, 8.0)),
+            disabled: Box::new(move |_| action_btn_style(rest, fg, 8.0)),
+            hovered: Box::new(move |_, _| action_btn_style(hover, hover_fg, 8.0)),
+            pressed: Box::new(move |_, _| action_btn_style(pressed, hover_fg, 8.0)),
         })
         .on_press_maybe(msg)
         .into()
 }
 
-fn pill_btn_style(bg: Color, fg: Color) -> cosmic::widget::button::Style {
+fn action_btn_style(bg: Color, fg: Color, radius: f32) -> cosmic::widget::button::Style {
     cosmic::widget::button::Style {
         background: Some(Background::Color(bg)),
-        border_radius: 999.0.into(),
+        border_radius: radius.into(),
         text_color: Some(fg),
         icon_color: Some(fg),
         ..Default::default()
@@ -749,7 +701,7 @@ pub fn with_deck<'a, M: 'a>(
             .width(Length::Fill)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(Background::Color(color2)),
-                border: Border { radius: 15.0.into(), width: 1.0, color: edge2 },
+                border: Border { radius: (RADIUS - 2.0).into(), width: 1.0, color: edge2 },
                 ..Default::default()
             })));
         layers.push(
@@ -768,7 +720,7 @@ pub fn with_deck<'a, M: 'a>(
         .width(Length::Fill)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(Background::Color(color1)),
-            border: Border { radius: 17.0.into(), width: 1.0, color: edge1 },
+            border: Border { radius: (RADIUS - 1.0).into(), width: 1.0, color: edge1 },
             ..Default::default()
         })));
     layers.push(
@@ -849,14 +801,14 @@ fn round_style(bg: Color) -> cosmic::widget::button::Style {
     }
 }
 
-// ===== Zone 1: Left 38×38 Icon Slot =====
+// ===== Zone 1: Left 34×34 Icon Slot =====
 
 fn icon_slot<'a, M: 'static>(n: &'a Notification, look: &Look, t: &Tokens, bg: Color) -> Element<'a, M> {
     if let Some(avatar) = avatar(n) {
-        let badge = app_icon(&n.app.icon, 10.0, look.fg);
+        let badge = app_icon(&n.app.icon, 9.0, look.fg);
         let badge_bg = Color { a: 1.0, ..bg };
         let badge_edge = look.card.edge;
-        let badge = container(badge).center(16).class(cosmic::style::Container::Custom(Box::new(move |_| {
+        let badge = container(badge).center(15).class(cosmic::style::Container::Custom(Box::new(move |_| {
             container::Style {
                 background: Some(Background::Color(badge_bg)),
                 border: Border { radius: 5.0.into(), width: 1.0, color: badge_edge },
@@ -864,23 +816,23 @@ fn icon_slot<'a, M: 'static>(n: &'a Notification, look: &Look, t: &Tokens, bg: C
             }
         })));
         let pic = avatar
-            .width(ICON)
-            .height(ICON)
+            .width(ICON_SIZE)
+            .height(ICON_SIZE)
             .content_fit(ContentFit::Cover)
-            .border_radius([ICON / 2.0; 4]);
+            .border_radius([ICON_SIZE / 2.0; 4]);
         cosmic::iced::widget::stack![
-            container(pic).width(ICON).height(ICON),
-            container(badge).padding(Padding { left: ICON - 13.0, top: ICON - 13.0, ..Padding::ZERO })
+            container(pic).width(ICON_SIZE).height(ICON_SIZE),
+            container(badge).padding(Padding { left: ICON_SIZE - 12.0, top: ICON_SIZE - 12.0, ..Padding::ZERO })
         ]
-        .width(ICON + 3.0)
-        .height(ICON + 3.0)
+        .width(ICON_SIZE + 3.0)
+        .height(ICON_SIZE + 3.0)
         .into()
     } else if let Some(bytes) = lume_ui::lume_icons::svg_for_class(&n.app.key)
         .or_else(|| lume_ui::lume_icons::svg_for_class(&n.app_name))
     {
-        container(svg(svg::Handle::from_memory(bytes)).width(ICON).height(ICON))
-            .width(ICON)
-            .height(ICON)
+        container(svg(svg::Handle::from_memory(bytes)).width(ICON_SIZE).height(ICON_SIZE))
+            .width(ICON_SIZE)
+            .height(ICON_SIZE)
             .into()
     } else {
         let system = is_system(n);
@@ -896,14 +848,14 @@ fn icon_slot<'a, M: 'static>(n: &'a Notification, look: &Look, t: &Tokens, bg: C
         } else {
             None
         };
-        let size = if symbolic { ICON_INNER } else { ICON };
+        let size = if symbolic { ICON_INNER } else { ICON_SIZE };
         let tint = if failed || system { Color::WHITE } else { look.fg };
         let icon = if icon_file(&gname).is_some() {
             app_icon(&gname, size, tint)
         } else {
             glyph("bell_fill", ICON_INNER, tint)
         };
-        let slot = container(icon).center(ICON);
+        let slot = container(icon).center(ICON_SIZE);
         match plate {
             Some((fill, edge)) => slot
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -930,8 +882,8 @@ fn shot_app_icon<'a, M: 'static>(look: &Look, failed: bool) -> Element<'a, M> {
         Color::from_rgb8(0x4A, 0x52, 0x60)
     };
     let edge = Color::from_rgba(1.0, 1.0, 1.0, 0.14);
-    container(glyph("screenshot_monitor_filled", 19.0, Color::WHITE))
-        .center(ICON)
+    container(glyph("screenshot_monitor_filled", 17.0, Color::WHITE))
+        .center(ICON_SIZE)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(Background::Color(fill)),
             border: Border { radius: ICON_RADIUS.into(), width: 1.0, color: edge },
@@ -944,8 +896,8 @@ fn color_app_icon<'a, M: 'static>(fill: Color, _look: &Look) -> Element<'a, M> {
     let luma = 0.2126 * fill.r + 0.7152 * fill.g + 0.0722 * fill.b;
     let glyph_col = if luma > 0.62 { Color::from_rgb8(0x14, 0x16, 0x1A) } else { Color::WHITE };
     let edge = Color::from_rgba(0.0, 0.0, 0.0, 0.14);
-    container(glyph("circle_lefthalf_fill", 19.0, glyph_col))
-        .center(ICON)
+    container(glyph("circle_lefthalf_fill", 17.0, glyph_col))
+        .center(ICON_SIZE)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(Background::Color(fill)),
             border: Border { radius: ICON_RADIUS.into(), width: 1.0, color: edge },
@@ -954,7 +906,7 @@ fn color_app_icon<'a, M: 'static>(fill: Color, _look: &Look) -> Element<'a, M> {
         .into()
 }
 
-// ===== Zone 3B: Right 44×44 Media Slot =====
+// ===== Zone 3: Right 42×42 Media Slot =====
 
 fn right_color_swatch<'a, M: 'static>(fill: Color, look: &Look) -> Element<'a, M> {
     let outer_border = Color { a: if look.dark { 0.18 } else { 0.16 }, ..look.fg };
@@ -1060,10 +1012,10 @@ fn avatar(n: &Notification) -> Option<widget::Image<'static, widget::image::Hand
         return None;
     }
     match &n.image {
-        Image::Pixels { width, height, rgba } if (*width).min(*height) as f32 >= ICON => {
+        Image::Pixels { width, height, rgba } if (*width).min(*height) as f32 >= ICON_SIZE => {
             Some(widget::image(widget::image::Handle::from_rgba(*width, *height, rgba.as_ref().clone())))
         }
-        Image::File(p) if image_size(p).is_some_and(|(w, h)| w.min(h) as f32 >= ICON) => {
+        Image::File(p) if image_size(p).is_some_and(|(w, h)| w.min(h) as f32 >= ICON_SIZE) => {
             Some(widget::image(widget::image::Handle::from_path(p)))
         }
         _ => None,
@@ -1185,5 +1137,41 @@ mod tests {
         assert_eq!(color_hsl(255, 0, 1), "hsl(0, 100%, 50%)");
         assert_eq!(color_hsl(0, 255, 0), "hsl(120, 100%, 50%)");
         assert_eq!(color_hsl(0, 0, 255), "hsl(240, 100%, 50%)");
+    }
+
+    #[test]
+    fn ultra_compact_footer_and_heights() {
+        assert_eq!(CARD_W, 400.0);
+        assert_eq!(RADIUS, 16.0);
+        assert_eq!(ICON_SIZE, 34.0);
+        assert_eq!(FOOTER_H, 36.0);
+
+        let plain = Notification::default();
+        assert!(!has_footer(&plain));
+        assert_eq!(card_inner_height(&plain), PILL_H);
+        assert_eq!(card_height(&plain), PILL_H + CLOSE_OVERHANG);
+
+        // Browser notification with only "Settings" noise gets NO footer strip.
+        let browser_noise = Notification {
+            actions: vec![("default".into(), "Open".into()), ("settings".into(), "Settings".into())],
+            ..Notification::default()
+        };
+        assert!(!has_footer(&browser_noise));
+        assert_eq!(card_inner_height(&browser_noise), PILL_H);
+
+        // Even 1 real action renders in the compact bottom footer strip.
+        let single_action = Notification {
+            actions: vec![("join".into(), "Join Call".into())],
+            ..Notification::default()
+        };
+        assert!(has_footer(&single_action));
+        assert_eq!(card_inner_height(&single_action), PILL_H + FOOTER_H);
+        assert_eq!(card_height(&single_action), PILL_H + FOOTER_H + CLOSE_OVERHANG);
+
+        assert!(is_destructive_action("trash", "Trash"));
+        assert!(is_destructive_action("del", "Lixeira"));
+        assert!(is_destructive_action("remove", "Delete Message"));
+        assert!(!is_destructive_action("open", "Abrir"));
+        assert!(!is_destructive_action("join", "Join Call"));
     }
 }

@@ -16,7 +16,6 @@ use cosmic::iced::border::Radius;
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::canvas::gradient::Linear;
 use cosmic::iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Gradient, Path, Stroke};
-use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Font, Length, Pixels, Point, Rectangle, Size,
     Subscription, Task, Vector, mouse, window,
@@ -31,8 +30,8 @@ use lume_shell_core::switcher::{
 use super::Ctx;
 use crate::look::Look;
 use crate::widgets::{
-    self, RADIUS_SQUIRCLE, card, card_flush, group, group_title, page, row, select, slider,
-    slider_row, switch_row, text, text_button,
+    self, card, card_flush, group, group_title, page, row, select, slider, slider_row, switch_row,
+    text,
 };
 
 const STAGE_H: f32 = 296.0;
@@ -525,90 +524,16 @@ impl Page {
     // 1. Top Segmented Slot Switcher (`Alt + Tab` | `Super + Tab`)
     // -------------------------------------------------------------------------
     fn slot_switcher<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let dark = look.dark;
-        let buttons: Vec<Element<'a, Msg>> = [SwitcherSlot::AltTab, SwitcherSlot::SuperTab]
-            .into_iter()
-            .map(|slot| {
-                let active = self.slot == slot;
-                let bg = if dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.13)
-                } else {
-                    Color::WHITE
-                };
-                let hover = look.control_hover;
-                let edge = look.card_edge;
-                let fg = if active { look.fg } else { look.fg_subtle };
-                let fg_active = look.fg;
-
-                let mk = move |hovered: bool| {
-                    let mut s = widget::button::Style::new();
-                    s.border_radius = 8.5.into();
-                    s.background = if active {
-                        Some(Background::Color(bg))
-                    } else if hovered {
-                        Some(Background::Color(hover))
-                    } else {
-                        None
-                    };
-                    if active {
-                        s.border_width = 1.0;
-                        s.border_color = edge;
-                    }
-                    s.text_color = Some(if active || hovered { fg_active } else { fg });
-                    s
-                };
-
-                widget::button::custom(
-                    container(
-                        text::<Msg>(
-                            slot.label(),
-                            12.5,
-                            fg,
-                            if active { Weight::Semibold } else { Weight::Medium },
-                        )
-                        .wrapping(Wrapping::None),
-                    )
-                    .width(Length::Fill)
-                    .height(34.0)
-                    .padding([0, 12])
-                    .align_x(Horizontal::Center)
-                    .align_y(Vertical::Center),
-                )
-                .width(Length::FillPortion(1))
-                .padding(0)
-                .class(cosmic::style::Button::Custom {
-                    active: Box::new(move |_, _| mk(false)),
-                    disabled: Box::new(move |_| mk(false)),
-                    hovered: Box::new(move |_, _| mk(true)),
-                    pressed: Box::new(move |_, _| mk(true)),
-                })
-                .on_press(Msg::SelectSlot(slot))
-                .into()
-            })
-            .collect();
-
-        let track_bg = look.search_bg;
-        let track_edge = look.card_edge;
-        container(
-            widget::row::with_children(buttons)
-                .spacing(3)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
+        widgets::segmented_control(
+            &[
+                (SwitcherSlot::AltTab, "Alt + Tab"),
+                (SwitcherSlot::SuperTab, "Super + Tab"),
+            ],
+            self.slot,
+            Msg::SelectSlot,
+            true,
+            look,
         )
-        .padding(3)
-        .width(Length::Fill)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| {
-            cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(track_bg)),
-                border: Border {
-                    radius: RADIUS_SQUIRCLE.into(),
-                    width: 1.0,
-                    color: track_edge,
-                },
-                ..Default::default()
-            }
-        })))
-        .into()
     }
 
     // -------------------------------------------------------------------------
@@ -632,18 +557,12 @@ impl Page {
         .spacing(2)
         .width(Length::Fill);
 
-        let test_open_btn = text_button("▶ Test Open")
-            .height(30.0)
-            .radius(9.0)
+        let test_open_btn = widgets::toolbar_button("▶ Test Open")
             .view(Some(Msg::TestOpen), look);
-        let prev_btn = text_button("← Prev")
-            .height(30.0)
-            .radius(9.0)
+        let prev_btn = widgets::toolbar_button("← Prev")
             .view(Some(Msg::StepPreview(-1)), look);
-        let next_btn = text_button("Tab Next →")
+        let next_btn = widgets::toolbar_button("Tab Next →")
             .filled()
-            .height(30.0)
-            .radius(9.0)
             .view(Some(Msg::StepPreview(1)), look);
 
         let header = widget::row::with_children(vec![

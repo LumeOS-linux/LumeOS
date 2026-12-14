@@ -43,10 +43,10 @@ use widgets::text;
 
 const APP_ID: &str = "org.lumeos.Settings";
 /// LumeOS Settings geometry: full-bleed straight Sequoia sidebar (248 px,
-/// matches docs/settings-lume.html), subtle 1px vertical divider, 31 px search.
+/// matches docs/settings-lume.html), subtle 1px vertical divider, 28 px search.
 const SIDEBAR_INSET: f32 = 0.0;
 const SIDEBAR_W: f32 = 248.0;
-const SEARCH_H: f32 = 31.0;
+const SEARCH_H: f32 = widgets::TOOLBAR_H;
 const ITEM_H: f32 = 32.0;
 const NAV_PAD_X: f32 = 8.0;
 const STRIP_H: f32 = 54.0;
@@ -307,6 +307,11 @@ impl App {
     fn refresh_look(&mut self) {
         let accent = self.ctx.store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
         self.ctx.look = Look::read(accent.as_deref());
+        if let Some(px) = self.ctx.store.get("ui_font_size").and_then(|v| v.as_f64())
+            && px.is_finite()
+        {
+            lume_ui::text::set_scale((px.clamp(10.5, 18.0) as f32) / 13.0);
+        }
     }
 
     fn set_status(&self) {
@@ -518,7 +523,7 @@ impl App {
             .padding([8, 9])
             .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
                 background: Some(Background::Color(bg)),
-                border: Border { radius: 11.0.into(), width: 1.0, color: edge },
+                border: Border { radius: widgets::RADIUS_TOOLBAR.into(), width: 1.0, color: edge },
                 ..Default::default()
             })));
         widget::container(
@@ -530,15 +535,16 @@ impl App {
         .into()
     }
 
-    /// The search field (matches settings-lume.html `.s-search`: 31 px, 11 px radius).
+    /// The search field (canonical `TOOLBAR_H` = 28 px, `RADIUS_TOOLBAR` = 9 px).
     fn search_field(&self) -> Element<'_, Message> {
         use lume_ui::symbol::{sym, symbol};
         let look = self.ctx.look;
         let subtle = Color { a: 0.45, ..look.fg };
-        let line = widgets::line_px(12.5);
+        let input_px = widgets::scaled_px(widgets::FONT_CTL);
+        let line = widgets::line_px(input_px);
         let input = widget::text_input("Search settings…", &self.query)
             .style(widgets::field_style(widgets::FieldEdge::Capsule, &look))
-            .size(12.5)
+            .size(input_px)
             .line_height(iced::widget::text::LineHeight::Absolute(line.into()))
             .padding(0)
             .width(Length::Fill)
@@ -576,7 +582,7 @@ impl App {
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
                 background: Some(Background::Color(bg)),
-                border: Border { radius: 11.0.into(), width: 1.0, color: edge },
+                border: Border { radius: widgets::RADIUS_TOOLBAR.into(), width: 1.0, color: edge },
                 ..Default::default()
             })));
         widget::container(capsule).padding([0.0, NAV_PAD_X]).into()

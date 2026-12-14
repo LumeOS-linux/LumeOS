@@ -10,6 +10,7 @@ use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer;
 use cosmic::iced::advanced::widget::{Tree, Widget};
+use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Rectangle, Size};
@@ -19,15 +20,35 @@ use crate::look::Look;
 
 /// Card radius (LumeOS balanced 14 px, matches settings-lume.html).
 pub const RADIUS_GROUP: f32 = 14.0;
-/// Sidebar search & page toolbar squircle (matches `Search settings…`: 11 px @ 31 px tall).
-pub const RADIUS_SQUIRCLE: f32 = 11.0;
-/// Standard toolbar control height matching the sidebar search capsule.
-pub const TOOLBAR_H: f32 = 31.0;
-/// Controls: compact macOS Tahoe rounded-rectangle buttons & fields.
-pub const RADIUS_CTL: f32 = 6.5;
-/// A push button's height and its label's inset (24 px Tahoe compact height).
-pub const BUTTON_H: f32 = 24.0;
-const BUTTON_PAD_X: f32 = 11.0;
+/// Canonical toolbar height: sidebar search, page search fields, page-level
+/// segmented tabs, and primary toolbar buttons are all uniformly 28 px tall.
+pub const TOOLBAR_H: f32 = 28.0;
+/// Canonical card-row control height: buttons, text inputs, selects, and
+/// steppers share the exact same 28 px height as toolbar controls.
+pub const ROW_CTL_H: f32 = 28.0;
+/// Canonical toolbar corner radius (sidebar search, page search fields,
+/// toolbar buttons, and segmented control tracks).
+pub const RADIUS_TOOLBAR: f32 = 9.0;
+/// Clean alias kept for existing callers referencing toolbar squircle radius.
+#[allow(dead_code)]
+pub const RADIUS_SQUIRCLE: f32 = RADIUS_TOOLBAR;
+/// Canonical active pill radius inside a segmented control (`RADIUS_TOOLBAR - 2.5`).
+pub const RADIUS_SEGMENT_PILL: f32 = 6.5;
+/// Canonical card-row control radius (buttons, steppers, text fields — matches `RADIUS_TOOLBAR`).
+pub const RADIUS_ROW_CTL: f32 = 9.0;
+/// Clean alias kept for existing callers referencing row control radius.
+pub const RADIUS_CTL: f32 = RADIUS_ROW_CTL;
+/// Clean alias kept for existing callers referencing row button height.
+pub const BUTTON_H: f32 = ROW_CTL_H;
+const BUTTON_PAD_X: f32 = 12.0;
+
+/// Canonical typography scale (logical px at the 13 px baseline, scaled live
+/// by `lume_ui::text::scale()`).
+pub const FONT_GROUP: f32 = 11.0;
+pub const FONT_SUB: f32 = 11.5;
+pub const FONT_CTL: f32 = 12.5;
+pub const FONT_ROW: f32 = 13.0;
+pub const FONT_COMPACT: f32 = 11.5;
 /// List rows and their hover.
 pub const RADIUS_ROW: f32 = 9.0;
 /// A row's own top/bottom padding inside a card.
@@ -59,11 +80,19 @@ pub fn line_px(px: f32) -> f32 {
     (px * 1984.0 / 2048.0).round() + (px * 494.0 / 2048.0).round()
 }
 
-/// Text at `px` (logical pixels), in `color`, with `weight`.
+/// Scale a logical font size (defined at the 13 px baseline) by the live
+/// global UI text scale (`lume_ui::text::scale()`).
+pub fn scaled_px(px: f32) -> f32 {
+    px * lume_ui::text::scale()
+}
+
+/// Text at `px` (logical pixels at the 13 px baseline, scaled by
+/// `lume_ui::text::scale()`), in `color`, with `weight`.
 pub fn text<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, px: f32, color: Color, weight: Weight) -> widget::Text<'a, cosmic::Theme> {
+    let scaled = scaled_px(px);
     widget::text(s)
-        .size(px)
-        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line_px(px).into()))
+        .size(scaled)
+        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line_px(scaled).into()))
         .font(font(weight))
         .class(cosmic::style::Text::Color(color))
 }
@@ -96,7 +125,7 @@ pub fn group_title<'a, M: 'a>(title: &'a str, look: &Look) -> Element<'a, M> {
 
 /// `group_title` for a title made at run time (LumeOS `.s-group-label`: 11 px semibold uppercase).
 pub fn group_title_owned<'a, M: 'a>(title: String, look: &Look) -> Element<'a, M> {
-    widget::container(text::<M>(title.to_uppercase(), 11.0, look.fg_subtle, Weight::Semibold))
+    widget::container(text::<M>(title.to_uppercase(), FONT_GROUP, look.fg_subtle, Weight::Semibold))
         .padding(Padding { top: TITLE_TOP, left: TITLE_X, right: 0.0, bottom: 0.0 })
         .into()
 }
@@ -119,7 +148,7 @@ pub fn group_at<'a, M: 'a>(first: bool, title: &'a str, card: Element<'a, M>, lo
 
 /// `group` for the first block of a page (no room over the title).
 pub fn group_flush<'a, M: 'a>(title: &'a str, card: Element<'a, M>, look: &Look) -> Element<'a, M> {
-    let title = widget::container(text::<M>(title.to_uppercase(), 11.0, look.fg_subtle, Weight::Semibold))
+    let title = widget::container(text::<M>(title.to_uppercase(), FONT_GROUP, look.fg_subtle, Weight::Semibold))
         .padding(Padding { left: TITLE_X, ..Padding::ZERO });
     widget::column::with_children(vec![title.into(), card]).spacing(TITLE_GAP).width(Length::Fill).into()
 }
@@ -165,7 +194,7 @@ pub fn card_flush<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) ->
         .into()
 }
 
-/// A row: title (13.5 px Medium) and optional subtitle (11.5 px, subtle) on the left,
+/// A row: title (`FONT_ROW` Medium) and optional subtitle (`FONT_SUB`, subtle) on the left,
 /// `suffix` on the right (matches settings-lume.html `.s-row`).
 pub fn row<'a, M: 'a>(
     title: impl Into<Cow<'a, str>> + 'a,
@@ -173,9 +202,9 @@ pub fn row<'a, M: 'a>(
     suffix: impl Into<Element<'a, M>>,
     look: &Look,
 ) -> Element<'a, M> {
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, 13.5, look.fg, Weight::Medium));
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, look.fg, Weight::Medium));
     if let Some(sub) = subtitle {
-        left = left.push(text::<M>(sub, 11.5, look.fg_subtle, Weight::Normal));
+        left = left.push(text::<M>(sub, FONT_SUB, look.fg_subtle, Weight::Normal));
     }
     widget::row::with_children(vec![
         widget::container(left).width(Length::Fill).into(),
@@ -208,9 +237,9 @@ pub fn switch_row_disabled<'a, M: Clone + 'static>(
 ) -> Element<'a, M> {
     let fg = Color { a: look.fg.a * 0.45, ..look.fg };
     let sub_c = Color { a: look.fg_subtle.a * 0.65, ..look.fg_subtle };
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, 13.5, fg, Weight::Medium));
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, fg, Weight::Medium));
     if let Some(sub) = subtitle {
-        left = left.push(text::<M>(sub, 11.5, sub_c, Weight::Normal));
+        left = left.push(text::<M>(sub, FONT_SUB, sub_c, Weight::Normal));
     }
     let sw: Element<'a, M> = lume_ui::shell::switch::switch(value, move |_| noop.clone(), look.palette)
         .tahoe()
@@ -417,11 +446,15 @@ pub fn button_class(look: &Look, radius: f32) -> cosmic::style::Button {
 
 /// A compact borderless neutral grey button (Expand preview, Change…, Forget, Apply…).
 pub fn small_button<'a, M: Clone + 'static>(label: &'a str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
-    widget::button::custom(widget::container(text::<M>(label, 12.5, look.fg, Weight::Normal)).center_y(BUTTON_H))
-        .padding([0.0, BUTTON_PAD_X])
-        .class(button_class(look, RADIUS_CTL))
-        .on_press_maybe(on_press)
-        .into()
+    widget::button::custom(
+        widget::container(text::<M>(label, FONT_CTL, look.fg, Weight::Medium).wrapping(Wrapping::None))
+            .height(ROW_CTL_H)
+            .align_y(Vertical::Center),
+    )
+    .padding([0.0, BUTTON_PAD_X])
+    .class(button_class(look, RADIUS_ROW_CTL))
+    .on_press_maybe(on_press)
+    .into()
 }
 
 /// The column every page returns: blocks 18 px apart.
@@ -487,9 +520,15 @@ pub fn accent_button<'a, M: Clone + 'static>(label_text: &'a str, on_press: Opti
         s
     };
     let fg = if on_press.is_some() { Color::WHITE } else { Color { a: 0.5, ..Color::WHITE } };
-    widget::button::custom(text::<M>(label_text, 13.0, fg, Weight::Semibold))
-        .padding([5, 14])
-        .class(cosmic::style::Button::Custom {
+    widget::button::custom(
+        widget::container(text::<M>(label_text, FONT_CTL, fg, Weight::Semibold).wrapping(Wrapping::None))
+            .height(ROW_CTL_H)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .padding([0.0, BUTTON_PAD_X]),
+    )
+    .padding(0)
+    .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(accent, 1.0)),
             disabled: Box::new(move |_| style(accent, 0.5)),
             hovered: Box::new(move |_, _| style(hover, 1.0)),
@@ -557,9 +596,9 @@ pub fn slider_row<'a, M: 'a>(
     bottom: f32,
     look: &Look,
 ) -> Element<'a, M> {
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, 13.5, look.fg, Weight::Medium));
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, look.fg, Weight::Medium));
     if let Some(sub) = subtitle {
-        left = left.push(text::<M>(sub, 11.5, look.fg_subtle, Weight::Normal));
+        left = left.push(text::<M>(sub, FONT_SUB, look.fg_subtle, Weight::Normal));
     }
     let ctl = widget::row::with_children(vec![
         widget::container(slider).width(Length::Fixed(SLIDER_COMPACT_W)).into(),
@@ -588,9 +627,9 @@ pub fn slider_row_disabled<'a, M: 'a>(
 ) -> Element<'a, M> {
     let fg = Color { a: look.fg.a * 0.45, ..look.fg };
     let sub_c = Color { a: look.fg_subtle.a * 0.65, ..look.fg_subtle };
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, 13.5, fg, Weight::Medium));
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, fg, Weight::Medium));
     if let Some(sub) = subtitle {
-        left = left.push(text::<M>(sub, 11.5, sub_c, Weight::Normal));
+        left = left.push(text::<M>(sub, FONT_SUB, sub_c, Weight::Normal));
     }
     let ctl = widget::row::with_children(vec![
         widget::container(slider).width(Length::Fixed(SLIDER_COMPACT_W)).into(),
@@ -619,7 +658,7 @@ pub fn slider_column<'a, M: 'a>(
     look: &Look,
 ) -> Element<'a, M> {
     let head = widget::row::with_children(vec![
-        widget::container(text::<M>(title, 13.5, look.fg, Weight::Medium)).width(Length::Fill).into(),
+        widget::container(text::<M>(title, FONT_ROW, look.fg, Weight::Medium)).width(Length::Fill).into(),
         text::<M>(value, 12.0, look.fg_subtle, Weight::Normal).into(),
     ])
     .spacing(8)
@@ -720,18 +759,19 @@ pub fn field_style(edge: FieldEdge, look: &Look) -> cosmic::theme::TextInput {
     }
 }
 
-/// A 24 px text field, its text at `size`.
+/// A `ROW_CTL_H` (28 px) text field, its text at `size` (scaled by `lume_ui::text::scale()`).
 pub fn text_field<'a, M: Clone + 'static>(
     input: widget::TextInput<'a, M>,
     size: f32,
     edge: FieldEdge,
     look: &Look,
 ) -> widget::TextInput<'a, M> {
-    let line = line_px(size);
+    let scaled = scaled_px(size);
+    let line = line_px(scaled);
     input
-        .size(size)
+        .size(scaled)
         .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line.into()))
-        .padding([(24.0 - line) / 2.0, 8.0])
+        .padding([((ROW_CTL_H - line) / 2.0).max(0.0), 8.0])
         .style(field_style(edge, look))
 }
 
@@ -901,28 +941,38 @@ impl<'a> TextButton<'a> {
         self
     }
 
+    /// Conditional `.filled()` for toggleable toolbar buttons.
+    pub fn filled_if(mut self, on: bool) -> Self {
+        self.filled = on;
+        self
+    }
+
     /// `danger`: the label in Theme.danger (a failed action's retry).
     pub fn danger(mut self, on: bool) -> Self {
         self.danger = on;
         self
     }
 
-    /// A height other than 24 (19 compact): Layout.preferredHeight.
+    /// A height other than `ROW_CTL_H` (22 compact): Layout.preferredHeight.
     pub fn height(mut self, h: f32) -> Self {
         self.height = Some(h);
         self
     }
 
-    /// Custom corner radius (e.g. `RADIUS_SQUIRCLE` for toolbar buttons).
+    /// Custom corner radius (e.g. `RADIUS_TOOLBAR` for toolbar buttons).
     pub fn radius(mut self, r: f32) -> Self {
         self.radius = Some(r);
         self
     }
 
     pub fn view<M: Clone + 'static>(self, on_press: Option<M>, look: &Look) -> Element<'a, M> {
-        // Compact Tahoe control height (22 px dense / 24 px standard) with pure neutral grey fill.
-        let (height, pad, px, icon, weight) =
-            if self.compact { (22.0, 9.0, 11.5, 10.0, Weight::Medium) } else { (BUTTON_H, BUTTON_PAD_X, 12.5, 12.0, Weight::Normal) };
+        // Canonical card-row height (`ROW_CTL_H = 28 px`, or 22 px dense compact).
+        let (height, pad, px, icon, weight) = if self.compact {
+            (22.0, 9.0, FONT_COMPACT, 10.0, Weight::Medium)
+        } else {
+            let w = if self.filled { Weight::Semibold } else { Weight::Medium };
+            (ROW_CTL_H, BUTTON_PAD_X, FONT_CTL, 12.0, w)
+        };
         let height = self.height.unwrap_or(height);
         // Qt.lighter: the HSV value times `k`, hue and saturation kept.
         let lighter = |c: Color, k: f32| Color { r: (c.r * k).min(1.0), g: (c.g * k).min(1.0), b: (c.b * k).min(1.0), a: c.a };
@@ -948,19 +998,148 @@ impl<'a> TextButton<'a> {
         if let Some(name) = self.glyph {
             content = content.push(crate::icons::glyph(name, icon, fg));
         }
-        let radius = self.radius.unwrap_or(RADIUS_CTL);
+        let radius = self.radius.unwrap_or(RADIUS_ROW_CTL);
         let style = move |bg: Color| button_style(bg, fg, radius);
-        let button = widget::button::custom(widget::container(content).height(height).center_y(height).padding([0.0, pad]))
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| style(rest)),
-                disabled: Box::new(move |_| style(rest)),
-                hovered: Box::new(move |_, _| style(hover)),
-                pressed: Box::new(move |_, _| style(pressed)),
-            })
-            .on_press_maybe(on_press);
+        let button = widget::button::custom(
+            widget::container(content)
+                .height(height)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
+                .padding([0.0, pad]),
+        )
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(rest)),
+            disabled: Box::new(move |_| style(rest)),
+            hovered: Box::new(move |_, _| style(hover)),
+            pressed: Box::new(move |_, _| style(pressed)),
+        })
+        .on_press_maybe(on_press);
         button.into()
     }
+}
+
+/// Canonical toolbar action button locked to `TOOLBAR_H` (`28.0 px`) and
+/// `RADIUS_TOOLBAR` (`9.0 px`), matching [`segmented_control`] and
+/// [`search_field_sized`] to the exact pixel. Chain `.filled()`, `.filled_if(...)`,
+/// `.glyph(...)`, or `.danger(...)`, then `.view(on_press, look)`.
+pub fn toolbar_button(label: &str) -> TextButton<'_> {
+    text_button(label).height(TOOLBAR_H).radius(RADIUS_TOOLBAR)
+}
+
+/// Canonical macOS-style segmented control shared by every Settings page.
+///
+/// Exact geometry:
+/// - Outer track height: `TOOLBAR_H` (`28.0 px` = `3 px` padding + `22 px` pill)
+/// - Track radius: `RADIUS_TOOLBAR` (`9.0 px`), active pill radius: `RADIUS_SEGMENT_PILL` (`6.5 px`)
+/// - Track fill: `look.search_bg`, 1 px `look.card_edge` border
+/// - Active pill fill: `Color::WHITE` (light) / `rgba(255,255,255,0.13)` (dark) with Tahoe shadow & 1 px border
+/// - Typography: `FONT_CTL` (`12.5 px`, `Weight::Semibold` active, `Weight::Medium` inactive, `Wrapping::None`)
+/// - `full_width == true`: each segment takes `Length::FillPortion(1)`; `false`: hugs label with `[0, 12]` padding.
+pub fn segmented_control<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
+    options: &[(T, &'static str)],
+    active: T,
+    on_select: impl Fn(T) -> M + Copy + 'static,
+    full_width: bool,
+    look: &Look,
+) -> Element<'a, M> {
+    const TRACK_PAD: f32 = 3.0;
+    const PILL_H: f32 = TOOLBAR_H - 2.0 * TRACK_PAD;
+
+    let dark = look.dark;
+    let pill_fill = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.13) } else { Color::WHITE };
+    let pill_edge = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.12) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
+    let hover_bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.06) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.045) };
+    let pressed_bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
+    let fg_active = look.fg;
+    let fg_inactive = look.fg_subtle;
+
+    let items: Vec<Element<'a, M>> = options
+        .iter()
+        .map(|&(val, caption)| {
+            let is_active = val == active;
+            let fg = if is_active { fg_active } else { fg_inactive };
+            let weight = if is_active { Weight::Semibold } else { Weight::Medium };
+            let lbl = text::<M>(caption, FONT_CTL, fg, weight).wrapping(Wrapping::None);
+
+            let mut inner = widget::container(lbl)
+                .height(PILL_H)
+                .padding(if full_width { [0.0, 8.0] } else { [0.0, 12.0] })
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center);
+            if full_width {
+                inner = inner.width(Length::Fill);
+            }
+            if is_active {
+                inner = inner.class(cosmic::style::Container::Custom(Box::new(move |_| {
+                    cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(pill_fill)),
+                        border: Border { radius: RADIUS_SEGMENT_PILL.into(), width: 1.0, color: pill_edge },
+                        shadow: cosmic::iced::Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.28 } else { 0.10 }),
+                            offset: cosmic::iced::Vector::new(0.0, 1.0),
+                            blur_radius: 3.0,
+                        },
+                        ..Default::default()
+                    }
+                })));
+            }
+
+            let mk_btn = move |bg: Option<Color>, text_fg: Color| {
+                let mut s = widget::button::Style::new();
+                s.background = bg.map(Background::Color);
+                s.border_radius = RADIUS_SEGMENT_PILL.into();
+                s.text_color = Some(text_fg);
+                s.icon_color = Some(text_fg);
+                s
+            };
+            let mut btn = widget::button::custom(inner)
+                .padding(0)
+                .class(cosmic::style::Button::Custom {
+                    active: Box::new(move |_, _| mk_btn(None, fg)),
+                    disabled: Box::new(move |_| mk_btn(None, fg)),
+                    hovered: Box::new(move |_, _| {
+                        if is_active {
+                            mk_btn(None, fg_active)
+                        } else {
+                            mk_btn(Some(hover_bg), fg_active)
+                        }
+                    }),
+                    pressed: Box::new(move |_, _| {
+                        if is_active {
+                            mk_btn(None, fg_active)
+                        } else {
+                            mk_btn(Some(pressed_bg), fg_active)
+                        }
+                    }),
+                })
+                .on_press(on_select(val));
+            if full_width {
+                btn = btn.width(Length::FillPortion(1));
+            }
+            btn.into()
+        })
+        .collect();
+
+    let mut row = widget::row::with_children(items).spacing(2).align_y(Alignment::Center);
+    if full_width {
+        row = row.width(Length::Fill);
+    }
+
+    let track_bg = look.search_bg;
+    let track_edge = look.card_edge;
+    let mut track = widget::container(row)
+        .padding(TRACK_PAD)
+        .height(TOOLBAR_H)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(track_bg)),
+            border: Border { radius: RADIUS_TOOLBAR.into(), width: 1.0, color: track_edge },
+            ..Default::default()
+        })));
+    if full_width {
+        track = track.width(Length::Fill);
+    }
+    track.into()
 }
 
 /// A capsule badge ("In use", "Default"): the accent on Theme.accentSoftBg,
@@ -986,25 +1165,25 @@ pub fn badge<'a, M: 'a>(label_text: &'a str, pad: f32, height: f32, alpha: f32, 
 /// nothing to open.
 pub fn select_disabled<'a, M: 'a>(option: &'a str, look: &Look) -> Element<'a, M> {
     let fg = Color { a: 0.4, ..look.fg };
-    let content = widget::row::with_children(vec![label(option, 13.0, fg), caret(look, 0.4)])
+    let content = widget::row::with_children(vec![label(option, FONT_ROW, fg), caret(look, 0.4)])
         .spacing(6)
         .align_y(Alignment::Center);
-    widget::container(content).height(24).center_y(24).padding(Padding { left: 6.0, ..Padding::ZERO }).into()
+    widget::container(content).height(ROW_CTL_H).align_y(Vertical::Center).padding(Padding { left: 6.0, ..Padding::ZERO }).into()
 }
 
-/// The search field of a page: 24 px, the magnifier 8 px in and the text
-/// 6 px after it. No clear button, as in the QML.
+/// The search field of a page: canonical `TOOLBAR_H` (`28 px`) height and
+/// `RADIUS_TOOLBAR` (`9 px`) radius.
 pub fn search_field<'a, M: Clone + 'static>(
     placeholder: &'a str,
     value: &'a str,
     on_input: impl Fn(String) -> M + 'a,
     look: &Look,
 ) -> Element<'a, M> {
-    search_field_sized(placeholder, value, on_input, None, 24.0, look)
+    search_field_sized(placeholder, value, on_input, None, TOOLBAR_H, look)
 }
 
 /// A search field `height` tall, styled with the same squircle capsule as the
-/// sidebar search field (`RADIUS_SQUIRCLE` at `TOOLBAR_H`).
+/// sidebar search field (`RADIUS_TOOLBAR` at `TOOLBAR_H`).
 pub fn search_field_sized<'a, M: Clone + 'static>(
     placeholder: &'a str,
     value: &'a str,
@@ -1013,12 +1192,13 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
     height: f32,
     look: &Look,
 ) -> Element<'a, M> {
-    let radius = if height >= 28.0 { RADIUS_SQUIRCLE } else { (height * 0.36).min(RADIUS_SQUIRCLE) };
-    let line = line_px(12.5);
+    let radius = if height >= 28.0 { RADIUS_TOOLBAR } else { (height * 0.36).min(RADIUS_TOOLBAR) };
+    let input_px = scaled_px(FONT_CTL);
+    let line = line_px(input_px);
     let input = widget::text_input(placeholder, value)
         .on_input(on_input)
         .style(field_style(FieldEdge::Capsule, look))
-        .size(12.5)
+        .size(input_px)
         .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line.into()))
         .padding(0)
         .width(Length::Fill);
