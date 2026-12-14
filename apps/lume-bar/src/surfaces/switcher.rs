@@ -35,13 +35,14 @@ use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::mouse::{self, Interaction};
 use cosmic::iced::widget::{mouse_area, pin, stack};
 use cosmic::iced::{
-    Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Point, Shadow, Subscription, Vector, event,
-    window,
+    Alignment, Background, Border, Color, ContentFit, Event, Length, Limits, Padding, Point, Rectangle, Shadow, Size,
+    Subscription, Transformation, Vector, event, window,
 };
 use cosmic::widget::{self, container, image, svg, text};
 use lume_shell_core::capture::{Capturer, Frame};
 use lume_shell_core::switcher::{
-    SuperTabAction, SwitcherConfig, SwitcherMonitor, SwitcherProfile, SwitcherScope, SwitcherSlot, SwitcherStyle,
+    SuperTabAction, SwitcherAnimCurve, SwitcherAnimStyle, SwitcherConfig, SwitcherMonitor, SwitcherProfile,
+    SwitcherScope, SwitcherSlot, SwitcherStyle,
 };
 use lume_shell_core::{desks, dock, hypr, icons, overview};
 use lume_ui::{anim, palette};
@@ -188,13 +189,234 @@ fn quick_running(start: Instant) -> bool {
     start.elapsed() < anim::ms(anim::QUICK)
 }
 
-/// How far the ring's slide started at `start` is: out_quint over BASE.
-fn slid(start: Instant) -> f32 {
-    anim::ease::out_quint(start.elapsed().as_secs_f32() / anim::ms(anim::BASE).as_secs_f32())
+/// How far the selection ring's glide started at `start` is along `curve` over `dur_ms`.
+fn ring_progress(start: Instant, dur_ms: u64, curve: SwitcherAnimCurve) -> f32 {
+    if dur_ms == 0 {
+        return 1.0;
+    }
+    let dur = Duration::from_millis(dur_ms);
+    let elapsed = start.elapsed();
+    if elapsed >= dur {
+        return 1.0;
+    }
+    let t = (elapsed.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
+    curve.eval(t)
 }
 
-fn sliding(start: Instant) -> bool {
-    start.elapsed() < anim::ms(anim::BASE)
+fn ring_sliding(start: Instant, dur_ms: u64) -> bool {
+    dur_ms > 0 && start.elapsed() < Duration::from_millis(dur_ms)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EntranceSample {
+    scale: f32,
+    dy: f32,
+    opacity: f32,
+    active: bool,
+}
+
+fn eval_entrance(
+    style: SwitcherAnimStyle,
+    curve: SwitcherAnimCurve,
+    dur_ms: u64,
+    elapsed_ms: f32,
+) -> EntranceSample {
+    if dur_ms == 0 || style == SwitcherAnimStyle::None {
+        return EntranceSample { scale: 1.0, dy: 0.0, opacity: 1.0, active: false };
+    }
+    let dur = dur_ms as f32;
+    if elapsed_ms >= dur {
+        return EntranceSample { scale: 1.0, dy: 0.0, opacity: 1.0, active: false };
+    }
+    let raw_t = (elapsed_ms / dur).clamp(0.0, 1.0);
+    let p = curve.eval(raw_t);
+    let opacity = (raw_t * 1.4).clamp(0.0, 1.0);
+    match style {
+        SwitcherAnimStyle::PopIn => EntranceSample {
+            scale: 0.92 + 0.08 * p,
+            dy: 0.0,
+            opacity,
+            active: true,
+        },
+        SwitcherAnimStyle::SlideUp => EntranceSample {
+            scale: 1.0,
+            dy: 26.0 * (1.0 - p),
+            opacity,
+            active: true,
+        },
+        SwitcherAnimStyle::SlideDown => EntranceSample {
+            scale: 1.0,
+            dy: -26.0 * (1.0 - p),
+            opacity,
+            active: true,
+        },
+        SwitcherAnimStyle::Fade => EntranceSample {
+            scale: 1.0,
+            dy: 0.0,
+            opacity: p.clamp(0.0, 1.0),
+            active: true,
+        },
+        SwitcherAnimStyle::None => EntranceSample {
+            scale: 1.0,
+            dy: 0.0,
+            opacity: 1.0,
+            active: false,
+        },
+    }
+}
+
+/// Self-driving GPU entrance motion wrapper for the window switcher card.
+/// Requests redraws via `RedrawRequested` strictly while `elapsed < dur`,
+/// dropping to zero idle CPU once settled.
+struct SwitcherMotion<'a, M> {
+    content: Element<'a, M>,
+    started: Instant,
+    style: SwitcherAnimStyle,
+    curve: SwitcherAnimCurve,
+    dur_ms: u64,
+}
+
+impl<M> SwitcherMotion<'_, M> {
+    fn is_animating(&self) -> bool {
+        self.dur_ms > 0
+            && self.style != SwitcherAnimStyle::None
+            && self.started.elapsed() < Duration::from_millis(self.dur_ms)
+    }
+}
+
+impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for SwitcherMotion<'_, M> {
+    fn tag(&self) -> cosmic::iced::core::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> cosmic::iced::core::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<cosmic::iced::core::widget::Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&mut self, tree: &mut cosmic::iced::core::widget::Tree) {
+        self.content.as_widget_mut().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut cosmic::iced::core::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &Limits,
+    ) -> cosmic::iced::core::layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut cosmic::iced::core::widget::Tree,
+        layout: cosmic::iced::core::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::core::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut cosmic::iced::core::widget::Tree,
+        event: &Event,
+        layout: cosmic::iced::core::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::core::Clipboard,
+        shell: &mut cosmic::iced::core::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) && self.is_animating() {
+            shell.request_redraw();
+        }
+        self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &cosmic::iced::core::widget::Tree,
+        layout: cosmic::iced::core::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> Interaction {
+        self.content.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &cosmic::iced::core::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &cosmic::iced::core::renderer::Style,
+        layout: cosmic::iced::core::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::core::renderer::Renderer as _;
+        let sample = eval_entrance(
+            self.style,
+            self.curve,
+            self.dur_ms,
+            self.started.elapsed().as_secs_f32() * 1000.0,
+        );
+        if !sample.active {
+            self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            return;
+        }
+        if sample.opacity <= 0.005 {
+            return;
+        }
+        let bounds = layout.bounds();
+        let expanded_vp = viewport.expand(36.0);
+        let draw_inner = |renderer: &mut cosmic::Renderer| {
+            if (sample.scale - 1.0).abs() > 0.0005 {
+                let cx = bounds.x + bounds.width * 0.5;
+                let cy = bounds.y + bounds.height * 0.5;
+                let transform = Transformation::translate(cx, cy)
+                    * Transformation::scale(sample.scale)
+                    * Transformation::translate(-cx, -cy);
+                renderer.with_transformation(transform, |renderer| {
+                    self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &expanded_vp);
+                });
+            } else if sample.dy.abs() > 0.05 {
+                renderer.with_translation(Vector::new(0.0, sample.dy), |renderer| {
+                    self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &expanded_vp);
+                });
+            } else {
+                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            }
+        };
+        if sample.opacity >= 0.995 {
+            draw_inner(renderer);
+        } else {
+            renderer.with_opacity(sample.opacity, draw_inner);
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut cosmic::iced::core::widget::Tree,
+        layout: cosmic::iced::core::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<cosmic::iced::core::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(tree, layout, renderer, viewport, translation)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -440,6 +662,8 @@ pub struct Switcher {
     list: u64,
     /// Where the ring slides from, and since when (TahoeCards).
     slide: Option<(Point, Instant)>,
+    /// When the overlay revealed, driving the per-profile GPU entrance animation.
+    open_started: Option<Instant>,
 }
 
 impl Default for Switcher {
@@ -469,6 +693,7 @@ impl Default for Switcher {
             grabbed: HashMap::new(),
             list: 0,
             slide: None,
+            open_started: None,
         }
     }
 }
@@ -798,6 +1023,7 @@ impl Switcher {
     /// The card shows: icons, fresh titles, captures.
     fn show(&mut self, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         self.shown = true;
+        self.open_started = Some(Instant::now());
         self.resolve_icons();
         cx.open();
         let epoch = self.epoch;
@@ -805,10 +1031,11 @@ impl Switcher {
         if self.active_style() == SwitcherStyle::MacosIcons {
             fresh
         } else {
+            let entrance_ms = if cx.shared.animations { self.profile.effective_entrance_ms() } else { 0 };
             Task::batch([
                 fresh,
-                // Once the card is in: captures inside its fade made it stutter.
-                self.grab_after(anim::ms(anim::open_ms(anim::BAR_POPUP_IN, cx.shared.animations))),
+                // Once the card is in: captures inside its entrance made it stutter.
+                self.grab_after(Duration::from_millis(entrance_ms)),
             ])
         }
     }
@@ -844,9 +1071,13 @@ impl Switcher {
     /// The ring's place now (TahoeCards only).
     fn ring(&self) -> Point {
         let to = self.tahoe_geo().cell(self.selected);
+        let dur_ms = self.profile.effective_ring_ms();
+        if dur_ms == 0 {
+            return to;
+        }
         match self.slide {
             Some((from, start)) => {
-                let t = slid(start);
+                let t = ring_progress(start, dur_ms, self.profile.anim_curve);
                 Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
             }
             None => to,
@@ -854,7 +1085,9 @@ impl Switcher {
     }
 
     fn moving(&self) -> bool {
-        (self.active_style() == SwitcherStyle::TahoeCards && self.slide.is_some_and(|(_, s)| sliding(s)))
+        let ring_ms = self.profile.effective_ring_ms();
+        (self.active_style() == SwitcherStyle::TahoeCards
+            && self.slide.is_some_and(|(_, s)| ring_sliding(s, ring_ms)))
             || self.thumbs.values().any(|t| t.since.is_some_and(quick_running))
     }
 
@@ -863,6 +1096,8 @@ impl Switcher {
         self.active = false;
         self.holding = false;
         self.shown = false;
+        self.open_started = None;
+        self.slide = None;
         self.hovered = None;
         self.hover_action = None;
         self.epoch = self.epoch.wrapping_add(1);
@@ -1088,7 +1323,7 @@ impl Switcher {
                         let bytes = Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone());
                         let since = match self.thumbs.get(&address) {
                             Some(old) => old.since,
-                            None => cx.shared.animations.then(Instant::now),
+                            None => (cx.shared.animations && self.profile.anim_enabled).then(Instant::now),
                         };
                         let thumb = Thumb {
                             handle: image::Handle::from_rgba(f.width, f.height, bytes),
@@ -2280,6 +2515,9 @@ impl Surface for Switcher {
     const KEYBOARD: bool = true;
     /// Default backdrop dim (overridden dynamically by `profile.scrim_alpha()`).
     const DIM: f32 = 0.28;
+    /// Switcher paints `kit::card_frame` itself inside `SwitcherMotion` so the
+    /// frosted glass card scales, slides, and fades as one cohesive GPU layer.
+    const FRAMELESS: bool = true;
     const RADIUS: f32 = CARD_RADIUS;
     const SHORTCUTS: &'static [(&'static str, &'static str, &'static str, &'static str)] = &[
         ("switcher-next", "Window switcher: next (hold Alt)", "switcher", "next"),
@@ -2329,6 +2567,7 @@ impl Surface for Switcher {
             self.begin(Mode::Window, shared);
             self.selected = self.initial(1, &shared.sv.focus.focused);
             self.shown = true;
+            self.open_started = Some(Instant::now());
             self.resolve_icons();
             self.screen = (screen.width, screen.height);
             let epoch = self.epoch;
@@ -2337,6 +2576,7 @@ impl Surface for Switcher {
                 Msg::Refresh(epoch, 5)
             });
         }
+        self.open_started = Some(Instant::now());
         self.screen = (screen.width, screen.height);
         Task::none()
     }
@@ -2345,31 +2585,47 @@ impl Surface for Switcher {
         self.active = false;
         self.holding = false;
         self.shown = false;
+        self.open_started = None;
+        self.slide = None;
         self.hovered = None;
         self.hover_action = None;
         self.epoch = self.epoch.wrapping_add(1);
     }
 
     /// The ring slides when the selection moves in the same list, and snaps
-    /// on a new one (an open, a window gone).
+    /// on a new one (an open, a window gone) or when ring glide is `0 ms`.
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         let (list, selected, at) = (self.list, self.selected, self.ring());
         let task = self.handle(msg, cx);
         if self.list != list {
             self.slide = None;
         } else if self.selected != selected && self.active_style() == SwitcherStyle::TahoeCards {
-            self.slide = cx.shared.animations.then(|| (at, Instant::now()));
+            let ring_ms = if cx.shared.animations { self.profile.effective_ring_ms() } else { 0 };
+            self.slide = (ring_ms > 0).then(|| (at, Instant::now()));
         }
         task
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
-        match self.active_style() {
+        let card_w = self.card_size().0;
+        let inner = match self.active_style() {
             SwitcherStyle::TahoeCards => self.view_tahoe_cards(look),
             SwitcherStyle::MacosIcons => self.view_macos_icons(look),
             SwitcherStyle::SpotlightList => self.view_spotlight_list(look),
             SwitcherStyle::CoverStrip => self.view_cover_strip(look),
+        };
+        let card = kit::card_frame(card_w, CARD_RADIUS, look, inner);
+        let dur_ms = if shared.animations { self.profile.effective_entrance_ms() } else { 0 };
+        match self.open_started {
+            Some(started) if dur_ms > 0 => Element::new(SwitcherMotion {
+                content: card,
+                started,
+                style: self.profile.anim_style,
+                curve: self.profile.anim_curve,
+                dur_ms,
+            }),
+            _ => card,
         }
     }
 
@@ -2549,5 +2805,88 @@ mod tests {
         assert_eq!(app_name("org.gnome.Nautilus", ""), "Nautilus");
         assert_eq!(app_name("google-chrome", "x"), "Google Chrome");
         assert_eq!(app_name("chrome-abc-Default", "WhatsApp"), "WhatsApp");
+    }
+
+    #[test]
+    fn entrance_samples_respect_styles_curves_and_zero_duration() {
+        // Disabled / None / zero duration => instant settled frame.
+        let instant = eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 0, 10.0);
+        assert!(!instant.active);
+        assert_eq!((instant.scale, instant.dy, instant.opacity), (1.0, 0.0, 1.0));
+
+        let none = eval_entrance(SwitcherAnimStyle::None, SwitcherAnimCurve::Spring, 180, 10.0);
+        assert!(!none.active);
+        assert_eq!((none.scale, none.dy, none.opacity), (1.0, 0.0, 1.0));
+
+        // PopIn with Spring starts at 0.92, overshoots > 1.0 around 72%, and settles at 1.0.
+        let pop_start = eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 200, 0.0);
+        assert!(pop_start.active);
+        assert!((pop_start.scale - 0.92).abs() < 1e-4);
+        assert_eq!(pop_start.dy, 0.0);
+        assert_eq!(pop_start.opacity, 0.0);
+
+        let pop_peak = eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 200, 144.0);
+        assert!(pop_peak.active);
+        assert!(pop_peak.scale > 1.0, "Spring PopIn should overshoot 1.0, got {}", pop_peak.scale);
+        assert_eq!(pop_peak.opacity, 1.0);
+
+        let pop_done = eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 200, 200.0);
+        assert!(!pop_done.active);
+        assert_eq!(pop_done.scale, 1.0);
+
+        // SlideUp / SlideDown offsets have opposite signs and fade in.
+        let up = eval_entrance(SwitcherAnimStyle::SlideUp, SwitcherAnimCurve::Linear, 100, 50.0);
+        assert!(up.active);
+        assert_eq!(up.scale, 1.0);
+        assert!((up.dy - 13.0).abs() < 1e-4);
+        assert!((up.opacity - 0.7).abs() < 1e-4);
+
+        let down = eval_entrance(SwitcherAnimStyle::SlideDown, SwitcherAnimCurve::Linear, 100, 50.0);
+        assert!(down.active);
+        assert_eq!(down.scale, 1.0);
+        assert!((down.dy + 13.0).abs() < 1e-4);
+
+        // Fade has zero offset and curve-driven opacity clamped to 0..=1.
+        let fade = eval_entrance(SwitcherAnimStyle::Fade, SwitcherAnimCurve::Spring, 100, 72.0);
+        assert!(fade.active);
+        assert_eq!((fade.scale, fade.dy), (1.0, 0.0));
+        assert_eq!(fade.opacity, 1.0);
+    }
+
+    #[test]
+    fn ring_glide_respects_profile_duration_and_anim_toggle() {
+        let entry = |a: &str| Entry {
+            address: a.into(),
+            class: String::new(),
+            title: String::new(),
+            workspace_id: 1,
+            monitor_name: String::new(),
+            origin: None,
+            group_count: 1,
+        };
+        let mut s = Switcher {
+            entries: ["a", "b"].map(entry).into(),
+            selected: 1,
+            ..Default::default()
+        };
+        let from = s.tahoe_geo().cell(0);
+        let to = s.tahoe_geo().cell(1);
+        s.slide = Some((from, Instant::now()));
+
+        // Active glide with default profile (ring_duration_ms = 110, Spring).
+        assert!(s.moving());
+        assert!(ring_sliding(Instant::now(), s.profile.effective_ring_ms()));
+
+        // Zero ring_duration_ms snaps instantaneously and stops frame ticks.
+        s.profile.ring_duration_ms = 0;
+        assert!(!s.moving());
+        assert_eq!(s.ring(), to);
+        assert_eq!(ring_progress(Instant::now(), 0, SwitcherAnimCurve::Spring), 1.0);
+
+        // Disabled anim_enabled also snaps instantaneously.
+        s.profile.ring_duration_ms = 150;
+        s.profile.anim_enabled = false;
+        assert!(!s.moving());
+        assert_eq!(s.ring(), to);
     }
 }

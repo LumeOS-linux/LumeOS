@@ -8,6 +8,8 @@
 //! - Every edit persists immediately to `settings.json` via `SwitcherConfig`
 //!   so `lume-bar` picks it up live over inotify.
 
+use std::time::Instant;
+
 use cosmic::Element;
 use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::border::Radius;
@@ -17,13 +19,13 @@ use cosmic::iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Gradie
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Font, Length, Pixels, Point, Rectangle, Size,
-    Subscription, Task, mouse,
+    Subscription, Task, Vector, mouse, window,
 };
 use cosmic::widget::{self, container};
 
 use lume_shell_core::switcher::{
-    SuperTabAction, SwitcherConfig, SwitcherMonitor, SwitcherProfile, SwitcherScope, SwitcherSlot,
-    SwitcherStyle,
+    SuperTabAction, SwitcherAnimCurve, SwitcherAnimStyle, SwitcherConfig, SwitcherMonitor,
+    SwitcherProfile, SwitcherScope, SwitcherSlot, SwitcherStyle,
 };
 
 use super::Ctx;
@@ -162,17 +164,23 @@ pub struct Page {
     cfg: SwitcherConfig,
     slot: SwitcherSlot,
     selected: usize,
+    open_anim_start: Option<Instant>,
+    glide_anim: Option<(usize, usize, Instant)>,
     super_action_labels: Vec<String>,
     scope_labels: Vec<String>,
     monitor_labels: Vec<String>,
+    anim_style_labels: Vec<String>,
+    anim_curve_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     SelectSlot(SwitcherSlot),
     SetSuperTabAction(usize),
+    TestOpen,
     StepPreview(isize),
     SelectPreview(usize),
+    AnimTick,
     SetStyle(SwitcherStyle),
     SetScope(usize),
     SetGroupByApp(bool),
@@ -181,18 +189,30 @@ pub enum Msg {
     SetMonitor(usize),
     SetScrimPct(f32),
     SetTapDelayMs(f32),
+    SetAnimEnabled(bool),
+    SetAnimStyle(usize),
+    SetAnimCurve(usize),
+    SetAnimDurationMs(f32),
+    AnimDurationReleased,
+    SetRingDurationMs(f32),
 }
 
 impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let cfg = SwitcherConfig::from_store(&ctx.store);
+        let open_anim_start = (cfg.profile(SwitcherSlot::AltTab).effective_entrance_ms() > 0)
+            .then(Instant::now);
         let page = Page {
             cfg,
             slot: SwitcherSlot::AltTab,
             selected: 1,
+            open_anim_start,
+            glide_anim: None,
             super_action_labels: SuperTabAction::LABELS.iter().map(|s| (*s).to_string()).collect(),
             scope_labels: SwitcherScope::LABELS.iter().map(|s| (*s).to_string()).collect(),
             monitor_labels: SwitcherMonitor::LABELS.iter().map(|s| (*s).to_string()).collect(),
+            anim_style_labels: SwitcherAnimStyle::LABELS.iter().map(|s| (*s).to_string()).collect(),
+            anim_curve_labels: SwitcherAnimCurve::LABELS.iter().map(|s| (*s).to_string()).collect(),
         };
         (page, Task::none())
     }
@@ -200,11 +220,34 @@ impl Page {
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.cfg = SwitcherConfig::from_store(&ctx.store);
         self.clamp_selected();
+        self.glide_anim = None;
+        self.trigger_open_anim();
         Task::none()
     }
 
     fn active_profile(&self) -> &SwitcherProfile {
         self.cfg.profile(self.slot)
+    }
+
+    fn preview_visible(&self) -> bool {
+        !(self.slot == SwitcherSlot::SuperTab
+            && self.cfg.super_tab_action == SuperTabAction::Overview)
+    }
+
+    fn trigger_open_anim(&mut self) {
+        if self.preview_visible() && self.active_profile().effective_entrance_ms() > 0 {
+            self.open_anim_start = Some(Instant::now());
+        } else {
+            self.open_anim_start = None;
+        }
+    }
+
+    fn trigger_glide_anim(&mut self, from: usize, to: usize) {
+        if from != to && self.preview_visible() && self.active_profile().effective_ring_ms() > 0 {
+            self.glide_anim = Some((from, to, Instant::now()));
+        } else {
+            self.glide_anim = None;
+        }
     }
 
     fn preview_count(&self) -> usize {
@@ -230,25 +273,59 @@ impl Page {
             Msg::SelectSlot(slot) => {
                 self.slot = slot;
                 self.clamp_selected();
+                self.glide_anim = None;
+                self.trigger_open_anim();
             }
             Msg::SetSuperTabAction(idx) => {
                 let action = SuperTabAction::from_index(idx);
                 if action != self.cfg.super_tab_action {
                     self.cfg.super_tab_action = action;
                     SwitcherConfig::save_super_tab_action(&mut ctx.store, action);
+                    if action == SuperTabAction::Switcher {
+                        self.trigger_open_anim();
+                    } else {
+                        self.open_anim_start = None;
+                        self.glide_anim = None;
+                    }
                 }
+            }
+            Msg::TestOpen => {
+                self.trigger_open_anim();
             }
             Msg::StepPreview(delta) => {
                 let count = self.preview_count();
                 if count > 0 {
+                    let prev = self.selected;
                     let next = (self.selected as isize + delta).rem_euclid(count as isize) as usize;
                     self.selected = next;
+                    self.trigger_glide_anim(prev, next);
                 }
             }
             Msg::SelectPreview(idx) => {
                 let count = self.preview_count();
                 if idx < count {
+                    let prev = self.selected;
                     self.selected = idx;
+                    self.trigger_glide_anim(prev, idx);
+                }
+            }
+            Msg::AnimTick => {
+                let now = Instant::now();
+                if let Some(start) = self.open_anim_start {
+                    let dur = self.active_profile().effective_entrance_ms();
+                    if dur == 0
+                        || now.saturating_duration_since(start).as_millis() >= u128::from(dur)
+                    {
+                        self.open_anim_start = None;
+                    }
+                }
+                if let Some((_, _, start)) = self.glide_anim {
+                    let dur = self.active_profile().effective_ring_ms();
+                    if dur == 0
+                        || now.saturating_duration_since(start).as_millis() >= u128::from(dur)
+                    {
+                        self.glide_anim = None;
+                    }
                 }
             }
             Msg::SetStyle(style) => {
@@ -257,6 +334,7 @@ impl Page {
                     p.style = style;
                     self.save_active(ctx);
                     self.clamp_selected();
+                    self.glide_anim = None;
                 }
             }
             Msg::SetScope(idx) => {
@@ -266,6 +344,7 @@ impl Page {
                     p.scope = scope;
                     self.save_active(ctx);
                     self.clamp_selected();
+                    self.glide_anim = None;
                 }
             }
             Msg::SetGroupByApp(on) => {
@@ -274,6 +353,7 @@ impl Page {
                     p.group_by_app = on;
                     self.save_active(ctx);
                     self.clamp_selected();
+                    self.glide_anim = None;
                 }
             }
             Msg::SetIncludeMinimized(on) => {
@@ -282,6 +362,7 @@ impl Page {
                     p.include_minimized = on;
                     self.save_active(ctx);
                     self.clamp_selected();
+                    self.glide_anim = None;
                 }
             }
             Msg::SetQuickActions(on) => {
@@ -315,12 +396,69 @@ impl Page {
                     self.save_active(ctx);
                 }
             }
+            Msg::SetAnimEnabled(on) => {
+                let p = self.cfg.profile_mut(self.slot);
+                if p.anim_enabled != on {
+                    p.anim_enabled = on;
+                    self.save_active(ctx);
+                    if on {
+                        self.trigger_open_anim();
+                    } else {
+                        self.open_anim_start = None;
+                        self.glide_anim = None;
+                    }
+                }
+            }
+            Msg::SetAnimStyle(idx) => {
+                let anim_style = SwitcherAnimStyle::from_index(idx);
+                let p = self.cfg.profile_mut(self.slot);
+                if p.anim_style != anim_style {
+                    p.anim_style = anim_style;
+                    self.save_active(ctx);
+                    self.trigger_open_anim();
+                }
+            }
+            Msg::SetAnimCurve(idx) => {
+                let anim_curve = SwitcherAnimCurve::from_index(idx);
+                let p = self.cfg.profile_mut(self.slot);
+                if p.anim_curve != anim_curve {
+                    p.anim_curve = anim_curve;
+                    self.save_active(ctx);
+                    self.trigger_open_anim();
+                }
+            }
+            Msg::SetAnimDurationMs(v) => {
+                let snapped = ((v / 10.0).round() * 10.0).clamp(60.0, 360.0) as u16;
+                let p = self.cfg.profile_mut(self.slot);
+                if p.anim_duration_ms != snapped {
+                    p.anim_duration_ms = snapped;
+                    self.save_active(ctx);
+                }
+            }
+            Msg::AnimDurationReleased => {
+                self.trigger_open_anim();
+            }
+            Msg::SetRingDurationMs(v) => {
+                let snapped = ((v / 10.0).round() * 10.0).clamp(0.0, 260.0) as u16;
+                let p = self.cfg.profile_mut(self.slot);
+                if p.ring_duration_ms != snapped {
+                    p.ring_duration_ms = snapped;
+                    self.save_active(ctx);
+                    if snapped == 0 {
+                        self.glide_anim = None;
+                    }
+                }
+            }
         }
         Task::none()
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        Subscription::none()
+        if self.open_anim_start.is_some() || self.glide_anim.is_some() {
+            window::frames().map(|_| Msg::AnimTick)
+        } else {
+            Subscription::none()
+        }
     }
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
@@ -377,6 +515,7 @@ impl Page {
         blocks.push(self.style_strip(profile, look));
         blocks.push(self.scope_card(profile, look));
         blocks.push(self.appearance_card(profile, look));
+        blocks.push(self.animation_card(profile, look));
         blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
 
         page(blocks)
@@ -493,6 +632,10 @@ impl Page {
         .spacing(2)
         .width(Length::Fill);
 
+        let test_open_btn = text_button("▶ Test Open")
+            .height(30.0)
+            .radius(9.0)
+            .view(Some(Msg::TestOpen), look);
         let prev_btn = text_button("← Prev")
             .height(30.0)
             .radius(9.0)
@@ -505,7 +648,7 @@ impl Page {
 
         let header = widget::row::with_children(vec![
             header_left.into(),
-            widget::row::with_children(vec![prev_btn, next_btn])
+            widget::row::with_children(vec![test_open_btn, prev_btn, next_btn])
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .into(),
@@ -523,11 +666,36 @@ impl Page {
             self.selected.min(shown.len() - 1)
         };
 
+        let now = Instant::now();
+        let open_t = match self.open_anim_start {
+            Some(start) => {
+                let dur = profile.effective_entrance_ms();
+                if dur == 0 {
+                    1.0
+                } else {
+                    let elapsed = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+                    (elapsed / dur as f32).clamp(0.0, 1.0)
+                }
+            }
+            None => 1.0,
+        };
+        let glide = self.glide_anim.and_then(|(from, to, start)| {
+            let dur = profile.effective_ring_ms();
+            if dur == 0 || from == to || from >= shown.len() || to >= shown.len() {
+                return None;
+            }
+            let elapsed = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+            let t = (elapsed / dur as f32).clamp(0.0, 1.0);
+            Some((from, to, profile.anim_curve.eval(t)))
+        });
+
         let stage_canvas: Element<'a, Msg> = Canvas::new(SwitcherPreviewCanvas {
             slot: self.slot,
             profile: profile.clone(),
             windows: shown,
             selected,
+            open_t,
+            glide,
             dark: look.dark,
             accent: look.accent,
         })
@@ -786,6 +954,81 @@ impl Page {
             look,
         )
     }
+
+    // -------------------------------------------------------------------------
+    // 6. Animation Card
+    // -------------------------------------------------------------------------
+    fn animation_card<'a>(&'a self, profile: &SwitcherProfile, look: &Look) -> Element<'a, Msg> {
+        let mut rows: Vec<Element<'a, Msg>> = vec![switch_row(
+            "Animate switcher",
+            Some("Play entrance motion and smooth selection highlight glide".into()),
+            profile.anim_enabled,
+            Msg::SetAnimEnabled,
+            look,
+        )];
+
+        if profile.anim_enabled {
+            let style_select = select(
+                &self.anim_style_labels,
+                Some(profile.anim_style.index()),
+                Msg::SetAnimStyle,
+                look,
+            );
+            let curve_select = select(
+                &self.anim_curve_labels,
+                Some(profile.anim_curve.index()),
+                Msg::SetAnimCurve,
+                look,
+            );
+            let entrance_slider = slider(
+                60.0..=360.0,
+                f32::from(profile.anim_duration_ms),
+                10.0,
+                Msg::SetAnimDurationMs,
+                Some(Msg::AnimDurationReleased),
+                look,
+            );
+            let ring_slider = slider(
+                0.0..=260.0,
+                f32::from(profile.ring_duration_ms),
+                10.0,
+                Msg::SetRingDurationMs,
+                None,
+                look,
+            );
+
+            rows.push(row(
+                "Entrance animation",
+                Some("How the switcher card appears on screen".into()),
+                style_select,
+                look,
+            ));
+            rows.push(row(
+                "Motion curve",
+                Some("Easing feel shared by entrance and selection glide".into()),
+                curve_select,
+                look,
+            ));
+            rows.push(slider_row(
+                "Entrance duration",
+                Some("Time for the switcher card to finish entering".into()),
+                format!("{} ms", profile.anim_duration_ms),
+                entrance_slider,
+                0.0,
+                look,
+            ));
+            rows.push(slider_row(
+                "Selection glide duration",
+                Some("0 ms = instant jump between windows".into()),
+                format!("{} ms", profile.ring_duration_ms),
+                ring_slider,
+                0.0,
+                look,
+            ));
+        }
+
+        group("Animation", card(rows, look), look)
+    }
 }
 
 // =============================================================================
@@ -798,6 +1041,46 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
 
 fn rgb_a(c: [u8; 3], a: f32) -> Color {
     Color::from_rgba8(c[0], c[1], c[2], a)
+}
+
+fn with_alpha(c: Color, mul: f32) -> Color {
+    Color {
+        a: (c.a * mul).clamp(0.0, 1.0),
+        ..c
+    }
+}
+
+fn lerp_f32(a: f32, b: f32, p: f32) -> f32 {
+    a + (b - a) * p
+}
+
+fn lerp_rect(a: Rectangle, b: Rectangle, p: f32) -> Rectangle {
+    Rectangle::new(
+        Point::new(lerp_f32(a.x, b.x, p), lerp_f32(a.y, b.y, p)),
+        Size::new(
+            lerp_f32(a.width, b.width, p).max(1.0),
+            lerp_f32(a.height, b.height, p).max(1.0),
+        ),
+    )
+}
+
+fn entrance_transform(profile: &SwitcherProfile, open_t: f32) -> (f32, f32, f32) {
+    if !profile.anim_enabled
+        || profile.anim_style == SwitcherAnimStyle::None
+        || open_t >= 1.0
+    {
+        return (1.0, 0.0, 1.0);
+    }
+    let t = open_t.clamp(0.0, 1.0);
+    let p = profile.anim_curve.eval(t);
+    let alpha = p.clamp(0.0, 1.0);
+    match profile.anim_style {
+        SwitcherAnimStyle::PopIn => (0.90 + 0.10 * p, 0.0, alpha),
+        SwitcherAnimStyle::SlideUp => (1.0, 28.0 * (1.0 - p), alpha),
+        SwitcherAnimStyle::SlideDown => (1.0, -28.0 * (1.0 - p), alpha),
+        SwitcherAnimStyle::Fade => (1.0, 0.0, alpha),
+        SwitcherAnimStyle::None => (1.0, 0.0, 1.0),
+    }
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -819,6 +1102,9 @@ struct SwitcherPreviewCanvas {
     profile: SwitcherProfile,
     windows: Vec<PreviewWindow>,
     selected: usize,
+    open_t: f32,
+    /// Active selection highlight glide: `(from_index, to_index, eased_p)`.
+    glide: Option<(usize, usize, f32)>,
     dark: bool,
     accent: Color,
 }
@@ -832,6 +1118,10 @@ struct HudLayout {
 
 impl SwitcherPreviewCanvas {
     fn compute_layout(&self, size: Size) -> HudLayout {
+        self.compute_layout_for_selected(size, self.selected)
+    }
+
+    fn compute_layout_for_selected(&self, size: Size, selected: usize) -> HudLayout {
         let w = size.width.max(200.0);
         let h = size.height.max(160.0);
         let n = self.windows.len().max(1);
@@ -950,7 +1240,7 @@ impl SwitcherPreviewCanvas {
                 let mut items = Vec::with_capacity(self.windows.len());
                 let mut cx = px + pad;
                 for i in 0..self.windows.len() {
-                    let is_sel = i == self.selected;
+                    let is_sel = i == selected;
                     let cw = if is_sel { hero_w } else { side_w };
                     let ch = if is_sel { hero_h } else { side_h };
                     let cy = py + pad + (hero_h - ch) * 0.5;
@@ -1203,8 +1493,10 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SwitcherPreviewCa
             ..canvas::Text::default()
         });
 
+        let (hud_scale, hud_dy, hud_alpha) = entrance_transform(&self.profile, self.open_t);
+
         // 3. Live Backdrop Scrim
-        let scrim_a = self.profile.scrim_alpha();
+        let scrim_a = self.profile.scrim_alpha() * hud_alpha;
         if scrim_a > 0.001 {
             frame.fill_rectangle(
                 Point::ORIGIN,
@@ -1213,463 +1505,588 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SwitcherPreviewCa
             );
         }
 
-        // 4. Frosted Glass Switcher Plate
+        if hud_alpha <= 0.005 {
+            return vec![frame.into_geometry()];
+        }
+
+        // 4. Frosted Glass Switcher Plate (with live entrance motion transform)
         let layout = self.compute_layout(bounds.size());
         let plate = layout.plate;
-        // Soft drop shadow
-        frame.fill(
-            &rounded_rect(plate.x - 1.0, plate.y + 6.0, plate.width + 2.0, plate.height + 2.0, 20.0),
-            Color::from_rgba(0.0, 0.0, 0.0, if self.dark { 0.44 } else { 0.26 }),
-        );
-        let (plate_bg, plate_rim, ink, subtle) = if self.dark {
-            (
-                Color::from_rgba8(20, 25, 36, 0.88),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.15),
-                Color::from_rgb8(0xF8, 0xFA, 0xFC),
-                Color::from_rgb8(0x94, 0xA3, 0xB8),
-            )
-        } else {
-            (
-                Color::from_rgba8(248, 250, 252, 0.90),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.68),
-                Color::from_rgb8(0x0F, 0x17, 0x2A),
-                Color::from_rgb8(0x64, 0x74, 0x8B),
-            )
-        };
-        frame.fill(&rounded_rect(plate.x, plate.y, plate.width, plate.height, 18.0), plate_bg);
-        frame.stroke(
-            &rounded_rect(plate.x, plate.y, plate.width, plate.height, 18.0),
-            Stroke::default().with_color(plate_rim).with_width(1.0),
-        );
-
         let show_ws = self.profile.scope == SwitcherScope::AllWorkspaces;
 
-        // 5. Render Items in Active Style
-        match self.profile.style {
-            SwitcherStyle::TahoeCards => {
-                for (i, (&rect, &win)) in layout.items.iter().zip(self.windows.iter()).enumerate() {
-                    let is_sel = i == self.selected;
-                    let is_hov = *hovered == Some(i);
-                    let alpha = if win.sample.minimized { 0.62 } else { 1.0 };
+        frame.with_save(|frame| {
+            if hud_dy.abs() > 0.001 {
+                frame.translate(Vector::new(0.0, hud_dy));
+            }
+            if (hud_scale - 1.0).abs() > 0.0005 {
+                let cx = plate.x + plate.width * 0.5;
+                let cy = plate.y + plate.height * 0.5;
+                frame.translate(Vector::new(cx, cy));
+                frame.scale(hud_scale);
+                frame.translate(Vector::new(-cx, -cy));
+            }
 
-                    let card_bg = if is_sel {
-                        if self.dark {
-                            Color::from_rgba8(37, 46, 66, 0.96 * alpha)
-                        } else {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.96 * alpha)
-                        }
-                    } else if is_hov {
-                        if self.dark {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.10 * alpha)
-                        } else {
-                            Color::from_rgba(0.059, 0.090, 0.165, 0.09 * alpha)
-                        }
-                    } else if self.dark {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.05 * alpha)
-                    } else {
-                        Color::from_rgba(0.059, 0.090, 0.165, 0.05 * alpha)
-                    };
+            // Soft drop shadow
+            frame.fill(
+                &rounded_rect(plate.x - 1.0, plate.y + 6.0, plate.width + 2.0, plate.height + 2.0, 20.0),
+                Color::from_rgba(0.0, 0.0, 0.0, (if self.dark { 0.44 } else { 0.26 }) * hud_alpha),
+            );
+            let (plate_bg, plate_rim, ink, subtle) = if self.dark {
+                (
+                    Color::from_rgba8(20, 25, 36, 0.88 * hud_alpha),
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.15 * hud_alpha),
+                    Color::from_rgba8(0xF8, 0xFA, 0xFC, hud_alpha),
+                    Color::from_rgba8(0x94, 0xA3, 0xB8, hud_alpha),
+                )
+            } else {
+                (
+                    Color::from_rgba8(248, 250, 252, 0.90 * hud_alpha),
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.68 * hud_alpha),
+                    Color::from_rgba8(0x0F, 0x17, 0x2A, hud_alpha),
+                    Color::from_rgba8(0x64, 0x74, 0x8B, hud_alpha),
+                )
+            };
+            let accent_a = with_alpha(self.accent, hud_alpha);
+            frame.fill(&rounded_rect(plate.x, plate.y, plate.width, plate.height, 18.0), plate_bg);
+            frame.stroke(
+                &rounded_rect(plate.x, plate.y, plate.width, plate.height, 18.0),
+                Stroke::default().with_color(plate_rim).with_width(1.0),
+            );
 
-                    let y_lift = if is_sel { -2.0 } else { 0.0 };
-                    let cr = Rectangle::new(Point::new(rect.x, rect.y + y_lift), rect.size());
-                    frame.fill(&rounded_rect(cr.x, cr.y, cr.width, cr.height, 12.0), card_bg);
-                    if is_sel {
-                        frame.stroke(
-                            &rounded_rect(cr.x, cr.y, cr.width, cr.height, 12.0),
-                            Stroke::default().with_color(self.accent).with_width(1.6),
+            // 5. Render Items in Active Style (with live selection highlight glide)
+            match self.profile.style {
+                SwitcherStyle::TahoeCards => {
+                    for (i, (&rect, &win)) in layout.items.iter().zip(self.windows.iter()).enumerate() {
+                        let is_sel = i == self.selected;
+                        let is_hov = *hovered == Some(i);
+                        let alpha = (if win.sample.minimized { 0.62 } else { 1.0 }) * hud_alpha;
+
+                        let card_bg = if is_sel {
+                            if self.dark {
+                                Color::from_rgba8(37, 46, 66, 0.96 * alpha)
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.96 * alpha)
+                            }
+                        } else if is_hov {
+                            if self.dark {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.10 * alpha)
+                            } else {
+                                Color::from_rgba(0.059, 0.090, 0.165, 0.09 * alpha)
+                            }
+                        } else if self.dark {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.05 * alpha)
+                        } else {
+                            Color::from_rgba(0.059, 0.090, 0.165, 0.05 * alpha)
+                        };
+
+                        let y_lift = if let Some((from, to, gp)) = self.glide {
+                            let u = gp.clamp(0.0, 1.0);
+                            if i == to {
+                                -2.0 * u
+                            } else if i == from {
+                                -2.0 * (1.0 - u)
+                            } else {
+                                0.0
+                            }
+                        } else if is_sel {
+                            -2.0
+                        } else {
+                            0.0
+                        };
+                        let cr = Rectangle::new(Point::new(rect.x, rect.y + y_lift), rect.size());
+                        frame.fill(&rounded_rect(cr.x, cr.y, cr.width, cr.height, 12.0), card_bg);
+
+                        // Mini window thumbnail
+                        let thumb = Rectangle::new(
+                            Point::new(cr.x + 7.0, cr.y + 7.0),
+                            Size::new(cr.width - 14.0, 72.0),
                         );
+                        self.draw_mini_thumb(
+                            frame,
+                            thumb,
+                            win,
+                            alpha,
+                            show_ws,
+                            self.profile.quick_actions && (is_sel || is_hov),
+                            8.0,
+                        );
+
+                        // App icon + name + title
+                        let meta_y = thumb.y + thumb.height + 8.0;
+                        let ico_sz = 20.0;
+                        frame.fill(
+                            &rounded_rect(cr.x + 7.0, meta_y + 2.0, ico_sz, ico_sz, 5.5),
+                            rgb_a(win.sample.color, alpha),
+                        );
+                        frame.fill_text(canvas::Text {
+                            content: win.sample.icon.to_string(),
+                            position: Point::new(cr.x + 7.0 + ico_sz * 0.5, meta_y + 2.0 + ico_sz * 0.5),
+                            color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
+                            size: Pixels(9.5),
+                            font: widgets::font(Weight::Bold),
+                            align_x: Horizontal::Center.into(),
+                            align_y: Vertical::Center,
+                            ..canvas::Text::default()
+                        });
+
+                        let app_label = if win.count > 1 {
+                            format!("{} ({})", win.sample.app, win.count)
+                        } else {
+                            win.sample.app.to_string()
+                        };
+                        let tx = cr.x + 7.0 + ico_sz + 6.0;
+                        frame.fill_text(canvas::Text {
+                            content: truncate_str(&app_label, 14),
+                            position: Point::new(tx, meta_y + 1.0),
+                            color: Color { a: alpha, ..ink },
+                            size: Pixels(10.5),
+                            font: widgets::font(Weight::Semibold),
+                            ..canvas::Text::default()
+                        });
+                        frame.fill_text(canvas::Text {
+                            content: truncate_str(win.sample.title, 15),
+                            position: Point::new(tx, meta_y + 14.0),
+                            color: Color { a: alpha, ..subtle },
+                            size: Pixels(9.0),
+                            font: widgets::font(Weight::Normal),
+                            ..canvas::Text::default()
+                        });
                     }
 
-                    // Mini window thumbnail
-                    let thumb = Rectangle::new(
-                        Point::new(cr.x + 7.0, cr.y + 7.0),
-                        Size::new(cr.width - 14.0, 72.0),
-                    );
-                    self.draw_mini_thumb(
-                        &mut frame,
-                        thumb,
-                        win,
-                        alpha,
-                        show_ws,
-                        self.profile.quick_actions && (is_sel || is_hov),
-                        8.0,
-                    );
-
-                    // App icon + name + title
-                    let meta_y = thumb.y + thumb.height + 8.0;
-                    let ico_sz = 20.0;
-                    frame.fill(
-                        &rounded_rect(cr.x + 7.0, meta_y + 2.0, ico_sz, ico_sz, 5.5),
-                        rgb_a(win.sample.color, alpha),
-                    );
-                    frame.fill_text(canvas::Text {
-                        content: win.sample.icon.to_string(),
-                        position: Point::new(cr.x + 7.0 + ico_sz * 0.5, meta_y + 2.0 + ico_sz * 0.5),
-                        color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
-                        size: Pixels(9.5),
-                        font: widgets::font(Weight::Bold),
-                        align_x: Horizontal::Center.into(),
-                        align_y: Vertical::Center,
-                        ..canvas::Text::default()
-                    });
-
-                    let app_label = if win.count > 1 {
-                        format!("{} ({})", win.sample.app, win.count)
-                    } else {
-                        win.sample.app.to_string()
-                    };
-                    let tx = cr.x + 7.0 + ico_sz + 6.0;
-                    frame.fill_text(canvas::Text {
-                        content: truncate_str(&app_label, 14),
-                        position: Point::new(tx, meta_y + 1.0),
-                        color: Color { a: alpha, ..ink },
-                        size: Pixels(10.5),
-                        font: widgets::font(Weight::Semibold),
-                        ..canvas::Text::default()
-                    });
-                    frame.fill_text(canvas::Text {
-                        content: truncate_str(win.sample.title, 15),
-                        position: Point::new(tx, meta_y + 14.0),
-                        color: Color { a: alpha, ..subtle },
-                        size: Pixels(9.0),
-                        font: widgets::font(Weight::Normal),
-                        ..canvas::Text::default()
-                    });
-                }
-            }
-            SwitcherStyle::MacosIcons => {
-                for (i, (&rect, &win)) in layout.items.iter().zip(self.windows.iter()).enumerate() {
-                    let is_sel = i == self.selected;
-                    let is_hov = *hovered == Some(i);
-                    let alpha = if win.sample.minimized { 0.62 } else { 1.0 };
-
-                    if is_sel {
-                        frame.fill(
-                            &rounded_rect(rect.x, rect.y, rect.width, rect.height, 15.0),
-                            Color { a: if self.dark { 0.24 } else { 0.14 }, ..self.accent },
-                        );
-                        frame.stroke(
-                            &rounded_rect(rect.x, rect.y, rect.width, rect.height, 15.0),
-                            Stroke::default().with_color(self.accent).with_width(2.0),
-                        );
-                    } else if is_hov {
-                        frame.fill(
-                            &rounded_rect(rect.x, rect.y, rect.width, rect.height, 15.0),
-                            if self.dark {
-                                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                    // Gliding accent selection ring
+                    let ring_rect = match self.glide {
+                        Some((from, to, gp)) => {
+                            if let (Some(&fr), Some(&tr)) = (layout.items.get(from), layout.items.get(to)) {
+                                let fr = Rectangle::new(Point::new(fr.x, fr.y - 2.0), fr.size());
+                                let tr = Rectangle::new(Point::new(tr.x, tr.y - 2.0), tr.size());
+                                Some(lerp_rect(fr, tr, gp))
                             } else {
-                                Color::from_rgba(0.0, 0.0, 0.0, 0.06)
+                                layout.items.get(self.selected).map(|&r| {
+                                    Rectangle::new(Point::new(r.x, r.y - 2.0), r.size())
+                                })
+                            }
+                        }
+                        None => layout.items.get(self.selected).map(|&r| {
+                            Rectangle::new(Point::new(r.x, r.y - 2.0), r.size())
+                        }),
+                    };
+                    if let Some(rr) = ring_rect {
+                        frame.stroke(
+                            &rounded_rect(rr.x, rr.y, rr.width, rr.height, 12.0),
+                            Stroke::default().with_color(accent_a).with_width(1.6),
+                        );
+                    }
+                }
+                SwitcherStyle::MacosIcons => {
+                    // Gliding selection capsule behind icons
+                    let pill_rect = match self.glide {
+                        Some((from, to, gp)) => {
+                            if let (Some(&fr), Some(&tr)) = (layout.items.get(from), layout.items.get(to)) {
+                                Some(lerp_rect(fr, tr, gp))
+                            } else {
+                                layout.items.get(self.selected).copied()
+                            }
+                        }
+                        None => layout.items.get(self.selected).copied(),
+                    };
+                    if let Some(pr) = pill_rect {
+                        frame.fill(
+                            &rounded_rect(pr.x, pr.y, pr.width, pr.height, 15.0),
+                            Color {
+                                a: (if self.dark { 0.24 } else { 0.14 }) * hud_alpha,
+                                ..self.accent
                             },
                         );
+                        frame.stroke(
+                            &rounded_rect(pr.x, pr.y, pr.width, pr.height, 15.0),
+                            Stroke::default().with_color(accent_a).with_width(2.0),
+                        );
                     }
 
-                    let ico_sz = if is_sel { rect.width * 0.76 } else { rect.width * 0.70 };
-                    let ix = rect.x + (rect.width - ico_sz) * 0.5;
-                    let iy = rect.y + (rect.height - ico_sz) * 0.5;
-                    let grad = Linear::new(Point::new(ix, iy), Point::new(ix + ico_sz, iy + ico_sz))
-                        .add_stop(0.0, rgb_a(win.sample.grad_a, alpha))
-                        .add_stop(1.0, rgb_a(win.sample.grad_b, alpha));
-                    frame.fill(&rounded_rect(ix, iy, ico_sz, ico_sz, 11.0), Gradient::Linear(grad));
-                    frame.fill_text(canvas::Text {
-                        content: win.sample.icon.to_string(),
-                        position: Point::new(ix + ico_sz * 0.5, iy + ico_sz * 0.5),
-                        color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
-                        size: Pixels(16.0),
-                        font: widgets::font(Weight::Bold),
-                        align_x: Horizontal::Center.into(),
-                        align_y: Vertical::Center,
-                        ..canvas::Text::default()
-                    });
+                    for (i, (&rect, &win)) in layout.items.iter().zip(self.windows.iter()).enumerate() {
+                        let is_sel = i == self.selected;
+                        let is_hov = *hovered == Some(i);
+                        let alpha = (if win.sample.minimized { 0.62 } else { 1.0 }) * hud_alpha;
 
-                    // Grouped count pill
-                    if win.count > 1 {
-                        let px = rect.x + rect.width - 14.0;
-                        let py = rect.y + rect.height - 14.0;
-                        frame.fill(&Path::circle(Point::new(px, py), 8.0), Color::from_rgb8(0x0F, 0x17, 0x2A));
+                        if !is_sel && is_hov {
+                            frame.fill(
+                                &rounded_rect(rect.x, rect.y, rect.width, rect.height, 15.0),
+                                if self.dark {
+                                    Color::from_rgba(1.0, 1.0, 1.0, 0.08 * hud_alpha)
+                                } else {
+                                    Color::from_rgba(0.0, 0.0, 0.0, 0.06 * hud_alpha)
+                                },
+                            );
+                        }
+
+                        let sel_weight = if let Some((from, to, gp)) = self.glide {
+                            let u = gp.clamp(0.0, 1.0);
+                            if i == to {
+                                u
+                            } else if i == from {
+                                1.0 - u
+                            } else {
+                                0.0
+                            }
+                        } else if is_sel {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let ico_sz = rect.width * lerp_f32(0.70, 0.76, sel_weight);
+                        let ix = rect.x + (rect.width - ico_sz) * 0.5;
+                        let iy = rect.y + (rect.height - ico_sz) * 0.5;
+                        let grad = Linear::new(Point::new(ix, iy), Point::new(ix + ico_sz, iy + ico_sz))
+                            .add_stop(0.0, rgb_a(win.sample.grad_a, alpha))
+                            .add_stop(1.0, rgb_a(win.sample.grad_b, alpha));
+                        frame.fill(&rounded_rect(ix, iy, ico_sz, ico_sz, 11.0), Gradient::Linear(grad));
                         frame.fill_text(canvas::Text {
-                            content: win.count.to_string(),
-                            position: Point::new(px, py),
-                            color: Color::WHITE,
+                            content: win.sample.icon.to_string(),
+                            position: Point::new(ix + ico_sz * 0.5, iy + ico_sz * 0.5),
+                            color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
+                            size: Pixels(16.0),
+                            font: widgets::font(Weight::Bold),
+                            align_x: Horizontal::Center.into(),
+                            align_y: Vertical::Center,
+                            ..canvas::Text::default()
+                        });
+
+                        // Grouped count pill
+                        if win.count > 1 {
+                            let px = rect.x + rect.width - 14.0;
+                            let py = rect.y + rect.height - 14.0;
+                            frame.fill(
+                                &Path::circle(Point::new(px, py), 8.0),
+                                Color::from_rgba8(0x0F, 0x17, 0x2A, hud_alpha),
+                            );
+                            frame.fill_text(canvas::Text {
+                                content: win.count.to_string(),
+                                position: Point::new(px, py),
+                                color: Color::from_rgba(1.0, 1.0, 1.0, hud_alpha),
+                                size: Pixels(9.0),
+                                font: widgets::font(Weight::Bold),
+                                align_x: Horizontal::Center.into(),
+                                align_y: Vertical::Center,
+                                ..canvas::Text::default()
+                            });
+                        }
+                    }
+
+                    if let Some(sel) = self.windows.get(self.selected) {
+                        let cap_y = layout.items.first().map_or(plate.y + 72.0, |r| r.y + r.height + 10.0);
+                        frame.fill_text(canvas::Text {
+                            content: sel.sample.app.to_string(),
+                            position: Point::new(plate.x + plate.width * 0.5, cap_y),
+                            color: ink,
+                            size: Pixels(12.0),
+                            font: widgets::font(Weight::Semibold),
+                            align_x: Horizontal::Center.into(),
+                            ..canvas::Text::default()
+                        });
+                        let sub = if show_ws {
+                            format!("{} · WS {}", sel.sample.title, sel.sample.ws)
+                        } else {
+                            sel.sample.title.to_string()
+                        };
+                        frame.fill_text(canvas::Text {
+                            content: truncate_str(&sub, 44),
+                            position: Point::new(plate.x + plate.width * 0.5, cap_y + 15.0),
+                            color: subtle,
+                            size: Pixels(10.0),
+                            font: widgets::font(Weight::Normal),
+                            align_x: Horizontal::Center.into(),
+                            ..canvas::Text::default()
+                        });
+                    }
+                }
+                SwitcherStyle::SpotlightList => {
+                    // Gliding active row pill behind row text
+                    let pill_rect = match self.glide {
+                        Some((from, to, gp)) => {
+                            if let (Some(&fr), Some(&tr)) = (layout.items.get(from), layout.items.get(to)) {
+                                Some(lerp_rect(fr, tr, gp))
+                            } else {
+                                layout.items.get(self.selected).copied()
+                            }
+                        }
+                        None => layout.items.get(self.selected).copied(),
+                    };
+                    if let Some(pr) = pill_rect {
+                        frame.fill(&rounded_rect(pr.x, pr.y, pr.width, pr.height, 9.0), accent_a);
+                    }
+
+                    for (i, (&rect, &win)) in layout.items.iter().zip(self.windows.iter()).enumerate() {
+                        let is_sel = i == self.selected;
+                        let is_hov = *hovered == Some(i);
+                        let alpha = (if win.sample.minimized && !is_sel { 0.62 } else { 1.0 }) * hud_alpha;
+
+                        if !is_sel && is_hov {
+                            frame.fill(
+                                &rounded_rect(rect.x, rect.y, rect.width, rect.height, 9.0),
+                                if self.dark {
+                                    Color::from_rgba(1.0, 1.0, 1.0, 0.08 * hud_alpha)
+                                } else {
+                                    Color::from_rgba(0.059, 0.090, 0.165, 0.07 * hud_alpha)
+                                },
+                            );
+                        }
+
+                        let ico_sz = 19.0;
+                        let iy = rect.y + (rect.height - ico_sz) * 0.5;
+                        frame.fill(
+                            &rounded_rect(rect.x + 7.0, iy, ico_sz, ico_sz, 5.0),
+                            rgb_a(win.sample.color, alpha),
+                        );
+                        frame.fill_text(canvas::Text {
+                            content: win.sample.icon.to_string(),
+                            position: Point::new(rect.x + 7.0 + ico_sz * 0.5, iy + ico_sz * 0.5),
+                            color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
                             size: Pixels(9.0),
                             font: widgets::font(Weight::Bold),
                             align_x: Horizontal::Center.into(),
                             align_y: Vertical::Center,
                             ..canvas::Text::default()
                         });
-                    }
-                }
 
-                if let Some(sel) = self.windows.get(self.selected) {
-                    let cap_y = layout.items.first().map_or(plate.y + 72.0, |r| r.y + r.height + 10.0);
-                    frame.fill_text(canvas::Text {
-                        content: sel.sample.app.to_string(),
-                        position: Point::new(plate.x + plate.width * 0.5, cap_y),
-                        color: ink,
-                        size: Pixels(12.0),
-                        font: widgets::font(Weight::Semibold),
-                        align_x: Horizontal::Center.into(),
-                        ..canvas::Text::default()
-                    });
-                    let sub = if show_ws {
-                        format!("{} · WS {}", sel.sample.title, sel.sample.ws)
-                    } else {
-                        sel.sample.title.to_string()
-                    };
-                    frame.fill_text(canvas::Text {
-                        content: truncate_str(&sub, 44),
-                        position: Point::new(plate.x + plate.width * 0.5, cap_y + 15.0),
-                        color: subtle,
-                        size: Pixels(10.0),
-                        font: widgets::font(Weight::Normal),
-                        align_x: Horizontal::Center.into(),
-                        ..canvas::Text::default()
-                    });
-                }
-            }
-            SwitcherStyle::SpotlightList => {
-                for (i, (&rect, &win)) in layout.items.iter().zip(self.windows.iter()).enumerate() {
-                    let is_sel = i == self.selected;
-                    let is_hov = *hovered == Some(i);
-                    let alpha = if win.sample.minimized && !is_sel { 0.62 } else { 1.0 };
-
-                    if is_sel {
-                        frame.fill(&rounded_rect(rect.x, rect.y, rect.width, rect.height, 9.0), self.accent);
-                    } else if is_hov {
-                        frame.fill(
-                            &rounded_rect(rect.x, rect.y, rect.width, rect.height, 9.0),
-                            if self.dark {
-                                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
-                            } else {
-                                Color::from_rgba(0.059, 0.090, 0.165, 0.07)
-                            },
-                        );
-                    }
-
-                    let ico_sz = 19.0;
-                    let iy = rect.y + (rect.height - ico_sz) * 0.5;
-                    frame.fill(
-                        &rounded_rect(rect.x + 7.0, iy, ico_sz, ico_sz, 5.0),
-                        rgb_a(win.sample.color, alpha),
-                    );
-                    frame.fill_text(canvas::Text {
-                        content: win.sample.icon.to_string(),
-                        position: Point::new(rect.x + 7.0 + ico_sz * 0.5, iy + ico_sz * 0.5),
-                        color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
-                        size: Pixels(9.0),
-                        font: widgets::font(Weight::Bold),
-                        align_x: Horizontal::Center.into(),
-                        align_y: Vertical::Center,
-                        ..canvas::Text::default()
-                    });
-
-                    let name_c = if is_sel { Color::WHITE } else { Color { a: alpha, ..ink } };
-                    let sub_c = if is_sel {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.80)
-                    } else {
-                        Color { a: alpha, ..subtle }
-                    };
-                    let app_label = if win.count > 1 {
-                        format!("{} ({})", win.sample.app, win.count)
-                    } else {
-                        win.sample.app.to_string()
-                    };
-                    frame.fill_text(canvas::Text {
-                        content: truncate_str(&app_label, 18),
-                        position: Point::new(rect.x + 33.0, rect.y + 3.0),
-                        color: name_c,
-                        size: Pixels(10.5),
-                        font: widgets::font(Weight::Semibold),
-                        ..canvas::Text::default()
-                    });
-                    frame.fill_text(canvas::Text {
-                        content: truncate_str(win.sample.title, 26),
-                        position: Point::new(rect.x + 33.0, rect.y + 15.5),
-                        color: sub_c,
-                        size: Pixels(9.0),
-                        font: widgets::font(Weight::Normal),
-                        ..canvas::Text::default()
-                    });
-                    if show_ws {
+                        let name_c = if is_sel {
+                            Color::from_rgba(1.0, 1.0, 1.0, hud_alpha)
+                        } else {
+                            Color { a: alpha, ..ink }
+                        };
+                        let sub_c = if is_sel {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.80 * hud_alpha)
+                        } else {
+                            Color { a: alpha, ..subtle }
+                        };
+                        let app_label = if win.count > 1 {
+                            format!("{} ({})", win.sample.app, win.count)
+                        } else {
+                            win.sample.app.to_string()
+                        };
                         frame.fill_text(canvas::Text {
-                            content: format!("WS {}", win.sample.ws),
-                            position: Point::new(rect.x + rect.width - 8.0, rect.y + rect.height * 0.5),
+                            content: truncate_str(&app_label, 18),
+                            position: Point::new(rect.x + 33.0, rect.y + 3.0),
+                            color: name_c,
+                            size: Pixels(10.5),
+                            font: widgets::font(Weight::Semibold),
+                            ..canvas::Text::default()
+                        });
+                        frame.fill_text(canvas::Text {
+                            content: truncate_str(win.sample.title, 26),
+                            position: Point::new(rect.x + 33.0, rect.y + 15.5),
                             color: sub_c,
                             size: Pixels(9.0),
-                            font: Font::MONOSPACE,
-                            align_x: Horizontal::Right.into(),
-                            align_y: Vertical::Center,
+                            font: widgets::font(Weight::Normal),
+                            ..canvas::Text::default()
+                        });
+                        if show_ws {
+                            frame.fill_text(canvas::Text {
+                                content: format!("WS {}", win.sample.ws),
+                                position: Point::new(rect.x + rect.width - 8.0, rect.y + rect.height * 0.5),
+                                color: sub_c,
+                                size: Pixels(9.0),
+                                font: Font::MONOSPACE,
+                                align_x: Horizontal::Right.into(),
+                                align_y: Vertical::Center,
+                                ..canvas::Text::default()
+                            });
+                        }
+                    }
+
+                    // Side preview card
+                    if let (Some(side), Some(&sel)) = (layout.side_preview, self.windows.get(self.selected)) {
+                        frame.fill(
+                            &rounded_rect(side.x, side.y, side.width, side.height, 11.0),
+                            if self.dark {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.06 * hud_alpha)
+                            } else {
+                                Color::from_rgba(0.059, 0.090, 0.165, 0.06 * hud_alpha)
+                            },
+                        );
+                        let thumb_h = (side.height - 44.0).max(60.0);
+                        let thumb = Rectangle::new(
+                            Point::new(side.x + 7.0, side.y + 7.0),
+                            Size::new(side.width - 14.0, thumb_h),
+                        );
+                        self.draw_mini_thumb(
+                            frame,
+                            thumb,
+                            sel,
+                            hud_alpha,
+                            false,
+                            self.profile.quick_actions,
+                            8.0,
+                        );
+                        frame.fill_text(canvas::Text {
+                            content: sel.sample.app.to_string(),
+                            position: Point::new(side.x + 8.0, thumb.y + thumb.height + 7.0),
+                            color: ink,
+                            size: Pixels(11.0),
+                            font: widgets::font(Weight::Semibold),
+                            ..canvas::Text::default()
+                        });
+                        frame.fill_text(canvas::Text {
+                            content: format!("{} · Workspace {}", sel.sample.mon, sel.sample.ws),
+                            position: Point::new(side.x + 8.0, thumb.y + thumb.height + 21.0),
+                            color: subtle,
+                            size: Pixels(9.0),
+                            font: widgets::font(Weight::Normal),
                             ..canvas::Text::default()
                         });
                     }
                 }
+                SwitcherStyle::CoverStrip => {
+                    let prev_layout = self
+                        .glide
+                        .map(|(from, _, _)| self.compute_layout_for_selected(bounds.size(), from));
 
-                // Side preview card
-                if let (Some(side), Some(&sel)) = (layout.side_preview, self.windows.get(self.selected)) {
-                    frame.fill(
-                        &rounded_rect(side.x, side.y, side.width, side.height, 11.0),
-                        if self.dark {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                    for (i, (&curr_rect, &win)) in layout.items.iter().zip(self.windows.iter()).enumerate() {
+                        let is_sel = i == self.selected;
+                        let rect = match (&prev_layout, self.glide) {
+                            (Some(pl), Some((_, _, gp))) => {
+                                if let Some(&pr) = pl.items.get(i) {
+                                    lerp_rect(pr, curr_rect, gp.clamp(0.0, 1.0))
+                                } else {
+                                    curr_rect
+                                }
+                            }
+                            _ => curr_rect,
+                        };
+                        let alpha = (if is_sel {
+                            if win.sample.minimized { 0.78 } else { 1.0 }
+                        } else if win.sample.minimized {
+                            0.48
                         } else {
-                            Color::from_rgba(0.059, 0.090, 0.165, 0.06)
-                        },
-                    );
-                    let thumb_h = (side.height - 44.0).max(60.0);
-                    let thumb = Rectangle::new(
-                        Point::new(side.x + 7.0, side.y + 7.0),
-                        Size::new(side.width - 14.0, thumb_h),
-                    );
-                    self.draw_mini_thumb(
-                        &mut frame,
-                        thumb,
-                        sel,
-                        1.0,
-                        false,
-                        self.profile.quick_actions,
-                        8.0,
-                    );
-                    frame.fill_text(canvas::Text {
-                        content: sel.sample.app.to_string(),
-                        position: Point::new(side.x + 8.0, thumb.y + thumb.height + 7.0),
-                        color: ink,
-                        size: Pixels(11.0),
-                        font: widgets::font(Weight::Semibold),
-                        ..canvas::Text::default()
-                    });
-                    frame.fill_text(canvas::Text {
-                        content: format!("{} · Workspace {}", sel.sample.mon, sel.sample.ws),
-                        position: Point::new(side.x + 8.0, thumb.y + thumb.height + 21.0),
-                        color: subtle,
-                        size: Pixels(9.0),
-                        font: widgets::font(Weight::Normal),
-                        ..canvas::Text::default()
-                    });
-                }
-            }
-            SwitcherStyle::CoverStrip => {
-                for (i, (&rect, &win)) in layout.items.iter().zip(self.windows.iter()).enumerate() {
-                    let is_sel = i == self.selected;
-                    let alpha = if is_sel {
-                        if win.sample.minimized { 0.78 } else { 1.0 }
-                    } else if win.sample.minimized {
-                        0.48
-                    } else {
-                        0.74
-                    };
+                            0.74
+                        }) * hud_alpha;
 
-                    let bg = if is_sel {
-                        if self.dark {
-                            Color::from_rgba8(34, 43, 62, 0.96)
+                        let bg = if is_sel {
+                            if self.dark {
+                                Color::from_rgba8(34, 43, 62, 0.96 * hud_alpha)
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.96 * hud_alpha)
+                            }
+                        } else if self.dark {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.06 * alpha)
                         } else {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.96)
-                        }
-                    } else if self.dark {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.06 * alpha)
-                    } else {
-                        Color::from_rgba(0.059, 0.090, 0.165, 0.06 * alpha)
-                    };
-                    frame.fill(&rounded_rect(rect.x, rect.y, rect.width, rect.height, 12.0), bg);
-                    if is_sel {
-                        frame.stroke(
-                            &rounded_rect(rect.x, rect.y, rect.width, rect.height, 12.0),
-                            Stroke::default().with_color(self.accent).with_width(1.8),
+                            Color::from_rgba(0.059, 0.090, 0.165, 0.06 * alpha)
+                        };
+                        frame.fill(&rounded_rect(rect.x, rect.y, rect.width, rect.height, 12.0), bg);
+
+                        let thumb_h = (rect.height - 48.0).clamp(52.0, 84.0);
+                        let thumb = Rectangle::new(
+                            Point::new(rect.x + 7.0, rect.y + 7.0),
+                            Size::new((rect.width - 14.0).max(8.0), thumb_h),
                         );
+                        self.draw_mini_thumb(
+                            frame,
+                            thumb,
+                            win,
+                            alpha,
+                            show_ws,
+                            self.profile.quick_actions && is_sel,
+                            8.0,
+                        );
+
+                        // Meta below thumbnail
+                        let meta_y = thumb.y + thumb.height + 7.0;
+                        let ico_sz = 18.0;
+                        frame.fill(
+                            &rounded_rect(rect.x + 7.0, meta_y + 2.0, ico_sz, ico_sz, 5.0),
+                            rgb_a(win.sample.color, alpha),
+                        );
+                        frame.fill_text(canvas::Text {
+                            content: win.sample.icon.to_string(),
+                            position: Point::new(rect.x + 7.0 + ico_sz * 0.5, meta_y + 2.0 + ico_sz * 0.5),
+                            color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
+                            size: Pixels(8.5),
+                            font: widgets::font(Weight::Bold),
+                            align_x: Horizontal::Center.into(),
+                            align_y: Vertical::Center,
+                            ..canvas::Text::default()
+                        });
+                        let max_chars = if is_sel { 18 } else { 9 };
+                        let app_label = if win.count > 1 {
+                            format!("{} ({})", win.sample.app, win.count)
+                        } else {
+                            win.sample.app.to_string()
+                        };
+                        frame.fill_text(canvas::Text {
+                            content: truncate_str(&app_label, max_chars),
+                            position: Point::new(rect.x + 30.0, meta_y),
+                            color: Color { a: alpha, ..ink },
+                            size: Pixels(if is_sel { 11.0 } else { 9.5 }),
+                            font: widgets::font(Weight::Semibold),
+                            ..canvas::Text::default()
+                        });
+                        frame.fill_text(canvas::Text {
+                            content: truncate_str(win.sample.title, max_chars + 1),
+                            position: Point::new(rect.x + 30.0, meta_y + 13.0),
+                            color: Color { a: alpha, ..subtle },
+                            size: Pixels(8.5),
+                            font: widgets::font(Weight::Normal),
+                            ..canvas::Text::default()
+                        });
                     }
 
-                    let thumb_h = if is_sel { 84.0 } else { 60.0 };
-                    let thumb = Rectangle::new(
-                        Point::new(rect.x + 7.0, rect.y + 7.0),
-                        Size::new(rect.width - 14.0, thumb_h),
-                    );
-                    self.draw_mini_thumb(
-                        &mut frame,
-                        thumb,
-                        win,
-                        alpha,
-                        show_ws,
-                        self.profile.quick_actions && is_sel,
-                        8.0,
-                    );
-
-                    // Meta below thumbnail
-                    let meta_y = thumb.y + thumb.height + 7.0;
-                    let ico_sz = 18.0;
-                    frame.fill(
-                        &rounded_rect(rect.x + 7.0, meta_y + 2.0, ico_sz, ico_sz, 5.0),
-                        rgb_a(win.sample.color, alpha),
-                    );
-                    frame.fill_text(canvas::Text {
-                        content: win.sample.icon.to_string(),
-                        position: Point::new(rect.x + 7.0 + ico_sz * 0.5, meta_y + 2.0 + ico_sz * 0.5),
-                        color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
-                        size: Pixels(8.5),
-                        font: widgets::font(Weight::Bold),
-                        align_x: Horizontal::Center.into(),
-                        align_y: Vertical::Center,
-                        ..canvas::Text::default()
-                    });
-                    let max_chars = if is_sel { 18 } else { 9 };
-                    let app_label = if win.count > 1 {
-                        format!("{} ({})", win.sample.app, win.count)
-                    } else {
-                        win.sample.app.to_string()
+                    // Gliding accent selection ring from previous hero rect to new hero rect
+                    let ring_rect = match (&prev_layout, self.glide) {
+                        (Some(pl), Some((from, to, gp))) => {
+                            if let (Some(&fr), Some(&tr)) = (pl.items.get(from), layout.items.get(to)) {
+                                Some(lerp_rect(fr, tr, gp))
+                            } else {
+                                layout.items.get(self.selected).copied()
+                            }
+                        }
+                        _ => layout.items.get(self.selected).copied(),
                     };
-                    frame.fill_text(canvas::Text {
-                        content: truncate_str(&app_label, max_chars),
-                        position: Point::new(rect.x + 30.0, meta_y),
-                        color: Color { a: alpha, ..ink },
-                        size: Pixels(if is_sel { 11.0 } else { 9.5 }),
-                        font: widgets::font(Weight::Semibold),
-                        ..canvas::Text::default()
-                    });
-                    frame.fill_text(canvas::Text {
-                        content: truncate_str(win.sample.title, max_chars + 1),
-                        position: Point::new(rect.x + 30.0, meta_y + 13.0),
-                        color: Color { a: alpha, ..subtle },
-                        size: Pixels(8.5),
-                        font: widgets::font(Weight::Normal),
-                        ..canvas::Text::default()
-                    });
+                    if let Some(rr) = ring_rect {
+                        frame.stroke(
+                            &rounded_rect(rr.x, rr.y, rr.width, rr.height, 12.0),
+                            Stroke::default().with_color(accent_a).with_width(1.8),
+                        );
+                    }
                 }
             }
-        }
 
-        // 6. Keyboard Shortcut Hints Footer Bar
-        if self.profile.quick_actions {
-            let line_y = plate.y + plate.height - 25.0;
-            frame.fill_rectangle(
-                Point::new(plate.x + 12.0, line_y),
-                Size::new((plate.width - 24.0).max(0.0), 1.0),
-                if self.dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.10)
-                } else {
-                    Color::from_rgba(0.059, 0.090, 0.165, 0.10)
-                },
-            );
-            let text_y = line_y + 12.5;
-            frame.fill_text(canvas::Text {
-                content: "Tab Next · Shift+Tab Prev · Q Close · M Minimize".to_string(),
-                position: Point::new(plate.x + 14.0, text_y),
-                color: subtle,
-                size: Pixels(9.0),
-                font: widgets::font(Weight::Normal),
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-            let hold_key = match self.slot {
-                SwitcherSlot::AltTab => "Alt",
-                SwitcherSlot::SuperTab => "Super",
-            };
-            frame.fill_text(canvas::Text {
-                content: format!("Release {hold_key} to switch"),
-                position: Point::new(plate.x + plate.width - 14.0, text_y),
-                color: subtle,
-                size: Pixels(9.0),
-                font: widgets::font(Weight::Medium),
-                align_x: Horizontal::Right.into(),
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-        }
+            // 6. Keyboard Shortcut Hints Footer Bar
+            if self.profile.quick_actions {
+                let line_y = plate.y + plate.height - 25.0;
+                frame.fill_rectangle(
+                    Point::new(plate.x + 12.0, line_y),
+                    Size::new((plate.width - 24.0).max(0.0), 1.0),
+                    if self.dark {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.10 * hud_alpha)
+                    } else {
+                        Color::from_rgba(0.059, 0.090, 0.165, 0.10 * hud_alpha)
+                    },
+                );
+                let text_y = line_y + 12.5;
+                frame.fill_text(canvas::Text {
+                    content: "Tab Next · Shift+Tab Prev · Q Close · M Minimize".to_string(),
+                    position: Point::new(plate.x + 14.0, text_y),
+                    color: subtle,
+                    size: Pixels(9.0),
+                    font: widgets::font(Weight::Normal),
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
+                let hold_key = match self.slot {
+                    SwitcherSlot::AltTab => "Alt",
+                    SwitcherSlot::SuperTab => "Super",
+                };
+                frame.fill_text(canvas::Text {
+                    content: format!("Release {hold_key} to switch"),
+                    position: Point::new(plate.x + plate.width - 14.0, text_y),
+                    color: subtle,
+                    size: Pixels(9.0),
+                    font: widgets::font(Weight::Medium),
+                    align_x: Horizontal::Right.into(),
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
+            }
+        });
 
         vec![frame.into_geometry()]
     }
@@ -1773,6 +2190,22 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StyleMiniCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lume_settings_core::store::Store;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn test_ctx(tag: &str) -> (Ctx, std::path::PathBuf) {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("lume-settings-switcher-{tag}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let ctx = Ctx {
+            store: Store::open(&path),
+            look: Look::new(true, Color::from_rgb8(0x25, 0x63, 0xEB)),
+            goto: None,
+        };
+        (ctx, dir)
+    }
 
     #[test]
     fn scope_and_grouping_filter_preview_windows() {
@@ -1792,5 +2225,105 @@ mod tests {
         let grouped = visible_windows(&p);
         assert_eq!(grouped.len(), 4);
         assert_eq!(grouped.iter().find(|w| w.sample.app == "Chrome").unwrap().count, 2);
+    }
+
+    #[test]
+    fn entrance_transform_handles_all_styles_and_spring_overshoot() {
+        let mut p = SwitcherProfile::default_alt_tab();
+        p.anim_enabled = true;
+        p.anim_curve = SwitcherAnimCurve::Spring;
+        p.anim_style = SwitcherAnimStyle::PopIn;
+
+        let (s0, dy0, a0) = entrance_transform(&p, 0.0);
+        assert!((s0 - 0.90).abs() < 1e-4);
+        assert_eq!(dy0, 0.0);
+        assert_eq!(a0, 0.0);
+
+        let (s_mid, _, a_mid) = entrance_transform(&p, 0.72);
+        assert!(s_mid > 1.0, "expected Spring overshoot > 1.0, got {s_mid}");
+        assert!((a_mid - 1.0).abs() < 1e-4);
+
+        let (s1, dy1, a1) = entrance_transform(&p, 1.0);
+        assert_eq!((s1, dy1, a1), (1.0, 0.0, 1.0));
+
+        p.anim_style = SwitcherAnimStyle::SlideUp;
+        p.anim_curve = SwitcherAnimCurve::Linear;
+        let (s_up, dy_up, a_up) = entrance_transform(&p, 0.5);
+        assert_eq!(s_up, 1.0);
+        assert!((dy_up - 14.0).abs() < 1e-4);
+        assert!((a_up - 0.5).abs() < 1e-4);
+
+        p.anim_style = SwitcherAnimStyle::SlideDown;
+        let (s_dn, dy_dn, a_dn) = entrance_transform(&p, 0.5);
+        assert_eq!(s_dn, 1.0);
+        assert!((dy_dn + 14.0).abs() < 1e-4);
+        assert!((a_dn - 0.5).abs() < 1e-4);
+
+        p.anim_style = SwitcherAnimStyle::Fade;
+        assert_eq!(entrance_transform(&p, 0.5), (1.0, 0.0, 0.5));
+
+        p.anim_style = SwitcherAnimStyle::None;
+        assert_eq!(entrance_transform(&p, 0.2), (1.0, 0.0, 1.0));
+
+        p.anim_style = SwitcherAnimStyle::PopIn;
+        p.anim_enabled = false;
+        assert_eq!(entrance_transform(&p, 0.2), (1.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn animation_controls_persist_independently_and_drive_preview_state() {
+        let (mut ctx, dir) = test_ctx("anim");
+        let (mut page, _) = Page::new(&ctx);
+        assert!(page.open_anim_start.is_some());
+
+        // Settle initial entrance and verify idle state.
+        page.open_anim_start = Some(Instant::now() - Duration::from_secs(1));
+        let _ = page.update(Msg::AnimTick, &mut ctx);
+        assert!(page.open_anim_start.is_none());
+        assert!(page.glide_anim.is_none());
+
+        // Stepping preview triggers glide animation.
+        let before = page.selected;
+        let _ = page.update(Msg::StepPreview(1), &mut ctx);
+        assert_ne!(page.selected, before);
+        let (from, to, _) = page.glide_anim.expect("glide animation should start");
+        assert_eq!(from, before);
+        assert_eq!(to, page.selected);
+
+        // Customize Alt+Tab animation independently.
+        let _ = page.update(Msg::SetAnimStyle(SwitcherAnimStyle::SlideUp.index()), &mut ctx);
+        assert!(page.open_anim_start.is_some());
+        let _ = page.update(Msg::SetAnimCurve(SwitcherAnimCurve::Snappy.index()), &mut ctx);
+        let _ = page.update(Msg::SetAnimDurationMs(244.0), &mut ctx);
+        let _ = page.update(Msg::SetRingDurationMs(182.0), &mut ctx);
+        page.open_anim_start = None;
+        let _ = page.update(Msg::AnimDurationReleased, &mut ctx);
+        assert!(page.open_anim_start.is_some());
+
+        // Switch to Super+Tab -> triggers entrance and leaves Alt+Tab intact.
+        page.open_anim_start = None;
+        let _ = page.update(Msg::SelectSlot(SwitcherSlot::SuperTab), &mut ctx);
+        assert!(page.open_anim_start.is_some());
+        assert!(page.glide_anim.is_none());
+        let _ = page.update(Msg::SetAnimEnabled(false), &mut ctx);
+        assert!(page.open_anim_start.is_none());
+
+        // Reload from disk and verify independent persistence.
+        let reloaded = SwitcherConfig::read_at(&dir.join("settings.json"));
+        assert!(reloaded.alt_tab.anim_enabled);
+        assert_eq!(reloaded.alt_tab.anim_style, SwitcherAnimStyle::SlideUp);
+        assert_eq!(reloaded.alt_tab.anim_curve, SwitcherAnimCurve::Snappy);
+        assert_eq!(reloaded.alt_tab.anim_duration_ms, 240);
+        assert_eq!(reloaded.alt_tab.ring_duration_ms, 180);
+        assert!(!reloaded.super_tab.anim_enabled);
+
+        // Toggling anim_enabled back on restarts entrance; shown() resets entrance.
+        let _ = page.update(Msg::SetAnimEnabled(true), &mut ctx);
+        assert!(page.open_anim_start.is_some());
+        page.open_anim_start = None;
+        let _ = page.shown(&ctx);
+        assert!(page.open_anim_start.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

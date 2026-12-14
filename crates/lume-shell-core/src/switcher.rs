@@ -165,6 +165,104 @@ impl SuperTabAction {
     }
 }
 
+/// Entrance animation style for a window switcher overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitcherAnimStyle {
+    /// Smooth scale-in + fade (Tahoe / macOS feel).
+    #[default]
+    PopIn,
+    /// Gentle upward slide + fade.
+    SlideUp,
+    /// Gentle downward slide + fade.
+    SlideDown,
+    /// Pure opacity dissolve with zero motion.
+    Fade,
+    /// Instant appear (no entrance animation).
+    None,
+}
+
+impl SwitcherAnimStyle {
+    pub const ALL: [Self; 5] = [
+        Self::PopIn,
+        Self::SlideUp,
+        Self::SlideDown,
+        Self::Fade,
+        Self::None,
+    ];
+    pub const LABELS: [&'static str; 5] = [
+        "Pop In (Scale + Fade)",
+        "Slide Up",
+        "Slide Down",
+        "Fade Only",
+        "None (Instant)",
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::PopIn)
+    }
+}
+
+/// Easing / motion curve for switcher entrance and selection glide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitcherAnimCurve {
+    /// Underdamped spring with subtle Tahoe overshoot.
+    #[default]
+    Spring,
+    /// Smooth cubic ease-out, zero overshoot.
+    Smooth,
+    /// Fast quintic ease-out.
+    Snappy,
+    /// Constant speed.
+    Linear,
+}
+
+impl SwitcherAnimCurve {
+    pub const ALL: [Self; 4] = [Self::Spring, Self::Smooth, Self::Snappy, Self::Linear];
+    pub const LABELS: [&'static str; 4] = [
+        "Spring (Overshoot)",
+        "Smooth (Ease Out)",
+        "Snappy (Fast Out)",
+        "Linear",
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&c| c == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::Spring)
+    }
+
+    /// Evaluates the motion curve at normalized time `t ∈ [0, 1]`.
+    /// `Spring` may slightly overshoot `1.0` (~1.04) before settling to `1.0`.
+    pub fn eval(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+        match self {
+            Self::Spring => {
+                // OutBack with subtle overshoot s = 1.25 (peaks ~1.05, crisp settle)
+                let u = t - 1.0;
+                let s = 1.25;
+                u * u * ((s + 1.0) * u + s) + 1.0
+            }
+            Self::Smooth => 1.0 - (1.0 - t).powi(3),
+            Self::Snappy => 1.0 - (1.0 - t).powi(5),
+            Self::Linear => t,
+        }
+    }
+}
+
 /// Per-shortcut switcher profile (independent for `Alt+Tab` and `Super+Tab`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -179,6 +277,16 @@ pub struct SwitcherProfile {
     pub scrim_pct: u8,
     /// Quick-tap delay (ms, `0..=250`) before rendering the overlay.
     pub tap_delay_ms: u16,
+    /// Whether switcher entrance & selection-ring animations are enabled.
+    pub anim_enabled: bool,
+    /// Entrance motion style (`PopIn`, `SlideUp`, `SlideDown`, `Fade`, `None`).
+    pub anim_style: SwitcherAnimStyle,
+    /// Motion curve shared by entrance and selection glide.
+    pub anim_curve: SwitcherAnimCurve,
+    /// Entrance animation duration in milliseconds (`60..=360`).
+    pub anim_duration_ms: u16,
+    /// Selection ring / highlight glide duration in milliseconds (`0..=260`).
+    pub ring_duration_ms: u16,
 }
 
 impl Default for SwitcherProfile {
@@ -199,6 +307,11 @@ impl SwitcherProfile {
             monitor: SwitcherMonitor::Active,
             scrim_pct: 28,
             tap_delay_ms: 110,
+            anim_enabled: true,
+            anim_style: SwitcherAnimStyle::PopIn,
+            anim_curve: SwitcherAnimCurve::Spring,
+            anim_duration_ms: 170,
+            ring_duration_ms: 110,
         }
     }
 
@@ -213,17 +326,42 @@ impl SwitcherProfile {
             monitor: SwitcherMonitor::Active,
             scrim_pct: 24,
             tap_delay_ms: 90,
+            anim_enabled: true,
+            anim_style: SwitcherAnimStyle::PopIn,
+            anim_curve: SwitcherAnimCurve::Smooth,
+            anim_duration_ms: 150,
+            ring_duration_ms: 95,
         }
     }
 
     pub fn clamped(mut self) -> Self {
         self.scrim_pct = self.scrim_pct.min(60);
         self.tap_delay_ms = self.tap_delay_ms.min(250);
+        self.anim_duration_ms = self.anim_duration_ms.clamp(60, 360);
+        self.ring_duration_ms = self.ring_duration_ms.min(260);
         self
     }
 
     pub fn scrim_alpha(&self) -> f32 {
         (f32::from(self.scrim_pct.min(60)) / 100.0).clamp(0.0, 0.60)
+    }
+
+    /// Effective entrance duration in ms (`0` when animations are off or `None`).
+    pub fn effective_entrance_ms(&self) -> u64 {
+        if !self.anim_enabled || self.anim_style == SwitcherAnimStyle::None {
+            0
+        } else {
+            u64::from(self.anim_duration_ms.clamp(60, 360))
+        }
+    }
+
+    /// Effective selection glide duration in ms (`0` when animations are off).
+    pub fn effective_ring_ms(&self) -> u64 {
+        if !self.anim_enabled {
+            0
+        } else {
+            u64::from(self.ring_duration_ms.min(260))
+        }
     }
 }
 
@@ -326,6 +464,10 @@ mod tests {
         alt.style = SwitcherStyle::SpotlightList;
         alt.scrim_pct = 99; // clamped to 60
         alt.tap_delay_ms = 500; // clamped to 250
+        alt.anim_style = SwitcherAnimStyle::SlideUp;
+        alt.anim_curve = SwitcherAnimCurve::Snappy;
+        alt.anim_duration_ms = 900; // clamped to 360
+        alt.ring_duration_ms = 400; // clamped to 260
         SwitcherConfig::save_profile(&mut store, SwitcherSlot::AltTab, &alt);
         SwitcherConfig::save_super_tab_action(&mut store, SuperTabAction::Overview);
 
@@ -333,8 +475,19 @@ mod tests {
         assert_eq!(loaded.alt_tab.style, SwitcherStyle::SpotlightList);
         assert_eq!(loaded.alt_tab.scrim_pct, 60);
         assert_eq!(loaded.alt_tab.tap_delay_ms, 250);
+        assert_eq!(loaded.alt_tab.anim_style, SwitcherAnimStyle::SlideUp);
+        assert_eq!(loaded.alt_tab.anim_curve, SwitcherAnimCurve::Snappy);
+        assert_eq!(loaded.alt_tab.anim_duration_ms, 360);
+        assert_eq!(loaded.alt_tab.ring_duration_ms, 260);
         assert_eq!(loaded.super_tab.style, SwitcherStyle::MacosIcons);
         assert_eq!(loaded.super_tab_action, SuperTabAction::Overview);
+
+        // Curves start at 0, settle at 1, and Spring overshoots slightly.
+        for c in SwitcherAnimCurve::ALL {
+            assert_eq!(c.eval(0.0), 0.0);
+            assert_eq!(c.eval(1.0), 1.0);
+        }
+        assert!(SwitcherAnimCurve::Spring.eval(0.72) > 1.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
