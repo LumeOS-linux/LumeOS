@@ -133,11 +133,12 @@ fn fs_main(in_frag: VertexOutput) -> @location(0) vec4<f32> {
                     mask = pow(raw_mask, gamma);
                 } else {
                     // sRGB framebuffer (ColorMode::Web — libcosmic `web-colors` default):
-                    // In sRGB alpha blending, dark ink on light bg slightly over-darkens edge
-                    // coverage (gamma 1.10 removes dark fringing while keeping crisp stem body),
-                    // while light ink on dark bg thins out (gamma 0.72 compensates).
+                    // `swash` performs no CFF stem darkening on Apple SF Pro outlines;
+                    // gamma 0.96 gives subtle FreeType/CoreText-like body to Regular text
+                    // on light backgrounds with zero dark edge fringing, while 0.72
+                    // compensates sRGB thinning on dark backgrounds.
                     let fg_luma = clamp(dot(in_frag.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-                    let gamma = mix(1.10, 0.72, smoothstep(0.12, 0.88, fg_luma));
+                    let gamma = mix(0.96, 0.72, smoothstep(0.12, 0.88, fg_luma));
                     mask = pow(raw_mask, gamma);
                 }
             }

@@ -363,12 +363,12 @@ impl Page {
             widget::column::with_children(vec![
                 widget::row::with_children(vec![
                     widget::column::with_children(vec![
-                        text::<Msg>("Orb Arrangement", 13.0, look.fg, Weight::Normal).into(),
+                        text::<Msg>("Orb Arrangement", crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).into(),
                         text::<Msg>(
                             "Drag any orb in the top bar or on the chips below to switch sides or reorder (click to flip).",
-                            11.5,
+                            crate::widgets::FONT_SUB,
                             look.fg_subtle,
-                            Weight::Normal,
+                            crate::widgets::WEIGHT_BODY,
                         )
                         .into(),
                     ])

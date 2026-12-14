@@ -854,10 +854,10 @@ impl Page {
 
         let status_empty = status_text.is_empty();
         let mut text_col = widget::column::with_capacity(2)
-            .spacing(1)
-            .push(text::<Msg>(dev.name.as_str(), 13.0, look.fg, Weight::Normal).wrapping(Wrapping::None));
+            .spacing(2)
+            .push(text::<Msg>(dev.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None));
         if !status_text.is_empty() {
-            text_col = text_col.push(text::<Msg>(status_text, 11.0, status_color, Weight::Normal).wrapping(Wrapping::None));
+            text_col = text_col.push(text::<Msg>(status_text, crate::widgets::FONT_SUB, status_color, crate::widgets::WEIGHT_BODY).wrapping(Wrapping::None));
         }
 
         let mut row_items: Vec<Element<'a, Msg>> = vec![

@@ -523,7 +523,7 @@ impl Page {
             let cls_for_row = cls.clone();
             let item = widget::row::with_children(vec![
                 widget::icon::icon(self.icon_for(&cls)).size(20).into(),
-                widget::container(text::<Msg>(cls, 13.0, look.fg, Weight::Normal).wrapping(Wrapping::None))
+                widget::container(text::<Msg>(cls, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
                     .width(Length::Fill)
                     .clip(true)
                     .into(),

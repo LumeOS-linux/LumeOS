@@ -991,6 +991,7 @@ impl Application for Launcher {
             .on_input(Message::Input)
             .on_tab(Message::Nop)
             .size(lume_ui::text::px(18.0))
+            .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })
             .padding(0)
             .width(Length::Fill);
 
@@ -1904,9 +1905,14 @@ impl Launcher {
                 .into()
         };
 
-        // Single-line horizontal Raycast Tahoe content: Title + inline muted subtitle
+        // Single-line horizontal Raycast Tahoe content: Title (canonical WEIGHT_ROW) + inline muted subtitle
+        let title_font = cosmic::iced::Font {
+            weight: lume_ui::text::WEIGHT_ROW,
+            ..lume_ui::text::Style::Body.font()
+        };
         let mut main_items: Vec<Element<'a, Message>> = vec![
             lume_ui::text::body(r.name.as_str())
+                .font(title_font)
                 .class(cosmic::style::Text::Color(look.fg))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .into(),

@@ -777,7 +777,7 @@ impl Page {
 
         let row = widget::row::with_children(vec![
             symbolic_icon(signal_icon_path(net.signal), 18, look.fg),
-            widget::container(text::<Msg>(net.ssid.as_str(), 13.0, look.fg, Weight::Normal).wrapping(Wrapping::None))
+            widget::container(text::<Msg>(net.ssid.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
                 .width(Length::Fill)
                 .clip(true)
                 .into(),
@@ -1244,7 +1244,7 @@ fn saved_row<'a>(net: &'a SavedNetwork, look: &Look) -> Element<'a, Msg> {
         .spacing(10)
         .align_y(Alignment::Center)
         .push(symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 14, look.fg_subtle))
-        .push(text::<Msg>(net.name.as_str(), 13.0, look.fg, Weight::Normal).wrapping(Wrapping::None));
+        .push(text::<Msg>(net.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None));
     if !net.autoconnect {
         left = left.push(label("manual", 10.0, look.fg_subtle));
     }

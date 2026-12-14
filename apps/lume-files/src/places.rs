@@ -666,19 +666,19 @@ fn row<'a>(
             ..Default::default()
         })
     };
-    // Exact match to lume-settings sidebar typography: 13.0 px SF Pro Text,
-    // Medium inactive / Semibold active.
+    // Canonical LumeOS sidebar typography tokens (shared with Settings & Launcher):
+    // SIZE_ROW (13 px scaled), WEIGHT_ROW (Medium) inactive / WEIGHT_TITLE (Semibold) active.
     let label_font = cosmic::iced::Font {
         family: cosmic::iced::font::Family::Name("SF Pro Text"),
         weight: if active {
-            cosmic::iced::font::Weight::Semibold
+            lume_ui::text::WEIGHT_TITLE
         } else {
-            cosmic::iced::font::Weight::Medium
+            lume_ui::text::WEIGHT_ROW
         },
         ..cosmic::iced::Font::DEFAULT
     };
     let name_text = widget::text(place.name.as_str())
-        .size(lume_ui::text::px(13.0))
+        .size(lume_ui::text::px(lume_ui::text::SIZE_ROW))
         .font(label_font)
         .wrapping(cosmic::iced::widget::text::Wrapping::None)
         .class(name_class)

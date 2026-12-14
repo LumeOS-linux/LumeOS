@@ -10,6 +10,12 @@
 
 use cosmic::iced::Color;
 
+/// Canonical text ink colors shared across every LumeOS desktop app.
+pub const LIGHT_FG: Color = Color::from_rgb8(0x1D, 0x1D, 0x1F);
+pub const LIGHT_FG_SUBTLE: Color = Color::from_rgb8(0x63, 0x67, 0x70);
+pub const DARK_FG: Color = Color::from_rgb8(0xF5, 0xF7, 0xFC);
+pub const DARK_FG_SUBTLE: Color = Color::from_rgb8(0x98, 0xA0, 0xB0);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub dark: bool,
@@ -183,7 +189,7 @@ impl Palette {
         if dark {
             let panel = rgba(0.078, 0.086, 0.110, panel_a);
             let pill = rgba(0.14, 0.15, 0.19, plate_a);
-            let fg = Color::from_rgb8(0xF5, 0xF7, 0xFC);
+            let fg = DARK_FG;
             let bg = rgba(0.086, 0.094, 0.118, glass);
             Palette {
                 dark,
@@ -197,7 +203,7 @@ impl Palette {
                 pill_shadow: rgba(0.0, 0.0, 0.0, 0.30),
                 hover: rgba(0.24, 0.26, 0.31, 1.0),
                 fg,
-                fg_subtle: Color::from_rgb8(0x98, 0xA0, 0xB0),
+                fg_subtle: DARK_FG_SUBTLE,
                 active_bg: Color { a: 0.85, ..scale(accent, 1.0 / 1.3) },
                 active_edge: accent,
                 danger: Color::from_rgb8(0xFF, 0x45, 0x3A),
@@ -238,7 +244,7 @@ impl Palette {
         } else {
             let panel = rgba(0.965, 0.973, 0.988, panel_a);
             let light = scale(accent, 1.15);
-            let fg = Color::from_rgb8(0x1D, 0x1D, 0x1F);
+            let fg = LIGHT_FG;
             let bg = rgba(0.965, 0.973, 0.988, glass);
             Palette {
                 dark,
@@ -252,7 +258,7 @@ impl Palette {
                 pill_shadow: rgba(0.0, 0.0, 0.0, 0.08),
                 hover: rgba(0.88, 0.90, 0.94, 1.0),
                 fg,
-                fg_subtle: Color::from_rgb8(0x5E, 0x64, 0x70),
+                fg_subtle: LIGHT_FG_SUBTLE,
                 active_bg: Color { a: 0.75, ..light },
                 active_edge: light,
                 danger: Color::from_rgb8(0xFF, 0x3B, 0x30),

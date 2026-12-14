@@ -593,7 +593,7 @@ impl Page {
                 widget::row::with_children(vec![
                     radio_circle(is_default, Msg::SetDefaultSource(src.name.clone()), look),
                     icon_button(mic_icon, 18, Some(Msg::ToggleSourceMute(src.name.clone()))),
-                    widget::container(text::<Msg>(src.description.as_str(), 13.0, look.fg, Weight::Normal).wrapping(Wrapping::None))
+                    widget::container(text::<Msg>(src.description.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
@@ -646,15 +646,15 @@ impl Page {
 
                 if g.indices.len() > 1 {
                     header = header
-                        .push(text::<Msg>(g.name, 13.0, look.fg, Weight::Normal).wrapping(Wrapping::None))
+                        .push(text::<Msg>(g.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
                         .push(
-                            widget::container(label(format!("{} streams", g.indices.len()), 11.0, look.fg_subtle))
+                            widget::container(label(format!("{} streams", g.indices.len()), crate::widgets::FONT_SUB, look.fg_subtle))
                                 .width(Length::Fill)
                                 .clip(true),
                         );
                 } else {
                     header = header.push(
-                        widget::container(text::<Msg>(g.name, 13.0, look.fg, Weight::Normal).wrapping(Wrapping::None))
+                        widget::container(text::<Msg>(g.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
                             .width(Length::Fill)
                             .clip(true),
                     );

@@ -1174,9 +1174,11 @@ impl Page {
         suffix: Element<'a, Msg>,
         look: &Look,
     ) -> Element<'a, Msg> {
-        let mut left = widget::column::with_capacity(2).spacing(1).push(text::<Msg>(title, 13.0, look.fg, Weight::Normal));
+        let mut left = widget::column::with_capacity(2)
+            .spacing(2)
+            .push(text::<Msg>(title, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW));
         if let Some((s, c)) = sub {
-            left = left.push(text::<Msg>(s, 11.0, c, Weight::Normal)).padding([4, 0]);
+            left = left.push(text::<Msg>(s, crate::widgets::FONT_SUB, c, crate::widgets::WEIGHT_BODY)).padding([4, 0]);
         }
         widget::row::with_children(vec![widget::container(left).width(Length::Fill).into(), suffix])
             .spacing(12)

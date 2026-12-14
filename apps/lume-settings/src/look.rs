@@ -69,8 +69,8 @@ impl Look {
             Look {
                 dark,
                 accent,
-                fg: Color::from_rgb8(0xF6, 0xF8, 0xFC),
-                fg_subtle: Color::from_rgb8(0x95, 0x9D, 0xAC),
+                fg: lume_ui::palette::DARK_FG,
+                fg_subtle: lume_ui::palette::DARK_FG_SUBTLE,
                 sidebar_bg: sidebar,
                 content_bg: Color::from_rgb8(0x17, 0x19, 0x1F),
                 card_bg: card,
@@ -92,8 +92,8 @@ impl Look {
             Look {
                 dark,
                 accent,
-                fg: Color::from_rgb8(0x1D, 0x1D, 0x1F),
-                fg_subtle: Color::from_rgb8(0x63, 0x67, 0x70),
+                fg: lume_ui::palette::LIGHT_FG,
+                fg_subtle: lume_ui::palette::LIGHT_FG_SUBTLE,
                 sidebar_bg: sidebar,
                 content_bg: Color::from_rgb8(0xF5, 0xF7, 0xFB),
                 card_bg: card,

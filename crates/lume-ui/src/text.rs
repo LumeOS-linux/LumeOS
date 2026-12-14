@@ -30,6 +30,25 @@ pub const MONO_FAMILY: &str = "SF Mono";
 const TEXT_FAMILY: &str = "SF Pro Text";
 const DISPLAY_FAMILY: &str = "SF Pro Display";
 
+/// Canonical LumeOS typography tokens shared across every desktop app
+/// (Settings, Files, Launcher, Bar, Monitor, Viewer, Edit, Player, Calc, Term).
+/// Always scale sizes through [`px`] so the user's `ui_font_size` preference
+/// scales every surface proportionally.
+pub const SIZE_PAGE_TITLE: f32 = 17.0;
+pub const SIZE_ROW: f32 = 13.0;
+pub const SIZE_CTL: f32 = 12.5;
+pub const SIZE_SUB: f32 = 11.5;
+pub const SIZE_COMPACT: f32 = 11.5;
+pub const SIZE_GROUP: f32 = 11.0;
+
+/// Canonical font weights shared across every desktop app.
+/// - `WEIGHT_TITLE`: page headers, active tabs, section headers, filled accent actions.
+/// - `WEIGHT_ROW`: row titles, sidebar items, launcher titles & search, menus, neutral controls.
+/// - `WEIGHT_BODY`: subtitles, helper descriptions, secondary metadata.
+pub const WEIGHT_TITLE: Weight = Weight::Semibold;
+pub const WEIGHT_ROW: Weight = Weight::Medium;
+pub const WEIGHT_BODY: Weight = Weight::Normal;
+
 /// A macOS text style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Style {

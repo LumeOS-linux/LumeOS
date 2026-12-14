@@ -615,7 +615,11 @@ fn menu_row<'a>(
     let (glyph, size) = if active { ("checkmark_alt", 14.4) } else if icon == "xmark" { ("xmark", 14.4) } else { (icon, 16.0) };
     let row = widget::row::with_children(vec![
         container(kit::icon(glyph, size, ink)).width(tm::ICON_COL).align_x(Alignment::Center).into(),
-        text(title.to_string()).size(lume_ui::text::px(tm::FONT)).class(cosmic::style::Text::Color(ink)).into(),
+        text(title.to_string())
+            .size(lume_ui::text::px(tm::FONT))
+            .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })
+            .class(cosmic::style::Text::Color(ink))
+            .into(),
     ])
     .spacing(tm::ICON_GAP)
     .align_y(Alignment::Center);

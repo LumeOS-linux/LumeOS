@@ -42,13 +42,16 @@ pub const RADIUS_CTL: f32 = RADIUS_ROW_CTL;
 pub const BUTTON_H: f32 = ROW_CTL_H;
 const BUTTON_PAD_X: f32 = 12.0;
 
-/// Canonical typography scale (logical px at the 13 px baseline, scaled live
-/// by `lume_ui::text::scale()`).
-pub const FONT_GROUP: f32 = 11.0;
-pub const FONT_SUB: f32 = 11.5;
-pub const FONT_CTL: f32 = 12.5;
-pub const FONT_ROW: f32 = 13.0;
-pub const FONT_COMPACT: f32 = 11.5;
+/// Canonical typography tokens re-exported from `lume_ui::text` (single source
+/// of truth across every LumeOS desktop app, scaled live by `lume_ui::text::scale()`).
+pub const FONT_GROUP: f32 = lume_ui::text::SIZE_GROUP;
+pub const FONT_SUB: f32 = lume_ui::text::SIZE_SUB;
+pub const FONT_CTL: f32 = lume_ui::text::SIZE_CTL;
+pub const FONT_ROW: f32 = lume_ui::text::SIZE_ROW;
+pub const FONT_COMPACT: f32 = lume_ui::text::SIZE_COMPACT;
+pub const WEIGHT_TITLE: Weight = lume_ui::text::WEIGHT_TITLE;
+pub const WEIGHT_ROW: Weight = lume_ui::text::WEIGHT_ROW;
+pub const WEIGHT_BODY: Weight = lume_ui::text::WEIGHT_BODY;
 /// List rows and their hover.
 pub const RADIUS_ROW: f32 = 9.0;
 /// A row's own top/bottom padding inside a card.

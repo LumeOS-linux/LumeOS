@@ -125,10 +125,17 @@ impl Page {
         let s = &self.status;
         let two_lines = |title: String, bold: bool, sub: String| -> Element<'a, Msg> {
             widget::column::with_children(vec![
-                text::<Msg>(title, 13.0, look.fg, if bold { Weight::Semibold } else { Weight::Normal })
+                text::<Msg>(
+                    title,
+                    crate::widgets::FONT_ROW,
+                    look.fg,
+                    if bold { crate::widgets::WEIGHT_TITLE } else { crate::widgets::WEIGHT_ROW },
+                )
+                .wrapping(Wrapping::None)
+                .into(),
+                text::<Msg>(sub, crate::widgets::FONT_SUB, look.fg_subtle, crate::widgets::WEIGHT_BODY)
                     .wrapping(Wrapping::None)
                     .into(),
-                text::<Msg>(sub, 11.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None).into(),
             ])
             .spacing(1)
             .width(Length::Fill)

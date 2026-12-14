@@ -180,7 +180,7 @@ impl Page {
             let key = a.key.clone();
             let row = widget::row::with_children(vec![
                 widget::icon::icon(self.icon_for(&a.icon)).size(18).into(),
-                widget::container(text::<Msg>(a.name, 13.0, look.fg, cosmic::iced::font::Weight::Normal))
+                widget::container(text::<Msg>(a.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW))
                     .width(Length::Fill)
                     .into(),
                 crate::widgets::switch(on, move |m| Msg::Mute(key.clone(), m), look),

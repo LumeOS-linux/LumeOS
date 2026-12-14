@@ -121,8 +121,8 @@ fn removable_row<'a>(dev: &'a RemovableDevice, busy: bool, look: &Look) -> Eleme
         if dev.mountpoint.is_empty() { ("Mount", DeviceAction::Mount) } else { ("Unmount", DeviceAction::Unmount) };
 
     let info = widget::column::with_children(vec![
-        text::<Msg>(title, 13.0, look.fg, Weight::Normal).wrapping(Wrapping::None).into(),
-        text::<Msg>(subtitle, 11.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None).into(),
+        text::<Msg>(title, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None).into(),
+        text::<Msg>(subtitle, crate::widgets::FONT_SUB, look.fg_subtle, crate::widgets::WEIGHT_BODY).wrapping(Wrapping::None).into(),
     ])
     .spacing(1);
 
