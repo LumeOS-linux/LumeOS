@@ -194,7 +194,7 @@ pub fn card_flush<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) ->
         .into()
 }
 
-/// A row: title (`FONT_ROW` Medium) and optional subtitle (`FONT_SUB`, subtle) on the left,
+/// A row: title (`FONT_ROW` Regular, macOS HIG) and optional subtitle (`FONT_SUB`, subtle) on the left,
 /// `suffix` on the right (matches settings-lume.html `.s-row`).
 pub fn row<'a, M: 'a>(
     title: impl Into<Cow<'a, str>> + 'a,
@@ -202,7 +202,7 @@ pub fn row<'a, M: 'a>(
     suffix: impl Into<Element<'a, M>>,
     look: &Look,
 ) -> Element<'a, M> {
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, look.fg, Weight::Medium));
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, look.fg, Weight::Normal));
     if let Some(sub) = subtitle {
         left = left.push(text::<M>(sub, FONT_SUB, look.fg_subtle, Weight::Normal));
     }
@@ -237,7 +237,7 @@ pub fn switch_row_disabled<'a, M: Clone + 'static>(
 ) -> Element<'a, M> {
     let fg = Color { a: look.fg.a * 0.45, ..look.fg };
     let sub_c = Color { a: look.fg_subtle.a * 0.65, ..look.fg_subtle };
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, fg, Weight::Medium));
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, fg, Weight::Normal));
     if let Some(sub) = subtitle {
         left = left.push(text::<M>(sub, FONT_SUB, sub_c, Weight::Normal));
     }
@@ -447,7 +447,7 @@ pub fn button_class(look: &Look, radius: f32) -> cosmic::style::Button {
 /// A compact borderless neutral grey button (Expand preview, Change…, Forget, Apply…).
 pub fn small_button<'a, M: Clone + 'static>(label: &'a str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
     widget::button::custom(
-        widget::container(text::<M>(label, FONT_CTL, look.fg, Weight::Medium).wrapping(Wrapping::None))
+        widget::container(text::<M>(label, FONT_CTL, look.fg, Weight::Normal).wrapping(Wrapping::None))
             .height(ROW_CTL_H)
             .align_y(Vertical::Center),
     )
@@ -596,7 +596,7 @@ pub fn slider_row<'a, M: 'a>(
     bottom: f32,
     look: &Look,
 ) -> Element<'a, M> {
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, look.fg, Weight::Medium));
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, look.fg, Weight::Normal));
     if let Some(sub) = subtitle {
         left = left.push(text::<M>(sub, FONT_SUB, look.fg_subtle, Weight::Normal));
     }
@@ -627,7 +627,7 @@ pub fn slider_row_disabled<'a, M: 'a>(
 ) -> Element<'a, M> {
     let fg = Color { a: look.fg.a * 0.45, ..look.fg };
     let sub_c = Color { a: look.fg_subtle.a * 0.65, ..look.fg_subtle };
-    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, fg, Weight::Medium));
+    let mut left = widget::column::with_capacity(2).spacing(2).push(text::<M>(title, FONT_ROW, fg, Weight::Normal));
     if let Some(sub) = subtitle {
         left = left.push(text::<M>(sub, FONT_SUB, sub_c, Weight::Normal));
     }
@@ -658,7 +658,7 @@ pub fn slider_column<'a, M: 'a>(
     look: &Look,
 ) -> Element<'a, M> {
     let head = widget::row::with_children(vec![
-        widget::container(text::<M>(title, FONT_ROW, look.fg, Weight::Medium)).width(Length::Fill).into(),
+        widget::container(text::<M>(title, FONT_ROW, look.fg, Weight::Normal)).width(Length::Fill).into(),
         text::<M>(value, 12.0, look.fg_subtle, Weight::Normal).into(),
     ])
     .spacing(8)
@@ -968,9 +968,9 @@ impl<'a> TextButton<'a> {
     pub fn view<M: Clone + 'static>(self, on_press: Option<M>, look: &Look) -> Element<'a, M> {
         // Canonical card-row height (`ROW_CTL_H = 28 px`, or 22 px dense compact).
         let (height, pad, px, icon, weight) = if self.compact {
-            (22.0, 9.0, FONT_COMPACT, 10.0, Weight::Medium)
+            (22.0, 9.0, FONT_COMPACT, 10.0, Weight::Normal)
         } else {
-            let w = if self.filled { Weight::Semibold } else { Weight::Medium };
+            let w = if self.filled { Weight::Semibold } else { Weight::Normal };
             (ROW_CTL_H, BUTTON_PAD_X, FONT_CTL, 12.0, w)
         };
         let height = self.height.unwrap_or(height);
@@ -1059,7 +1059,7 @@ pub fn segmented_control<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
         .map(|&(val, caption)| {
             let is_active = val == active;
             let fg = if is_active { fg_active } else { fg_inactive };
-            let weight = if is_active { Weight::Semibold } else { Weight::Medium };
+            let weight = if is_active { Weight::Semibold } else { Weight::Normal };
             let lbl = text::<M>(caption, FONT_CTL, fg, weight).wrapping(Wrapping::None);
 
             let mut inner = widget::container(lbl)

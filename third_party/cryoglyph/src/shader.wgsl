@@ -125,19 +125,19 @@ fn fs_main(in_frag: VertexOutput) -> @location(0) vec4<f32> {
             var mask = raw_mask;
             if raw_mask > 0.0 && raw_mask < 1.0 {
                 if in_frag.srgb == 1u {
-                    // Linear framebuffer (ColorMode::Accurate): stem darkening for dark ink.
+                    // Linear framebuffer (ColorMode::Accurate): gentle CoreText stem darkening for dark ink.
                     let fg_luma = clamp(dot(in_frag.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
                     let fg_srgb_luma = pow(fg_luma, 1.0 / 2.2);
                     let dark_weight = 1.0 - smoothstep(0.0, 0.65, fg_srgb_luma);
-                    let gamma = mix(1.0, 0.60, dark_weight);
+                    let gamma = mix(1.0, 0.88, dark_weight);
                     mask = pow(raw_mask, gamma);
                 } else {
                     // sRGB framebuffer (ColorMode::Web — libcosmic `web-colors` default):
-                    // CoreText / Ghostty luminance-aware stem darkening & gamma compensation.
-                    // Dark ink on light bg (lum ~ 0): gamma 0.78 -> crisp Apple stem weight.
-                    // Light ink on dark bg (lum ~ 1): gamma 0.72 -> compensates sRGB-blend thinning.
+                    // In sRGB alpha blending, dark ink on light bg over-darkens edge coverage
+                    // (gamma > 1.0 restores CoreText ~1.8 linear smoothness without dark fringing),
+                    // while light ink on dark bg thins out (gamma < 1.0 compensates).
                     let fg_luma = clamp(dot(in_frag.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-                    let gamma = mix(0.78, 0.72, smoothstep(0.12, 0.88, fg_luma));
+                    let gamma = mix(1.32, 0.72, smoothstep(0.12, 0.88, fg_luma));
                     mask = pow(raw_mask, gamma);
                 }
             }

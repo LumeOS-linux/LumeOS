@@ -92,8 +92,8 @@ impl Look {
             Look {
                 dark,
                 accent,
-                fg: Color::from_rgb8(0x14, 0x17, 0x1F),
-                fg_subtle: Color::from_rgb8(0x5E, 0x64, 0x70),
+                fg: Color::from_rgb8(0x26, 0x26, 0x26),
+                fg_subtle: Color::from_rgb8(0x63, 0x67, 0x70),
                 sidebar_bg: sidebar,
                 content_bg: Color::from_rgb8(0xF5, 0xF7, 0xFB),
                 card_bg: card,

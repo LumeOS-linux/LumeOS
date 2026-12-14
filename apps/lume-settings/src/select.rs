@@ -391,7 +391,7 @@ where
     }
     if !current_label.is_empty() {
         trigger_parts.push(
-            styled_text::<M>(current_label.to_string(), TRIGGER_FONT_SIZE, look.fg, Weight::Medium)
+            styled_text::<M>(current_label.to_string(), TRIGGER_FONT_SIZE, look.fg, Weight::Normal)
                 .wrapping(Wrapping::None)
                 .into(),
         );

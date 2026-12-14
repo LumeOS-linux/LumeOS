@@ -509,10 +509,10 @@ impl Page {
         };
         let text_px = ui_font_size_px(store);
         let text_size_header = widget::row::with_children(vec![
-            crate::widgets::text::<Msg>("Text size", FONT_ROW, look.fg, Weight::Medium)
+            crate::widgets::text::<Msg>("Text size", FONT_ROW, look.fg, Weight::Normal)
                 .wrapping(Wrapping::None)
                 .into(),
-            crate::widgets::text::<Msg>(text_size_label(text_px), FONT_SUB, look.fg_subtle, Weight::Medium)
+            crate::widgets::text::<Msg>(text_size_label(text_px), FONT_SUB, look.fg_subtle, Weight::Normal)
                 .wrapping(Wrapping::None)
                 .into(),
         ])

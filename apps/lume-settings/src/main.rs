@@ -446,7 +446,7 @@ impl App {
         let look = self.ctx.look;
         let active = info.section == self.section || (info.section == self.section.sidebar_row() && !self.listed(self.section));
         let ink = if active { Color::WHITE } else { look.fg };
-        let weight = if active { Weight::Semibold } else { Weight::Medium };
+        let weight = if active { Weight::Semibold } else { Weight::Normal };
         let label = text::<Message>(info.label, 13.0, ink, weight).wrapping(iced::widget::text::Wrapping::None);
         let content = widget::row::with_children(vec![
             widgets::tile_state(info, 24.0, 6.5, look.dark, active),
