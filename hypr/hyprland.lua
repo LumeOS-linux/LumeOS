@@ -5,6 +5,7 @@ require("config.autostart")
 require("config.colors")
 require("config.hyprbars")      -- after colors: uses THEME_MODE; loads optional plugin
 require("config.lume_winanim")  -- optional GPU Genie 16x16 minimize/restore plugin
+-- require("config.lume_invisishare") -- disabled pending Hyprland 0.57.2 hook fix
 require("config.decorations")
 require("config.defaults")
 require("config.environment")

@@ -1,0 +1,13 @@
+[Unit]
+Description=Plume Meeting Copilot Daemon (PipeWire audio, cloud STT, multimodal LLM)
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/plumed
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

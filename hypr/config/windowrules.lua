@@ -143,7 +143,6 @@ local shellBlurLayers = {
     "lume_status_popover",
     "lume_projection_osd",
     "lume_power_osd",
-    "lume_copilot",
     "lume_calendar",
     "lume_clipsync_island",
     "lume_ws_list",
@@ -154,6 +153,8 @@ local shellBlurLayers = {
     "lume_system_menu",
     "lume_tray_flyout",
     "lume_tray_quit",
+    "lume_plume",
+    "lume_plume_visible",
 }
 
 function ShellBlurLayers()
@@ -184,4 +185,20 @@ hl.layer_rule({
 hl.layer_rule({
     match = { namespace = "^(lume_island|lume_island_banner|lume_clip_toast|lume_volume_osd|lume_brightness_osd)$" },
     blur  = false,
+})
+
+-- Plume meeting copilot: excluded from screenshare/screenshots (paired with lume-invisishare
+-- for true invisible exclusion without black rectangles) and instant show/hide without anim.
+hl.layer_rule({
+    name            = "lume-plume-stealth",
+    match           = { namespace = "^(lume_plume)$" },
+    no_screen_share = true,
+    no_anim         = true,
+})
+
+-- Plume visible (dev/screenshot mode): same instant glass, captureable by grim/OBS.
+hl.layer_rule({
+    name    = "lume-plume-visible",
+    match   = { namespace = "^(lume_plume_visible)$" },
+    no_anim = true,
 })

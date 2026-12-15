@@ -239,8 +239,8 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                         size_limits: Limits::NONE
                             .min_width(1.0)
                             .min_height(1.0)
-                            .max_width(sw as f32)
-                            .max_height(sh as f32),
+                            .max_width(16384.0)
+                            .max_height(16384.0),
                         ..Default::default()
                     }));
                     if blur.is_some() {

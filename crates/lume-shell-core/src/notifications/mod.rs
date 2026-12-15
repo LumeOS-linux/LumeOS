@@ -30,6 +30,26 @@ use tokio::sync::{mpsc, watch};
 
 pub use server::{Handle, Options, start};
 
+/// Settings key storing the user's preferred notification card width (logical px).
+pub const CARD_WIDTH_KEY: &str = "notification_width";
+/// Canonical default notification card width (logical px), shared 1:1 by
+/// Quick Toasts, the Notification Center, and Island actionable banners.
+pub const CARD_WIDTH_DEFAULT: f32 = 400.0;
+/// Minimum configurable notification card width (logical px).
+pub const CARD_WIDTH_MIN: f32 = 320.0;
+/// Maximum configurable notification card width (logical px).
+pub const CARD_WIDTH_MAX: f32 = 600.0;
+/// Slider step for notification card width (logical px).
+pub const CARD_WIDTH_STEP: f32 = 10.0;
+
+/// Rounds and clamps a notification card width into the supported range.
+pub fn clamp_card_width(width: f32) -> f32 {
+    if !width.is_finite() {
+        return CARD_WIDTH_DEFAULT;
+    }
+    width.round().clamp(CARD_WIDTH_MIN, CARD_WIDTH_MAX)
+}
+
 /// The shell's notification service, for the bar's `services!` list, which
 /// subscribes to it only while settings.json `rust_owns` lists the
 /// `notifications` piece (docs/pieces.md): the server on the real bus name,
@@ -445,5 +465,15 @@ mod tests {
         frozen.frozen = true;
         assert!(frozen.button_actions().is_empty());
         assert!(frozen.settings_action().is_none());
+    }
+
+    #[test]
+    fn clamp_card_width_enforces_bounds_and_handles_non_finite() {
+        assert_eq!(clamp_card_width(400.0), CARD_WIDTH_DEFAULT);
+        assert_eq!(clamp_card_width(120.0), CARD_WIDTH_MIN);
+        assert_eq!(clamp_card_width(999.0), CARD_WIDTH_MAX);
+        assert_eq!(clamp_card_width(452.6), 453.0);
+        assert_eq!(clamp_card_width(f32::NAN), CARD_WIDTH_DEFAULT);
+        assert_eq!(clamp_card_width(f32::INFINITY), CARD_WIDTH_DEFAULT);
     }
 }

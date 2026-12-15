@@ -1,0 +1,14 @@
+[Unit]
+Description=Plume Meeting Copilot Wayland Overlay UI
+PartOf=graphical-session.target
+After=graphical-session.target plumed.service
+Wants=plumed.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/plume --hidden
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

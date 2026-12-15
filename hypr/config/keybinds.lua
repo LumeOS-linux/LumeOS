@@ -102,7 +102,12 @@ hl.bind(mainMod .. " + Super_R",         hl.dsp.global("lume:super-switcher-comm
 hl.bind(mainMod .. " + ALT + O",         hl.dsp.global("lume:overview-toggle"), { description = "Workspace overview" })
 hl.bind(mainMod .. " + period",          hl.dsp.global("lume:emoji-toggle"), { description = "Emoji picker" })
 hl.bind(mainMod .. " + comma",           hl.dsp.global("lume:voice-toggle"), { description = "Voice dictation" })
-hl.bind(mainMod .. " + SHIFT + space",   hl.dsp.global("lume:copilot-toggle"), { description = "AI assistant overlay" })
+-- Plume meeting copilot (stealth overlay; replaces old copilot prototype)
+hl.bind(mainMod .. " + SHIFT + space", hl.dsp.exec_cmd(BIN .. "plume toggle"), { description = "Plume: show / hide" })
+hl.bind(mainMod .. " + ALT + A",       hl.dsp.exec_cmd(BIN .. "plume ask"),    { description = "Plume: what to say?" })
+hl.bind(mainMod .. " + ALT + E",       hl.dsp.exec_cmd(BIN .. "plume screen"), { description = "Plume: explain screen" })
+hl.bind(mainMod .. " + ALT + G",       hl.dsp.exec_cmd(BIN .. "plume ghost"),  { description = "Plume: toggle click-through (Ghost)" })
+hl.bind(mainMod .. " + ALT + R",       hl.dsp.exec_cmd(BIN .. "plume listen"), { description = "Plume: toggle call listening" })
 
 ---------------------------
 ---- HARDWARE CONTROLS ----

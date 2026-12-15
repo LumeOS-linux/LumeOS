@@ -32,8 +32,15 @@ const HEADER_H: f32 = 30.0;
 const GROUP_HEADER_H: f32 = 28.0;
 const ROW_SPACING: f32 = 6.0;
 const WIDTH: f32 = pill::CARD_W + 2.0 * PAD_H;
-/// The body's width in a card (`CARD_W` minus horizontal padding `2×11`, icon `34`, and gap `9`).
-const BODY_W: f32 = pill::CARD_W - pill::ICON_SIZE - 9.0 - 22.0;
+
+fn center_width(card_w: f32) -> f32 {
+    card_w + 2.0 * PAD_H
+}
+
+/// The body's width in a card (`card_w` minus horizontal padding `2×11`, icon `34`, and gap `9`).
+fn body_width(card_w: f32) -> f32 {
+    (card_w - pill::ICON_SIZE - 9.0 - 22.0).max(80.0)
+}
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -95,6 +102,10 @@ impl Surface for NotificationCenter {
     const PIECE: Option<&'static str> = Some("notifications");
     const SHORTCUT: Option<(&'static str, &'static str)> = Some(("notifcenter-toggle", "Notification center: show / hide"));
     const PLACEMENT: Placement = Placement::TopRight;
+
+    fn width(&self, shared: &Shared, _screen: &Screen) -> f32 {
+        center_width(shared.config.notification_width)
+    }
 
     fn max_height(&self, screen: &Screen) -> f32 {
         card_height(screen)
@@ -502,6 +513,7 @@ impl Surface for NotificationCenter {
 impl NotificationCenter {
     fn group_rows<'a>(&'a self, g: Group, shared: &Shared<'a>, t: &Tokens, rows: &mut Vec<Element<'a, Msg>>) {
         let look = &shared.look;
+        let card_w = shared.config.notification_width;
         // The State outlives this view: borrow its members, not the Group's copies.
         let members: Vec<&'a Notification> = g
             .members
@@ -510,7 +522,7 @@ impl NotificationCenter {
             .collect();
         let Some(first) = members.first().copied() else { return };
         if members.len() <= 1 {
-            rows.push(self.card(first, 1, None, true, look, t));
+            rows.push(self.card(first, 1, None, true, card_w, look, t));
             return;
         }
 
@@ -531,7 +543,7 @@ impl NotificationCenter {
         // the opening ~100 ms so title + body glide into center without snapping.
         let hint_factor = (1.0 - spring.lead.pos * 2.2).clamp(0.0, 1.0);
         let lead_count = if want { 1 } else { members.len() };
-        let lead_card = self.card(first, lead_count, Some((members.len(), hint_factor)), true, look, t);
+        let lead_card = self.card(first, lead_count, Some((members.len(), hint_factor)), true, card_w, look, t);
 
         // When settled collapsed, only build the 2 visible peek cards behind the
         // lead card; when expanding/expanded/collapsing, include all members.
@@ -539,7 +551,7 @@ impl NotificationCenter {
         let mut cards: Vec<Element<'a, Msg>> = Vec::with_capacity(1 + older_limit);
         cards.push(lead_card);
         for n in members.iter().skip(1).take(older_limit) {
-            cards.push(self.card(n, 1, None, want, look, t));
+            cards.push(self.card(n, 1, None, want, card_w, look, t));
         }
 
         rows.push(
@@ -557,18 +569,20 @@ impl NotificationCenter {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn card<'a>(
         &'a self,
         n: &'a Notification,
         count: usize,
         stack_hint: Option<(usize, f32)>,
         allow_hover: bool,
+        card_w: f32,
         look: &crate::Look,
         t: &Tokens,
     ) -> Element<'a, Msg> {
         let variant = n.color().is_some() || !n.shot_path().is_empty();
         let expanded = count == 1 && !variant && self.expanded_ids.contains(&n.id);
-        let can_expand = count == 1 && !variant && needs_more_lines(&apps::plain_body(n));
+        let can_expand = count == 1 && !variant && needs_more_lines(&apps::plain_body(n), card_w);
         let slot = if count > 1 {
             Some(Msg::ToggleGroup(n.app.key.clone()))
         } else if can_expand || expanded {
@@ -973,13 +987,13 @@ fn nc_ctrl_style(bg: Color, fg: Color) -> widget::button::Style {
 /// Whether a body wraps past two lines at the card's width (12 px Callout text,
 /// ~6.3 px a character): the QML measured a hidden twin; iced lays out in
 /// the view, so the estimate decides only whether the expand chevron shows.
-fn needs_more_lines(body: &str) -> bool {
+fn needs_more_lines(body: &str, card_w: f32) -> bool {
     let non_empty_lines: Vec<&str> = body.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
     if non_empty_lines.len() >= 2 {
         // Any multi-paragraph body benefits from expanding to reveal full formatted lines.
         return true;
     }
-    let per_line = (BODY_W / 6.3).floor().max(1.0) as usize;
+    let per_line = (body_width(card_w) / 6.3).floor().max(1.0) as usize;
     let lines: usize = non_empty_lines.iter().map(|l| l.chars().count().div_ceil(per_line).max(1)).sum();
     lines > 2
 }
@@ -992,9 +1006,17 @@ mod tests {
     fn center_inner_card_width_matches_canonical_card_w() {
         assert_eq!(PAD_H, 12.0);
         assert_eq!(WIDTH, 424.0);
+        assert_eq!(center_width(pill::CARD_W), WIDTH);
         let list_inner_w = WIDTH - (PAD_H - CLOSE_OVERHANG) - PAD_H;
         let card_visual_w = list_inner_w - CLOSE_OVERHANG;
         assert_eq!(card_visual_w, pill::CARD_W);
-        assert_eq!(BODY_W, 335.0);
+        assert_eq!(body_width(pill::CARD_W), 335.0);
+
+        // Custom widths preserve the exact 1:1 inner card width and scale body wrap width.
+        let wide_center = center_width(540.0);
+        assert_eq!(wide_center - 2.0 * PAD_H, 540.0);
+        assert_eq!(body_width(540.0), 475.0);
+        assert_eq!(center_width(320.0) - 2.0 * PAD_H, 320.0);
+        assert_eq!(body_width(320.0), 255.0);
     }
 }

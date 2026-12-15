@@ -23,7 +23,7 @@ use super::island::truncate_chars;
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit};
 use crate::{BAR_H, Look};
 
-const WIDTH: f32 = 396.0;
+const DEFAULT_WIDTH: f32 = notifications::CARD_WIDTH_DEFAULT;
 const RADIUS: f32 = 20.0;
 const TOP_GAP: f32 = 6.0;
 const GAP: f32 = 8.0;
@@ -70,6 +70,7 @@ pub struct IslandToasts {
     focused: String,
     animations: bool,
     disabled: bool,
+    card_w: f32,
     state: State,
 }
 
@@ -85,7 +86,7 @@ impl Overlay for IslandToasts {
 
     fn geometry(&self, screen: &Screen) -> Geometry {
         let top_margin = if screen.bar { BAR_H as i32 } else { 0 };
-        let layer_w = WIDTH + 2.0 * BLEED;
+        let layer_w = self.banner_width() + 2.0 * BLEED;
         Geometry {
             anchor: Anchor::TOP,
             margin: (top_margin, 0, 0, 0),
@@ -107,6 +108,7 @@ impl Overlay for IslandToasts {
 
     fn input(&self, output: &str) -> Vec<Rectangle> {
         let now = Instant::now();
+        let width = self.banner_width();
         let mut y = TOP_GAP;
         let mut out = Vec::new();
         for key in self.keys_on(output) {
@@ -114,7 +116,7 @@ impl Overlay for IslandToasts {
             let reveal = self.reveal(b, now);
             let h = card_height(n);
             if reveal > 0.01 {
-                out.push(Rectangle::new(Point::new(BLEED, y), Size::new(WIDTH, h * reveal)));
+                out.push(Rectangle::new(Point::new(BLEED, y), Size::new(width, h * reveal)));
             }
             y += (h + GAP) * reveal;
         }
@@ -124,6 +126,7 @@ impl Overlay for IslandToasts {
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
         if changed == "settings" {
             self.disabled = !cx.shared.config.island_actionable_toasts;
+            self.card_w = cx.shared.config.notification_width;
             self.sync(Instant::now());
         }
         Task::none()
@@ -133,6 +136,7 @@ impl Overlay for IslandToasts {
         let now = Instant::now();
         self.animations = cx.shared.animations;
         self.disabled = !cx.shared.config.island_actionable_toasts;
+        self.card_w = cx.shared.config.notification_width;
         match msg {
             Msg::State(state) => {
                 self.monitors = cx.shared.sv.hypr.monitors.iter().map(|m| m.name.clone()).collect();
@@ -196,12 +200,13 @@ impl Overlay for IslandToasts {
     fn view<'a>(&'a self, output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
         let now = Instant::now();
         let look = kit::obsidian_popup_look(&shared.look, 1.0);
+        let width = shared.config.notification_width;
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
         for key in self.keys_on(output) {
             let Some((banner, latest)) = self.banner_of(&key) else { continue };
             let reveal = self.reveal(banner, now);
             let h = card_height(latest);
-            let card = banner_card(&look, &key, output, latest, &banner.draft, h);
+            let card = banner_card(&look, &key, output, latest, &banner.draft, width, h);
             let wrapped = mouse_area(card)
                 .on_enter(Msg::Hover { key: key.clone(), output: output.to_string(), on: true })
                 .on_exit(Msg::Hover { key: key.clone(), output: output.to_string(), on: false });
@@ -219,7 +224,7 @@ impl Overlay for IslandToasts {
                     .into(),
             );
         }
-        container(widget::column::with_children(col).width(WIDTH))
+        container(widget::column::with_children(col).width(width))
             .padding(Padding { top: TOP_GAP, right: BLEED, left: BLEED, bottom: 0.0 })
             .width(Length::Fill)
             .align_x(Alignment::Center)
@@ -260,12 +265,14 @@ fn card_height(n: &Notification) -> f32 {
     h
 }
 
+#[allow(clippy::too_many_arguments)]
 fn banner_card<'a>(
     look: &Look,
     key: &str,
     output: &str,
     n: &Notification,
     draft: &str,
+    width: f32,
     height: f32,
 ) -> Element<'a, Msg> {
     let dark = true;
@@ -356,8 +363,12 @@ fn banner_card<'a>(
         .on_press(Msg::Dismiss(key.to_string()))
     };
 
+    let width_scale = width / DEFAULT_WIDTH;
+    let title_chars = (28.0 * width_scale).round().max(18.0) as usize;
+    let body_chars = (56.0 * width_scale).round().max(34.0) as usize;
+
     let heading_row = row![
-        ui_text::emphasized(truncate_chars(&title, 28), TextStyle::Callout)
+        ui_text::emphasized(truncate_chars(&title, title_chars), TextStyle::Callout)
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg)),
         ui_text::footnote(format!("· {}", truncate_chars(app_label, 14)))
@@ -369,7 +380,7 @@ fn banner_card<'a>(
 
     let text_col = column![
         heading_row,
-        ui_text::subheadline(truncate_chars(&body_line, 56))
+        ui_text::subheadline(truncate_chars(&body_line, body_chars))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg_subtle)),
     ]
@@ -481,7 +492,7 @@ fn banner_card<'a>(
 
     container(column(content).spacing(9).width(Length::Fill))
         .padding([11, 12])
-        .width(WIDTH)
+        .width(width)
         .height(height)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(shell_bg.into()),
@@ -550,6 +561,14 @@ fn action_btn<'a>(
 }
 
 impl IslandToasts {
+    fn banner_width(&self) -> f32 {
+        if self.card_w > 0.0 {
+            self.card_w
+        } else {
+            DEFAULT_WIDTH
+        }
+    }
+
     fn keys_on(&self, output: &str) -> Vec<String> {
         let anywhere = !self.monitors.iter().any(|m| m == output);
         self.state

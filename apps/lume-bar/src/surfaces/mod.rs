@@ -934,7 +934,7 @@ impl<S: Surface> AnySlot for Slot<S> {
                 vec![Rectangle::new(
                     Point::new(if is_top_edge { 0.0 } else { inset }, top_pad),
                     Size::new(
-                        if is_top_edge { S::WIDTH + 2.0 * BLEED } else { S::WIDTH },
+                        if is_top_edge { size.0 as f32 } else { (size.0 as f32 - 2.0 * BLEED).max(1.0) },
                         if is_top_edge { S::MAX_HEIGHT + BLEED } else { 300.0 },
                     ),
                 )],
@@ -2044,7 +2044,6 @@ surfaces! {
     cc => ControlCenter,
     clipboard => Clipboard,
     clipsync => Clipsync,
-    copilot => Copilot,
     decorations => Decorations,
     devices => Devices,
     display => Display,

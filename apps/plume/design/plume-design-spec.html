@@ -1,0 +1,2096 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Plume — LumeOS × Cluely Design Specification</title>
+<style>
+  :root {
+    --font-text: "SF Pro Text", -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    --font-display: "SF Pro Display", -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+    --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+
+    /* LumeOS Accent (customizable via studio controls) */
+    --accent: #0a84ff;
+    --accent-rgb: 10, 132, 255;
+    --success: #30d158;
+    --success-rgb: 48, 209, 88;
+    --warn: #ff9f0a;
+    --warn-rgb: 255, 159, 10;
+    --danger: #ff453a;
+    --danger-rgb: 255, 69, 58;
+
+    /* Geometry tokens (LumeOS concentric radii) */
+    --pill-h: 40px;
+    --pill-r: 20px;
+    --card-w: 580px;
+    --card-r: 18px;
+    --gap-detached: 8px;
+    --r-group: 12px;
+    --r-ctl: 9px;
+    --r-chip: 999px;
+
+    /* Glass opacity knob (lume_ui::palette::popup_alpha: 0.68..=1.0) */
+    --glass-alpha: 0.82;
+    --glass-blur: 26px;
+  }
+
+  /* LumeOS Dark Palette (crates/lume-ui/src/palette.rs) */
+  [data-theme="dark"] {
+    --fg: #f5f7fc;
+    --fg-secondary: rgba(245, 247, 252, 0.78);
+    --fg-subtle: #98a0b0;
+    --fg-muted: rgba(152, 160, 176, 0.62);
+    --surface-rgb: 22, 24, 30;
+    --surface-solid: #16181e;
+    --edge: rgba(255, 255, 255, 0.11);
+    --edge-strong: rgba(255, 255, 255, 0.17);
+    --specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    --divider: rgba(255, 255, 255, 0.08);
+    --plate: rgba(255, 255, 255, 0.055);
+    --plate-hover: rgba(255, 255, 255, 0.095);
+    --plate-active: rgba(255, 255, 255, 0.14);
+    --input-bg: rgba(255, 255, 255, 0.065);
+    --code-bg: rgba(10, 12, 16, 0.72);
+    --shadow-pill: 0 10px 30px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.28);
+    --shadow-card: 0 22px 60px rgba(0, 0, 0, 0.52), 0 4px 16px rgba(0, 0, 0, 0.30);
+    --page-bg: #0b0d12;
+    --page-card: #12151d;
+    --wallpaper:
+      radial-gradient(ellipse 900px 620px at 18% 18%, rgba(36, 99, 235, 0.42), transparent 62%),
+      radial-gradient(ellipse 820px 580px at 84% 28%, rgba(124, 58, 237, 0.34), transparent 60%),
+      radial-gradient(ellipse 760px 520px at 52% 88%, rgba(14, 165, 233, 0.28), transparent 60%),
+      linear-gradient(155deg, #0c1220 0%, #101727 45%, #0c101a 100%);
+    --meet-bg: rgba(18, 20, 26, 0.92);
+    --meet-tile: #20242f;
+    --topbar-bg: rgba(18, 20, 26, 0.62);
+  }
+
+  /* LumeOS Light Palette (crates/lume-ui/src/palette.rs) */
+  [data-theme="light"] {
+    --fg: #1d1d1f;
+    --fg-secondary: rgba(29, 29, 31, 0.80);
+    --fg-subtle: #636770;
+    --fg-muted: rgba(99, 103, 112, 0.65);
+    --surface-rgb: 246, 248, 252;
+    --surface-solid: #f6f8fc;
+    --edge: rgba(0, 0, 0, 0.11);
+    --edge-strong: rgba(0, 0, 0, 0.18);
+    --specular: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+    --divider: rgba(0, 0, 0, 0.08);
+    --plate: rgba(0, 0, 0, 0.045);
+    --plate-hover: rgba(0, 0, 0, 0.08);
+    --plate-active: rgba(0, 0, 0, 0.12);
+    --input-bg: rgba(0, 0, 0, 0.055);
+    --code-bg: rgba(235, 239, 246, 0.86);
+    --shadow-pill: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+    --shadow-card: 0 22px 54px rgba(15, 23, 42, 0.18), 0 4px 14px rgba(15, 23, 42, 0.09);
+    --page-bg: #eef1f7;
+    --page-card: #ffffff;
+    --wallpaper:
+      radial-gradient(ellipse 900px 620px at 18% 18%, rgba(56, 189, 248, 0.45), transparent 62%),
+      radial-gradient(ellipse 820px 580px at 84% 25%, rgba(167, 139, 250, 0.40), transparent 60%),
+      radial-gradient(ellipse 760px 520px at 50% 90%, rgba(251, 191, 36, 0.25), transparent 62%),
+      linear-gradient(155deg, #dce8f8 0%, #e7eef9 48%, #d7e3f4 100%);
+    --meet-bg: rgba(255, 255, 255, 0.90);
+    --meet-tile: #e7ebf2;
+    --topbar-bg: rgba(246, 248, 252, 0.68);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: var(--font-text);
+    background: var(--page-bg);
+    color: var(--fg);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+    padding: 20px 24px 80px;
+  }
+
+  .studio-shell {
+    max-width: 1280px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  /* Studio Header & Controls */
+  .studio-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 14px 18px;
+    background: var(--page-card);
+    border: 1px solid var(--edge);
+    border-radius: 16px;
+  }
+
+  .studio-brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .studio-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, var(--accent), rgba(var(--accent-rgb), 0.55));
+    display: grid;
+    place-items: center;
+    color: #fff;
+    box-shadow: 0 4px 14px rgba(var(--accent-rgb), 0.35);
+  }
+
+  .studio-title h1 {
+    font-family: var(--font-display);
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+
+  .studio-title p {
+    font-size: 12px;
+    color: var(--fg-subtle);
+    margin-top: 2px;
+  }
+
+  .studio-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    background: var(--plate);
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--fg-subtle);
+    font: 500 12px var(--font-text);
+    padding: 5px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 140ms ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .seg button:hover { color: var(--fg); }
+  .seg button.active {
+    background: var(--plate-active);
+    color: var(--fg);
+    box-shadow: var(--specular);
+  }
+
+  .accent-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    background: var(--plate);
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+  }
+
+  .accent-dot {
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    transition: transform 140ms ease;
+  }
+  .accent-dot:hover { transform: scale(1.15); }
+  .accent-dot.active { border-color: var(--fg); }
+
+  .slider-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    background: var(--plate);
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+    font-size: 11.5px;
+    color: var(--fg-subtle);
+  }
+  .slider-pill input { width: 70px; accent-color: var(--accent); cursor: pointer; }
+
+  .btn-toggle {
+    border: 1px solid var(--edge);
+    background: var(--plate);
+    color: var(--fg);
+    font: 500 12px var(--font-text);
+    padding: 6px 11px;
+    border-radius: 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all 140ms ease;
+  }
+  .btn-toggle:hover { background: var(--plate-hover); }
+  .btn-toggle.active-warn {
+    background: rgba(var(--warn-rgb), 0.18);
+    border-color: rgba(var(--warn-rgb), 0.5);
+    color: var(--warn);
+  }
+  .btn-toggle.active-accent {
+    background: rgba(var(--accent-rgb), 0.18);
+    border-color: rgba(var(--accent-rgb), 0.5);
+    color: var(--accent);
+  }
+
+  /* =========================================================
+     SIMULATED LUMEOS DESKTOP STAGE
+     ========================================================= */
+  .desktop-stage {
+    position: relative;
+    width: 100%;
+    min-height: 790px;
+    border-radius: 20px;
+    overflow: hidden;
+    border: 1px solid var(--edge-strong);
+    background: var(--wallpaper);
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.32);
+    user-select: none;
+  }
+
+  /* Simulated LumeOS Top Bar (38px) */
+  .lume-topbar {
+    height: 36px;
+    padding: 0 14px;
+    background: var(--topbar-bg);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border-bottom: 1px solid var(--divider);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--fg);
+  }
+
+  .topbar-left, .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .ws-pills {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+  }
+  .ws-dot {
+    width: 6px; height: 6px; border-radius: 99px;
+    background: var(--fg-muted);
+  }
+  .ws-dot.active { width: 18px; background: var(--accent); }
+
+  /* Simulated background meeting + code window */
+  .bg-workspace {
+    position: absolute;
+    inset: 52px 24px 24px 24px;
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 16px;
+    pointer-events: none;
+  }
+
+  .sim-window {
+    background: var(--meet-bg);
+    border: 1px solid var(--edge);
+    border-radius: 14px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+  }
+
+  .sim-win-bar {
+    height: 34px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--divider);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--fg-subtle);
+  }
+
+  .traffic-lights {
+    display: flex; gap: 6px;
+  }
+  .tl { width: 10px; height: 10px; border-radius: 50%; opacity: 0.7; }
+  .tl.r { background: #ff5f57; }
+  .tl.y { background: #febc2e; }
+  .tl.g { background: #28c840; }
+
+  .meet-grid {
+    flex: 1;
+    padding: 14px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+
+  .meet-tile {
+    background: var(--meet-tile);
+    border-radius: 10px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border: 1px solid var(--divider);
+  }
+  .meet-tile.speaking {
+    border-color: rgba(var(--accent-rgb), 0.7);
+    box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.35);
+  }
+  .avatar {
+    width: 52px; height: 52px; border-radius: 50%;
+    display: grid; place-items: center;
+    font-weight: 600; font-size: 17px; color: #fff;
+  }
+  .tile-name {
+    position: absolute; left: 10px; bottom: 8px;
+    font-size: 11px; color: var(--fg-secondary);
+    background: rgba(0,0,0,0.28); color: #f5f7fc;
+    padding: 2px 7px; border-radius: 6px;
+  }
+
+  .code-sim {
+    flex: 1;
+    padding: 16px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.65;
+    color: var(--fg-subtle);
+    white-space: pre;
+    overflow: hidden;
+  }
+  .code-sim .kw { color: #c792ea; }
+  .code-sim .fn { color: #82aaff; }
+  .code-sim .ty { color: #ffcb6b; }
+  .code-sim .str { color: #c3e88d; }
+  .code-sim .cm { opacity: 0.55; }
+
+  /* Screen-share simulation banner */
+  .screenshare-banner {
+    display: none;
+    position: absolute;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 40;
+    background: rgba(var(--danger-rgb), 0.92);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 14px;
+    border-radius: 999px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    align-items: center;
+    gap: 8px;
+  }
+  .desktop-stage.sim-share .screenshare-banner { display: inline-flex; }
+  .desktop-stage.sim-share .plume-overlay.is-stealth {
+    opacity: 0 !important;
+    pointer-events: none;
+    transform: translateX(-50%) scale(0.98);
+  }
+
+  /* =========================================================
+     PLUME OVERLAY — DETACHED TWO-PIECE LIQUID GLASS SYSTEM
+     ========================================================= */
+  .plume-overlay {
+    position: absolute;
+    top: 46px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--gap-detached);
+    transition: opacity 200ms ease, transform 200ms ease;
+    user-select: text;
+  }
+
+  .plume-overlay.is-ghost {
+    opacity: 0.46;
+  }
+
+  /* Glass surface helper matching lume_ui::palette::PopupSurface */
+  .glass {
+    background: rgba(var(--surface-rgb), var(--glass-alpha));
+    backdrop-filter: blur(var(--glass-blur)) saturate(1.18);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.18);
+    border: 1px solid var(--edge);
+    box-shadow: var(--specular), var(--shadow-pill);
+  }
+
+  /* ---- PIECE 1: SLIM FLOATING COMMAND PILL (Cluely Nav Bar) ---- */
+  .plume-pill {
+    height: var(--pill-h);
+    border-radius: var(--pill-r);
+    padding: 0 7px 0 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: all 180ms ease;
+  }
+
+  .grip {
+    display: grid;
+    grid-template-columns: repeat(2, 3px);
+    gap: 2.5px;
+    opacity: 0.36;
+    cursor: grab;
+    padding: 4px 2px;
+  }
+  .grip span { width: 3px; height: 3px; border-radius: 50%; background: var(--fg); }
+  .grip:hover { opacity: 0.72; }
+
+  .pill-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: none;
+    background: transparent;
+    color: var(--fg);
+    font: 600 12.5px var(--font-text);
+    padding: 4px 6px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 120ms ease;
+  }
+  .pill-brand:hover { background: var(--plate-hover); }
+
+  .pill-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--divider);
+    margin: 0 2px;
+  }
+
+  /* Listen / Session Timer Button */
+  .listen-pill {
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid var(--edge);
+    background: var(--plate);
+    color: var(--fg);
+    font: 500 12px var(--font-text);
+    padding: 0 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    transition: all 140ms ease;
+  }
+  .listen-pill:hover { background: var(--plate-hover); }
+  .listen-pill.live {
+    background: var(--plate-hover);
+    border-color: var(--edge-strong);
+    color: var(--fg);
+  }
+  .listen-pill.live:hover {
+    background: rgba(var(--danger-rgb), 0.12);
+    border-color: rgba(var(--danger-rgb), 0.34);
+  }
+
+  .live-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--fg-muted);
+    flex-shrink: 0;
+  }
+  .live-dot.on {
+    background: var(--success);
+    box-shadow: 0 0 0 2px rgba(var(--success-rgb), 0.18);
+    animation: pulse 2.2s infinite;
+  }
+
+  @keyframes pulse {
+    0%, 100% { box-shadow: 0 0 0 2px rgba(var(--success-rgb), 0.18); }
+    50% { box-shadow: 0 0 0 4px rgba(var(--success-rgb), 0.04); }
+  }
+
+  .timer {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+  }
+
+  /* Live waveform 4 bars (restrained monochrome) */
+  .wave {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 13px;
+  }
+  .wave i {
+    display: block;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--fg-muted);
+    height: 3.5px;
+    transition: height 120ms ease;
+  }
+  .wave.live i:nth-child(1) { animation: bar 0.95s infinite ease-in-out 0.0s; background: var(--fg-secondary); }
+  .wave.live i:nth-child(2) { animation: bar 0.75s infinite ease-in-out 0.15s; background: var(--fg-secondary); }
+  .wave.live i:nth-child(3) { animation: bar 0.9s infinite ease-in-out 0.3s; background: var(--fg-subtle); }
+  .wave.live i:nth-child(4) { animation: bar 0.7s infinite ease-in-out 0.45s; background: var(--fg-subtle); }
+
+  @keyframes bar {
+    0%, 100% { height: 3.5px; }
+    50% { height: 11px; }
+  }
+
+  /* Primary Ask AI trigger in pill (restrained glass) */
+  .ask-pill-btn {
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid var(--edge);
+    background: var(--plate);
+    color: var(--fg);
+    font: 500 12px var(--font-text);
+    padding: 0 8px 0 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: all 140ms ease;
+  }
+  .ask-pill-btn:hover {
+    background: var(--plate-hover);
+    border-color: var(--edge-strong);
+  }
+
+  .kbd {
+    font-family: var(--font-text);
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--fg-subtle);
+    background: var(--plate);
+    border: 1px solid var(--edge);
+    border-radius: 5px;
+    padding: 1px 4.5px;
+    line-height: 1.3;
+  }
+
+  .icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--fg-subtle);
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    transition: all 120ms ease;
+  }
+  .icon-btn:hover {
+    background: var(--plate-hover);
+    color: var(--fg);
+  }
+  .icon-btn.active {
+    background: rgba(var(--accent-rgb), 0.18);
+    border-color: rgba(var(--accent-rgb), 0.4);
+    color: var(--accent);
+  }
+
+  .visible-badge {
+    height: 26px;
+    border-radius: 999px;
+    border: 1px solid rgba(var(--warn-rgb), 0.48);
+    background: rgba(var(--warn-rgb), 0.16);
+    color: var(--warn);
+    font: 600 11px var(--font-text);
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+  }
+  .visible-badge:hover { background: rgba(var(--warn-rgb), 0.25); }
+
+  /* Proactive Meeting Detection Banner */
+  .detect-banner {
+    display: none;
+    height: 36px;
+    border-radius: 14px;
+    padding: 0 8px 0 12px;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    animation: slideIn 180ms ease;
+  }
+  .detect-banner.show { display: inline-flex; }
+  .detect-cta {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    font: 600 11.5px var(--font-text);
+    cursor: pointer;
+  }
+
+  @keyframes slideIn {
+    from { opacity: 0; transform: translateY(-6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* ---- PIECE 2: DETACHED FROSTED INSIGHTS PANEL ---- */
+  .plume-card {
+    width: var(--card-w);
+    max-width: calc(100vw - 64px);
+    border-radius: var(--card-r);
+    box-shadow: var(--specular), var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+    animation: slideIn 160ms ease;
+  }
+  .plume-card.hidden { display: none; }
+
+  /* Panel Top Bar (Clean, single row — zero clutter!) */
+  .card-header {
+    height: 44px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--divider);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .card-tabs {
+    display: inline-flex;
+    align-items: center;
+    background: var(--plate);
+    border-radius: 9px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .card-tab {
+    border: none;
+    background: transparent;
+    color: var(--fg-subtle);
+    font: 500 12px var(--font-text);
+    padding: 4.5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all 120ms ease;
+  }
+  .card-tab:hover { color: var(--fg); }
+  .card-tab.active {
+    background: var(--plate-active);
+    color: var(--fg);
+    box-shadow: var(--specular);
+  }
+  .tab-count {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--fg-subtle);
+    background: var(--plate);
+    padding: 0.5px 5px;
+    border-radius: 99px;
+  }
+
+  .card-header-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .mode-chip {
+    height: 26px;
+    border-radius: 8px;
+    border: 1px solid var(--edge);
+    background: var(--plate);
+    color: var(--fg-secondary);
+    font: 500 11.5px var(--font-text);
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    transition: all 120ms ease;
+  }
+  .mode-chip:hover { background: var(--plate-hover); color: var(--fg); }
+
+  /* Subtle 1-line Live Call Whisper Strip */
+  .whisper-strip {
+    padding: 7px 14px;
+    border-bottom: 1px solid var(--divider);
+    background: var(--plate);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--fg-subtle);
+    cursor: pointer;
+    transition: background 120ms ease;
+  }
+  .whisper-strip:hover { background: var(--plate-hover); }
+  .whisper-speaker {
+    font-weight: 600;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--fg-subtle);
+    flex-shrink: 0;
+  }
+  .whisper-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--fg-secondary);
+    font-style: italic;
+  }
+
+  /* Main Tab Bodies */
+  .card-body {
+    height: 368px;
+    overflow-y: auto;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--plate-active) transparent;
+  }
+
+  .tab-pane { display: none; flex-direction: column; gap: 14px; }
+  .tab-pane.active { display: flex; }
+
+  /* ---- INSIGHTS CONTENT (Sober Cluely "Say this" + Markdown) ---- */
+  .user-q {
+    align-self: flex-end;
+    max-width: 82%;
+    background: var(--plate-hover);
+    border: 1px solid var(--edge);
+    border-radius: 13px 13px 4px 13px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--fg);
+  }
+  .screen-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: var(--fg-subtle);
+    margin-bottom: 4px;
+    font-weight: 500;
+  }
+
+  .answer-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    font-size: 13px;
+    line-height: 1.52;
+    color: var(--fg);
+  }
+
+  /* Cluely Signature "Say this" Block (refined neutral card + hairline accent rail) */
+  .say-box {
+    background: var(--plate);
+    border: 1px solid var(--edge);
+    border-left: 2.5px solid rgba(var(--accent-rgb), 0.78);
+    border-radius: 10px;
+    padding: 10px 13px;
+  }
+  .say-label {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--fg-subtle);
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .say-quote {
+    font-size: 13.2px;
+    font-weight: 500;
+    line-height: 1.5;
+    color: var(--fg);
+  }
+
+  .md-list {
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    color: var(--fg-secondary);
+    font-size: 12.5px;
+  }
+  .md-list strong { color: var(--fg); font-weight: 600; }
+  .inline-code {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    background: var(--plate-hover);
+    border: 1px solid var(--edge);
+    border-radius: 5px;
+    padding: 1px 5px;
+    color: var(--fg);
+  }
+
+  .code-card {
+    background: var(--code-bg);
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .code-head {
+    height: 28px;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--divider);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--fg-subtle);
+    font-family: var(--font-mono);
+  }
+  .code-copy {
+    border: none;
+    background: transparent;
+    color: var(--fg-subtle);
+    font: 500 11px var(--font-text);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: 5px;
+  }
+  .code-copy:hover { background: var(--plate-hover); color: var(--fg); }
+  .code-body {
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    overflow-x: auto;
+    color: var(--fg);
+  }
+
+  .answer-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: -2px;
+  }
+  .mini-act {
+    border: none;
+    background: transparent;
+    color: var(--fg-muted);
+    font: 500 11px var(--font-text);
+    padding: 3px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .mini-act:hover { background: var(--plate-hover); color: var(--fg); }
+
+  /* ---- TRANSCRIPT TAB ---- */
+  .tx-entry {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 11px;
+    border-radius: 10px;
+    background: var(--plate);
+    border: 1px solid transparent;
+  }
+  .tx-entry.me {
+    background: var(--plate-hover);
+    border-color: var(--edge);
+  }
+  .tx-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .tx-entry.me .tx-who { color: var(--fg); }
+  .tx-entry.call .tx-who { color: var(--fg-subtle); }
+  .tx-time { font-family: var(--font-mono); font-weight: 400; color: var(--fg-muted); }
+  .tx-text { font-size: 12.5px; line-height: 1.46; color: var(--fg); }
+  .tx-live {
+    font-style: italic;
+    color: var(--fg-secondary);
+    border: 1px dashed var(--edge-strong);
+    background: transparent;
+  }
+
+  /* ---- SUMMARY TAB (Cluely Post-Meeting Notes + Follow-up Email) ---- */
+  .summary-section {
+    background: var(--plate);
+    border: 1px solid var(--edge);
+    border-radius: 11px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .summary-section h4 {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--fg-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .todo-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--fg);
+    cursor: pointer;
+  }
+  .todo-row input { margin-top: 3px; accent-color: var(--accent); }
+  .todo-row.done span { text-decoration: line-through; color: var(--fg-muted); }
+
+  .email-draft {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--fg-secondary);
+    white-space: pre-line;
+  }
+
+  /* ---- QUICK ACTION PROMPT PILLS (Cluely Signature Strip) ---- */
+  .quick-strip {
+    padding: 8px 14px 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .quick-strip::-webkit-scrollbar { display: none; }
+
+  .q-pill {
+    flex-shrink: 0;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--edge);
+    background: var(--plate);
+    color: var(--fg-secondary);
+    font: 500 11.5px var(--font-text);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    transition: all 120ms ease;
+  }
+  .q-pill:hover {
+    background: var(--plate-hover);
+    border-color: var(--edge-strong);
+    color: var(--fg);
+  }
+  .q-pill.primary {
+    background: var(--plate-hover);
+    border-color: var(--edge-strong);
+    color: var(--fg);
+  }
+  .q-pill.primary:hover {
+    background: var(--plate-active);
+  }
+
+  /* ---- PYXIS-STYLE QUEUED TRAY + SEND NOW ---- */
+  .queue-tray {
+    display: none;
+    margin: 4px 14px 0;
+    padding: 6px 8px 6px 11px;
+    border-radius: 10px;
+    background: var(--plate-hover);
+    border: 1px solid var(--edge-strong);
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .queue-tray.show { display: flex; }
+  .queue-preview {
+    color: var(--fg-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .send-now-btn {
+    flex-shrink: 0;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    font: 600 11px var(--font-text);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  .send-now-btn:hover { filter: brightness(1.08); }
+
+  /* ---- COMPOSER FOOTER (Sleek Single-Row Command Bar) ---- */
+  .composer-wrap {
+    padding: 8px 12px 12px;
+  }
+  .composer-box {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--input-bg);
+    border: 1px solid var(--edge);
+    border-radius: 12px;
+    padding: 5px 6px 5px 10px;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+  .composer-box:focus-within {
+    border-color: rgba(var(--accent-rgb), 0.55);
+    box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.14);
+  }
+  .composer-input {
+    flex: 1;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--fg);
+    font: 400 13px var(--font-text);
+    min-width: 0;
+  }
+  .composer-input::placeholder { color: var(--fg-muted); }
+
+  .attach-chip {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--fg-subtle);
+    font: 500 11px var(--font-text);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: all 120ms ease;
+  }
+  .attach-chip:hover { background: var(--plate-hover); color: var(--fg); }
+  .attach-chip.on {
+    background: rgba(var(--accent-rgb), 0.18);
+    border-color: rgba(var(--accent-rgb), 0.36);
+    color: var(--accent);
+  }
+
+  .send-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    transition: filter 120ms ease;
+  }
+  .send-btn:hover { filter: brightness(1.08); }
+  .send-btn.stop { background: rgba(var(--danger-rgb), 0.88); }
+
+  /* ---- SETTINGS & PLAYBOOKS POPOVER (Tucked Away!) ---- */
+  .settings-popover {
+    display: none;
+    position: absolute;
+    top: 48px;
+    right: 10px;
+    width: 310px;
+    border-radius: 14px;
+    padding: 12px;
+    z-index: 30;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--surface-solid);
+    border: 1px solid var(--edge-strong);
+    box-shadow: var(--specular), 0 18px 44px rgba(0, 0, 0, 0.45);
+    animation: slideIn 130ms ease;
+  }
+  .settings-popover.open { display: flex; }
+
+  .set-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .set-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--fg-muted);
+  }
+  .set-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--plate);
+    font-size: 12px;
+  }
+  .set-select {
+    background: transparent;
+    border: none;
+    color: var(--fg);
+    font: 500 11.5px var(--font-text);
+    cursor: pointer;
+    outline: none;
+  }
+  .set-select option {
+    background: var(--surface-solid);
+    color: var(--fg);
+  }
+
+  .playbook-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .pb-chip {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--plate-hover);
+    border: 1px solid var(--edge);
+    color: var(--fg-secondary);
+  }
+
+  /* Ghost Exit Corner Pill */
+  .ghost-exit {
+    display: none;
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    z-index: 35;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font: 600 10.5px var(--font-text);
+    border: none;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+  }
+  .plume-overlay.is-ghost .ghost-exit { display: inline-flex; }
+
+  /* =========================================================
+     DESIGN SPEC & RUST PORT REFERENCE CARDS
+     ========================================================= */
+  .spec-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+  }
+  @media (max-width: 960px) {
+    .spec-grid { grid-template-columns: 1fr; }
+    .bg-workspace { grid-template-columns: 1fr; }
+  }
+
+  .spec-card {
+    background: var(--page-card);
+    border: 1px solid var(--edge);
+    border-radius: 16px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .spec-card h3 {
+    font-family: var(--font-display);
+    font-size: 14px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .spec-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: rgba(var(--accent-rgb), 0.14);
+    color: var(--accent);
+  }
+  .spec-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 12.5px;
+    color: var(--fg-secondary);
+  }
+  .spec-list li {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .spec-list li:last-child { border-bottom: none; padding-bottom: 0; }
+  .spec-val {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg);
+    text-align: right;
+  }
+
+  svg { display: block; flex-shrink: 0; }
+</style>
+</head>
+<body>
+<div class="studio-shell">
+
+  <!-- STUDIO TOOLBAR -->
+  <header class="studio-header">
+    <div class="studio-brand">
+      <div class="studio-logo">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M16.8 3.2C12.2 3.4 8.0 6.1 5.6 10.6L3.4 16.6L9.4 14.4C13.9 12.0 16.6 7.8 16.8 3.2Z"/>
+          <path d="M3.4 16.6L11.8 8.2"/>
+        </svg>
+      </div>
+      <div class="studio-title">
+        <h1>Plume — Design Specification (LumeOS × Cluely)</h1>
+        <p>Detached two-piece Liquid Glass overlay · SF Pro typography · Zero chrome clutter · Interactive prototype</p>
+      </div>
+    </div>
+
+    <div class="studio-controls">
+      <div class="seg" id="state-seg">
+        <button data-state="expanded" class="active">Expanded</button>
+        <button data-state="pill">Compact Pill</button>
+        <button data-state="detect">Meeting Detected</button>
+        <button data-state="ghost">Ghost</button>
+      </div>
+
+      <div class="seg" id="theme-seg">
+        <button data-theme-btn="dark" class="active">Dark</button>
+        <button data-theme-btn="light">Light</button>
+      </div>
+
+      <div class="accent-dots" title="LumeOS Accent Color">
+        <button class="accent-dot active" style="background:#0a84ff" data-accent="#0a84ff" data-rgb="10, 132, 255"></button>
+        <button class="accent-dot" style="background:#5e5ce6" data-accent="#5e5ce6" data-rgb="94, 92, 230"></button>
+        <button class="accent-dot" style="background:#30d158" data-accent="#30d158" data-rgb="48, 209, 88"></button>
+        <button class="accent-dot" style="background:#ff375f" data-accent="#ff375f" data-rgb="255, 55, 95"></button>
+        <button class="accent-dot" style="background:#ff9f0a" data-accent="#ff9f0a" data-rgb="255, 159, 10"></button>
+      </div>
+
+      <label class="slider-pill" title="lume_ui::palette::popup_alpha">
+        Glass
+        <input type="range" id="opacity-slider" min="68" max="100" value="82" />
+        <span id="opacity-val">82%</span>
+      </label>
+
+      <button class="btn-toggle" id="sim-share-btn" title="Simulate what Zoom/Meet/OBS sees during screen share">
+        <svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="2.2" y="3" width="13.6" height="9.4" rx="1.8"/><path d="M6.2 15h5.6M9 12.4V15"/></svg>
+        Simulate Screen Share
+      </button>
+    </div>
+  </header>
+
+  <!-- SIMULATED LUMEOS DESKTOP STAGE -->
+  <section class="desktop-stage" id="stage">
+    <!-- Simulated LumeOS Top Bar -->
+    <div class="lume-topbar">
+      <div class="topbar-left">
+        <span style="font-weight:700; letter-spacing:-0.01em;">✦ LumeOS</span>
+        <div class="ws-pills">
+          <span class="ws-dot"></span>
+          <span class="ws-dot active"></span>
+          <span class="ws-dot"></span>
+          <span class="ws-dot"></span>
+        </div>
+        <span style="color:var(--fg-subtle); font-weight:400;">Google Chrome — Architecture Review (Meet)</span>
+      </div>
+      <div class="topbar-right">
+        <span style="color:var(--fg-subtle);">CPU 22%</span>
+        <span>Buds 3 Pro</span>
+        <span>95%</span>
+        <span>19:12</span>
+      </div>
+    </div>
+
+    <!-- Simulated Background Windows (Meet + Code Editor) -->
+    <div class="bg-workspace">
+      <div class="sim-window">
+        <div class="sim-win-bar">
+          <div class="traffic-lights"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span></div>
+          <span>meet.google.com/abc-defg-hij · 12:48</span>
+          <span>HD · PipeWire</span>
+        </div>
+        <div class="meet-grid">
+          <div class="meet-tile speaking">
+            <div class="avatar" style="background:linear-gradient(135deg,#2563eb,#7c3aed)">M</div>
+            <span class="tile-name">Marina (Staff Eng) · Speaking</span>
+          </div>
+          <div class="meet-tile">
+            <div class="avatar" style="background:linear-gradient(135deg,#059669,#0d9488)">G</div>
+            <span class="tile-name">Gabriel (You)</span>
+          </div>
+          <div class="meet-tile">
+            <div class="avatar" style="background:linear-gradient(135deg,#d97706,#ea580c)">R</div>
+            <span class="tile-name">Rafael (PM)</span>
+          </div>
+          <div class="meet-tile">
+            <div class="avatar" style="background:linear-gradient(135deg,#4f46e5,#06b6d4)">C</div>
+            <span class="tile-name">Camila (Tech Lead)</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="sim-window">
+        <div class="sim-win-bar">
+          <div class="traffic-lights"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span></div>
+          <span>lume-edit — apps/plumed/src/audio.rs</span>
+          <span>Rust 2024</span>
+        </div>
+        <div class="code-sim"><span class="cm">// PipeWire dual-channel stream (You + Call)</span>
+<span class="kw">pub async fn</span> <span class="fn">spawn_channel_capture</span>(
+    channel: <span class="ty">SpeakerChannel</span>,
+    target: <span class="ty">Option</span>&lt;<span class="ty">String</span>&gt;,
+) -&gt; <span class="ty">Result</span>&lt;<span class="ty">CaptureHandle</span>&gt; {
+    <span class="kw">let mut</span> cmd = <span class="ty">Command</span>::new(<span class="str">"pw-record"</span>);
+    cmd.args([<span class="str">"--rate"</span>, <span class="str">"16000"</span>, <span class="str">"--channels"</span>, <span class="str">"1"</span>]);
+    <span class="kw">if</span> channel == <span class="ty">SpeakerChannel</span>::Call {
+        cmd.args([<span class="str">"-P"</span>, <span class="str">"stream.capture.sink=true"</span>]);
+    }
+    <span class="cm">// Ring-buffered 100ms PCM frames -&gt; Scribe v2</span>
+    <span class="fn">Ok</span>(handle)
+}</div>
+      </div>
+    </div>
+
+    <!-- =====================================================
+         PLUME OVERLAY (THE ACTUAL DESIGN)
+         ===================================================== -->
+    <div class="plume-overlay is-stealth" id="plume-overlay">
+
+      <!-- PIECE 1: SLIM FLOATING COMMAND PILL -->
+      <div class="plume-pill glass" id="plume-pill">
+        <div class="grip" title="Anchor / Drag">
+          <span></span><span></span><span></span><span></span><span></span><span></span>
+        </div>
+
+        <button class="pill-brand" id="brand-toggle" title="Expand / Collapse Plume">
+          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="var(--fg)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" style="opacity:0.88">
+            <path d="M16.8 3.2C12.2 3.4 8.0 6.1 5.6 10.6L3.4 16.6L9.4 14.4C13.9 12.0 16.6 7.8 16.8 3.2Z"/>
+            <path d="M3.4 16.6L11.8 8.2"/>
+          </svg>
+          <span>Plume</span>
+        </button>
+
+        <div class="pill-sep"></div>
+
+        <!-- Session Listening + Live Timer + Waveform -->
+        <button class="listen-pill live" id="listen-btn" title="Start / Stop live call capture">
+          <span class="live-dot on" id="live-dot"></span>
+          <span class="timer" id="session-timer">12:48</span>
+          <span class="wave live" id="live-wave"><i></i><i></i><i></i><i></i></span>
+        </button>
+
+        <!-- Primary Ask AI button with shortcut hint -->
+        <button class="ask-pill-btn" id="ask-pill-btn" title="Ask AI or expand insights">
+          <svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="var(--fg-secondary)"><path d="M7.4 1.3L8.8 5.8L13.3 7.2L8.8 8.6L7.4 13.1L6.0 8.6L1.5 7.2L6.0 5.8Z M12.4 10.2L13.0 12.1L14.9 12.7L13.0 13.3L12.4 15.2L11.8 13.3L9.9 12.7L11.8 12.1Z"/></svg>
+          <span>Ask AI</span>
+          <span class="kbd">Super ⇧ ␣</span>
+        </button>
+
+        <div class="pill-sep"></div>
+
+        <!-- Stealth / Visible dev toggle -->
+        <button class="icon-btn" id="stealth-btn" title="Stealth ON (hidden from screen share & prints). Click to make Visible for dev screenshots.">
+          <svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9.0 2.4L14.6 4.7V8.8C14.6 12.2 12.2 14.8 9.0 15.8C5.8 14.8 3.4 12.2 3.4 8.8V4.7L9.0 2.4Z"/>
+            <polyline points="6.6 9.1 8.3 10.8 11.7 7.4"/>
+          </svg>
+        </button>
+
+        <!-- Expand / Collapse chevron -->
+        <button class="icon-btn" id="expand-btn" title="Expand / Collapse panel">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" id="expand-chevron">
+            <polyline points="4 10 8 6 12 10"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- PROACTIVE MEETING DETECTED BANNER (Optional state) -->
+      <div class="detect-banner glass" id="detect-banner">
+        <span class="live-dot on"></span>
+        <span>Meeting audio detected in <strong>Google Chrome</strong></span>
+        <button class="detect-cta" id="detect-start">Start Plume</button>
+        <button class="icon-btn" style="width:22px;height:22px;" id="detect-dismiss">✕</button>
+      </div>
+
+      <!-- PIECE 2: DETACHED FROSTED INSIGHTS PANEL -->
+      <div class="plume-card glass" id="plume-card">
+        <button class="ghost-exit" id="ghost-exit">Exit Ghost</button>
+
+        <!-- Clean Single-Row Panel Header -->
+        <div class="card-header">
+          <div class="card-tabs" id="card-tabs">
+            <button class="card-tab active" data-tab="insights">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M7.4 1.3L8.8 5.8L13.3 7.2L8.8 8.6L7.4 13.1L6.0 8.6L1.5 7.2L6.0 5.8Z"/></svg>
+              Insights
+            </button>
+            <button class="card-tab" data-tab="transcript">
+              Transcript
+              <span class="tab-count" id="tx-count">6</span>
+            </button>
+            <button class="card-tab" data-tab="summary">
+              Summary
+            </button>
+          </div>
+
+          <div class="card-header-right">
+            <button class="mode-chip" id="mode-cycle-btn" title="Switch meeting playbook / mode">
+              <span id="mode-label">Technical</span>
+              <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><polyline points="3 4.5 6 7.5 9 4.5"/></svg>
+            </button>
+            <button class="icon-btn" id="ghost-btn" title="Ghost mode (click-through)">
+              <svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 9C4.2 5.9 6.5 4.6 9 4.6S13.8 5.9 15.5 9C13.8 12.1 11.5 13.4 9 13.4S4.2 12.1 2.5 9Z"/><circle cx="9" cy="9" r="2"/><line x1="3" y1="3" x2="15" y2="15"/></svg>
+            </button>
+            <button class="icon-btn" id="settings-btn" title="Audio, AI Provider, STT & Playbooks">
+              <svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="3" y1="5" x2="15" y2="5"/><circle cx="6.5" cy="5" r="1.6" fill="var(--surface-solid)"/><line x1="3" y1="9" x2="15" y2="9"/><circle cx="11.5" cy="9" r="1.6" fill="var(--surface-solid)"/><line x1="3" y1="13" x2="15" y2="13"/><circle cx="7.5" cy="13" r="1.6" fill="var(--surface-solid)"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Subtle 1-Line Live Transcript Whisper -->
+        <div class="whisper-strip" id="whisper-strip" title="Click to open full Live Transcript">
+          <span class="whisper-speaker">Call</span>
+          <span class="whisper-text" id="whisper-text">“How are you isolating backpressure if PipeWire drops frames when the browser tab suspends?”</span>
+        </div>
+
+        <!-- TUCKED-AWAY SETTINGS & PLAYBOOKS POPOVER -->
+        <div class="settings-popover" id="settings-popover">
+          <div class="set-group">
+            <span class="set-label">Audio Capture (PipeWire)</span>
+            <div class="set-row">
+              <span>Call App</span>
+              <select class="set-select">
+                <option selected>Google Chrome (Meet)</option>
+                <option>All System Audio</option>
+                <option>Zoom Workplace</option>
+              </select>
+            </div>
+            <div class="set-row">
+              <span>Microphone</span>
+              <select class="set-select">
+                <option selected>Buds 3 Pro (Default)</option>
+                <option>Internal Digital Mic</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="set-group">
+            <span class="set-label">AI & Speech Engines</span>
+            <div class="set-row">
+              <span>LLM Engine</span>
+              <select class="set-select">
+                <option selected>Claude Sonnet 4.6 (Pyxis Pool)</option>
+                <option>Gemini 2.5 Flash</option>
+                <option>GPT-4.1 Mini</option>
+                <option>Groq Llama 4 Scout</option>
+              </select>
+            </div>
+            <div class="set-row">
+              <span>Live STT</span>
+              <select class="set-select">
+                <option selected>ElevenLabs Scribe v2 Live</option>
+                <option>Groq Whisper Turbo</option>
+                <option>OpenAI Transcribe</option>
+                <option>Pyxis Speech</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="set-group">
+            <span class="set-label">Playbooks & Context (.md)</span>
+            <div class="playbook-chips">
+              <span class="pb-chip">LumeOS-Arch.md</span>
+              <span class="pb-chip">Q4-Pricing.md</span>
+              <span class="pb-chip" style="opacity:0.65;border-style:dashed;cursor:pointer;">+ Attach note</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- MAIN SCROLLABLE BODY -->
+        <div class="card-body" id="card-body">
+
+          <!-- TAB 1: INSIGHTS -->
+          <div class="tab-pane active" id="pane-insights">
+            <div class="user-q">
+              <div class="screen-tag">
+                <svg width="11" height="11" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.4" y="3.2" width="13.2" height="9.2" rx="1.8"/><line x1="6.2" y1="15" x2="11.8" y2="15"/></svg>
+                Active window attached · What should I say?
+              </div>
+              Respond to Marina's question about PipeWire backpressure.
+            </div>
+
+            <div class="answer-card">
+              <div class="say-box">
+                <div class="say-label">
+                  <span>✦ Say this</span>
+                  <button class="code-copy" data-copy="We isolate capture on a dedicated PipeWire thread with a bounded channel and synthesize silence on underruns, so the transcription clock never drifts or blocks the compositor.">Copy</button>
+                </div>
+                <div class="say-quote">
+                  “We isolate capture on a dedicated PipeWire thread with a bounded channel and synthesize silence on underruns, so the transcription clock never drifts or blocks the compositor.”
+                </div>
+              </div>
+
+              <ul class="md-list">
+                <li><strong>Decoupled RT loop:</strong> <span class="inline-code">pw-record</span> streams 100 ms PCM chunks over an async channel; slow API calls never stall PipeWire.</li>
+                <li><strong>Tab suspend fallback:</strong> if the target app node disappears, the daemon falls back seamlessly to <span class="inline-code">&lt;default_sink&gt;.monitor</span>.</li>
+                <li><strong>Zero local ML pressure:</strong> server-side VAD on Scribe v2 Realtime keeps CPU under 1%.</li>
+              </ul>
+
+              <div class="code-card">
+                <div class="code-head">
+                  <span>rust · bounded backpressure</span>
+                  <button class="code-copy" data-copy="let (tx, rx) = tokio::sync::mpsc::channel::<PcmChunk>(32); // drop oldest on stall">Copy</button>
+                </div>
+                <div class="code-body">let (tx, rx) = tokio::sync::mpsc::channel::&lt;PcmChunk&gt;(32);
+// Non-blocking try_send keeps PipeWire callback lock-free</div>
+              </div>
+
+              <div class="answer-actions">
+                <button class="mini-act" data-copy="We isolate capture on a dedicated PipeWire thread with a bounded channel and synthesize silence on underruns.">Copy</button>
+                <button class="mini-act" data-followup="Make that answer even shorter — 1 sentence max.">Shorter</button>
+                <button class="mini-act" data-followup="Give me 2 smart follow-up questions to ask Marina.">Follow-up</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: LIVE TRANSCRIPT -->
+          <div class="tab-pane" id="pane-transcript">
+            <div class="tx-entry call">
+              <div class="tx-meta"><span class="tx-who">Call · Marina</span><span class="tx-time">12:14</span></div>
+              <div class="tx-text">Let's walk through the audio ingestion path for Linux clients before we finalize the Q1 milestone.</div>
+            </div>
+            <div class="tx-entry me">
+              <div class="tx-meta"><span class="tx-who">You · Gabriel</span><span class="tx-time">12:26</span></div>
+              <div class="tx-text">Sure — we capture the browser node directly via PipeWire monitor ports and keep the microphone on a separate channel for clean diarization.</div>
+            </div>
+            <div class="tx-entry call">
+              <div class="tx-meta"><span class="tx-who">Call · Marina</span><span class="tx-time">12:41</span></div>
+              <div class="tx-text">How are you isolating backpressure if PipeWire drops frames when the browser tab suspends?</div>
+            </div>
+            <div class="tx-entry call tx-live">
+              <div class="tx-meta"><span class="tx-who">Call · Live</span><span class="tx-time">now</span></div>
+              <div class="tx-text">…and also whether memory stays bounded on calls longer than an hour.</div>
+            </div>
+          </div>
+
+          <!-- TAB 3: SUMMARY & FOLLOW-UP -->
+          <div class="tab-pane" id="pane-summary">
+            <div class="summary-section">
+              <h4>Key Decisions <span style="color:var(--success);font-weight:500;">Live · Auto-updating</span></h4>
+              <ul class="md-list">
+                <li>Use <strong>PipeWire per-app capture</strong> with automatic fallback to system monitor.</li>
+                <li>Keep STT cloud-first (<strong>ElevenLabs Live</strong> + Groq fallback) to target low-RAM laptops.</li>
+              </ul>
+            </div>
+
+            <div class="summary-section">
+              <h4>Action Items</h4>
+              <label class="todo-row"><input type="checkbox" /> <span><strong>Gabriel:</strong> Share latency benchmark for 1-hour Scribe v2 Realtime session by Thu.</span></label>
+              <label class="todo-row"><input type="checkbox" /> <span><strong>Marina:</strong> Review Hyprland stealth exclusion PR on 0.57.2.</span></label>
+              <label class="todo-row done"><input type="checkbox" checked /> <span><strong>Rafael:</strong> Confirm PT-BR & EN bilingual prompt presets.</span></label>
+            </div>
+
+            <div class="summary-section">
+              <h4>
+                Follow-up Email Draft
+                <button class="code-copy" data-copy="Hi Marina & Rafael,\n\nThanks for the architecture review today! Quick recap:\n- Linux audio uses PipeWire per-app monitor streams with bounded channels.\n- Cloud STT keeps idle memory under 30MB.\n\nNext step: I'll send the 1-hour latency numbers by Thursday.\n\nBest,\nGabriel">Copy email</button>
+              </h4>
+              <div class="email-draft">Hi Marina &amp; Rafael,
+
+Thanks for the architecture review today! Quick recap:
+• Linux audio uses PipeWire per-app monitor streams with bounded channels.
+• Cloud STT keeps idle memory under 30 MB on thin-and-light laptops.
+
+Next step: I'll share the 1-hour latency numbers by Thursday.
+
+Best, Gabriel</div>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- CLUELY QUICK ACTION PILLS -->
+        <div class="quick-strip">
+          <button class="q-pill primary" data-quick="What should I say?">✦ What should I say?</button>
+          <button class="q-pill" data-quick="Follow-up questions">↗ Follow-up</button>
+          <button class="q-pill" data-quick="Explain screen" data-screen="true">⊡ Explain screen</button>
+          <button class="q-pill" data-quick="Fact check">✓ Fact check</button>
+          <button class="q-pill" data-quick="Recap last 2 min">≡ Recap</button>
+        </div>
+
+        <!-- PYXIS-STYLE QUEUED PROMPT TRAY WITH "SEND NOW" -->
+        <div class="queue-tray" id="queue-tray">
+          <span class="queue-preview" id="queue-preview">Queued: “Give me a 1-line latency estimate”</span>
+          <div style="display:flex;gap:5px;align-items:center;">
+            <button class="send-now-btn" id="send-now-btn">⚡ Send now</button>
+            <button class="icon-btn" style="width:22px;height:22px;" id="clear-queue-btn" title="Discard queued">✕</button>
+          </div>
+        </div>
+
+        <!-- SLEEK SINGLE-ROW COMMAND COMPOSER -->
+        <div class="composer-wrap">
+          <div class="composer-box">
+            <button class="attach-chip" id="attach-screen-btn" title="Attach active window screenshot">
+              <svg width="13" height="13" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><rect x="2.4" y="3.2" width="13.2" height="9.2" rx="1.8"/><line x1="6.2" y1="15" x2="11.8" y2="15"/></svg>
+              <span>Screen</span>
+            </button>
+
+            <input
+              type="text"
+              class="composer-input"
+              id="composer-input"
+              placeholder="Ask anything about the call or screen… (Ctrl+Enter steers now)"
+            />
+
+            <button class="icon-btn" id="dictate-btn" title="Voice dictation into composer">
+              <svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="6.5" y="2.2" width="5" height="8.6" rx="2.5"/><path d="M4.2 8.8A4.8 4.8 0 0 0 13.8 8.8"/><line x1="9" y1="13.6" x2="9" y2="16"/></svg>
+            </button>
+
+            <button class="send-btn" id="send-btn" title="Send (Enter) · Steer now (Ctrl+Enter)">
+              <svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" id="send-icon">
+                <line x1="9" y1="14" x2="9" y2="4"/><polyline points="4.8 8 9 3.8 13.2 8"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Screen-share simulation indicator -->
+    <div class="screenshare-banner" id="share-banner">
+      ● Screen Share Preview — <span id="share-status-text">Plume is INVISIBLE (Stealth ON)</span>
+    </div>
+  </section>
+
+  <!-- =========================================================
+       DESIGN SYSTEM & RUST PORT SPECIFICATION
+       ========================================================= -->
+  <section class="spec-grid">
+    <div class="spec-card">
+      <h3>What changed from v0 → v1 <span class="spec-badge">UX Polish</span></h3>
+      <ul class="spec-list">
+        <li><span>Detached two-piece layout</span><span class="spec-val">40px pill + 8px gap + 580px card</span></li>
+        <li><span>Zero chrome stack</span><span class="spec-val">LLM / STT / Audio inside ⚙ popover</span></li>
+        <li><span>Cluely “Say this” block</span><span class="spec-val">Accent left-bar + 1-click Copy</span></li>
+        <li><span>Live 1-line whisper strip</span><span class="spec-val">Latest [Call] line without opening tab</span></li>
+        <li><span>3 clean tabs</span><span class="spec-val">Insights · Transcript · Summary</span></li>
+        <li><span>Session timer + waveform</span><span class="spec-val">Live clock + animated bars in pill</span></li>
+      </ul>
+    </div>
+
+    <div class="spec-card">
+      <h3>LumeOS Native Tokens <span class="spec-badge">lume-ui</span></h3>
+      <ul class="spec-list">
+        <li><span>Glass fill (Dark / Light)</span><span class="spec-val">PopupSurface::new(dark, alpha)</span></li>
+        <li><span>Ink primary / subtle</span><span class="spec-val">#F5F7FC/#98A0B0 · #1D1D1F/#636770</span></li>
+        <li><span>Font families</span><span class="spec-val">SF Pro Text · Display · SF Mono</span></li>
+        <li><span>Concentric radii</span><span class="spec-val">20px pill · 18px card · 12/9px inner</span></li>
+        <li><span>Compositor blur</span><span class="spec-val">ext-background-effect-v1 (rounded)</span></li>
+        <li><span>Stealth vs Dev Prints</span><span class="spec-val">lume_plume ↔ lume_plume_visible</span></li>
+      </ul>
+    </div>
+
+    <div class="spec-card">
+      <h3>Cluely Features → Plume Roadmap <span class="spec-badge">Backend</span></h3>
+      <ul class="spec-list">
+        <li><span>Dual PipeWire + Scribe v2 Live</span><span class="spec-val" style="color:var(--success)">Done in plumed</span></li>
+        <li><span>Pyxis Pool + Multi-LLM + Vision</span><span class="spec-val" style="color:var(--success)">Done in plumed</span></li>
+        <li><span>Queue + ⚡ Send now (Steer)</span><span class="spec-val" style="color:var(--success)">Done in plumed</span></li>
+        <li><span>Live Session Timer + Meeting Detect</span><span class="spec-val" style="color:var(--accent)">Next (Audio watch)</span></li>
+        <li><span>Structured “Say this” + Summary Tab</span><span class="spec-val" style="color:var(--accent)">Next (Prompt + UI)</span></li>
+        <li><span>Playbooks (.md / Pyxis Graph notes)</span><span class="spec-val" style="color:var(--accent)">Next (Context files)</span></li>
+      </ul>
+    </div>
+  </section>
+
+</div>
+
+<script>
+  const root = document.documentElement;
+  const stage = document.getElementById('stage');
+  const overlay = document.getElementById('plume-overlay');
+  const card = document.getElementById('plume-card');
+  const detectBanner = document.getElementById('detect-banner');
+  const settingsPopover = document.getElementById('settings-popover');
+  const cardBody = document.getElementById('card-body');
+  const paneInsights = document.getElementById('pane-insights');
+  const composerInput = document.getElementById('composer-input');
+  const queueTray = document.getElementById('queue-tray');
+  const queuePreview = document.getElementById('queue-preview');
+  const sendBtn = document.getElementById('send-btn');
+
+  let state = {
+    expanded: true,
+    ghost: false,
+    stealth: true,
+    listening: true,
+    streaming: false,
+    includeScreen: false,
+    simShare: false,
+    modeIdx: 2,
+    seconds: 12 * 60 + 48,
+    queued: null,
+  };
+  const modes = ['Meeting', 'Interview', 'Technical', 'Sales', 'Notes'];
+
+  // Live session timer
+  setInterval(() => {
+    if (!state.listening) return;
+    state.seconds += 1;
+    const m = String(Math.floor(state.seconds / 60)).padStart(2, '0');
+    const s = String(state.seconds % 60).padStart(2, '0');
+    document.getElementById('session-timer').textContent = `${m}:${s}`;
+  }, 1000);
+
+  // Studio state switcher
+  function setViewState(mode) {
+    document.querySelectorAll('#state-seg button').forEach(b => b.classList.toggle('active', b.dataset.state === mode));
+    detectBanner.classList.toggle('show', mode === 'detect');
+    state.ghost = mode === 'ghost';
+    overlay.classList.toggle('is-ghost', state.ghost);
+    document.getElementById('ghost-btn').classList.toggle('active', state.ghost);
+
+    if (mode === 'pill' || mode === 'detect') {
+      state.expanded = false;
+      card.classList.add('hidden');
+      document.getElementById('expand-chevron').innerHTML = '<polyline points="4 6 8 10 12 6"/>';
+    } else {
+      state.expanded = true;
+      card.classList.remove('hidden');
+      document.getElementById('expand-chevron').innerHTML = '<polyline points="4 10 8 6 12 10"/>';
+    }
+  }
+
+  document.querySelectorAll('#state-seg button').forEach(btn => {
+    btn.addEventListener('click', () => setViewState(btn.dataset.state));
+  });
+
+  // Theme switcher
+  document.querySelectorAll('#theme-seg button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      root.setAttribute('data-theme', btn.dataset.themeBtn);
+      document.querySelectorAll('#theme-seg button').forEach(b => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  // Accent picker
+  document.querySelectorAll('.accent-dot').forEach(dot => {
+    dot.addEventListener('click', () => {
+      root.style.setProperty('--accent', dot.dataset.accent);
+      root.style.setProperty('--accent-rgb', dot.dataset.rgb);
+      document.querySelectorAll('.accent-dot').forEach(d => d.classList.toggle('active', d === dot));
+    });
+  });
+
+  // Glass opacity slider
+  const opSlider = document.getElementById('opacity-slider');
+  const opVal = document.getElementById('opacity-val');
+  opSlider.addEventListener('input', () => {
+    const v = Number(opSlider.value);
+    opVal.textContent = v + '%';
+    root.style.setProperty('--glass-alpha', (v / 100).toFixed(2));
+    root.style.setProperty('--glass-blur', v === 100 ? '0px' : '28px');
+  });
+
+  // Screen share simulation
+  const simShareBtn = document.getElementById('sim-share-btn');
+  function syncShareStatus() {
+    stage.classList.toggle('sim-share', state.simShare);
+    simShareBtn.classList.toggle('active-warn', state.simShare);
+    document.getElementById('share-status-text').textContent = state.stealth
+      ? 'Plume is INVISIBLE (Stealth ON — lume_plume)'
+      : 'Plume is VISIBLE (Dev Mode — lume_plume_visible)';
+  }
+  simShareBtn.addEventListener('click', () => {
+    state.simShare = !state.simShare;
+    syncShareStatus();
+  });
+
+  // Stealth / Visible toggle
+  const stealthBtn = document.getElementById('stealth-btn');
+  function renderStealth() {
+    overlay.classList.toggle('is-stealth', state.stealth);
+    if (state.stealth) {
+      stealthBtn.className = 'icon-btn';
+      stealthBtn.title = 'Stealth ON (hidden from screen share & prints). Click to show for dev screenshots.';
+      stealthBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9.0 2.4L14.6 4.7V8.8C14.6 12.2 12.2 14.8 9.0 15.8C5.8 14.8 3.4 12.2 3.4 8.8V4.7L9.0 2.4Z"/><polyline points="6.6 9.1 8.3 10.8 11.7 7.4"/></svg>`;
+    } else {
+      stealthBtn.className = 'visible-badge';
+      stealthBtn.title = 'Visible to screenshots & screen share. Click to re-enable Stealth.';
+      stealthBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M2.5 9C4.2 5.9 6.5 4.6 9 4.6S13.8 5.9 15.5 9C13.8 12.1 11.5 13.4 9 13.4S4.2 12.1 2.5 9Z"/><circle cx="9" cy="9" r="2.1"/></svg><span>Visible</span>`;
+    }
+    syncShareStatus();
+  }
+  stealthBtn.addEventListener('click', () => {
+    state.stealth = !state.stealth;
+    renderStealth();
+  });
+
+  // Expand / collapse
+  function toggleExpand() {
+    setViewState(state.expanded ? 'pill' : 'expanded');
+  }
+  document.getElementById('expand-btn').addEventListener('click', toggleExpand);
+  document.getElementById('brand-toggle').addEventListener('click', toggleExpand);
+  document.getElementById('ask-pill-btn').addEventListener('click', () => {
+    setViewState('expanded');
+    switchTab('insights');
+    composerInput.focus();
+  });
+
+  // Ghost toggle
+  document.getElementById('ghost-btn').addEventListener('click', () => {
+    setViewState(state.ghost ? 'expanded' : 'ghost');
+  });
+  document.getElementById('ghost-exit').addEventListener('click', () => setViewState('expanded'));
+
+  // Detect banner buttons
+  document.getElementById('detect-start').addEventListener('click', () => {
+    state.listening = true;
+    syncListen();
+    setViewState('expanded');
+  });
+  document.getElementById('detect-dismiss').addEventListener('click', () => detectBanner.classList.remove('show'));
+
+  // Listen toggle
+  const listenBtn = document.getElementById('listen-btn');
+  function syncListen() {
+    listenBtn.classList.toggle('live', state.listening);
+    document.getElementById('live-dot').classList.toggle('on', state.listening);
+    document.getElementById('live-wave').classList.toggle('live', state.listening);
+    if (!state.listening) {
+      document.getElementById('session-timer').textContent = 'Start';
+    } else {
+      const m = String(Math.floor(state.seconds / 60)).padStart(2, '0');
+      const s = String(state.seconds % 60).padStart(2, '0');
+      document.getElementById('session-timer').textContent = `${m}:${s}`;
+    }
+  }
+  listenBtn.addEventListener('click', () => {
+    state.listening = !state.listening;
+    syncListen();
+  });
+
+  // Tabs
+  function switchTab(name) {
+    document.querySelectorAll('#card-tabs .card-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === `pane-${name}`));
+    settingsPopover.classList.remove('open');
+  }
+  document.querySelectorAll('#card-tabs .card-tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+  document.getElementById('whisper-strip').addEventListener('click', () => switchTab('transcript'));
+
+  // Mode cycle
+  document.getElementById('mode-cycle-btn').addEventListener('click', () => {
+    state.modeIdx = (state.modeIdx + 1) % modes.length;
+    document.getElementById('mode-label').textContent = modes[state.modeIdx];
+  });
+
+  // Settings popover
+  document.getElementById('settings-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    settingsPopover.classList.toggle('open');
+    document.getElementById('settings-btn').classList.toggle('active', settingsPopover.classList.contains('open'));
+  });
+  document.addEventListener('click', (e) => {
+    if (!settingsPopover.contains(e.target) && e.target.id !== 'settings-btn') {
+      settingsPopover.classList.remove('open');
+      document.getElementById('settings-btn').classList.remove('active');
+    }
+  });
+
+  // Screen attach toggle
+  const attachBtn = document.getElementById('attach-screen-btn');
+  attachBtn.addEventListener('click', () => {
+    state.includeScreen = !state.includeScreen;
+    attachBtn.classList.toggle('on', state.includeScreen);
+  });
+
+  // Interactive streaming simulation + Pyxis Queue / Send Now demo
+  let streamTimer = null;
+  function setStreaming(on) {
+    state.streaming = on;
+    sendBtn.classList.toggle('stop', on);
+    document.getElementById('send-icon').innerHTML = on
+      ? '<rect x="4" y="4" width="10" height="10" rx="2" fill="currentColor" stroke="none"/>'
+      : '<line x1="9" y1="14" x2="9" y2="4"/><polyline points="4.8 8 9 3.8 13.2 8"/>';
+  }
+
+  function runPrompt(text, withScreen = false, steer = false) {
+    if (!text.trim()) return;
+    switchTab('insights');
+    if (state.streaming && !steer) {
+      state.queued = { text, withScreen };
+      queuePreview.textContent = `Queued: “${text}”`;
+      queueTray.classList.add('show');
+      return;
+    }
+    if (streamTimer) { clearInterval(streamTimer); streamTimer = null; }
+    state.queued = null;
+    queueTray.classList.remove('show');
+
+    const q = document.createElement('div');
+    q.className = 'user-q';
+    q.innerHTML = (withScreen ? '<div class="screen-tag">⊡ Active window attached</div>' : '') + text.replace(/</g, '&lt;');
+    paneInsights.appendChild(q);
+
+    const ans = document.createElement('div');
+    ans.className = 'answer-card';
+    const fullSay = withScreen
+      ? 'Looking at audio.rs, the PipeWire capture already isolates the app node with stream.capture.sink=true and keeps memory flat via a 32-frame ring buffer.'
+      : 'Keep it crisp: yes, memory stays under 30 MB even on 2-hour calls because we stream 100 ms chunks directly to Scribe v2 and only keep text in the rolling window.';
+    ans.innerHTML = `<div class="say-box"><div class="say-label"><span>✦ Say this</span></div><div class="say-quote"></div></div>`;
+    paneInsights.appendChild(ans);
+    const target = ans.querySelector('.say-quote');
+    cardBody.scrollTop = cardBody.scrollHeight;
+
+    setStreaming(true);
+    let i = 0;
+    streamTimer = setInterval(() => {
+      i += 4;
+      target.textContent = '“' + fullSay.slice(0, i) + (i < fullSay.length ? '▍' : '”');
+      cardBody.scrollTop = cardBody.scrollHeight;
+      if (i >= fullSay.length) {
+        clearInterval(streamTimer);
+        streamTimer = null;
+        setStreaming(false);
+        if (state.queued) {
+          const next = state.queued;
+          state.queued = null;
+          queueTray.classList.remove('show');
+          runPrompt(next.text, next.withScreen, true);
+        }
+      }
+    }, 35);
+  }
+
+  sendBtn.addEventListener('click', () => {
+    if (state.streaming) {
+      if (streamTimer) { clearInterval(streamTimer); streamTimer = null; }
+      setStreaming(false);
+      return;
+    }
+    const v = composerInput.value.trim();
+    if (!v) return;
+    composerInput.value = '';
+    runPrompt(v, state.includeScreen, false);
+  });
+
+  composerInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const v = composerInput.value.trim();
+      if (!v) return;
+      composerInput.value = '';
+      runPrompt(v, state.includeScreen, e.ctrlKey || e.metaKey);
+    }
+  });
+
+  document.getElementById('send-now-btn').addEventListener('click', () => {
+    if (!state.queued) return;
+    const next = state.queued;
+    runPrompt(next.text, next.withScreen, true);
+  });
+  document.getElementById('clear-queue-btn').addEventListener('click', () => {
+    state.queued = null;
+    queueTray.classList.remove('show');
+  });
+
+  document.querySelectorAll('.q-pill').forEach(p => {
+    p.addEventListener('click', () => runPrompt(p.dataset.quick, p.dataset.screen === 'true', false));
+  });
+  document.querySelectorAll('.mini-act[data-followup]').forEach(b => {
+    b.addEventListener('click', () => runPrompt(b.dataset.followup, false, false));
+  });
+
+  // Dictate mock toggle
+  document.getElementById('dictate-btn').addEventListener('click', function () {
+    this.classList.toggle('active');
+    if (this.classList.contains('active')) {
+      composerInput.placeholder = 'Listening to your mic… click again to insert';
+    } else {
+      composerInput.placeholder = 'Ask anything about the call or screen… (Ctrl+Enter steers now)';
+      composerInput.value = 'Summarize the latency trade-offs in 2 bullets';
+      composerInput.focus();
+    }
+  });
+
+  // Copy buttons
+  document.querySelectorAll('[data-copy]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      navigator.clipboard?.writeText(btn.dataset.copy).catch(() => {});
+      const prev = btn.textContent;
+      btn.textContent = 'Copied ✓';
+      setTimeout(() => { btn.textContent = prev; }, 1200);
+    });
+  });
+
+  // Todo checkboxes
+  document.querySelectorAll('.todo-row input').forEach(cb => {
+    cb.addEventListener('change', () => cb.closest('.todo-row').classList.toggle('done', cb.checked));
+  });
+</script>
+</body>
+</html>

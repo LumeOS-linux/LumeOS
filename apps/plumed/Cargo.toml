@@ -1,0 +1,21 @@
+[package]
+name = "plumed"
+description = "Plume headless daemon: PipeWire dual audio, cloud STT streaming, multimodal LLM, screen vision"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+plume-core = { path = "../../crates/plume-core" }
+lume-shell-core = { path = "../../crates/lume-shell-core" }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "multipart", "json"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+log = "0.4"
+env_logger = "0.11"

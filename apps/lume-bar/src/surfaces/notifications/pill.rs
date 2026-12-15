@@ -31,8 +31,8 @@ use lume_ui::text::{self as ui_text, Style as TextStyle};
 
 use crate::{Look, symbols};
 
-/// Canonical inner card width shared 1:1 by Quick Toasts and Notification Center.
-pub const CARD_W: f32 = 400.0;
+/// Canonical default inner card width shared 1:1 by Quick Toasts and Notification Center.
+pub const CARD_W: f32 = lume_shell_core::notifications::CARD_WIDTH_DEFAULT;
 /// Main upper band height (Ultra Compact: 9+9 px padding + 16 px title + 2 px gap + 30 px 2-line body).
 pub const PILL_H: f32 = 68.0;
 /// Lower action strip height (1 px crisp divider + compact 24 px buttons).

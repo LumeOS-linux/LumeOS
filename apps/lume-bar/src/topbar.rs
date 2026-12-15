@@ -20,7 +20,7 @@ use cosmic::iced::{Alignment, Border, Color, Event, Length, Padding, Point, Rect
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::Element;
 use lume_settings_core::store;
-use lume_shell_core::{audio, desks, hypr, icons, media, net, shell, tray};
+use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, shell, tray};
 use lume_ui::anim;
 
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
@@ -398,6 +398,7 @@ pub struct TopbarConfig {
     pub topbar_battery_pct: bool,
     pub topbar_clock_date: bool,
     pub topbar_clock_seconds: bool,
+    pub notification_width: f32,
 }
 
 impl Default for TopbarConfig {
@@ -427,6 +428,7 @@ impl Default for TopbarConfig {
             topbar_battery_pct: true,
             topbar_clock_date: true,
             topbar_clock_seconds: false,
+            notification_width: notifications::CARD_WIDTH_DEFAULT,
         }
     }
 }
@@ -493,6 +495,12 @@ impl TopbarConfig {
             topbar_battery_pct: flag("topbar_battery_pct", true),
             topbar_clock_date: flag("topbar_clock_date", true),
             topbar_clock_seconds: flag("topbar_clock_seconds", false),
+            notification_width: notifications::clamp_card_width(num(
+                notifications::CARD_WIDTH_KEY,
+                notifications::CARD_WIDTH_DEFAULT,
+                notifications::CARD_WIDTH_MIN,
+                notifications::CARD_WIDTH_MAX,
+            )),
         }
     }
 

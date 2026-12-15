@@ -142,7 +142,6 @@ local MODAL_LAYERS = {
     lume_decorations         = true,
     lume_shot                = true,
     lume_screenshot          = true,
-    lume_copilot             = true,
     rofi                     = true,
     wofi                     = true,
     walker                   = true,

@@ -30,7 +30,7 @@ use lume_ui::text::{self as ui_text, Style as TextStyle};
 use super::notifications::pill::{self, CLOSE_OVERHANG, Msgs, Opts, PILL_H, Tokens};
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
 
-const WIDTH: f32 = pill::CARD_W + CLOSE_OVERHANG;
+const DEFAULT_WIDTH: f32 = pill::CARD_W + CLOSE_OVERHANG;
 const SIDE: f32 = 10.0;
 const BLEED: f32 = 32.0;
 /// Between two groups; inside each box, so it collapses with the toast.
@@ -107,6 +107,8 @@ pub struct Toasts {
     show_all: bool,
     /// False (default) = multiple active toast groups collapse into a macOS stacked deck.
     deck_expanded: bool,
+    /// Configured notification card width (`settings.json` `notification_width`).
+    card_w: f32,
     /// Whether the bar is on an output, learnt from `geometry` (the top
     /// margin there is under the bar).
     bar_on: RefCell<BTreeMap<String, bool>>,
@@ -132,15 +134,17 @@ impl Overlay for Toasts {
     fn geometry(&self, screen: &Screen) -> Geometry {
         self.bar_on.borrow_mut().insert(screen.name.clone(), screen.bar);
         let top_margin = if screen.bar { crate::BAR_H as i32 } else { 0 };
+        let width = self.toast_width();
         Geometry {
             anchor: Anchor::TOP | Anchor::RIGHT,
             margin: (top_margin, 0, 0, 0),
-            size: ((WIDTH + SIDE + BLEED) as u32, (screen.height * 0.85).round().max(PILL_H) as u32),
+            size: ((width + SIDE + BLEED) as u32, (screen.height * 0.85).round().max(PILL_H) as u32),
         }
     }
 
     fn input(&self, output: &str) -> Vec<Rectangle> {
         let now = Instant::now();
+        let width = self.toast_width();
         let keys = self.keys_on(output);
         let mut y = self.top(output);
         let mut out = Vec::new();
@@ -152,14 +156,14 @@ impl Overlay for Toasts {
                 let total = self.total_count(&keys);
                 let body = pill::card_height(latest) + pill::deck_peek_height(total);
                 if reveal > 0.01 {
-                    out.push(Rectangle::new(Point::new(BLEED, y), Size::new(WIDTH, body * reveal)));
+                    out.push(Rectangle::new(Point::new(BLEED, y), Size::new(width, body * reveal)));
                 }
             }
             return out;
         }
         if keys.len() > 1 && self.deck_expanded {
             // "Show less" pill header above expanded stack.
-            out.push(Rectangle::new(Point::new(BLEED, y), Size::new(WIDTH, 26.0)));
+            out.push(Rectangle::new(Point::new(BLEED, y), Size::new(width, 26.0)));
             y += 26.0 + 6.0;
         }
         for key in keys {
@@ -167,7 +171,7 @@ impl Overlay for Toasts {
             let reveal = self.reveal(t, now);
             let body = self.body_h(&key, t, now);
             if reveal > 0.01 {
-                out.push(Rectangle::new(Point::new(BLEED, y), Size::new(WIDTH, body * reveal)));
+                out.push(Rectangle::new(Point::new(BLEED, y), Size::new(width, body * reveal)));
             }
             y += (body + 2.0 + GAP) * reveal;
         }
@@ -181,6 +185,7 @@ impl Overlay for Toasts {
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
         if changed == "settings" {
             self.show_all = !cx.shared.config.island_actionable_toasts;
+            self.card_w = cx.shared.config.notification_width;
             self.sync(Instant::now());
         }
         Task::none()
@@ -190,6 +195,7 @@ impl Overlay for Toasts {
         let now = Instant::now();
         self.animations = cx.shared.animations;
         self.show_all = !cx.shared.config.island_actionable_toasts;
+        self.card_w = cx.shared.config.notification_width;
         match msg {
             Msg::State(state) => {
                 self.monitors = cx.shared.sv.hypr.monitors.iter().map(|m| m.name.clone()).collect();
@@ -250,6 +256,7 @@ impl Overlay for Toasts {
         let now = Instant::now();
         let look = &shared.look;
         let t = Tokens::new(look);
+        let width = shared.config.notification_width + CLOSE_OVERHANG;
         let keys = self.keys_on(output);
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
 
@@ -301,7 +308,7 @@ impl Overlay for Toasts {
                         .into(),
                 );
             }
-            return container(widget::column::with_children(col).width(WIDTH))
+            return container(widget::column::with_children(col).width(width))
                 .padding(Padding { top: self.top(output), right: SIDE, left: BLEED, bottom: 0.0 })
                 .width(Length::Fill)
                 .align_x(Alignment::End)
@@ -428,7 +435,7 @@ impl Overlay for Toasts {
                     .into(),
             );
         }
-        container(widget::column::with_children(col).width(WIDTH))
+        container(widget::column::with_children(col).width(width))
             .padding(Padding { top: self.top(output), right: SIDE, left: BLEED, bottom: 0.0 })
             .width(Length::Fill)
             .align_x(Alignment::End)
@@ -467,6 +474,14 @@ impl Overlay for Toasts {
 }
 
 impl Toasts {
+    fn toast_width(&self) -> f32 {
+        if self.card_w > 0.0 {
+            self.card_w + CLOSE_OVERHANG
+        } else {
+            DEFAULT_WIDTH
+        }
+    }
+
     /// The groups shown on `output`, newest app first. A monitor that is gone
     /// falls to the focused one (a group with no screen would never expire).
     /// An output that is no monitor shows them all (the preview window).
@@ -845,7 +860,7 @@ mod tests {
 
     #[test]
     fn toast_card_width_matches_canonical_card_w() {
-        assert_eq!(WIDTH - CLOSE_OVERHANG, pill::CARD_W);
+        assert_eq!(DEFAULT_WIDTH - CLOSE_OVERHANG, pill::CARD_W);
         assert_eq!(pill::CARD_W, 400.0);
 
         let now = Instant::now();
@@ -858,6 +873,11 @@ mod tests {
         let p = Popup { key: "cal".into(), screen: "DP-1".into(), members: vec![Arc::new(action_n.clone())], count: 1, touched: 1 };
         let mut t = with(vec![p]);
         t.sync(now);
+        assert_eq!(t.toast_width(), DEFAULT_WIDTH);
+        t.card_w = 520.0;
+        assert_eq!(t.toast_width(), 520.0 + CLOSE_OVERHANG);
+        let screen = Screen { name: "DP-1".into(), width: 1920.0, height: 1080.0, bar: true, focused: true };
+        assert_eq!(t.geometry(&screen).size.0, (520.0 + CLOSE_OVERHANG + SIDE + BLEED) as u32);
         let h = t.body_h("cal", &t.toasts["cal"], now);
         assert_eq!(h, pill::card_height(&action_n));
 

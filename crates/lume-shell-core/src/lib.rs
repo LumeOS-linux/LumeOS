@@ -17,7 +17,6 @@ pub mod captive;
 pub mod cast;
 pub mod clip_events;
 pub mod clipsync;
-pub mod copilot;
 pub mod dbus;
 pub mod dbusmenu;
 pub mod decorations;

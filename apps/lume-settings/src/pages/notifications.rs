@@ -16,8 +16,11 @@ use cosmic::widget;
 use serde_json::{Value, json};
 
 use super::Ctx;
-use crate::widgets::{card, label, page, switch_row, text};
+use crate::widgets::{card, label, page, slider, slider_row, switch_row, text};
 use lume_settings_core::shell_ipc;
+use lume_shell_core::notifications::{
+    CARD_WIDTH_DEFAULT, CARD_WIDTH_KEY, CARD_WIDTH_MAX, CARD_WIDTH_MIN, CARD_WIDTH_STEP, clamp_card_width,
+};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppInfo {
@@ -35,12 +38,16 @@ pub struct Mirror {
 pub struct Page {
     mirror: Mirror,
     icons: Vec<(String, widget::icon::Handle)>,
+    /// Live drag preview for the notification card width slider (persisted on release).
+    width: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Mirror(Mirror),
     Dnd(bool),
+    Width(f32),
+    WidthDone,
     Mute(String, bool),
 }
 
@@ -105,10 +112,11 @@ fn known_apps(mirror: &Mirror, muted: &[String]) -> Vec<AppInfo> {
 
 impl Page {
     pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
-        (Page { mirror: Mirror::default(), icons: Vec::new() }, Task::done(Msg::Mirror(read_mirror())))
+        (Page { mirror: Mirror::default(), icons: Vec::new(), width: None }, Task::done(Msg::Mirror(read_mirror())))
     }
 
     pub fn shown(&mut self, _ctx: &Ctx) -> Task<Msg> {
+        self.width = None;
         Task::done(Msg::Mirror(read_mirror()))
     }
 
@@ -122,6 +130,14 @@ impl Page {
                 // Shown at once; the mirror confirms it when the shell has it.
                 self.mirror.dnd = on;
                 shell_ipc::set_dnd(on);
+            }
+            Msg::Width(v) => {
+                self.width = Some(v);
+            }
+            Msg::WidthDone => {
+                if let Some(v) = self.width.take() {
+                    ctx.set(CARD_WIDTH_KEY, json!(clamp_card_width(v)));
+                }
             }
             Msg::Mute(key, mute) => {
                 let mut list = ctx.store.strings("muted_apps");
@@ -152,6 +168,27 @@ impl Page {
                 Some("Suppress all notification popups; history is still recorded".into()),
                 self.mirror.dnd,
                 Msg::Dnd,
+                look,
+            )],
+            look,
+        );
+
+        let saved_width = clamp_card_width(ctx.store.f64(CARD_WIDTH_KEY, f64::from(CARD_WIDTH_DEFAULT)) as f32);
+        let width = self.width.unwrap_or(saved_width);
+        let layout = card(
+            vec![slider_row(
+                "Notification width",
+                Some("Card width for popups and Notification Center (default 400 px)".into()),
+                format!("{} px", width.round() as i32),
+                slider(
+                    CARD_WIDTH_MIN..=CARD_WIDTH_MAX,
+                    width,
+                    CARD_WIDTH_STEP,
+                    Msg::Width,
+                    Some(Msg::WidthDone),
+                    look,
+                ),
+                0.0,
                 look,
             )],
             look,
@@ -196,6 +233,7 @@ impl Page {
 
         page(vec![
             crate::widgets::group_flush("DO NOT DISTURB", dnd, look),
+            crate::widgets::group("LAYOUT", layout, look),
             crate::widgets::group("PER-APPLICATION", crate::widgets::card_pad(col.width(Length::Fill), 14.0, look), look),
             widget::Space::new().height(8).into(),
         ])
