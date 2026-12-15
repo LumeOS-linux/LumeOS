@@ -57,6 +57,8 @@ pub enum Msg {
     CalNav(i32),
     /// Calendar widget day selection.
     CalSelect(u32),
+    /// A screenshot thumbnail finished decoding (only redraws).
+    ThumbReady,
 }
 
 #[derive(Default)]
@@ -329,6 +331,8 @@ impl Surface for NotificationCenter {
                 self.cal_selected = Some((y, m, day));
                 return Task::none();
             }
+            // The well keeps its size: nothing to remeasure, the message itself redraws.
+            Msg::ThumbReady => return Task::none(),
         }
         cx.remeasure();
         Task::none()
@@ -482,10 +486,15 @@ impl Surface for NotificationCenter {
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
-        if open && self.group_springs.values().any(GroupSpring::running) {
-            cosmic::iced::window::frames().map(|_| Msg::AnimTick)
+        if !open {
+            return Subscription::none();
+        }
+        // A screenshot card's thumbnail decodes off the UI thread: redraw when it lands.
+        let thumbs = Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::ThumbReady);
+        if self.group_springs.values().any(GroupSpring::running) {
+            Subscription::batch([cosmic::iced::window::frames().map(|_| Msg::AnimTick), thumbs])
         } else {
-            Subscription::none()
+            thumbs
         }
     }
 }

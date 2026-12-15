@@ -931,20 +931,132 @@ fn right_color_swatch<'a, M: 'static>(fill: Color, look: &Look) -> Element<'a, M
         .into()
 }
 
+/// Screenshot thumbnails, decoded once off the UI thread and shrunk to a small
+/// square (as `clip_toast` does).
+///
+/// `Handle::from_path` on the screenshot itself made iced decode the whole
+/// picture (up to 4K) on the render thread to paint a 42 px well. Worse, iced
+/// drops every image a frame did not draw from its atlas, and a collapsed
+/// deck draws only its front cards, so expanding (or scrolling) a group of a
+/// few dozen screenshots decoded all of them again in a single frame and froze
+/// the centre. A tiny RGBA handle created once keeps a stable id and costs
+/// nothing to re-upload.
+pub mod shot_thumbs {
+    use std::collections::{HashMap, VecDeque};
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::{Mutex, OnceLock};
+
+    use cosmic::widget::image::Handle;
+
+    /// Thumbnail side in physical px: the 42 px well at up to 2× scale.
+    const SIDE: u32 = 96;
+    /// Pictures remembered (96 × 96 RGBA = 36 KiB each).
+    const KEEP: usize = 160;
+
+    enum Thumb {
+        Pending,
+        Ready(Handle),
+        Failed,
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        map: HashMap<PathBuf, Thumb>,
+        order: VecDeque<PathBuf>,
+    }
+
+    fn cache() -> &'static Mutex<Cache> {
+        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+        CACHE.get_or_init(Default::default)
+    }
+
+    /// Bumped each time a thumbnail is ready, so open surfaces redraw.
+    fn ready() -> &'static tokio::sync::watch::Sender<u64> {
+        static READY: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+        READY.get_or_init(|| tokio::sync::watch::channel(0).0)
+    }
+
+    /// One worker decoding one picture at a time: a burst of screenshots must
+    /// not take every core (nor hold dozens of 4K buffers at once).
+    fn worker() -> &'static Mutex<Option<Sender<PathBuf>>> {
+        static WORKER: OnceLock<Mutex<Option<Sender<PathBuf>>>> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<PathBuf>();
+            let spawned = std::thread::Builder::new().name("shot-thumbs".into()).spawn(move || {
+                for path in rx {
+                    let thumb = decode(&path).map_or(Thumb::Failed, Thumb::Ready);
+                    // Only fill a slot still waiting (an evicted one stays out).
+                    if let Ok(mut c) = cache().lock()
+                        && let Some(slot) = c.map.get_mut(&path)
+                    {
+                        *slot = thumb;
+                    }
+                    ready().send_modify(|g| *g = g.wrapping_add(1));
+                }
+            });
+            Mutex::new(spawned.ok().map(|_| tx))
+        })
+    }
+
+    fn decode(path: &Path) -> Option<Handle> {
+        let img = cosmic::iced::advanced::graphics::image::load(&Handle::from_path(path)).ok()?;
+        let (w, h) = img.dimensions();
+        let rgba = crate::surfaces::clip_toast::cover(img.as_raw(), w, h, SIDE)?;
+        Some(Handle::from_rgba(SIDE, SIDE, rgba))
+    }
+
+    /// The thumbnail of `path`, or `None` while it is decoding (it is queued on
+    /// the first call) or when the file cannot be read.
+    pub fn get(path: &Path) -> Option<Handle> {
+        let mut c = cache().lock().ok()?;
+        match c.map.get(path) {
+            Some(Thumb::Ready(h)) => return Some(h.clone()),
+            Some(Thumb::Pending | Thumb::Failed) => return None,
+            None => {}
+        }
+        let queued = worker()
+            .lock()
+            .ok()
+            .and_then(|w| w.as_ref().map(|tx| tx.send(path.to_path_buf()).is_ok()))
+            .unwrap_or(false);
+        c.map.insert(path.to_path_buf(), if queued { Thumb::Pending } else { Thumb::Failed });
+        c.order.push_back(path.to_path_buf());
+        while c.order.len() > KEEP {
+            if let Some(old) = c.order.pop_front() {
+                c.map.remove(&old);
+            }
+        }
+        None
+    }
+
+    /// Fires `()` whenever a queued thumbnail becomes ready.
+    pub fn ready_stream() -> impl cosmic::iced::futures::Stream<Item = ()> {
+        cosmic::iced::stream::channel(1, async |mut out| {
+            use cosmic::iced::futures::SinkExt;
+            let mut rx = ready().subscribe();
+            loop {
+                if rx.changed().await.is_err() || out.send(()).await.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+}
+
 fn right_shot_thumb<'a, M: 'static>(n: &'a Notification, shot_path: &str, look: &Look) -> Element<'a, M> {
     let path = match &n.image {
         Image::File(p) => p.clone(),
         _ => PathBuf::from(shot_path.strip_prefix("file://").unwrap_or(shot_path)),
     };
-    let inner: Element<'a, M> = if path.is_file() {
-        widget::image(widget::image::Handle::from_path(path))
+    let inner: Element<'a, M> = match shot_thumbs::get(&path) {
+        Some(handle) => widget::image(handle)
             .width(MEDIA_THUMB)
             .height(MEDIA_THUMB)
             .content_fit(ContentFit::Cover)
             .border_radius([MEDIA_RADIUS; 4])
-            .into()
-    } else {
-        glyph("image", 20.0, look.fg_subtle)
+            .into(),
+        None => glyph("image", 20.0, look.fg_subtle),
     };
     let well_bg = look.glyph_bg;
     let well_edge = look.card.edge;

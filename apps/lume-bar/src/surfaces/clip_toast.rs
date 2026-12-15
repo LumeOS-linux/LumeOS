@@ -438,7 +438,7 @@ fn thumb(key: Key, path: impl Future<Output = Option<std::path::PathBuf>> + Send
 
 /// The middle square of an RGBA picture, averaged down (or repeated up) to
 /// `side` × `side`.
-fn cover(src: &[u8], w: u32, h: u32, side: u32) -> Option<Vec<u8>> {
+pub(super) fn cover(src: &[u8], w: u32, h: u32, side: u32) -> Option<Vec<u8>> {
     let cut = w.min(h);
     if cut == 0 || side == 0 || src.len() != w as usize * h as usize * 4 {
         return None;

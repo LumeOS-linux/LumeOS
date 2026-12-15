@@ -444,7 +444,13 @@ impl Overlay for Toasts {
         } else {
             Subscription::none()
         };
-        Subscription::batch([state, tick])
+        // A screenshot card's thumbnail decodes off the UI thread: redraw when it lands.
+        let thumbs = if self.toasts.is_empty() {
+            Subscription::none()
+        } else {
+            Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::Nothing)
+        };
+        Subscription::batch([state, tick, thumbs])
     }
 
     fn animating(&self) -> bool {
