@@ -1014,7 +1014,62 @@ pub fn projection_specs(
 
 // ===== I/O =====
 
+/// Maps a `lume-comp` [`lume_wm::WmState`] snapshot into normalized [`Monitor`] entries.
+pub fn monitors_from_wm(state: &lume_wm::WmState) -> Vec<Monitor> {
+    state
+        .outputs
+        .iter()
+        .map(|o| {
+            let description = match (o.make.trim().is_empty(), o.model.trim().is_empty()) {
+                (false, false) => format!("{} {}", o.make.trim(), o.model.trim()),
+                (false, true) => o.make.trim().to_string(),
+                (true, false) => o.model.trim().to_string(),
+                (true, true) => o.name.clone(),
+            };
+            let short_label = label(&o.name, &o.make, &o.model, &description);
+            let scale = snap_scale(if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 });
+            let width = o.width.max(0) as u32;
+            let height = o.height.max(0) as u32;
+            let refresh = if o.refresh_hz.is_finite() && o.refresh_hz > 0.0 { o.refresh_hz } else { 60.0 };
+            let disabled = width == 0 || height == 0;
+            let mode = if disabled {
+                "preferred".to_string()
+            } else {
+                format!("{width}x{height}@{refresh:.2}Hz")
+            };
+            let modes = if disabled { Vec::new() } else { vec![mode.clone()] };
+            Monitor {
+                name: o.name.clone(),
+                description,
+                label: short_label,
+                make: o.make.clone(),
+                model: o.model.clone(),
+                serial: o.serial.clone(),
+                physical_width: 0,
+                physical_height: 0,
+                x: o.x,
+                y: o.y,
+                scale,
+                transform: o.transform.clamp(0, 7) as u8,
+                width,
+                height,
+                refresh,
+                mode,
+                modes,
+                disabled,
+                mirror: None,
+            }
+        })
+        .collect()
+}
+
 async fn read_checked() -> Result<Vec<Monitor>, String> {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+        let state = lume_wm::lume_comp::snapshot()
+            .await
+            .map_err(|e| format!("lume-comp snapshot: {e}"))?;
+        return Ok(monitors_from_wm(&state));
+    }
     // Over the socket, no process: the Displays page re-reads every 2 s while
     // it is on screen (Hyprland emits no event for a mode, scale or mirror
     // change made elsewhere).
@@ -1877,5 +1932,56 @@ mod tests {
         assert_eq!(written, format_monitors_lua(&specs));
         assert_eq!(parse_homes(&written).get("eDP-1"), Some(&(0, 0)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitors_from_wm_maps_lume_comp_outputs() {
+        let wm = lume_wm::WmState {
+            compositor: "lume-comp".into(),
+            outputs: vec![
+                lume_wm::WmOutput {
+                    id: 0,
+                    name: "eDP-1".into(),
+                    make: "BOE".into(),
+                    model: "0x095F".into(),
+                    serial: "S0".into(),
+                    x: 0,
+                    y: 0,
+                    width: 2880,
+                    height: 1800,
+                    refresh_hz: 120.0,
+                    scale: 2.0,
+                    transform: 0,
+                    focused: true,
+                    active_workspace: 1,
+                },
+                lume_wm::WmOutput {
+                    id: 1,
+                    name: "DP-1".into(),
+                    make: "Samsung Electric Company".into(),
+                    model: "U28E590".into(),
+                    serial: "S1".into(),
+                    x: 1440,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                    refresh_hz: 60.0,
+                    scale: 1.5,
+                    transform: 0,
+                    focused: false,
+                    active_workspace: 2,
+                },
+            ],
+            ..Default::default()
+        };
+        let mons = monitors_from_wm(&wm);
+        assert_eq!(mons.len(), 2);
+        assert_eq!(mons[0].label, "Built-in display");
+        assert_eq!(mons[0].mode, "2880x1800@120.00Hz");
+        assert_eq!(mons[0].logical_size(), (1440, 900));
+        assert_eq!(mons[1].label, "Samsung U28E590");
+        assert_eq!(mons[1].x, 1440);
+        assert_eq!(mons[1].mode, "3840x2160@60.00Hz");
+        assert!(!mons[1].disabled);
     }
 }

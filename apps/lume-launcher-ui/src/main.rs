@@ -1796,7 +1796,13 @@ impl Launcher {
             }
             "running" => {
                 if let Some(addr) = &row.address {
-                    let _ = backend::hypr_dispatch(&format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"));
+                    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+                        let _ = lume_wm::lume_comp::send_action_blocking(
+                            lume_wm::WmAction::FocusWindow { id: addr.clone() },
+                        );
+                    } else {
+                        let _ = backend::hypr_dispatch(&format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"));
+                    }
                 }
             }
             "file" => {
@@ -1826,7 +1832,13 @@ impl Launcher {
     fn close_window_row(&mut self, index: usize) -> Task<Message> {
         let Some(row) = self.rows.rows.get(index).cloned() else { return Task::none() };
         if let Some(addr) = &row.address {
-            let _ = backend::hypr_dispatch(&format!("hl.dsp.close({{ window = \"address:{addr}\" }})"));
+            if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+                let _ = lume_wm::lume_comp::send_action_blocking(
+                    lume_wm::WmAction::CloseWindow { id: addr.clone() },
+                );
+            } else {
+                let _ = backend::hypr_dispatch(&format!("hl.dsp.close({{ window = \"address:{addr}\" }})"));
+            }
             self.send_query();
         }
         Task::none()
@@ -2262,6 +2274,13 @@ fn spawn(args: &[&str]) {
 }
 
 fn focused_monitor_metrics() -> Option<(f64, f32)> {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+        let state = lume_wm::lume_comp::snapshot_blocking().ok()?;
+        let o = state.focused_output_ref()?;
+        let scale = if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 };
+        let (_, h) = o.logical_size();
+        return Some((h, scale as f32));
+    }
     let raw = backend::hypr_request("j/monitors").ok()?;
     let list: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let m = list.as_array()?.iter().find(|m| m["focused"].as_bool() == Some(true))?;

@@ -237,8 +237,22 @@ pub fn hypr_request(req: &str) -> std::io::Result<String> {
 }
 
 /// Returns the focused monitor's logical dimensions and scale factor from
-/// Hyprland, falling back to `1920×1080 @ 1.0`.
+/// `lume-comp` (via `lume-wm`) or Hyprland, falling back to `1920×1080 @ 1.0`.
 pub fn focused_monitor() -> MonitorGeometry {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+        if let Ok(state) = lume_wm::lume_comp::snapshot_blocking()
+            && let Some(o) = state.focused_output_ref()
+        {
+            let scale = if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 };
+            let (w, h) = o.logical_size();
+            return MonitorGeometry {
+                width: w as f32,
+                height: h as f32,
+                scale: scale as f32,
+            };
+        }
+        return MonitorGeometry::default();
+    }
     let Ok(raw) = hypr_request("j/monitors") else {
         return MonitorGeometry::default();
     };

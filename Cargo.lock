@@ -5654,6 +5654,7 @@ dependencies = [
  "image",
  "libcosmic",
  "lume-ui",
+ "lume-wm",
  "serde",
  "serde_json",
  "tokio",
@@ -5668,6 +5669,7 @@ dependencies = [
  "lume-settings-core",
  "lume-shell-core",
  "lume-ui",
+ "lume-wm",
  "serde",
  "serde_json",
  "tokio",
@@ -5749,6 +5751,7 @@ dependencies = [
  "libc",
  "log",
  "lume-settings-core",
+ "lume-wm",
  "memmap2 0.9.12",
  "png 0.18.1",
  "rustix 1.1.6",
@@ -5807,6 +5810,16 @@ dependencies = [
  "viewer-config",
  "viewer-core",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "lume-wm"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

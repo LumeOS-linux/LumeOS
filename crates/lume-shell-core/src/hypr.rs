@@ -1,15 +1,22 @@
-//! Hyprland: requests over its socket and the live state of monitors,
-//! workspaces and windows, refreshed on every event of socket2.
+//! Compositor state & actions: talks to Hyprland over its Unix sockets by
+//! default, or seamlessly to `lume-comp` via `lume-wm` when `LUME_COMP_SOCK`
+//! is set or `HYPRLAND_INSTANCE_SIGNATURE` is absent and
+//! `$XDG_RUNTIME_DIR/lume-comp.sock` exists.
 //!
 //! No hyprctl processes: both sockets are read directly.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use serde::Deserialize;
+use lume_wm::{CompositorKind, WmAction, WmState};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
+
+fn is_lume_comp() -> bool {
+    lume_wm::detect_compositor() == CompositorKind::LumeComp
+}
 
 pub(crate) fn socket_dir() -> String {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
@@ -19,6 +26,9 @@ pub(crate) fn socket_dir() -> String {
 
 /// One request (`j/monitors`, `dispatch ...`) and its whole answer.
 pub async fn request(req: &str) -> std::io::Result<String> {
+    if is_lume_comp() {
+        return request_lume_comp(req).await;
+    }
     let mut s = UnixStream::connect(format!("{}/.socket.sock", socket_dir())).await?;
     s.write_all(req.as_bytes()).await?;
     let mut out = String::new();
@@ -26,8 +36,92 @@ pub async fn request(req: &str) -> std::io::Result<String> {
     Ok(out)
 }
 
+async fn request_lume_comp(req: &str) -> std::io::Result<String> {
+    if let Some(expr) = req.strip_prefix("dispatch ") {
+        dispatch_lume_comp(expr).await;
+        return Ok("ok".into());
+    }
+    match req {
+        "j/monitors" | "j/monitors all" => {
+            let wm = lume_wm::lume_comp::snapshot().await?;
+            let state = state_from_wm(&wm);
+            serde_json::to_string(&state.monitors).map_err(std::io::Error::other)
+        }
+        "j/workspaces" => {
+            let wm = lume_wm::lume_comp::snapshot().await?;
+            let mut state = state_from_wm(&wm);
+            state.workspaces.extend(state.specials);
+            serde_json::to_string(&state.workspaces).map_err(std::io::Error::other)
+        }
+        "j/clients" => {
+            let wm = lume_wm::lume_comp::snapshot().await?;
+            let state = state_from_wm(&wm);
+            serde_json::to_string(&state.clients).map_err(std::io::Error::other)
+        }
+        "j/activeworkspace" => {
+            let wm = lume_wm::lume_comp::snapshot().await?;
+            let state = state_from_wm(&wm);
+            let name = state
+                .workspace(state.active)
+                .map(|w| w.name.clone())
+                .unwrap_or_else(|| if state.active > 0 { state.active.to_string() } else { String::new() });
+            serde_json::to_string(&WorkspaceRef { id: state.active, name }).map_err(std::io::Error::other)
+        }
+        "j/activewindow" => {
+            let wm = lume_wm::lume_comp::snapshot().await?;
+            let state = state_from_wm(&wm);
+            match state.clients.into_iter().find(|c| c.focus_history_id == 0) {
+                Some(client) => serde_json::to_string(&client).map_err(std::io::Error::other),
+                None => Ok("{}".into()),
+            }
+        }
+        "j/workspacerules" => Ok("[]".into()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("hypr request `{req}` is not supported on lume-comp"),
+        )),
+    }
+}
+
+async fn dispatch_lume_comp(expr: &str) {
+    let Some(mut action) = parse_lua_dispatch(expr) else {
+        log::debug!("lume-comp ignoring unsupported dispatch expression: {expr}");
+        return;
+    };
+    // Resolve implicit focused window target when Lua omitted an explicit address.
+    let needs_focused = match &action {
+        WmAction::CloseWindow { id }
+        | WmAction::MinimizeWindow { id }
+        | WmAction::ToggleFloat { id }
+        | WmAction::ToggleFullscreen { id } => id.is_empty(),
+        _ => false,
+    };
+    if needs_focused
+        && let Ok(wm) = lume_wm::lume_comp::snapshot().await
+        && let Some(focused) = wm.focused_window.filter(|s| !s.is_empty()).or_else(|| {
+            wm.windows.iter().find(|w| w.focused).map(|w| w.id.clone())
+        })
+    {
+        match &mut action {
+            WmAction::CloseWindow { id }
+            | WmAction::MinimizeWindow { id }
+            | WmAction::ToggleFloat { id }
+            | WmAction::ToggleFullscreen { id } => *id = focused,
+            _ => {}
+        }
+    }
+    if let Err(err) = lume_wm::lume_comp::send_action(action).await {
+        log::warn!("lume-comp dispatch failed: {err}");
+    }
+}
+
 /// A dispatch: Hyprland 0.57 takes a Lua expression (`hl.dsp.focus({ workspace = 3 })`).
+/// On `lume-comp`, common Lua expressions are translated into [`WmAction`]s.
 pub async fn dispatch(expr: &str) {
+    if is_lume_comp() {
+        dispatch_lume_comp(expr).await;
+        return;
+    }
     if let Err(err) = request(&format!("dispatch {expr}")).await {
         log::warn!("hyprland dispatch failed: {err}");
     }
@@ -35,11 +129,25 @@ pub async fn dispatch(expr: &str) {
 
 /// Focuses a workspace by number.
 pub async fn focus_workspace(id: i32) {
+    if is_lume_comp() {
+        if let Err(err) = lume_wm::lume_comp::send_action(WmAction::FocusWorkspace { id }).await {
+            log::warn!("lume-comp focus_workspace({id}) failed: {err}");
+        }
+        return;
+    }
     dispatch(&format!("hl.dsp.focus({{ workspace = {id} }})")).await;
 }
 
-/// Focuses (and raises) a window by address ("0x...").
+/// Focuses (and raises) a window by address ("0x..." or `lume-comp` window id).
 pub async fn focus_window(address: &str) {
+    if is_lume_comp() {
+        if let Err(err) =
+            lume_wm::lume_comp::send_action(WmAction::FocusWindow { id: address.to_string() }).await
+        {
+            log::warn!("lume-comp focus_window({address}) failed: {err}");
+        }
+        return;
+    }
     dispatch(&format!("hl.dsp.focus({{ window = \"address:{address}\" }})")).await;
 }
 
@@ -47,12 +155,20 @@ pub async fn focus_window(address: &str) {
 /// workspace (special:min<N>) when there, then focused and raised, in one
 /// dispatch (two would race on the socket).
 pub async fn raise_window(address: &str, workspace: &str) {
+    if is_lume_comp() {
+        focus_window(address).await;
+        return;
+    }
     dispatch(&format!("function() {} end", raise_lua(address, workspace))).await;
 }
 
 /// `raise_window` with the pointer left where it is, whatever the config
 /// says of warping: the dock's clicks.
 pub async fn raise_window_in_place(address: &str, workspace: &str) {
+    if is_lume_comp() {
+        focus_window(address).await;
+        return;
+    }
     dispatch(&in_place_lua(&raise_lua(address, workspace))).await;
 }
 
@@ -84,7 +200,7 @@ fn raise_lua(address: &str, workspace: &str) -> String {
     )
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Monitor {
     #[serde(default, deserialize_with = "null_as_default")]
     pub id: i32,
@@ -150,7 +266,7 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceRef {
     #[serde(default, deserialize_with = "null_as_default")]
     pub id: i32,
@@ -158,7 +274,7 @@ pub struct WorkspaceRef {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
     #[serde(default, deserialize_with = "null_as_default")]
     pub id: i32,
@@ -173,7 +289,7 @@ pub struct Workspace {
     pub last_window: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Client {
     pub address: String,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -325,9 +441,268 @@ pub async fn cursor() -> Option<(i32, i32)> {
 /// The windows now, titles included (the bar's state reads them again only
 /// on the events that change what it shows; a title change is not one).
 pub async fn clients() -> Vec<Client> {
+    if is_lume_comp() {
+        return match lume_wm::lume_comp::snapshot().await {
+            Ok(wm) => state_from_wm(&wm).clients,
+            Err(err) => {
+                log::warn!("lume-comp clients snapshot failed: {err}");
+                Vec::new()
+            }
+        };
+    }
     let Ok(out) = request("j/clients").await else { return Vec::new() };
     let all: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap_or_default();
     all.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()
+}
+
+/// Maps a [`WmState`] snapshot from `lume-comp` into [`State`] preserving the
+/// exact field semantics expected by `lume-bar`, Dock, Topbar, Workspaces,
+/// Overview, and Switcher.
+pub fn state_from_wm(wm: &WmState) -> State {
+    let ws_name = |id: i32| -> String {
+        wm.workspaces
+            .iter()
+            .find(|w| w.id == id && !w.name.is_empty())
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| if id > 0 { id.to_string() } else { String::new() })
+    };
+
+    let output_id = |name: &str| -> i32 {
+        wm.outputs.iter().find(|o| o.name == name).map(|o| o.id).unwrap_or(0)
+    };
+
+    let any_output_focused = wm.outputs.iter().any(|o| o.focused);
+    let monitors: Vec<Monitor> = wm
+        .outputs
+        .iter()
+        .map(|o| {
+            let description = match (o.make.trim().is_empty(), o.model.trim().is_empty()) {
+                (false, false) => format!("{} {}", o.make.trim(), o.model.trim()),
+                (false, true) => o.make.trim().to_string(),
+                (true, false) => o.model.trim().to_string(),
+                (true, true) => o.name.clone(),
+            };
+            let focused =
+                o.focused || (!any_output_focused && !wm.focused_output.is_empty() && o.name == wm.focused_output);
+            Monitor {
+                id: o.id,
+                name: o.name.clone(),
+                description,
+                x: o.x,
+                y: o.y,
+                width: o.width,
+                height: o.height,
+                scale: if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 },
+                transform: o.transform,
+                reserved: [0; 4],
+                focused,
+                active_workspace: WorkspaceRef {
+                    id: o.active_workspace,
+                    name: ws_name(o.active_workspace),
+                },
+                model: o.model.clone(),
+                refresh: o.refresh_hz,
+                make: o.make.clone(),
+                special_workspace: WorkspaceRef::default(),
+            }
+        })
+        .collect();
+
+    let mut next_history_id = 1i32;
+    let clients: Vec<Client> = wm
+        .windows
+        .iter()
+        .map(|w| {
+            let is_focused = !w.minimized
+                && (w.focused || wm.focused_window.as_deref() == Some(w.id.as_str()));
+            let focus_history_id = if is_focused {
+                0
+            } else {
+                let id = next_history_id;
+                next_history_id += 1;
+                id
+            };
+            let workspace = if w.minimized {
+                WorkspaceRef { id: 0, name: format!("special:min{}", w.workspace_id) }
+            } else {
+                WorkspaceRef { id: w.workspace_id, name: ws_name(w.workspace_id) }
+            };
+            Client {
+                address: w.id.clone(),
+                class: w.app_id.clone(),
+                title: w.title.clone(),
+                workspace,
+                at: [w.x, w.y],
+                size: [w.width, w.height],
+                floating: w.floating,
+                pinned: false,
+                monitor: output_id(&w.output),
+                mapped: true,
+                hidden: w.minimized,
+                focus_history_id,
+            }
+        })
+        .collect();
+
+    let mut workspaces: Vec<Workspace> = wm
+        .workspaces
+        .iter()
+        .map(|ws| {
+            let name = if ws.name.is_empty() { ws.id.to_string() } else { ws.name.clone() };
+            let last_window = wm
+                .windows
+                .iter()
+                .find(|w| w.workspace_id == ws.id && !w.minimized && w.focused)
+                .or_else(|| wm.windows.iter().find(|w| w.workspace_id == ws.id && !w.minimized))
+                .map(|w| w.id.clone())
+                .unwrap_or_else(|| "0x0".to_string());
+            Workspace {
+                id: ws.id,
+                name,
+                monitor: ws.output.clone(),
+                windows: ws.windows.max(0) as u32,
+                last_window,
+            }
+        })
+        .collect();
+    let specials: Vec<Workspace> =
+        workspaces.iter().filter(|w| w.name.starts_with("special:")).cloned().collect();
+    workspaces.retain(|w| w.id > 0);
+
+    let active = monitors
+        .iter()
+        .find(|m| m.focused && m.active_workspace.id > 0)
+        .map(|m| m.active_workspace.id)
+        .or_else(|| wm.workspaces.iter().find(|w| w.active && w.id > 0).map(|w| w.id))
+        .or_else(|| monitors.first().map(|m| m.active_workspace.id).filter(|&id| id > 0))
+        .unwrap_or(-1);
+
+    let homes: BTreeMap<i32, String> = wm
+        .workspaces
+        .iter()
+        .filter(|w| w.id > 0 && !w.output.is_empty())
+        .map(|w| (w.id, w.output.clone()))
+        .collect();
+
+    State { monitors, workspaces, specials, clients, active, homes }
+}
+
+/// Translates common Hyprland Lua dispatch expressions used by the Dock,
+/// window menu, overview, and keybinds into [`WmAction`]s for `lume-comp`.
+pub fn parse_lua_dispatch(expr: &str) -> Option<WmAction> {
+    let trimmed = expr.trim();
+
+    if let Some(idx) = trimmed.find("hl.dsp.exec_cmd(") {
+        let rest = &trimmed[idx + "hl.dsp.exec_cmd(".len()..];
+        let cmd = extract_lua_string(rest)?;
+        return Some(WmAction::Exec { cmd });
+    }
+
+    if trimmed.contains("hl.dsp.window.close(") || trimmed.contains("hl.dsp.close(") {
+        let id = extract_window_address(trimmed).unwrap_or_default();
+        return Some(WmAction::CloseWindow { id });
+    }
+
+    if trimmed.contains("MinimizeWindow(")
+        || (trimmed.contains("hl.dsp.window.move(") && trimmed.contains("special:min"))
+    {
+        let id = extract_window_address(trimmed).unwrap_or_default();
+        return Some(WmAction::MinimizeWindow { id });
+    }
+
+    if trimmed.contains("hl.dsp.window.fullscreen(") {
+        let id = extract_window_address(trimmed).unwrap_or_default();
+        return Some(WmAction::ToggleFullscreen { id });
+    }
+
+    if trimmed.contains("hl.dsp.window.float(") || trimmed.contains("FloatToggle(") {
+        let id = extract_window_address(trimmed).unwrap_or_default();
+        return Some(WmAction::ToggleFloat { id });
+    }
+
+    if trimmed.contains("hl.dsp.focus(") {
+        if let Some(id) = extract_window_address(trimmed) {
+            return Some(WmAction::FocusWindow { id });
+        }
+        if let Some(id) = extract_workspace_id(trimmed) {
+            return Some(WmAction::FocusWorkspace { id });
+        }
+    }
+
+    None
+}
+
+fn extract_lua_string(s: &str) -> Option<String> {
+    let rest = s.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = rest[quote.len_utf8()..].chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                other => out.push(other),
+            }
+        } else if ch == quote {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_window_address(expr: &str) -> Option<String> {
+    for marker in ["\"address:", "'address:"] {
+        if let Some(idx) = expr.find(marker) {
+            let quote = marker.as_bytes()[0] as char;
+            let rest = &expr[idx + marker.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_workspace_id(expr: &str) -> Option<i32> {
+    let bytes = expr.as_bytes();
+    let key = "workspace";
+    let mut start = 0;
+    while let Some(rel) = expr[start..].find(key) {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let after = idx + key.len();
+        if prev_ok {
+            let rest = expr[after..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start().trim_start_matches(['"', '\'']);
+                let num_len = rest
+                    .bytes()
+                    .enumerate()
+                    .take_while(|&(i, b)| b.is_ascii_digit() || (i == 0 && b == b'-'))
+                    .count();
+                if num_len > 0
+                    && let Ok(id) = rest[..num_len].parse::<i32>()
+                {
+                    return Some(id);
+                }
+            }
+        }
+        start = after;
+    }
+    None
 }
 
 async fn read_state() -> std::io::Result<State> {
@@ -365,8 +740,34 @@ async fn read_state() -> std::io::Result<State> {
 }
 
 /// Starts the watcher: the state now, then again after every burst of
-/// events (coalesced over 12 ms). Reconnects when Hyprland goes away.
+/// events (coalesced over 12 ms). Reconnects when the compositor goes away.
 pub fn spawn() -> watch::Receiver<State> {
+    if is_lume_comp() {
+        let (tx, rx) = watch::channel(State::default());
+        let mut wm_rx = lume_wm::lume_comp::subscribe();
+        tokio::spawn(async move {
+            {
+                let initial = wm_rx.borrow().clone();
+                if !initial.compositor.is_empty() || !initial.outputs.is_empty() {
+                    publish(&tx, state_from_wm(&initial));
+                }
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    res = wm_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let wm = wm_rx.borrow_and_update().clone();
+                        publish(&tx, state_from_wm(&wm));
+                    }
+                }
+            }
+        });
+        return rx;
+    }
+
     let (tx, rx) = watch::channel(State::default());
     tokio::spawn(async move {
         loop {
@@ -467,5 +868,125 @@ mod null_id_tests {
         assert_eq!(eighth.logical_size(), (1152.0, 2048.0));
         let qhd = Monitor { width: 2560, height: 1440, scale: 1.5, transform: 0, ..Default::default() };
         assert_eq!(qhd.logical_size(), (1707.0, 960.0));
+    }
+
+    #[test]
+    fn state_from_wm_maps_outputs_workspaces_clients_and_minimized() {
+        let wm = WmState {
+            compositor: "lume-comp".into(),
+            outputs: vec![lume_wm::WmOutput {
+                id: 1,
+                name: "eDP-1".into(),
+                make: "BOE".into(),
+                model: "NV140".into(),
+                serial: "S1".into(),
+                x: 0,
+                y: 0,
+                width: 2880,
+                height: 1800,
+                refresh_hz: 120.0,
+                scale: 2.0,
+                transform: 0,
+                focused: true,
+                active_workspace: 2,
+            }],
+            workspaces: vec![
+                lume_wm::WmWorkspace { id: 1, name: "1".into(), output: "eDP-1".into(), active: false, windows: 1 },
+                lume_wm::WmWorkspace { id: 2, name: "2".into(), output: "eDP-1".into(), active: true, windows: 2 },
+            ],
+            windows: vec![
+                lume_wm::WmWindow {
+                    id: "w-1".into(),
+                    app_id: "kitty".into(),
+                    title: "shell".into(),
+                    workspace_id: 2,
+                    output: "eDP-1".into(),
+                    x: 10,
+                    y: 20,
+                    width: 800,
+                    height: 600,
+                    focused: true,
+                    floating: false,
+                    fullscreen: false,
+                    minimized: false,
+                },
+                lume_wm::WmWindow {
+                    id: "w-2".into(),
+                    app_id: "firefox".into(),
+                    title: "Browser".into(),
+                    workspace_id: 2,
+                    output: "eDP-1".into(),
+                    x: 50,
+                    y: 60,
+                    width: 1000,
+                    height: 700,
+                    focused: false,
+                    floating: true,
+                    fullscreen: false,
+                    minimized: true,
+                },
+            ],
+            focused_output: "eDP-1".into(),
+            focused_window: Some("w-1".into()),
+        };
+
+        let st = state_from_wm(&wm);
+        assert_eq!(st.active, 2);
+        assert_eq!(st.monitors.len(), 1);
+        assert!(st.monitors[0].focused);
+        assert_eq!(st.monitors[0].active_workspace.id, 2);
+        assert_eq!(st.homes.get(&1).map(String::as_str), Some("eDP-1"));
+        assert_eq!(st.homes.get(&2).map(String::as_str), Some("eDP-1"));
+        assert_eq!(st.clients.len(), 2);
+        assert_eq!(st.clients[0].focus_history_id, 0);
+        assert_eq!(st.clients[0].workspace.id, 2);
+        assert!(st.clients[0].mapped && !st.clients[0].hidden);
+        assert!(st.clients[1].focus_history_id > 0);
+        assert_eq!(st.clients[1].workspace.name, "special:min2");
+        assert!(st.clients[1].hidden);
+        let ws2 = st.windows_of(2);
+        assert_eq!(ws2.len(), 2);
+        assert!(!ws2[0].1);
+        assert!(ws2[1].1);
+    }
+
+    #[test]
+    fn parse_lua_dispatch_translates_common_expressions() {
+        assert_eq!(
+            parse_lua_dispatch(r#"hl.dsp.exec_cmd("kitty --title \"hi\"")"#),
+            Some(WmAction::Exec { cmd: r#"kitty --title "hi""#.into() })
+        );
+        assert_eq!(
+            parse_lua_dispatch("hl.dsp.exec_cmd('/usr/bin/lume-settings')"),
+            Some(WmAction::Exec { cmd: "/usr/bin/lume-settings".into() })
+        );
+        assert_eq!(
+            parse_lua_dispatch("hl.dsp.focus({ workspace = 4 })"),
+            Some(WmAction::FocusWorkspace { id: 4 })
+        );
+        assert_eq!(
+            parse_lua_dispatch(r#"hl.dsp.focus({ window = "address:0xabc" })"#),
+            Some(WmAction::FocusWindow { id: "0xabc".into() })
+        );
+        assert_eq!(
+            parse_lua_dispatch("hl.dsp.window.close()"),
+            Some(WmAction::CloseWindow { id: String::new() })
+        );
+        assert_eq!(
+            parse_lua_dispatch(r#"function() hl.dispatch(hl.dsp.window.close({ window = "address:win-7" })) end"#),
+            Some(WmAction::CloseWindow { id: "win-7".into() })
+        );
+        assert_eq!(
+            parse_lua_dispatch(r#"function() hl.dispatch(hl.dsp.focus({ window = "address:win-7" })) hl.dispatch(hl.dsp.window.fullscreen()) end"#),
+            Some(WmAction::ToggleFullscreen { id: "win-7".into() })
+        );
+        assert_eq!(
+            parse_lua_dispatch(r#"function() hl.dispatch(hl.dsp.focus({ window = "address:win-7" })) if FloatToggle then FloatToggle() else hl.dispatch(hl.dsp.window.float({ action = "toggle" })) end end"#),
+            Some(WmAction::ToggleFloat { id: "win-7".into() })
+        );
+        assert_eq!(
+            parse_lua_dispatch(r#"function() if MinimizeWindow then MinimizeWindow("address:win-7") else hl.dispatch(hl.dsp.window.move({ workspace = "special:min3", follow = false, window = "address:win-7" })) end end"#),
+            Some(WmAction::MinimizeWindow { id: "win-7".into() })
+        );
     }
 }
