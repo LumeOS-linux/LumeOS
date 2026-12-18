@@ -98,11 +98,157 @@ pub fn eval_request(path: &[&str], key: &str, literal: &str) -> String {
 }
 
 pub fn eval_input(key: &str, literal: &str) -> String {
+    #[cfg(not(test))]
+    forward_kv_if_lume_comp(&["input"], key, literal);
     eval_request(&["input"], key, literal)
 }
 
 pub fn eval_touchpad(key: &str, literal: &str) -> String {
+    #[cfg(not(test))]
+    forward_kv_if_lume_comp(&["input", "touchpad"], key, literal);
     eval_request(&["input", "touchpad"], key, literal)
+}
+
+fn parse_lua_string_literal(literal: &str) -> Option<String> {
+    let trimmed = literal.trim();
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn parse_lua_bool_literal(literal: &str) -> Option<bool> {
+    match literal.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Converts a single Hyprland input/touchpad key-literal pair into a
+/// `lume-comp` [`lume_wm::WmAction::SetInput`] action when supported.
+pub fn set_input_action_from_kv(path: &[&str], key: &str, literal: &str) -> Option<lume_wm::WmAction> {
+    let mut kb_layout = None;
+    let mut kb_variant = None;
+    let mut natural_scroll = None;
+    let mut tap_to_click = None;
+    let mut accel_speed = None;
+
+    match (path, key) {
+        (["input"], "kb_layout") => {
+            kb_layout = parse_lua_string_literal(literal).filter(|s| !s.is_empty());
+        }
+        (["input"], "kb_variant") => {
+            kb_variant = parse_lua_string_literal(literal);
+        }
+        (["input"], "sensitivity") => {
+            accel_speed = literal
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(round_sensitivity);
+        }
+        (["input", "touchpad"], "natural_scroll") => {
+            natural_scroll = parse_lua_bool_literal(literal);
+        }
+        (["input", "touchpad"], "tap_to_click") => {
+            tap_to_click = parse_lua_bool_literal(literal);
+        }
+        _ => return None,
+    }
+
+    if kb_layout.is_none()
+        && kb_variant.is_none()
+        && natural_scroll.is_none()
+        && tap_to_click.is_none()
+        && accel_speed.is_none()
+    {
+        return None;
+    }
+
+    Some(lume_wm::WmAction::SetInput {
+        kb_layout,
+        kb_variant,
+        natural_scroll,
+        tap_to_click,
+        accel_speed,
+    })
+}
+
+/// Converts sparse `hypr_input` overrides from `settings.json` into a
+/// `lume-comp` [`lume_wm::WmAction::SetInput`] action when any supported
+/// field is present.
+pub fn set_input_action_from_overrides(stored: &Map<String, Value>) -> Option<lume_wm::WmAction> {
+    let kb_layout = stored
+        .get("kbLayout")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let kb_variant = stored
+        .get("kbVariant")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_string);
+    let natural_scroll = stored.get("naturalScroll").and_then(Value::as_bool);
+    let tap_to_click = stored.get("tapToClick").and_then(Value::as_bool);
+    let accel_speed = stored
+        .get("sensitivity")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(round_sensitivity);
+
+    if kb_layout.is_none()
+        && kb_variant.is_none()
+        && natural_scroll.is_none()
+        && tap_to_click.is_none()
+        && accel_speed.is_none()
+    {
+        return None;
+    }
+
+    Some(lume_wm::WmAction::SetInput {
+        kb_layout,
+        kb_variant,
+        natural_scroll,
+        tap_to_click,
+        accel_speed,
+    })
+}
+
+/// Sends a live `SetInput` action to `lume-comp` synchronously.
+pub fn send_lume_comp_input(action: lume_wm::WmAction) -> std::io::Result<()> {
+    lume_wm::lume_comp::send_action_blocking(action)
+}
+
+#[cfg(not(test))]
+fn forward_kv_if_lume_comp(path: &[&str], key: &str, literal: &str) {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp
+        && let Some(action) = set_input_action_from_kv(path, key, literal)
+        && let Err(err) = send_lume_comp_input(action)
+    {
+        log::warn!("lume-comp set_input ({key}): {err}");
+    }
+}
+
+#[cfg(not(test))]
+fn forward_overrides_if_lume_comp(stored: &Map<String, Value>) {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp
+        && let Some(action) = set_input_action_from_overrides(stored)
+        && let Err(err) = send_lume_comp_input(action)
+    {
+        log::warn!("lume-comp set_input overrides: {err}");
+    }
 }
 
 fn value_i64(v: &Value) -> Option<i64> {
@@ -111,8 +257,12 @@ fn value_i64(v: &Value) -> Option<i64> {
 
 /// Builds a single `eval hl.config({input={...}})` for all sparse Keyboard,
 /// Mouse and Touchpad overrides stored in `settings.json` (`hypr_input`).
-/// Returns `None` when no valid override is present.
+/// On `lume-comp`, also forwards live keyboard/touchpad/pointer updates via
+/// `WmAction::SetInput`. Returns `None` when no valid override is present.
 pub fn eval_overrides(stored: &Map<String, Value>) -> Option<String> {
+    #[cfg(not(test))]
+    forward_overrides_if_lume_comp(stored);
+
     let mut input = Vec::new();
     let mut touchpad = Vec::new();
 
@@ -362,5 +512,80 @@ hl.config({
                 "eval hl.config({input={kb_layout=\"br\",repeat_rate=100,repeat_delay=200,numlock_by_default=true,sensitivity=-0.3,accel_profile=\"flat\",left_handed=false,touchpad={tap_to_click=true,natural_scroll=true,disable_while_typing=false}}})"
             )
         );
+    }
+
+    #[test]
+    fn lume_comp_set_input_mapping() {
+        use serde_json::json;
+
+        assert_eq!(
+            set_input_action_from_kv(&["input"], "kb_layout", "\"br\""),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: Some("br".into()),
+                kb_variant: None,
+                natural_scroll: None,
+                tap_to_click: None,
+                accel_speed: None,
+            })
+        );
+        assert_eq!(
+            set_input_action_from_kv(&["input"], "kb_variant", "\"abnt2\""),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: Some("abnt2".into()),
+                natural_scroll: None,
+                tap_to_click: None,
+                accel_speed: None,
+            })
+        );
+        assert_eq!(
+            set_input_action_from_kv(&["input"], "sensitivity", "-0.34"),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                natural_scroll: None,
+                tap_to_click: None,
+                accel_speed: Some(-0.3),
+            })
+        );
+        assert_eq!(
+            set_input_action_from_kv(&["input", "touchpad"], "natural_scroll", "true"),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                natural_scroll: Some(true),
+                tap_to_click: None,
+                accel_speed: None,
+            })
+        );
+        assert_eq!(
+            set_input_action_from_kv(&["input", "touchpad"], "tap_to_click", "false"),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                natural_scroll: None,
+                tap_to_click: Some(false),
+                accel_speed: None,
+            })
+        );
+        assert_eq!(set_input_action_from_kv(&["input"], "repeat_rate", "25"), None);
+
+        let mut stored = Map::new();
+        stored.insert("kbLayout".into(), json!("us"));
+        stored.insert("kbVariant".into(), json!("intl"));
+        stored.insert("naturalScroll".into(), json!(true));
+        stored.insert("tapToClick".into(), json!(true));
+        stored.insert("sensitivity".into(), json!(0.4));
+        assert_eq!(
+            set_input_action_from_overrides(&stored),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: Some("us".into()),
+                kb_variant: Some("intl".into()),
+                natural_scroll: Some(true),
+                tap_to_click: Some(true),
+                accel_speed: Some(0.4),
+            })
+        );
+        assert_eq!(set_input_action_from_overrides(&Map::new()), None);
     }
 }

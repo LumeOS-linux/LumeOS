@@ -3,10 +3,12 @@
 //! their activation.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::sync::watch;
+use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
 
 use crate::hypr::publish;
@@ -14,6 +16,7 @@ use crate::hypr::publish;
 pub use crate::dbusmenu::{MenuEntry, find_quit, menu, menu_click, menu_label, quit_app};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ITEM: &str = "org.kde.StatusNotifierItem";
 const MOUSELESS_ID: &str = "net.sonuscape.mouseless";
 
@@ -225,15 +228,204 @@ async fn read_item(conn: &zbus::Connection, entry: &str) -> Option<Item> {
     })
 }
 
-async fn read(conn: &zbus::Connection) -> State {
+// ---------------------------------------------------------------------------
+// Built-in org.kde.StatusNotifierWatcher host
+
+#[derive(Default)]
+struct WatcherState {
+    /// `(entry, sender_unique_name)` where `entry` is `<bus_name><object_path>`.
+    items: Vec<(String, String)>,
+    /// Registered host identifiers (seeded with our own bar host).
+    hosts: Vec<String>,
+}
+
+fn normalize_sni_entry(service: &str, sender: Option<&str>) -> Option<String> {
+    let service = service.trim();
+    if service.is_empty() {
+        return None;
+    }
+    if service.starts_with('/') {
+        let sender = sender.map(str::trim).filter(|s| !s.is_empty())?;
+        Some(format!("{sender}{service}"))
+    } else if service.contains('/') {
+        Some(service.to_string())
+    } else {
+        Some(format!("{service}/StatusNotifierItem"))
+    }
+}
+
+impl WatcherState {
+    fn register_item(&mut self, service: &str, sender: Option<&str>) -> Option<String> {
+        let entry = normalize_sni_entry(service, sender)?;
+        if self.items.iter().any(|(e, _)| e == &entry) {
+            return None;
+        }
+        let owner = sender.unwrap_or_default().to_string();
+        self.items.push((entry.clone(), owner));
+        Some(entry)
+    }
+
+    fn register_host(&mut self, service: &str) -> bool {
+        let service = service.trim();
+        if service.is_empty() {
+            return false;
+        }
+        if !self.hosts.iter().any(|h| h == service) {
+            self.hosts.push(service.to_string());
+        }
+        true
+    }
+
+    fn remove_owner(&mut self, vanished: &str) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.items.retain(|(entry, sender)| {
+            let (svc, _) = split(entry);
+            let gone = svc == vanished || (!sender.is_empty() && sender == vanished);
+            if gone {
+                removed.push(entry.clone());
+            }
+            !gone
+        });
+        self.hosts.retain(|h| h != vanished);
+        removed
+    }
+
+    fn item_entries(&self) -> Vec<String> {
+        self.items.iter().map(|(e, _)| e.clone()).collect()
+    }
+
+    fn has_host(&self) -> bool {
+        !self.hosts.is_empty()
+    }
+}
+
+struct LumeSniWatcher {
+    state: Arc<Mutex<WatcherState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+impl LumeSniWatcher {
+    #[zbus(name = "RegisterStatusNotifierItem")]
+    async fn register_status_notifier_item(
+        &self,
+        service: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = header.sender().map(|s| s.as_str());
+        let added = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.register_item(service, sender)
+        };
+        if let Some(entry) = added {
+            let _ = Self::status_notifier_item_registered(&emitter, &entry).await;
+            let _ = self.registered_status_notifier_items_changed(&emitter).await;
+            self.notify.notify_one();
+        }
+        Ok(())
+    }
+
+    #[zbus(name = "RegisterStatusNotifierHost")]
+    async fn register_status_notifier_host(
+        &self,
+        service: &str,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let ok = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.register_host(service)
+        };
+        if ok {
+            let _ = Self::status_notifier_host_registered(&emitter).await;
+            let _ = self.is_status_notifier_host_registered_changed(&emitter).await;
+        }
+        Ok(())
+    }
+
+    #[zbus(property, name = "RegisteredStatusNotifierItems")]
+    async fn registered_status_notifier_items(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.item_entries()
+    }
+
+    #[zbus(property, name = "IsStatusNotifierHostRegistered")]
+    async fn is_status_notifier_host_registered(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.has_host()
+    }
+
+    #[zbus(property, name = "ProtocolVersion")]
+    async fn protocol_version(&self) -> i32 {
+        0
+    }
+
+    #[zbus(signal, name = "StatusNotifierItemRegistered")]
+    async fn status_notifier_item_registered(emitter: &SignalEmitter<'_>, service: &str) -> zbus::Result<()>;
+
+    #[zbus(signal, name = "StatusNotifierItemUnregistered")]
+    async fn status_notifier_item_unregistered(emitter: &SignalEmitter<'_>, service: &str) -> zbus::Result<()>;
+
+    #[zbus(signal, name = "StatusNotifierHostRegistered")]
+    async fn status_notifier_host_registered(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+async fn try_host_watcher(
+    conn: &zbus::Connection,
+) -> Option<(Arc<Mutex<WatcherState>>, Arc<tokio::sync::Notify>)> {
+    let state = Arc::new(Mutex::new(WatcherState::default()));
+    {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let host_name = conn
+            .unique_name()
+            .map(|n| n.as_str().to_string())
+            .unwrap_or_else(|| "org.lumeos.StatusNotifierHost".to_string());
+        st.register_host(&host_name);
+    }
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let iface = LumeSniWatcher { state: Arc::clone(&state), notify: Arc::clone(&notify) };
+
+    if let Err(err) = conn.object_server().at(WATCHER_PATH, iface).await {
+        log::debug!("tray: failed to export built-in StatusNotifierWatcher: {err}");
+        return None;
+    }
+
+    let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
+    match conn.request_name_with_flags(WATCHER, flags).await {
+        Ok(zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner) => {
+            log::info!("tray: hosting built-in {WATCHER}");
+            Some((state, notify))
+        }
+        Ok(_) => {
+            // Another watcher (e.g. Waybar or Quickshell) already owns the name.
+            let _ = conn.object_server().remove::<LumeSniWatcher, _>(WATCHER_PATH).await;
+            let host_name = conn
+                .unique_name()
+                .map(|n| n.as_str().to_string())
+                .unwrap_or_else(|| "org.lumeos.StatusNotifierHost".to_string());
+            let _ = conn
+                .call_method(
+                    Some(WATCHER),
+                    WATCHER_PATH,
+                    Some(WATCHER),
+                    "RegisterStatusNotifierHost",
+                    &(host_name,),
+                )
+                .await;
+            None
+        }
+        Err(err) => {
+            log::debug!("tray: could not claim {WATCHER} ({err}); using client mode");
+            let _ = conn.object_server().remove::<LumeSniWatcher, _>(WATCHER_PATH).await;
+            None
+        }
+    }
+}
+
+async fn read_entries(conn: &zbus::Connection, entries: Vec<String>) -> State {
     let mouseless = probe_mouseless();
-    let w = crate::dbus::props(conn, WATCHER, "/StatusNotifierWatcher", WATCHER).await;
-    let Some(list) = w.get("RegisteredStatusNotifierItems").and_then(|v| Vec::<String>::try_from(v.try_clone().ok()?).ok())
-    else {
-        return State { watcher: false, items: Vec::new(), mouseless };
-    };
     let mut items = Vec::new();
-    for entry in list {
+    for entry in entries {
         if let Some(item) = read_item(conn, &entry).await
             && item.status != "Passive"
         {
@@ -241,6 +433,28 @@ async fn read(conn: &zbus::Connection) -> State {
         }
     }
     State { watcher: true, items, mouseless }
+}
+
+async fn read(conn: &zbus::Connection) -> State {
+    let mouseless = probe_mouseless();
+    let w = crate::dbus::props(conn, WATCHER, WATCHER_PATH, WATCHER).await;
+    let Some(list) = w.get("RegisteredStatusNotifierItems").and_then(|v| Vec::<String>::try_from(v.try_clone().ok()?).ok())
+    else {
+        return State { watcher: false, items: Vec::new(), mouseless };
+    };
+    read_entries(conn, list).await
+}
+
+async fn read_current(
+    conn: &zbus::Connection,
+    hosted: Option<&Arc<Mutex<WatcherState>>>,
+) -> State {
+    if let Some(st) = hosted {
+        let entries = st.lock().unwrap_or_else(|e| e.into_inner()).item_entries();
+        read_entries(conn, entries).await
+    } else {
+        read(conn).await
+    }
 }
 
 /// Wakes on flatpak instances starting or stopping: inotify on
@@ -303,7 +517,20 @@ pub fn spawn() -> watch::Receiver<State> {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             };
-            publish(&tx, read(&conn).await);
+            let hosted = try_host_watcher(&conn).await;
+            let hosted_state = hosted.as_ref().map(|(s, _)| Arc::clone(s));
+            let hosted_notify = hosted.as_ref().map(|(_, n)| Arc::clone(n));
+
+            let mut name_owner_stream = if hosted_state.is_some() {
+                match zbus::fdo::DBusProxy::new(&conn).await {
+                    Ok(dbus) => dbus.receive_name_owner_changed().await.ok(),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            publish(&tx, read_current(&conn, hosted_state.as_ref()).await);
             // The watcher's (un)registrations and the items' New* signals.
             let rules = [
                 zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(WATCHER).map(|r| r.build()),
@@ -326,11 +553,51 @@ pub fn spawn() -> watch::Receiver<State> {
                         if m.is_none() { break; }
                         // Let a burst (icon + title + status) land.
                         while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(80), all.next()).await {}
-                        publish(&tx, read(&conn).await);
+                        publish(&tx, read_current(&conn, hosted_state.as_ref()).await);
+                    }
+                    _ = async {
+                        if let Some(ref notify) = hosted_notify {
+                            notify.notified().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        publish(&tx, read_current(&conn, hosted_state.as_ref()).await);
+                    }
+                    noc = async {
+                        if let Some(ref mut stream) = name_owner_stream {
+                            stream.next().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        let Some(sig) = noc else {
+                            name_owner_stream = None;
+                            continue;
+                        };
+                        if let Ok(args) = sig.args()
+                            && args.new_owner().is_none()
+                            && let Some(ref st) = hosted_state
+                        {
+                            let vanished = args.name().as_str();
+                            let removed = st.lock().unwrap_or_else(|e| e.into_inner()).remove_owner(vanished);
+                            if !removed.is_empty() {
+                                if let Ok(emitter) = SignalEmitter::new(&conn, WATCHER_PATH) {
+                                    for entry in &removed {
+                                        let _ = LumeSniWatcher::status_notifier_item_unregistered(&emitter, entry).await;
+                                    }
+                                    if let Ok(iface_ref) = conn.object_server().interface::<_, LumeSniWatcher>(WATCHER_PATH).await {
+                                        let _ = iface_ref.get().await.registered_status_notifier_items_changed(&emitter).await;
+                                    }
+                                }
+                                publish(&tx, read_current(&conn, hosted_state.as_ref()).await);
+                            }
+                        }
                     }
                     _ = retry.tick() => {
                         if !tx.borrow().watcher {
-                            publish(&tx, read(&conn).await);
+                            publish(&tx, read_current(&conn, hosted_state.as_ref()).await);
                         }
                     }
                     _ = flatpaks.changed() => {
@@ -435,5 +702,41 @@ mod tests {
             icon,
             Some(Icon::Pixels { width: 1, height: 1, rgba: vec![0x11, 0x22, 0x33, 0xFF] })
         );
+    }
+
+    #[test]
+    fn sni_watcher_normalizes_and_cleans_up_vanished_owners() {
+        let mut st = WatcherState::default();
+        assert!(!st.has_host());
+        assert!(st.register_host(":1.10"));
+        assert!(st.has_host());
+
+        // Object-path registration uses sender unique name.
+        assert_eq!(
+            st.register_item("/StatusNotifierItem", Some(":1.42")).as_deref(),
+            Some(":1.42/StatusNotifierItem")
+        );
+        // Duplicate is ignored.
+        assert_eq!(st.register_item("/StatusNotifierItem", Some(":1.42")), None);
+        // Bus-name-only registration appends /StatusNotifierItem.
+        assert_eq!(
+            st.register_item("org.kde.StatusNotifierItem-99-1", Some(":1.55")).as_deref(),
+            Some("org.kde.StatusNotifierItem-99-1/StatusNotifierItem")
+        );
+        // Full service/path registration preserved.
+        assert_eq!(
+            st.register_item(":1.77/org/ayatana/NotificationItem/app", Some(":1.77")).as_deref(),
+            Some(":1.77/org/ayatana/NotificationItem/app")
+        );
+        assert_eq!(st.item_entries().len(), 3);
+
+        // Removing vanished unique name cleans up items registered by that sender.
+        let removed = st.remove_owner(":1.55");
+        assert_eq!(removed, vec!["org.kde.StatusNotifierItem-99-1/StatusNotifierItem"]);
+        assert_eq!(st.item_entries().len(), 2);
+
+        let removed2 = st.remove_owner(":1.42");
+        assert_eq!(removed2, vec![":1.42/StatusNotifierItem"]);
+        assert_eq!(st.item_entries(), vec![":1.77/org/ayatana/NotificationItem/app"]);
     }
 }

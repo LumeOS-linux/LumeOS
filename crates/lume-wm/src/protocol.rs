@@ -159,8 +159,23 @@ pub struct WmWindow {
     pub minimized: bool,
 }
 
+/// Desired output configuration sent via [`WmAction::SetOutputs`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WmOutputSpec {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: u32,
+    pub scale: f64,
+    pub transform: i32,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
 /// Action sent from shell/apps to the compositor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WmAction {
     FocusWorkspace { id: i32 },
@@ -173,10 +188,25 @@ pub enum WmAction {
     SetTheme { dark: bool, accent: String },
     SetBlur { enabled: bool },
     SetAnimations { enabled: bool },
+    SetOutputs { outputs: Vec<WmOutputSpec> },
+    MoveWindowToWorkspace { id: String, workspace: i32 },
+    RestoreWindow { id: String },
+    SetInput {
+        #[serde(default)]
+        kb_layout: Option<String>,
+        #[serde(default)]
+        kb_variant: Option<String>,
+        #[serde(default)]
+        natural_scroll: Option<bool>,
+        #[serde(default)]
+        tap_to_click: Option<bool>,
+        #[serde(default)]
+        accel_speed: Option<f64>,
+    },
 }
 
 /// Touchpad / touchscreen gesture event streamed by `lume-comp`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TouchGesture {
     /// One of `"edge_bottom_up"`, `"edge_top_left_down"`, `"edge_top_right_down"`,
     /// `"swipe_3_left"`, `"swipe_3_right"`, `"swipe_3_up"`, `"pinch_4_in"`, `"pinch_4_out"`.
@@ -186,4 +216,135 @@ pub struct TouchGesture {
     pub output: String,
     #[serde(default)]
     pub progress: f32,
+}
+
+impl<'de> Deserialize<'de> for TouchGesture {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum WireGesture {
+            Kind(String),
+            Full {
+                #[serde(default)]
+                kind: String,
+                #[serde(default)]
+                output: String,
+                #[serde(default)]
+                progress: f32,
+            },
+        }
+        match WireGesture::deserialize(deserializer)? {
+            WireGesture::Kind(kind) => Ok(Self { kind, output: String::new(), progress: 1.0 }),
+            WireGesture::Full { kind, output, progress } => Ok(Self { kind, output, progress }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_wm_action_variants_roundtrip() {
+        let set_outputs = WmAction::SetOutputs {
+            outputs: vec![
+                WmOutputSpec {
+                    name: "DP-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    refresh_mhz: 120_000,
+                    scale: 1.25,
+                    transform: 0,
+                    disabled: false,
+                },
+                WmOutputSpec {
+                    name: "eDP-1".into(),
+                    x: 2048,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                    scale: 1.0,
+                    transform: 1,
+                    disabled: true,
+                },
+            ],
+        };
+        let move_ws = WmAction::MoveWindowToWorkspace { id: "win-42".into(), workspace: 3 };
+        let restore = WmAction::RestoreWindow { id: "win-42".into() };
+        let set_input = WmAction::SetInput {
+            kb_layout: Some("br".into()),
+            kb_variant: Some("abnt2".into()),
+            natural_scroll: Some(true),
+            tap_to_click: Some(false),
+            accel_speed: Some(0.3),
+        };
+
+        for action in [&set_outputs, &move_ws, &restore, &set_input] {
+            let json = serde_json::to_string(action).unwrap();
+            let decoded: WmAction = serde_json::from_str(&json).unwrap();
+            assert_eq!(&decoded, action);
+        }
+
+        // Verify wire tags and #[serde(default)] behavior.
+        assert_eq!(
+            serde_json::to_string(&move_ws).unwrap(),
+            r#"{"type":"move_window_to_workspace","id":"win-42","workspace":3}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&restore).unwrap(),
+            r#"{"type":"restore_window","id":"win-42"}"#
+        );
+        let sparse_input: WmAction =
+            serde_json::from_str(r#"{"type":"set_input","natural_scroll":true}"#).unwrap();
+        assert_eq!(
+            sparse_input,
+            WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                natural_scroll: Some(true),
+                tap_to_click: None,
+                accel_speed: None,
+            }
+        );
+        let default_disabled: WmAction = serde_json::from_str(
+            r#"{"type":"set_outputs","outputs":[{"name":"eDP-1","x":0,"y":0,"width":1920,"height":1080,"refresh_mhz":60000,"scale":1.0,"transform":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            default_disabled,
+            WmAction::SetOutputs {
+                outputs: vec![WmOutputSpec {
+                    name: "eDP-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                    scale: 1.0,
+                    transform: 0,
+                    disabled: false,
+                }],
+            }
+        );
+
+        // TouchGesture accepts both string form (lume-comp) and struct form.
+        let ev_str: WmEvent =
+            serde_json::from_str(r#"{"event":"touch_gesture","gesture":"edge_bottom_up"}"#).unwrap();
+        assert_eq!(
+            ev_str,
+            WmEvent::TouchGesture {
+                gesture: TouchGesture {
+                    kind: "edge_bottom_up".into(),
+                    output: String::new(),
+                    progress: 1.0,
+                },
+            }
+        );
+    }
 }

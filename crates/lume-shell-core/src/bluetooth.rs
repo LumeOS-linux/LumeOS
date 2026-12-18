@@ -20,9 +20,13 @@ use crate::dbus::{self, Changes};
 use crate::hypr::publish;
 
 const BLUEZ: &str = "org.bluez";
+const BLUEZ_ROOT: &str = "/org/bluez";
 const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
 const BATTERY_IFACE: &str = "org.bluez.Battery1";
+const AGENT_MGR_IFACE: &str = "org.bluez.AgentManager1";
+const AGENT_PATH: &str = "/org/lumeos/BluezAgent";
+const AGENT_CAPABILITY: &str = "KeyboardDisplay";
 const UPOWER: &str = "org.freedesktop.UPower";
 const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 const UPOWER_DEV_IFACE: &str = "org.freedesktop.UPower.Device";
@@ -243,6 +247,7 @@ pub fn spawn() -> watch::Receiver<State> {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             };
+            let _ = ensure_agent_registered(&conn).await;
             publish(&tx, read(&conn).await);
             let Some(mut changes) = Changes::new(&conn, BLUEZ, DEBOUNCE).await else {
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -630,17 +635,162 @@ pub async fn forget(mac: &str) -> Result<(), String> {
     }
 }
 
-/// Pairs and trusts `mac` via `org.bluez.Device1.Pair` + `Trusted = true`.
+// ---------------------------------------------------------------------------
+// Built-in org.bluez.Agent1 for reliable pairing
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.bluez.Error")]
+#[allow(dead_code)]
+enum AgentError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    Rejected(String),
+    Canceled(String),
+}
+
+struct LumeBtAgent;
+
+#[zbus::interface(name = "org.bluez.Agent1")]
+impl LumeBtAgent {
+    #[zbus(name = "Release")]
+    async fn release(&self) {
+        log::debug!("bluetooth agent: released by BlueZ");
+    }
+
+    #[zbus(name = "RequestPinCode")]
+    async fn request_pin_code(&self, device: ObjectPath<'_>) -> Result<String, AgentError> {
+        log::info!("bluetooth agent: RequestPinCode for {}", device.as_str());
+        Ok("0000".to_string())
+    }
+
+    #[zbus(name = "DisplayPinCode")]
+    async fn display_pin_code(&self, device: ObjectPath<'_>, pincode: String) {
+        log::info!("bluetooth agent: DisplayPinCode for {} -> {pincode}", device.as_str());
+    }
+
+    #[zbus(name = "RequestPasskey")]
+    async fn request_passkey(&self, device: ObjectPath<'_>) -> Result<u32, AgentError> {
+        log::info!("bluetooth agent: RequestPasskey for {}", device.as_str());
+        Ok(0)
+    }
+
+    #[zbus(name = "DisplayPasskey")]
+    async fn display_passkey(&self, device: ObjectPath<'_>, passkey: u32, entered: u16) {
+        log::info!(
+            "bluetooth agent: DisplayPasskey for {} -> {:06} (entered {entered})",
+            device.as_str(),
+            passkey
+        );
+    }
+
+    #[zbus(name = "RequestConfirmation")]
+    async fn request_confirmation(&self, device: ObjectPath<'_>, passkey: u32) -> Result<(), AgentError> {
+        log::info!(
+            "bluetooth agent: accepting SSP RequestConfirmation for {} ({:06})",
+            device.as_str(),
+            passkey
+        );
+        Ok(())
+    }
+
+    #[zbus(name = "RequestAuthorization")]
+    async fn request_authorization(&self, device: ObjectPath<'_>) -> Result<(), AgentError> {
+        log::info!("bluetooth agent: accepting RequestAuthorization for {}", device.as_str());
+        Ok(())
+    }
+
+    #[zbus(name = "AuthorizeService")]
+    async fn authorize_service(&self, device: ObjectPath<'_>, uuid: String) -> Result<(), AgentError> {
+        log::debug!("bluetooth agent: authorizing service {uuid} on {}", device.as_str());
+        Ok(())
+    }
+
+    #[zbus(name = "Cancel")]
+    async fn cancel(&self) {
+        log::debug!("bluetooth agent: pairing canceled");
+    }
+}
+
+fn is_already_exists_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            let s = name.as_str();
+            s == "org.bluez.Error.AlreadyExists" || s.ends_with(".AlreadyExists")
+        }
+        other => other.to_string().contains("AlreadyExists"),
+    }
+}
+
+/// Exports [`LumeBtAgent`] at [`AGENT_PATH`] on `conn` and registers it with
+/// `org.bluez.AgentManager1` (best-effort, ignoring `AlreadyExists`).
+/// Returns `true` when this call registered the agent on `conn`.
+async fn ensure_agent_registered(conn: &zbus::Connection) -> bool {
+    if let Err(err) = conn.object_server().at(AGENT_PATH, LumeBtAgent).await {
+        log::warn!("bluetooth: failed to serve {AGENT_PATH}: {err}");
+        return false;
+    }
+    let agent_path = ObjectPath::from_static_str_unchecked(AGENT_PATH);
+    let registered = match conn
+        .call_method(
+            Some(BLUEZ),
+            BLUEZ_ROOT,
+            Some(AGENT_MGR_IFACE),
+            "RegisterAgent",
+            &(agent_path.clone(), AGENT_CAPABILITY),
+        )
+        .await
+    {
+        Ok(_) => true,
+        Err(err) if is_already_exists_error(&err) => false,
+        Err(err) => {
+            log::warn!("bluetooth: RegisterAgent failed: {err}");
+            return false;
+        }
+    };
+    if let Err(err) = conn
+        .call_method(
+            Some(BLUEZ),
+            BLUEZ_ROOT,
+            Some(AGENT_MGR_IFACE),
+            "RequestDefaultAgent",
+            &(agent_path,),
+        )
+        .await
+        && !is_already_exists_error(&err)
+    {
+        log::debug!("bluetooth: RequestDefaultAgent skipped: {err}");
+    }
+    registered
+}
+
+/// Pairs and trusts `mac` via `org.bluez.Device1.Pair` + `Trusted = true`,
+/// ensuring [`LumeBtAgent`] is registered with BlueZ first.
 pub async fn pair(mac: &str) -> Result<(), String> {
-    // The pairing agent (passkey prompt) stays in the QML shell until it is retired
     let conn = zbus::Connection::system().await.map_err(|e| e.to_string())?;
+    let registered_here = ensure_agent_registered(&conn).await;
     let (target, _) = find_device(&conn, mac).await?;
     // No 30 s watchdog here: pairing waits for user interaction on the device or agent.
-    conn.call_method(Some(BLUEZ), target.path.as_str(), Some(DEVICE_IFACE), "Pair", &())
-        .await
-        .map_err(|e| e.to_string())?;
-    set_property(&conn, &target.path, DEVICE_IFACE, "Trusted", Value::from(true)).await?;
-    Ok(())
+    let res: Result<(), String> = async {
+        conn.call_method(Some(BLUEZ), target.path.as_str(), Some(DEVICE_IFACE), "Pair", &())
+            .await
+            .map_err(|e| e.to_string())?;
+        set_property(&conn, &target.path, DEVICE_IFACE, "Trusted", Value::from(true)).await?;
+        Ok(())
+    }
+    .await;
+    if registered_here {
+        let agent_path = ObjectPath::from_static_str_unchecked(AGENT_PATH);
+        let _ = conn
+            .call_method(
+                Some(BLUEZ),
+                BLUEZ_ROOT,
+                Some(AGENT_MGR_IFACE),
+                "UnregisterAgent",
+                &(agent_path,),
+            )
+            .await;
+    }
+    res
 }
 
 /// Cancels an in-flight pairing on `mac` (best effort, when the user clicks a busy row).

@@ -42,6 +42,7 @@ use cosmic::iced::{
 use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::widget::{self, container, svg, text};
 use cosmic::{Application, Element, executor};
+use lume_shell_core::monitors::lume_wm;
 use lume_shell_core::{media, shell};
 
 type WlOutput = cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
@@ -204,6 +205,8 @@ pub enum Message {
     ClosePopup,
     /// The surfaces' host (surfaces/mod.rs).
     Surfaces(surfaces::Event),
+    /// Native touchpad / touchscreen gesture streamed by `lume-comp`.
+    TouchGesture(lume_wm::TouchGesture),
     /// `--preview` with LUME_BAR_DEMO: the n-th step of the open/close cycle.
     Demo(u32),
     /// `--preview --shot`: draw it, write it, leave.
@@ -511,6 +514,26 @@ fn clock_second_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
+/// Subscribes to native touchpad / touchscreen gestures streamed by `lume-comp`.
+fn touch_gesture_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(16, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let (state_rx, mut gesture_rx) = lume_wm::lume_comp::subscribe_with_gestures();
+        loop {
+            match gesture_rx.recv().await {
+                Ok(gesture) => {
+                    if out.send(Message::TouchGesture(gesture)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        drop(state_rx);
+    })
+}
+
 /// Zero-polling inotify watcher on `~/.config/lumeos/settings.json` so
 /// topbar & Dynamic Island settings apply live the instant they are written.
 fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
@@ -721,6 +744,11 @@ impl Application for Bar {
             },
             Subscription::run(settings_stream),
             Subscription::run(wallpaper_stream),
+            if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+                Subscription::run(touch_gesture_stream)
+            } else {
+                Subscription::none()
+            },
             // Light/dark, accent and opacity, live: the bar, every surface and
             // overlay repaint from `self.look`.
             lume_ui::theme::subscription().map(Message::Look),
@@ -855,6 +883,41 @@ impl Application for Bar {
             }
             Message::ClosePopup => return self.surfaces.close_all_smooth(&shared!(self)),
             Message::Surfaces(event) => return self.surfaces(event),
+            Message::TouchGesture(gesture) => match gesture.kind.as_str() {
+                "edge_bottom_up" => {
+                    return self.surfaces(surfaces::Event::Ipc("open".to_string(), "dock".to_string()));
+                }
+                "edge_top_right_down" => {
+                    return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("cc", None)));
+                }
+                "edge_top_left_down" => {
+                    return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("notifications", None)));
+                }
+                "swipe_3_up" => {
+                    return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("overview", None)));
+                }
+                "pinch_4_in" | "pinch_4_out" => {
+                    return run(async {
+                        let home = std::env::var("HOME").unwrap_or_default();
+                        let local = format!("{home}/.local/bin/lume-launchpad");
+                        let spawned = tokio::process::Command::new(&local)
+                            .arg("toggle")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                        if spawned.is_err() {
+                            let _ = tokio::process::Command::new("lume-launchpad")
+                                .arg("toggle")
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
+                        }
+                    });
+                }
+                _ => {}
+            },
             Message::ThemeChanged => {
                 self.look = read_look();
                 self.last_bar_fg = self.effective_bar_look().fg;

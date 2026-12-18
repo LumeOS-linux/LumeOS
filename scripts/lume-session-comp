@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# LumeOS native Wayland session powered by lume-comp (standalone, zero Hyprland).
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$PATH"
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=LumeOS
+export XDG_SESSION_DESKTOP=lumeos
+export QT_QPA_PLATFORM=wayland
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-gtk3}"
+export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-kvantum}"
+export MOZ_ENABLE_WAYLAND=1
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+export GTK_IM_MODULE="${GTK_IM_MODULE:-simple}"
+export FREETYPE_PROPERTIES="cff:no-stem-darkening=0 autofitter:no-stem-darkening=0 truetype:interpreter-version=40"
+
+mkdir -p "$HOME/.config/lumeos" "$HOME/.cache/lumeos"
+
+# Ensure COSMIC theme matches LumeOS settings.json
+if command -v lume-cosmic-theme >/dev/null 2>&1; then
+    lume-cosmic-theme >/dev/null 2>&1 || true
+fi
+
+# Resolve lume-comp binary
+COMP_BIN=""
+for c in "$HOME/.local/bin/lume-comp" "$(command -v lume-comp 2>/dev/null || true)"; do
+    if [[ -n "$c" && -x "$c" ]]; then
+        COMP_BIN="$c"
+        break
+    fi
+done
+if [[ -z "$COMP_BIN" ]]; then
+    echo "lume-session-comp: lume-comp binary not found in ~/.local/bin or PATH" >&2
+    exit 1
+fi
+
+INNER="${XDG_RUNTIME_DIR:-/tmp}/lume-session-comp-inner.sh"
+cat > "$INNER" <<'EOF'
+#!/usr/bin/env bash
+export PATH="$HOME/.local/bin:$PATH"
+LOGDIR="${XDG_RUNTIME_DIR:-/tmp}/lume-session"
+mkdir -p "$LOGDIR"
+
+# Export live session variables to systemd --user and D-Bus
+dbus-update-activation-environment --systemd \
+    WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
+    LUME_COMP_SOCK QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE \
+    XCURSOR_THEME XCURSOR_SIZE PATH 2>/dev/null || true
+
+# 1. Polkit authentication agent (standard Wayland/Qt — works without Hyprland)
+for pa in /usr/lib/hyprpolkitagent/hyprpolkitagent /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 /usr/lib/polkit-kde-authentication-agent-1; do
+    if [[ -x "$pa" ]]; then
+        "$pa" >"$LOGDIR/polkit.log" 2>&1 &
+        break
+    fi
+done
+
+# 2. Wallpaper (read current wallpaper from ~/.config/hypr/wallpaper.conf if present)
+WALL=""
+if [[ -f "$HOME/.config/hypr/wallpaper.conf" ]]; then
+    WALL=$(awk -F= '/^[[:space:]]*wallpaper[[:space:]]*=/{sub(/^[[:space:]]+/,"",$2); sub(/[[:space:]]+$/,"",$2); print $2; exit}' "$HOME/.config/hypr/wallpaper.conf")
+    WALL="${WALL/#\~/$HOME}"
+fi
+if [[ -n "$WALL" && -f "$WALL" ]]; then
+    if command -v swaybg >/dev/null 2>&1; then
+        swaybg -m fill -i "$WALL" >"$LOGDIR/wallpaper.log" 2>&1 &
+    elif command -v cosmic-bg >/dev/null 2>&1; then
+        cosmic-bg >"$LOGDIR/wallpaper.log" 2>&1 &
+    fi
+elif command -v cosmic-bg >/dev/null 2>&1; then
+    cosmic-bg >"$LOGDIR/wallpaper.log" 2>&1 &
+fi
+
+# 3. Idle / suspend daemon (standard Wayland ext-idle-notify-v1)
+if command -v hypridle >/dev/null 2>&1; then
+    hypridle >"$LOGDIR/idle.log" 2>&1 &
+elif command -v swayidle >/dev/null 2>&1; then
+    swayidle -w timeout 600 'loginctl lock-session' >"$LOGDIR/idle.log" 2>&1 &
+fi
+
+# 4. Core LumeOS daemons & shell
+if command -v lume-launcherd >/dev/null 2>&1; then
+    lume-launcherd serve >"$LOGDIR/launcherd.log" 2>&1 &
+fi
+if command -v lume-bar >/dev/null 2>&1; then
+    lume-bar >"$LOGDIR/bar.log" 2>&1 &
+fi
+
+# Keep session child alive while compositor runs
+wait
+EOF
+chmod 700 "$INNER"
+
+exec "$COMP_BIN" "$INNER"
