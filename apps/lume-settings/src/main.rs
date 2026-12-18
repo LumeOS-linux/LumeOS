@@ -157,6 +157,9 @@ struct App {
     /// Drives 3 `RedrawRequested` frames after `SelectPick` so `LumeSelect::update`
     /// flushes `take_result` immediately even if the user doesn't move the pointer.
     select_flush: u8,
+    /// Mirrors `pages::shortcuts::Page`'s active key-recording target so Escape
+    /// cancels recording instead of dismissing a modal or closing Settings.
+    shortcut_recording: Option<String>,
     ctx: Ctx,
     pages: Pages,
     section: Section,
@@ -387,6 +390,7 @@ impl App {
     /// Unmaps the window; the process and its pages stay.
     fn hide(&mut self) -> Task<Message> {
         let popup_close = self.close_select_popup();
+        self.shortcut_recording = None;
         let Some(id) = self.win.take() else {
             return popup_close;
         };
@@ -405,6 +409,9 @@ impl App {
             return self.close_select_popup();
         }
         let popup_close = self.close_select_popup();
+        if self.section == Section::Shortcuts {
+            self.shortcut_recording = None;
+        }
         if record {
             self.back.push(self.section);
             // Into a page of General from elsewhere: General sits between
@@ -419,6 +426,85 @@ impl App {
         self.section = section;
         self.set_status();
         Task::batch([popup_close, self.show_page()])
+    }
+
+    fn dismiss_modal(&mut self) -> Task<Message> {
+        let msg = match self.section {
+            Section::Wifi => Some(PageMsg::Wifi(pages::wifi::Msg::CancelPassword)),
+            Section::Displays => Some(PageMsg::Displays(pages::displays::Msg::Revert)),
+            Section::Appearance => Some(PageMsg::Appearance(pages::appearance::Msg::Picker(
+                color_picker::PickerMsg::Cancel,
+            ))),
+            Section::Decorations => Some(PageMsg::Decorations(pages::decorations::Msg::Picker(
+                color_picker::PickerMsg::Cancel,
+            ))),
+            Section::Devices => Some(PageMsg::Devices(pages::devices::Msg::CloseModal)),
+            Section::Shortcuts => Some(PageMsg::Shortcuts(pages::shortcuts::Msg::CloseNewModal)),
+            _ => None,
+        };
+        match msg {
+            Some(m) => self.update(Message::Page(m)),
+            None => Task::none(),
+        }
+    }
+
+    fn track_shortcut_recording(&mut self, msg: &pages::shortcuts::Msg) {
+        const MODAL_RECORD_ID: &str = "__new_shortcut_modal__";
+        match msg {
+            pages::shortcuts::Msg::StartRecord(id) => {
+                if self.shortcut_recording.as_deref() == Some(id.as_str()) {
+                    self.shortcut_recording = None;
+                } else {
+                    self.shortcut_recording = Some(id.clone());
+                }
+            }
+            pages::shortcuts::Msg::StartModalRecord => {
+                if self.shortcut_recording.as_deref() == Some(MODAL_RECORD_ID) {
+                    self.shortcut_recording = None;
+                } else {
+                    self.shortcut_recording = Some(MODAL_RECORD_ID.to_string());
+                }
+            }
+            pages::shortcuts::Msg::KeyCaptured(key, _) => {
+                let bare = matches!(
+                    key,
+                    Key::Unidentified
+                        | Key::Named(
+                            Named::Shift
+                                | Named::Control
+                                | Named::Alt
+                                | Named::Super
+                                | Named::Meta
+                                | Named::Hyper
+                                | Named::AltGraph
+                                | Named::CapsLock
+                                | Named::NumLock
+                                | Named::ScrollLock
+                                | Named::Fn
+                                | Named::FnLock
+                        )
+                );
+                if !bare {
+                    self.shortcut_recording = None;
+                }
+            }
+            pages::shortcuts::Msg::ResetBind(id) | pages::shortcuts::Msg::DeleteCustom(id) => {
+                if self.shortcut_recording.as_deref() == Some(id.as_str()) {
+                    self.shortcut_recording = None;
+                }
+            }
+            pages::shortcuts::Msg::CloseNewModal | pages::shortcuts::Msg::ClearModalKeys => {
+                if self.shortcut_recording.as_deref() == Some(MODAL_RECORD_ID) {
+                    self.shortcut_recording = None;
+                }
+            }
+            pages::shortcuts::Msg::ResetAll
+            | pages::shortcuts::Msg::OpenNewModal
+            | pages::shortcuts::Msg::SubmitNewShortcut => {
+                self.shortcut_recording = None;
+            }
+            _ => {}
+        }
     }
 
     fn show_page(&mut self) -> Task<Message> {
@@ -829,7 +915,8 @@ impl Application for App {
         let section = flags.section;
         core.window.content_container = false;
         core.window.show_headerbar = false;
-        let store = Store::open(store::default_path());
+        let mut store = Store::open(store::default_path());
+        store.allow_create();
         let accent = store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
         let look = Look::read(accent.as_deref());
         let mut app = App {
@@ -839,6 +926,7 @@ impl Application for App {
             applied_blur: None,
             select_popup: None,
             select_flush: 0,
+            shortcut_recording: None,
             ctx: Ctx { store, look, goto: None },
             pages: Pages::default(),
             section,
@@ -1006,19 +1094,35 @@ impl Application for App {
                         _ => return Task::none(),
                     }
                 }
+                if self.section == Section::Shortcuts && self.shortcut_recording.is_some() {
+                    // Let the Shortcuts page's own key-capture subscription handle
+                    // Escape (cancel recording) and recorded combos like Ctrl+F.
+                    return Task::none();
+                }
                 match key {
                     Key::Named(Named::Escape) => {
-                        if !self.query.is_empty() {
+                        if self.pages.has_modal(self.section) {
+                            return self.dismiss_modal();
+                        } else if !self.query.is_empty() {
                             self.close_search();
                         } else {
                             return self.hide();
                         }
                     }
-                    Key::Character(c) if mods.control() && c.as_str().eq_ignore_ascii_case("f") => return self.open_search(),
+                    Key::Character(c)
+                        if mods.control()
+                            && c.as_str().eq_ignore_ascii_case("f")
+                            && !self.pages.has_modal(self.section) =>
+                    {
+                        return self.open_search();
+                    }
                     _ => {}
                 }
             }
             Message::Page(m) => {
+                if let PageMsg::Shortcuts(ref sm) = m {
+                    self.track_shortcut_recording(sm);
+                }
                 let task = self.pages.update(m, &mut self.ctx).map(|m| cosmic::Action::App(Message::Page(m)));
                 let blur_task = self.sync_sidebar_blur();
                 return match self.ctx.goto.take() {
@@ -1032,9 +1136,9 @@ impl Application for App {
                 Request::Status => {}
             },
             Message::Palette(p) => {
-                let flip = p.dark != self.ctx.look.dark || p.dark != cosmic::theme::active().cosmic().is_dark;
+                let cosmic_differs = p.dark != cosmic::theme::active().cosmic().is_dark;
                 self.ctx.look = Look::new(p.dark, p.accent);
-                if flip {
+                if cosmic_differs {
                     let theme = if p.dark { cosmic::theme::system_dark() } else { cosmic::theme::system_light() };
                     return cosmic::command::set_theme(theme);
                 }

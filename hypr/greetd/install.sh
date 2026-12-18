@@ -40,16 +40,29 @@ if [[ -f "$DST/qs/background.jpg" ]]; then
     chown "$OWNER:$OWNER" "$DST/qs/background.jpg"
 fi
 
-echo "== 3. state in $STATE"
+GREETER_USER=""
+for candidate in greeter _greetd; do
+    if getent passwd "$candidate" >/dev/null 2>&1 || grep -q "^${candidate}:" /etc/passwd; then
+        GREETER_USER="$candidate"
+        break
+    fi
+done
+if [[ -z "$GREETER_USER" ]]; then
+    echo "Error: greetd user (greeter or _greetd) not found in /etc/passwd. Is greetd installed?" >&2
+    exit 1
+fi
+GREETER_GROUP="$(id -gn "$GREETER_USER" 2>/dev/null || echo "$GREETER_USER")"
+
+echo "== 3. state in $STATE (owner: $GREETER_USER:$GREETER_GROUP)"
 mkdir -p "$STATE"
-chown greeter:greeter "$STATE"
+chown "$GREETER_USER:$GREETER_GROUP" "$STATE"
 chmod 700 "$STATE"
 
 echo "== 4. /etc/greetd/config.toml"
 if [[ -f /etc/greetd/config.toml ]] && ! grep -q lume-greeter /etc/greetd/config.toml; then
     cp -a /etc/greetd/config.toml "/etc/greetd/config.toml.bak-$STAMP"
 fi
-cat > /etc/greetd/config.toml <<'EOF'
+cat > /etc/greetd/config.toml <<EOF
 # LumeOS greetd greeter
 [terminal]
 vt = 1
@@ -59,14 +72,15 @@ source_profile = false
 
 [default_session]
 command = "/usr/share/lume-greeter/lume-greeter"
-user = "greeter"
+user = "${GREETER_USER}"
 EOF
 
 echo "== 5. greetd PAM (gnome-keyring)"
 PAM=/etc/pam.d/greetd
 if [[ -f "$PAM" ]] && ! grep -q pam_gnome_keyring "$PAM"; then
     cp -a "$PAM" "/etc/pam.d-greetd.bak-$STAMP"
-    cat > "$PAM" <<'EOF'
+    if [[ -f /etc/pam.d/system-local-login ]]; then
+        cat > "$PAM" <<'EOF'
 #%PAM-1.0
 
 auth       required     pam_securetty.so
@@ -79,6 +93,18 @@ password   include      system-local-login
 session    include      system-local-login
 -session   optional     pam_gnome_keyring.so    auto_start
 EOF
+    else
+        # Non-Arch distro (no /etc/pam.d/system-local-login): preserve the
+        # distro's existing PAM stack and idempotently append gnome-keyring.
+        [[ -s "$PAM" && -n "$(tail -c1 "$PAM")" ]] && printf '\n' >> "$PAM"
+        cat >> "$PAM" <<'EOF'
+
+# Added by LumeOS greetd installer (gnome-keyring unlock)
+-auth      optional     pam_gnome_keyring.so
+-password  optional     pam_gnome_keyring.so    use_authtok
+-session   optional     pam_gnome_keyring.so    auto_start
+EOF
+    fi
 fi
 systemctl daemon-reload
 

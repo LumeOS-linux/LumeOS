@@ -284,19 +284,30 @@ where
         let width = terminal.size().cell_width;
         let mut cursor_position = Vector::<f32>::ZERO;
         let mut line_height = 0.0;
-        terminal.with_buffer(|buffer| {
-            let layout = buffer.layout_runs().nth(line as usize).unwrap();
-            for glyph in layout.glyphs {
-                cursor_position.x += glyph.w;
-                let ch_width = if glyph.w > width { 2 } else { 1 };
-                if ch_width > col {
-                    break;
+        let mut found = false;
+        if let Ok(line_idx) = usize::try_from(line) {
+            terminal.with_buffer(|buffer| {
+                if let Some(layout) = buffer.layout_runs().nth(line_idx) {
+                    for glyph in layout.glyphs {
+                        cursor_position.x += glyph.w;
+                        let ch_width = if glyph.w > width { 2 } else { 1 };
+                        if ch_width > col {
+                            break;
+                        }
+                        col -= ch_width;
+                    }
+                    cursor_position.y = layout.line_top;
+                    line_height = layout.line_height;
+                    found = true;
                 }
-                col -= ch_width;
-            }
-            cursor_position.y = layout.line_top;
-            line_height = layout.line_height;
-        });
+            });
+        }
+        if !found {
+            let size = terminal.size();
+            line_height = size.cell_height;
+            cursor_position.x = col as f32 * size.cell_width;
+            cursor_position.y = (line.max(0) as f32) * size.cell_height;
+        }
 
         InputMethod::Enabled {
             cursor: Rectangle::new(view_position + cursor_position, Size::new(1.0, line_height)),
@@ -1177,19 +1188,16 @@ where
                 //Also special handle Ctrl-_ to behave like xterm
                 let alt_prefix = if modifiers.alt() { "\x1B" } else { "" };
 
-                // Keep this instead of hardcoding the space to allow for dead keys
-                let character = text
-                    .as_ref()
-                    .and_then(|c| c.chars().next())
-                    .unwrap_or_default();
-
                 if modifiers.control() {
                     // Send NUL character (\x00) for Ctrl + Space
                     terminal.input_scroll(b"\x00".to_vec());
-                } else {
-                    terminal.input_scroll(format!("{}{}", alt_prefix, character).into_bytes());
+                    shell.capture_event();
+                } else if let Some(text_str) = text.as_deref().filter(|s| !s.is_empty()) {
+                    // Use committed text (instead of hardcoding space) to support dead keys,
+                    // while skipping empty/None text so NUL bytes are never injected.
+                    terminal.input_scroll(format!("{}{}", alt_prefix, text_str).into_bytes());
+                    shell.capture_event();
                 }
-                shell.capture_event();
             }
             Event::Keyboard(KeyEvent::KeyPressed {
                 text,
@@ -1206,10 +1214,8 @@ where
                         return;
                     }
                 }
-                let character = text
-                    .as_ref()
-                    .and_then(|c| c.chars().next())
-                    .unwrap_or_default();
+                let text_non_empty = text.as_deref().filter(|s| !s.is_empty());
+                let character = text_non_empty.and_then(|c| c.chars().next());
                 match (
                     modifiers.logo(),
                     modifiers.control(),
@@ -1222,7 +1228,9 @@ where
                     (false, true, true, _) => {
                         // Handle ctrl-alt for non-control characters
                         // and control characters 0-32
-                        if !character.is_control() || (character as u32) < 32 {
+                        if let Some(character) = character
+                            && (!character.is_control() || (character as u32) < 32)
+                        {
                             // Handle alt for non-control characters
                             let mut buf = [0x1B, 0, 0, 0, 0];
                             let len = {
@@ -1235,7 +1243,9 @@ where
                     }
                     (false, true, _, false) => {
                         // Handle ctrl for control characters (Ctrl-A to Ctrl-Z)
-                        if character.is_control() {
+                        if let Some(character) = character
+                            && character.is_control()
+                        {
                             let mut buf = [0, 0, 0, 0];
                             let str = character.encode_utf8(&mut buf);
                             terminal.input_scroll(str.as_bytes().to_vec());
@@ -1252,7 +1262,9 @@ where
                         }
                     }
                     (false, false, true, _) => {
-                        if !character.is_control() {
+                        if let Some(character) = character
+                            && !character.is_control()
+                        {
                             // Handle alt for non-control characters
                             let mut buf = [0x1B, 0, 0, 0, 0];
                             let len = {
@@ -1265,10 +1277,10 @@ where
                     }
                     (false, false, false, _) => {
                         // Handle no modifiers for non-control characters
-                        if !character.is_control() {
-                            let mut buf = [0, 0, 0, 0];
-                            let str = character.encode_utf8(&mut buf);
-                            terminal.input_scroll(str.as_bytes().to_vec());
+                        if let Some(text_str) = text_non_empty
+                            && text_str.chars().all(|c| !c.is_control())
+                        {
+                            terminal.input_scroll(text_str.as_bytes().to_vec());
                             shell.capture_event();
                         }
                     }
@@ -1290,8 +1302,11 @@ where
                     }
                 }
                 input_method::Event::Commit(text) => {
-                    if state.is_focused {
-                        terminal.paste(text.to_string());
+                    if state.is_focused && !text.is_empty() {
+                        // Send IME-committed text directly to the PTY without
+                        // bracketed paste wrapping so interactive shells/editors
+                        // treat accented/CJK input as typed characters.
+                        terminal.input_scroll(text.as_bytes().to_vec());
                         shell.capture_event();
                     }
                 }

@@ -37,11 +37,13 @@ find_adw (struct dl_phdr_info *info, size_t size, void *data)
   for (int i = 0; i < info->dlpi_phnum; i++) {
     const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
     if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) {
-      adw_lo = info->dlpi_addr + ph->p_vaddr;
-      adw_hi = adw_lo + ph->p_memsz;
+      uintptr_t lo = info->dlpi_addr + ph->p_vaddr;
+      uintptr_t hi = lo + ph->p_memsz;
+      __atomic_store_n (&adw_lo, lo, __ATOMIC_RELAXED);
+      __atomic_store_n (&adw_hi, hi, __ATOMIC_RELEASE);
       if (debug)
         fprintf (stderr, "adw-speed: libadwaita at %#lx-%#lx (%s)\n",
-                 (unsigned long) adw_lo, (unsigned long) adw_hi, info->dlpi_name);
+                 (unsigned long) lo, (unsigned long) hi, info->dlpi_name);
       return 1;
     }
   }
@@ -58,33 +60,54 @@ init (void)
     double v = strtod (s, &end);
     speed = (end != s && v > 0) ? v : 1.0;
   }
-  real_frame_time = (frame_time_fn) dlsym (RTLD_NEXT, "gdk_frame_clock_get_frame_time");
+  frame_time_fn fn = (frame_time_fn) dlsym (RTLD_NEXT, "gdk_frame_clock_get_frame_time");
+  __atomic_store_n (&real_frame_time, fn, __ATOMIC_RELEASE);
   dl_iterate_phdr (find_adw, NULL);
   if (debug)
-    fprintf (stderr, "adw-speed: ADW_SPEED=%g, real=%p\n", speed, (void *) real_frame_time);
+    fprintf (stderr, "adw-speed: ADW_SPEED=%g, real=%p\n", speed, (void *) fn);
 }
 
 int64_t
 gdk_frame_clock_get_frame_time (GdkFrameClock *clock)
 {
-  if (!real_frame_time)
-    real_frame_time = (frame_time_fn) dlsym (RTLD_NEXT, "gdk_frame_clock_get_frame_time");
-  int64_t t = real_frame_time (clock);
+  frame_time_fn fn = __atomic_load_n (&real_frame_time, __ATOMIC_ACQUIRE);
+  if (!fn) {
+    fn = (frame_time_fn) dlsym (RTLD_NEXT, "gdk_frame_clock_get_frame_time");
+    if (fn)
+      __atomic_store_n (&real_frame_time, fn, __ATOMIC_RELEASE);
+  }
+  if (!fn) {
+    if (debug)
+      fprintf (stderr, "adw-speed: gdk_frame_clock_get_frame_time unavailable via RTLD_NEXT\n");
+    return 0;
+  }
+  int64_t t = fn (clock);
 
   if (speed == 1.0)
     return t;
 
   uintptr_t ra = (uintptr_t) __builtin_return_address (0);
   /* Handle late dlopen() of libadwaita (Python/GJS apps). */
-  if (!adw_hi && (misses++ % 256) == 0)
+  uintptr_t hi = __atomic_load_n (&adw_hi, __ATOMIC_ACQUIRE);
+  if (!hi && (__atomic_fetch_add (&misses, 1, __ATOMIC_RELAXED) % 256) == 0) {
     dl_iterate_phdr (find_adw, NULL);
-  if (ra < adw_lo || ra >= adw_hi)
+    hi = __atomic_load_n (&adw_hi, __ATOMIC_ACQUIRE);
+  }
+  uintptr_t lo = __atomic_load_n (&adw_lo, __ATOMIC_RELAXED);
+  if (ra < lo || ra >= hi)
     return t;
 
-  if (base < 0)
-    base = t;
-  if (debug && (hits++ % 120) == 0)
+  int64_t b = __atomic_load_n (&base, __ATOMIC_RELAXED);
+  if (b < 0) {
+    int64_t expected = -1;
+    if (__atomic_compare_exchange_n (&base, &expected, t, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      b = t;
+    else
+      b = expected;
+  }
+  int64_t scaled = b + (int64_t) ((t - b) * speed);
+  if (debug && (__atomic_fetch_add (&hits, 1, __ATOMIC_RELAXED) % 120) == 0)
     fprintf (stderr, "adw-speed: call %lu from libadwaita, real=%ld scaled=%ld\n",
-             hits, (long) t, (long) (base + (int64_t) ((t - base) * speed)));
-  return base + (int64_t) ((t - base) * speed);
+             __atomic_load_n (&hits, __ATOMIC_RELAXED), (long) t, (long) scaled);
+  return scaled;
 }

@@ -17,11 +17,29 @@ use std::error::Error;
 use std::fs;
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use walkdir::WalkDir;
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_staging_path(dest: &Path) -> PathBuf {
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{name}.cosmic-tmp-{}-{seq}", std::process::id()))
+}
+
+struct ReplaceTarget {
+    path: PathBuf,
+    replace_existing: bool,
+}
 
 #[cfg(feature = "gvfs")]
 use gio::prelude::FileExtManual;
@@ -335,7 +353,10 @@ impl Context {
         self
     }
 
-    async fn replace(&mut self, op: &Op) -> Result<ControlFlow<OpResult, PathBuf>, Box<dyn Error>> {
+    async fn replace(
+        &mut self,
+        op: &Op,
+    ) -> Result<ControlFlow<OpResult, ReplaceTarget>, Box<dyn Error>> {
         let replace_result = match self.replace_result_opt {
             Some(result) => result,
             None => (self.on_replace)(op, self.remaining_conflicts).await,
@@ -346,11 +367,19 @@ impl Context {
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
                 }
-                compio::fs::remove_file(&op.to).await?;
-                Ok(ControlFlow::Continue(op.to.clone()))
+                // Do not delete `op.to` up front: copy/link into a sibling staging
+                // path and atomically rename over `op.to` only once the transfer
+                // succeeds, preserving the original destination on failure/cancel.
+                Ok(ControlFlow::Continue(ReplaceTarget {
+                    path: op.to.clone(),
+                    replace_existing: true,
+                }))
             }
             ReplaceResult::KeepBoth => match op.to.parent() {
-                Some(to_parent) => Ok(ControlFlow::Continue(copy_unique_path(&op.from, to_parent))),
+                Some(to_parent) => Ok(ControlFlow::Continue(ReplaceTarget {
+                    path: copy_unique_path(&op.from, to_parent),
+                    replace_existing: false,
+                })),
                 None => Err(format!("failed to get parent of {}", op.to.display()).into()),
             },
             ReplaceResult::Skip(apply_to_all) => {
@@ -440,20 +469,39 @@ impl Op {
         progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
         match self.kind {
-            OpKind::Copy => return self.run_inner_copy(ctx, progress).await,
+            OpKind::Copy => return self.run_inner_copy(ctx, progress, None).await,
             OpKind::Move { cross_device_copy } => {
-                // Remove `to` if overwriting and it is an existing file
+                let mut replace_existing = false;
                 if self.to.is_file() {
                     match ctx.replace(self).await? {
-                        ControlFlow::Continue(to) => {
-                            self.to = to;
+                        ControlFlow::Continue(target) => {
+                            self.to = target.path;
+                            replace_existing = target.replace_existing;
                         }
                         ControlFlow::Break(flow) => return Ok(flow),
                     }
                 }
-                // This is atomic and ensures `to` is not created by any other process
-                match compio::fs::hard_link(&self.from, &self.to).await {
-                    Ok(()) => {}
+                // Link to a sibling staging path when replacing an existing file so
+                // `self.to` is never deleted before the replacement succeeds.
+                let link_target = if replace_existing {
+                    unique_staging_path(&self.to)
+                } else {
+                    self.to.clone()
+                };
+                match compio::fs::hard_link(&self.from, &link_target).await {
+                    Ok(()) => {
+                        if replace_existing {
+                            if let Err(err) = compio::fs::rename(&link_target, &self.to).await {
+                                _ = compio::fs::remove_file(&link_target).await;
+                                return Err(err.into());
+                            }
+                            // If `from` and `to` were already hard links to the same inode,
+                            // POSIX rename is a no-op and leaves the staging link behind.
+                            if link_target.exists() {
+                                _ = compio::fs::remove_file(&link_target).await;
+                            }
+                        }
+                    }
                     Err(err) => {
                         // https://docs.rs/windows-sys/latest/windows_sys/Win32/Foundation/constant.ERROR_NOT_SAME_DEVICE.html
                         #[cfg(windows)]
@@ -468,7 +516,9 @@ impl Op {
                             }
 
                             // Try standard copy if hard link fails with cross device error
-                            return self.run_inner_copy(ctx, progress).await;
+                            return self
+                                .run_inner_copy(ctx, progress, Some(replace_existing))
+                                .await;
                         }
                         return Err(err.into());
                     }
@@ -484,26 +534,38 @@ impl Op {
                 compio::fs::remove_dir(&self.from).await?;
             }
             OpKind::Symlink { ref target } => {
-                // Remove `to` if overwriting and it is an existing file
+                let mut replace_existing = false;
                 if self.to.is_file() {
                     match ctx.replace(self).await? {
-                        ControlFlow::Continue(to) => {
-                            self.to = to;
+                        ControlFlow::Continue(rep) => {
+                            self.to = rep.path;
+                            replace_existing = rep.replace_existing;
                         }
                         ControlFlow::Break(flow) => return Ok(flow),
                     }
                 }
+                let link_path = if replace_existing {
+                    unique_staging_path(&self.to)
+                } else {
+                    self.to.clone()
+                };
                 #[cfg(unix)]
                 {
-                    std::os::unix::fs::symlink(target, &self.to)?;
+                    std::os::unix::fs::symlink(target, &link_path)?;
                 }
                 #[cfg(windows)]
                 {
                     if target.is_dir() {
-                        std::os::windows::fs::symlink_dir(target, &self.to)?;
+                        std::os::windows::fs::symlink_dir(target, &link_path)?;
                     } else {
-                        std::os::windows::fs::symlink_file(target, &self.to)?;
+                        std::os::windows::fs::symlink_file(target, &link_path)?;
                     }
+                }
+                if replace_existing
+                    && let Err(err) = compio::fs::rename(&link_path, &self.to).await
+                {
+                    _ = compio::fs::remove_file(&link_path).await;
+                    return Err(err.into());
                 }
             }
         }
@@ -514,15 +576,12 @@ impl Op {
         &mut self,
         ctx: &mut Context,
         progress: Progress,
+        resolved_replace: Option<bool>,
     ) -> Result<OpResult, Box<dyn Error>> {
-        crate::operation::actively_writing_add(self.to.clone());
-        let result = self.copy(ctx, progress).await;
-
-        if result.is_err() {
-            _ = compio::fs::remove_file(&self.to).await;
-        }
-
-        crate::operation::actively_writing_remove(&self.to);
+        let tracked = self.to.clone();
+        crate::operation::actively_writing_add(tracked.clone());
+        let result = self.copy(ctx, progress, resolved_replace).await;
+        crate::operation::actively_writing_remove(&tracked);
         result
     }
 
@@ -530,16 +589,27 @@ impl Op {
         &mut self,
         ctx: &mut Context,
         mut progress: Progress,
+        resolved_replace: Option<bool>,
     ) -> Result<OpResult, Box<dyn Error>> {
-        // Remove `to` if overwriting and it is an existing file
-        if self.to.is_file() {
-            match ctx.replace(self).await? {
-                ControlFlow::Continue(to) => {
-                    self.to = to;
+        let replace_existing = match resolved_replace {
+            Some(r) => r,
+            None if self.to.is_file() => match ctx.replace(self).await? {
+                ControlFlow::Continue(target) => {
+                    self.to = target.path;
+                    target.replace_existing
                 }
                 ControlFlow::Break(flow) => return Ok(flow),
-            }
-        }
+            },
+            None => false,
+        };
+
+        // When replacing an existing file, write into a sibling temp file first and
+        // atomically rename over `self.to` only after the transfer completes.
+        let write_path = if replace_existing {
+            unique_staging_path(&self.to)
+        } else {
+            self.to.clone()
+        };
 
         let (from_file_open_result, metadata, to_file_open_result) = cosmic::iced::futures::join!(
             async {
@@ -550,17 +620,26 @@ impl Op {
                     .with_context(|| format!("failed to open {} for reading", self.from.display(),))
             },
             async { compio::fs::metadata(&self.from).await.ok() },
-            // This is atomic and ensures `to` is not created by any other process
+            // This is atomic and ensures `write_path` is not created by any other process
             async {
                 compio::fs::OpenOptions::new()
                     .create_new(true)
                     .write(true)
-                    .open(&self.to)
+                    .open(&write_path)
                     .await
             }
         );
 
-        let from_file = from_file_open_result?;
+        let from_file = match from_file_open_result {
+            Ok(file) => file,
+            Err(why) => {
+                if let Ok(to_file) = to_file_open_result {
+                    _ = to_file.close().await;
+                    _ = compio::fs::remove_file(&write_path).await;
+                }
+                return Err(why.into());
+            }
+        };
 
         let mut to_file = match to_file_open_result {
             Ok(file) => file,
@@ -568,7 +647,7 @@ impl Op {
             Err(why) => {
                 _ = from_file.close().await;
                 return Err(why)
-                    .with_context(|| format!("failed to open {} for writing", self.to.display()))
+                    .with_context(|| format!("failed to open {} for writing", write_path.display()))
                     .map_err(Into::into);
             }
             #[cfg(feature = "gvfs")]
@@ -612,6 +691,7 @@ impl Op {
                 Err(why) => {
                     ctx.buf = buf_out;
                     _ = futures::future::join(from_file.close(), to_file.close()).await;
+                    _ = compio::fs::remove_file(&write_path).await;
 
                     #[cfg(feature = "gvfs")]
                     if is_gvfs_fuse_path(&self.from) {
@@ -641,6 +721,7 @@ impl Op {
                 if let std::io::ErrorKind::Unsupported = why.kind() {
                     ctx.buf = buf_out;
                     _ = futures::future::join(from_file.close(), to_file.close()).await;
+                    _ = compio::fs::remove_file(&write_path).await;
                     // XXX: Needs updating for flushing data to disk.
                     return self
                         .gio_file_copy(ctx, progress)
@@ -652,6 +733,7 @@ impl Op {
                 tracing::error!("failed to write: {:?}", why);
                 ctx.buf = buf_out;
                 _ = futures::future::join(from_file.close(), to_file.close()).await;
+                _ = compio::fs::remove_file(&write_path).await;
                 return Err(why).context("failed to write")?;
             }
 
@@ -673,6 +755,7 @@ impl Op {
                         self.to
                     );
                     _ = futures::future::join(from_file.close(), to_file.close()).await;
+                    _ = compio::fs::remove_file(&write_path).await;
                     return Err(OperationError::from_state(state, &ctx.controller).into());
                 }
             }
@@ -706,6 +789,22 @@ impl Op {
             }
         }
 
+        if replace_existing
+            && let Err(why) = compio::fs::rename(&write_path, &self.to).await
+        {
+            _ = to_file.close().await;
+            _ = compio::fs::remove_file(&write_path).await;
+            return Err(why)
+                .with_context(|| {
+                    format!(
+                        "failed to replace {} with {}",
+                        self.to.display(),
+                        write_path.display()
+                    )
+                })
+                .map_err(Into::into);
+        }
+
         Ok(OpResult::continue_with(Some(to_file)))
     }
 
@@ -718,8 +817,6 @@ impl Op {
         ctx: &mut Context,
         mut progress: Progress,
     ) -> Result<(), GioCopyError> {
-        _ = compio::fs::remove_file(&self.to).await;
-
         let from = gio::File::for_path(&self.from);
         let to = gio::File::for_path(&self.to);
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();

@@ -79,7 +79,10 @@ pub fn is_dark() -> bool {
 /// `#rrggbb` (or `#rgb`) to a colour.
 fn parse_hex(s: &str) -> Option<Color> {
     let h = s.trim().strip_prefix('#')?;
-    let v = |i: usize, n: usize| u8::from_str_radix(&h[i..i + n], 16).ok();
+    if !h.is_ascii() {
+        return None;
+    }
+    let v = |i: usize, n: usize| u8::from_str_radix(h.get(i..i + n)?, 16).ok();
     match h.len() {
         6 => Some(Color::from_rgb8(v(0, 2)?, v(2, 2)?, v(4, 2)?)),
         3 => Some(Color::from_rgb8(v(0, 1)? * 17, v(1, 1)? * 17, v(2, 1)? * 17)),
@@ -240,5 +243,10 @@ mod tests {
         assert_eq!(parse_hex("#fff"), Some(Color::WHITE));
         assert_eq!(parse_hex("3E86BE"), None);
         assert_eq!(parse_hex("#3E86B"), None);
+        // Multi-byte UTF-8 strings with byte length 3 or 6 must return None without panicking.
+        assert_eq!(parse_hex("#ééé"), None);
+        assert_eq!(parse_hex("#😀ab"), None);
+        assert_eq!(parse_hex("#éa"), None);
+        assert_eq!(parse_hex("#🚀"), None);
     }
 }

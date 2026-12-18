@@ -228,27 +228,34 @@ general {
 
 /// `conf` with its managed block replaced by `block` (appended when there
 /// are no markers; a new file gets the header). Lines outside are kept.
-pub fn replace_block(conf: Option<&str>, block: &str) -> String {
-    let Some(conf) = conf else { return format!("{CONF_HEADER}{block}\n") };
-    if !conf.lines().any(|l| l == IDLE_OPEN) {
+/// Returns `InvalidData` if an opening marker has no matching closing marker,
+/// refusing to truncate the rest of `hypridle.conf`.
+pub fn replace_block(conf: Option<&str>, block: &str) -> std::io::Result<String> {
+    let Some(conf) = conf else { return Ok(format!("{CONF_HEADER}{block}\n")) };
+    let lines: Vec<&str> = conf.lines().collect();
+    let Some(open_idx) = lines.iter().position(|&l| l == IDLE_OPEN) else {
         let sep = if conf.ends_with('\n') { "" } else { "\n" };
-        return format!("{conf}{sep}\n{block}\n");
+        return Ok(format!("{conf}{sep}\n{block}\n"));
+    };
+    let Some(close_rel) = lines[open_idx + 1..].iter().position(|&l| l == IDLE_CLOSE) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unclosed {IDLE_OPEN} marker without matching {IDLE_CLOSE}"),
+        ));
+    };
+    let close_idx = open_idx + 1 + close_rel;
+    let mut out = String::with_capacity(conf.len() + block.len());
+    for line in &lines[..open_idx] {
+        out += line;
+        out.push('\n');
     }
-    let mut out = String::with_capacity(conf.len());
-    let mut inside = false;
-    for line in conf.lines() {
-        if line == IDLE_OPEN {
-            inside = true;
-            out += block;
-            out.push('\n');
-        } else if line == IDLE_CLOSE {
-            inside = false;
-        } else if !inside {
-            out += line;
-            out.push('\n');
-        }
+    out += block;
+    out.push('\n');
+    for line in &lines[close_idx + 1..] {
+        out += line;
+        out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 pub fn hypridle_conf_path() -> PathBuf {
@@ -266,7 +273,7 @@ pub fn sync_idle(idle: Idle) -> std::io::Result<()> {
     let block = idle_block(idle, battery_dir().is_some(), &script.to_string_lossy());
     let path = hypridle_conf_path();
     let current = std::fs::read_to_string(&path).ok();
-    let next = replace_block(current.as_deref(), &block);
+    let next = replace_block(current.as_deref(), &block)?;
     if current.as_deref() != Some(next.as_str()) {
         crate::store::write_atomic(&path, next.as_bytes())?;
     }
@@ -312,11 +319,23 @@ mod tests {
     #[test]
     fn replaces_only_the_block() {
         let conf = "general {\n}\n# >>> lume:idle >>>\nold\n# <<< lume:idle <<<\n# mine\n";
-        let out = replace_block(Some(conf), "# >>> lume:idle >>>\nnew\n# <<< lume:idle <<<");
+        let out = replace_block(Some(conf), "# >>> lume:idle >>>\nnew\n# <<< lume:idle <<<").unwrap();
         assert_eq!(out, "general {\n}\n# >>> lume:idle >>>\nnew\n# <<< lume:idle <<<\n# mine\n");
-        let appended = replace_block(Some("x"), "B");
+        let appended = replace_block(Some("x"), "B").unwrap();
         assert_eq!(appended, "x\n\nB\n");
-        assert!(replace_block(None, "B").starts_with("# hypridle config"));
+        assert!(replace_block(None, "B").unwrap().starts_with("# hypridle config"));
+    }
+
+    #[test]
+    fn unclosed_marker_returns_error_instead_of_truncating() {
+        let unclosed = "general {\n}\n# >>> lume:idle >>>\nold\n# user custom listener\nlistener {\n}\n";
+        let err = replace_block(Some(unclosed), "# >>> lume:idle >>>\nnew\n# <<< lume:idle <<<").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // A stray closing marker before the opening marker also fails instead of truncating.
+        let reversed = "# <<< lume:idle <<<\n# >>> lume:idle >>>\n# important user content\n";
+        let err2 = replace_block(Some(reversed), "# >>> lume:idle >>>\nnew\n# <<< lume:idle <<<").unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

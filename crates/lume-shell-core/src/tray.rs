@@ -62,18 +62,46 @@ fn key_of(id: &str) -> String {
     }
 }
 
-/// The pixmap closest to `want` px (ARGB32, network order) as RGBA.
-fn pixmap(v: &OwnedValue, want: i32) -> Option<Icon> {
-    let list = Vec::<(i32, i32, Vec<u8>)>::try_from(v.try_clone().ok()?).ok()?;
-    let (w, h, argb) = list
+const MAX_PIXMAP_DIM: usize = 1024;
+
+fn expected_rgba_len(w: i32, h: i32) -> Option<usize> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let w = usize::try_from(w).ok()?;
+    let h = usize::try_from(h).ok()?;
+    if w > MAX_PIXMAP_DIM || h > MAX_PIXMAP_DIM {
+        return None;
+    }
+    w.checked_mul(h)?.checked_mul(4)
+}
+
+fn decode_pixmap_list(list: Vec<(i32, i32, Vec<u8>)>, want: i32) -> Option<Icon> {
+    let want = i64::from(want);
+    let (w, h, argb, expected_len) = list
         .into_iter()
-        .filter(|(w, h, d)| *w > 0 && *h > 0 && d.len() == (*w * *h * 4) as usize)
-        .min_by_key(|(w, _, _)| if *w >= want { *w - want } else { (want - *w) * 4 })?;
-    let mut rgba = Vec::with_capacity(argb.len());
-    for px in argb.chunks_exact(4) {
+        .filter_map(|(w, h, d)| {
+            let expected = expected_rgba_len(w, h)?;
+            if d.len() < expected {
+                return None;
+            }
+            Some((w, h, d, expected))
+        })
+        .min_by_key(|(w, _, _, _)| {
+            let wi = i64::from(*w);
+            if wi >= want { wi - want } else { (want - wi).saturating_mul(4) }
+        })?;
+    let mut rgba = Vec::with_capacity(expected_len);
+    for px in argb[..expected_len].chunks_exact(4) {
         rgba.extend_from_slice(&[px[1], px[2], px[3], px[0]]);
     }
     Some(Icon::Pixels { width: w as u32, height: h as u32, rgba })
+}
+
+/// The pixmap closest to `want` px (ARGB32, network order) as RGBA.
+fn pixmap(v: &OwnedValue, want: i32) -> Option<Icon> {
+    let list = Vec::<(i32, i32, Vec<u8>)>::try_from(v.try_clone().ok()?).ok()?;
+    decode_pixmap_list(list, want)
 }
 
 fn split(entry: &str) -> (String, String) {
@@ -372,5 +400,40 @@ pub async fn open_mouseless() {
         if let Err(err) = r {
             log::warn!("tray open mouseless: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixmap_rejects_malformed_and_overflowing_entries() {
+        assert_eq!(decode_pixmap_list(vec![(0, 16, vec![0; 64])], 16), None);
+        assert_eq!(decode_pixmap_list(vec![(-4, 16, vec![0; 64])], 16), None);
+        assert_eq!(decode_pixmap_list(vec![(16, -4, vec![0; 64])], 16), None);
+        assert_eq!(decode_pixmap_list(vec![(1025, 1, vec![0; 1025 * 4])], 16), None);
+        assert_eq!(decode_pixmap_list(vec![(1, 1025, vec![0; 1025 * 4])], 16), None);
+        // Classic 32-bit overflow: 65536 * 16384 * 4 wraps to 0 in i32.
+        assert_eq!(decode_pixmap_list(vec![(65536, 16384, vec![])], 16), None);
+        assert_eq!(decode_pixmap_list(vec![(i32::MAX, 2, vec![0; 16])], 16), None);
+        // Truncated pixel buffer.
+        assert_eq!(decode_pixmap_list(vec![(2, 2, vec![0; 15])], 16), None);
+    }
+
+    #[test]
+    fn pixmap_decodes_valid_argb_to_rgba() {
+        // 1x1 pixel ARGB=(0xFF, 0x11, 0x22, 0x33) with extra trailing padding bytes.
+        let icon = decode_pixmap_list(
+            vec![
+                (i32::MAX, i32::MAX, vec![]),
+                (1, 1, vec![0xFF, 0x11, 0x22, 0x33, 0x99, 0x88]),
+            ],
+            24,
+        );
+        assert_eq!(
+            icon,
+            Some(Icon::Pixels { width: 1, height: 1, rgba: vec![0x11, 0x22, 0x33, 0xFF] })
+        );
     }
 }

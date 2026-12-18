@@ -35,6 +35,7 @@ DO_PURGE=0
 BINARIES=(
   lume-bar
   lume-launcher-ui
+  lume-launchpad
   lume-launcherd
   lume-settings
   lume-monitor
@@ -528,7 +529,7 @@ prepare_from_release() {
   fi
 
   local tarball="lumeos-x86_64-linux.tar.zst"
-  local sums="SHA256SUMS"
+  local sums="SHA256SUMS.txt"
 
   info "Fetching ${base_url}/${tarball}"
   curl -fL --retry 3 --progress-bar -o "${WORK_TMP}/${tarball}" "${base_url}/${tarball}" \
@@ -538,7 +539,7 @@ prepare_from_release() {
   curl -fsSL --retry 3 -o "${WORK_TMP}/${sums}" "${base_url}/${sums}" \
     || die "Failed to download ${sums} for checksum verification."
 
-  # Verify only the tarball entry from SHA256SUMS
+  # Verify only the tarball entry from SHA256SUMS.txt
   (
     cd "${WORK_TMP}"
     grep -E "[[:space:]](\./)?${tarball}$" "${sums}" > "${sums}.tarball" \
