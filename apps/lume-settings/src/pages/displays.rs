@@ -24,7 +24,7 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{mouse_area, pin, responsive, stack};
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Font, Length, Padding, Pixels, Point, Rectangle,
-    Shadow, Size, Subscription, Task, Vector, event, mouse,
+    Shadow, Size, Subscription, Task, Vector, event, keyboard, mouse,
 };
 use cosmic::widget::{self, container};
 use serde_json::json;
@@ -38,21 +38,22 @@ use crate::widgets::{
 use lume_settings_core::shell_ipc;
 use lume_settings_core::store::Store;
 use lume_shell_core::bluelight;
+use lume_shell_core::display_profiles;
 use lume_shell_core::dock::{
     DockConfig, DockDisplayMode, DockPosition, EdgeBarrier, dock_outputs_for_config,
     dock_position_for, dock_trigger_spans, monitor_below, primary_monitor_name,
 };
 use lume_shell_core::hypr;
+use lume_shell_core::monitor_heuristics;
+use lume_shell_core::monitor_solver;
 use lume_shell_core::monitors::{self, Monitor, Spec};
 
 const CONFIRM_SECONDS: u32 = 15;
 const CANVAS_H: f32 = 220.0;
 const CANVAS_PAD: f32 = 28.0;
 const TOPOLOGY_CANVAS_H: f32 = 280.0;
-const FALLBACK_SCALES: [f64; 4] = [1.0, 1.25, 1.5, 2.0];
+const FALLBACK_SCALES: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 const TRANSFORMS: [&str; 4] = ["Normal", "90°", "180°", "270°"];
-/// Config.barScreens: where the top bar goes when no main display is lit.
-const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
 const PRIMARY_KEY: &str = "primary_display";
 
 static OPEN_DOCK_TAB: AtomicBool = AtomicBool::new(false);
@@ -122,13 +123,14 @@ fn stacked_overlap_pct(monitors: &[hypr::Monitor]) -> Option<(String, String, f3
     Some((upper.name.clone(), lower.name.clone(), start, end))
 }
 
-/// A box being dragged: where it is (logical px) and where it was grabbed
-/// (canvas px from its corner).
+/// A box being dragged: raw pointer-following target `(lx, ly)`, grab offset
+/// in canvas px, and live zero-overlap solved preview coordinates for all tiles.
 struct Drag {
     idx: usize,
     grab: (f32, f32),
     lx: f64,
     ly: f64,
+    preview: Vec<(i32, i32)>,
 }
 
 /// Logical layout → canvas pixels.
@@ -210,6 +212,9 @@ pub enum Msg {
     Revert,
     Countdown(u64),
     Applied,
+    IdentifyDisplays,
+    AutoArrange,
+    StartArrangeWizard,
     NightLight(bool),
     Intensity(f32),
     WriteIntensity(u64),
@@ -245,13 +250,39 @@ fn later(ms: u64, msg: Msg) -> Task<Msg> {
     })
 }
 
+fn send_shell_ipc(line: &str) {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let sock = dir.join("lume-bar.sock");
+    let msg = format!("{}\n", line.trim_end_matches('\n'));
+    if let Err(e) = std::os::unix::net::UnixStream::connect(&sock)
+        .and_then(|mut s| std::io::Write::write_all(&mut s, msg.as_bytes()))
+    {
+        log::warn!("displays: shell_ipc `{line}` failed: {e}");
+    }
+}
+
 /// Applies (and persists, if asked) off the UI thread. The lid override,
 /// when there is one, was written before this is called, so the shell's
 /// lid policy never sees the change without it.
 fn run_apply(specs: Vec<Spec>, persist: bool) -> Task<Msg> {
     Task::future(async move {
-        if let Err(e) = monitors::apply(specs, persist).await {
-            log::warn!("displays: {e}");
+        match monitors::apply(specs, persist).await {
+            Ok(()) if persist => {
+                let live = monitors::read().await;
+                if !live.is_empty() {
+                    let fps = display_profiles::fingerprints_for_monitors(&live);
+                    let primary = monitor_heuristics::pick_primary_name(&live).map(str::to_string);
+                    let mut store = display_profiles::DisplayProfileStore::load();
+                    store.save_profile(&live, &fps, false, primary);
+                    if let Err(e) = store.save() {
+                        log::warn!("displays: save profile: {e}");
+                    }
+                }
+            }
+            Ok(()) => {}
+            Err(e) => log::warn!("displays: {e}"),
         }
         Msg::Applied
     })
@@ -265,24 +296,15 @@ fn display_name(m: &Monitor) -> &str {
     [&m.label, &m.description, &m.name].into_iter().find(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or("")
 }
 
-/// Exact fractional scales on Hyprland's 1/120 grid (`1.0×`..=`3.0×`) that divide
-/// `(width, height)` cleanly into integer logical dimensions (no Hyprland invalid-scale warning).
+/// Valid fractional scales on Hyprland's 1/120 grid (`1.0×`..=`3.0×`),
+/// delegating to [`monitor_solver::valid_scales`] so standard fractional scales
+/// (such as `1.5×` on `2560×1440` and `1.25×`/`1.5×` on `1366×768`) are always
+/// available alongside exact 1/120 integer divisors.
 fn valid_scales(width: u32, height: u32) -> Vec<f64> {
     if width == 0 || height == 0 {
         return FALLBACK_SCALES.to_vec();
     }
-    let w = u64::from(width) * 120;
-    let h = u64::from(height) * 120;
-    let mut out = Vec::new();
-    for k in 120u64..=360 {
-        if w % k == 0 && h % k == 0 {
-            out.push(k as f64 / 120.0);
-        }
-    }
-    if out.is_empty() {
-        out.push(1.0);
-    }
-    out
+    monitor_solver::valid_scales(width, height)
 }
 
 /// "1×", "1.25×", "1.33×", "1.875×" (keeps exact 1/8th fractions like 1.875).
@@ -371,8 +393,24 @@ impl Page {
         if self.confirming {
             return read();
         }
+        self.confirm_left = 0;
         self.force_reload = true;
         read()
+    }
+
+    /// Cleanly resets any transient modal/countdown state when leaving the page.
+    pub fn left(&mut self) {
+        if self.confirming {
+            self.before_exit();
+            self.confirming = false;
+            self.confirm_left = 0;
+            self.confirm_gen += 1;
+            self.keep_specs.clear();
+            self.revert_specs.clear();
+        } else {
+            self.confirm_left = 0;
+        }
+        self.drag = None;
     }
 
     fn sync_monitor_labels(&mut self) {
@@ -444,10 +482,9 @@ impl Page {
         self.sel().is_some_and(|m| !m.disabled) && self.pending.iter().filter(|m| !m.disabled).count() <= 1
     }
 
-    /// The output carrying the bar (GlobalStates.barScreen): the main
-    /// display while it is lit, else the first lit of Config.barScreens,
-    /// else the first lit output. Lit = on and not mirroring (no wl_output
-    /// otherwise), in Hyprland's current state.
+    /// The output carrying the bar: the user's explicit primary choice while it
+    /// is lit standalone, else the smart primary heuristic (external > internal
+    /// when docked, higher area & refresh rate), else the first lit output.
     fn main_name(&self, ctx: &Ctx) -> String {
         let lit: Vec<&str> =
             self.current.iter().filter(|m| !m.disabled && m.mirror.is_none()).map(|m| m.name.as_str()).collect();
@@ -455,10 +492,9 @@ impl Page {
         if !want.is_empty() && lit.contains(&want) {
             return want.to_string();
         }
-        BAR_SCREENS
-            .iter()
-            .find(|n| lit.contains(n))
-            .map(|n| n.to_string())
+        monitor_heuristics::pick_primary_name(&self.current)
+            .filter(|n| lit.contains(n))
+            .map(str::to_string)
             .or_else(|| lit.first().map(|n| n.to_string()))
             .unwrap_or_default()
     }
@@ -529,14 +565,17 @@ impl Page {
         if let Some(m) = self.pending.get_mut(self.selected) {
             f(m);
         }
+        self.pending = monitors::pack_layout(&self.pending, Some(self.selected));
         self.sync_options();
     }
 
     fn revert(&mut self) -> Task<Msg> {
         if !self.confirming {
+            self.confirm_left = 0;
             return Task::none();
         }
         self.confirming = false;
+        self.confirm_left = 0;
         self.confirm_gen += 1;
         self.keep_specs.clear();
         run_apply(std::mem::take(&mut self.revert_specs), false)
@@ -576,8 +615,14 @@ impl Page {
                     let g = self.geom(self.canvas_w.get());
                     let bx = (g.ox + (m.x as f64 - g.min_x) * g.fit) as f32;
                     let by = (g.oy + (m.y as f64 - g.min_y) * g.fit) as f32;
-                    self.drag =
-                        Some(Drag { idx: i, grab: (self.cursor.x - bx, self.cursor.y - by), lx: m.x as f64, ly: m.y as f64 });
+                    let preview = self.pending.iter().map(|mon| (mon.x, mon.y)).collect();
+                    self.drag = Some(Drag {
+                        idx: i,
+                        grab: (self.cursor.x - bx, self.cursor.y - by),
+                        lx: m.x as f64,
+                        ly: m.y as f64,
+                        preview,
+                    });
                     self.selected = i;
                     self.sync_options();
                 }
@@ -586,19 +631,31 @@ impl Page {
                 self.cursor = p;
                 if self.drag.is_some() {
                     let g = self.geom(self.canvas_w.get());
-                    if let Some(d) = self.drag.as_mut() {
+                    let (idx, lx, ly) = {
+                        let d = self.drag.as_mut().unwrap();
                         d.lx = (p.x - d.grab.0) as f64 / g.fit - g.ox / g.fit + g.min_x;
                         d.ly = (p.y - d.grab.1) as f64 / g.fit - g.oy / g.fit + g.min_y;
+                        (d.idx, d.lx, d.ly)
+                    };
+                    let solved = monitors::solve_drag_pending(&self.pending, idx, lx.round() as i32, ly.round() as i32);
+                    if let Some(d) = self.drag.as_mut() {
+                        d.preview = solved;
                     }
                 }
             }
             Msg::Release => {
                 if let Some(d) = self.drag.take() {
-                    let (x, y) = monitors::snap(&self.pending, d.idx, d.lx.round() as i32, d.ly.round() as i32);
-                    if let Some(m) = self.pending.get_mut(d.idx) {
+                    let solved = monitors::solve_drag_pending(
+                        &self.pending,
+                        d.idx,
+                        d.lx.round() as i32,
+                        d.ly.round() as i32,
+                    );
+                    for (m, (x, y)) in self.pending.iter_mut().zip(solved) {
                         m.x = x;
                         m.y = y;
                     }
+                    self.pending = monitors::normalized(&self.pending);
                 }
             }
             Msg::Enabled(on) => {
@@ -607,6 +664,7 @@ impl Page {
                 }
                 if let Some(name) = self.sel().map(|m| m.name.clone()) {
                     monitors::set_enabled(&mut self.pending, &name, on);
+                    self.pending = monitors::pack_layout(&self.pending, Some(self.selected));
                     self.sync_options();
                 }
             }
@@ -619,6 +677,7 @@ impl Page {
                 if let Some(name) = self.sel().map(|m| m.name.clone()) {
                     let src = i.checked_sub(1).and_then(|j| self.mirror_names.get(j).cloned());
                     monitors::set_mirror_source(&mut self.pending, &name, src.as_deref());
+                    self.pending = monitors::pack_layout(&self.pending, Some(self.selected));
                     self.sync_options();
                 }
             }
@@ -649,6 +708,7 @@ impl Page {
                 };
                 if let (Some(t), Some(s)) = (target, self.scales.get(i).copied()) {
                     self.pending[t].scale = s;
+                    self.pending = monitors::pack_layout(&self.pending, Some(t));
                     self.sync_options();
                 }
             }
@@ -657,7 +717,7 @@ impl Page {
                 if !self.dirty() {
                     return Task::none();
                 }
-                self.pending = monitors::normalized(&self.pending);
+                self.pending = monitors::pack_layout(&self.pending, Some(self.selected));
                 let specs: Vec<Spec> = self.pending.iter().map(Monitor::to_spec).collect();
                 // A second Apply mid-countdown keeps the FIRST "before".
                 let before = if self.confirming {
@@ -680,9 +740,11 @@ impl Page {
             Msg::Discard => self.reload(),
             Msg::Keep => {
                 if !self.confirming {
+                    self.confirm_left = 0;
                     return Task::none();
                 }
                 self.confirming = false;
+                self.confirm_left = 0;
                 self.confirm_gen += 1;
                 self.revert_specs.clear();
                 return run_apply(std::mem::take(&mut self.keep_specs), true);
@@ -700,6 +762,16 @@ impl Page {
             }
             Msg::Applied => {
                 return later(600, Msg::Reload);
+            }
+            Msg::IdentifyDisplays => {
+                return Task::future(async { send_shell_ipc("identify show 4") }).discard();
+            }
+            Msg::AutoArrange => {
+                self.pending = monitor_heuristics::auto_arrange(&self.pending);
+                self.sync_options();
+            }
+            Msg::StartArrangeWizard => {
+                return Task::future(async { send_shell_ipc("arrange start") }).discard();
             }
             Msg::NightLight(on) => {
                 self.night = on;
@@ -805,6 +877,7 @@ impl Page {
         match self.tab {
             DisplaysTab::Monitors => {
                 blocks.push(self.arrangement(ctx));
+                blocks.push(self.arrangement_actions(look));
                 if self.dirty() {
                     blocks.push(self.apply_bar(look));
                 }
@@ -869,6 +942,22 @@ impl Page {
             .into()
     }
 
+    fn arrangement_actions<'a>(&'a self, look: &'a Look) -> Element<'a, Msg> {
+        let multi = self.pending.iter().filter(|m| !m.disabled && m.mirror.is_none()).count() >= 2;
+        let mut items: Vec<Element<'a, Msg>> = vec![
+            widgets::small_button("Identify Displays", Some(Msg::IdentifyDisplays), look),
+        ];
+        if multi {
+            items.push(widgets::small_button("Auto-Arrange", Some(Msg::AutoArrange), look));
+            items.push(widgets::small_button("Guided Arrange…", Some(Msg::StartArrangeWizard), look));
+        }
+        items.push(widget::Space::new().width(Length::Fill).into());
+        widget::row::with_children(items)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
     fn boxes<'a>(&'a self, width: f32, main: &str, look: &'a Look) -> Element<'a, Msg> {
         self.canvas_w.set(width);
         if self.pending.is_empty() {
@@ -876,11 +965,13 @@ impl Page {
         }
         let g = self.geom(width);
         let p = &look.palette;
+        let number_map = monitor_heuristics::display_number_map(&self.current);
+        let mut next_fallback_num = number_map.len() + 1;
         let mut layers = stack![];
         for (i, m) in self.pending.iter().enumerate() {
             let (lx, ly) = match &self.drag {
-                Some(d) if d.idx == i => (d.lx, d.ly),
-                _ => (m.x as f64, m.y as f64),
+                Some(d) => d.preview.get(i).map_or((m.x as f64, m.y as f64), |&(px, py)| (px as f64, py as f64)),
+                None => (m.x as f64, m.y as f64),
             };
             let (bw, bh) = monitors::box_size(&self.pending, m);
             let (w, h) = ((bw as f64 * g.fit) as f32, (bh as f64 * g.fit) as f32);
@@ -933,6 +1024,38 @@ impl Page {
                     .x(3.0)
                     .y(3.0),
                 );
+            }
+            // Numbered display badge (`1`, `2`, `3`) matching Identify Displays.
+            if !m.disabled {
+                let badge_num = number_map
+                    .iter()
+                    .find(|(n, _)| n == &m.name)
+                    .map(|&(_, idx)| idx)
+                    .unwrap_or_else(|| {
+                        let v = next_fallback_num;
+                        next_fallback_num += 1;
+                        v
+                    });
+                let badge_bg = if sel {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.26)
+                } else if look.dark {
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.40)
+                } else {
+                    Color::from_rgba(0.059, 0.090, 0.165, 0.14)
+                };
+                let badge_fg = if sel { Color::WHITE } else { look.fg };
+                let badge_y = if !ghost && m.name == main { 10.0 } else { 5.0 };
+                if w >= 36.0 && h >= 28.0 {
+                    let badge = plain(
+                        widget::container(text::<Msg>(badge_num.to_string(), 9.5, alpha(badge_fg, opacity), Weight::Bold))
+                            .center(16.0),
+                        alpha(badge_bg, opacity),
+                        Border { radius: 8.0.into(), ..Default::default() },
+                    )
+                    .width(16.0)
+                    .height(16.0);
+                    inner = inner.push(pin(badge).x(5.0).y(badge_y));
+                }
             }
             let boxed = plain(inner, alpha(bg, opacity), Border { radius: RADIUS_CTL.into(), width: edge_w, color: alpha(edge, opacity) })
                 .width(w)
@@ -1837,7 +1960,22 @@ impl Page {
             cosmic::iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::Release),
             _ => None,
         });
-        if self.confirming || self.drag.is_some() || self.dock_edge_drag.is_some() {
+        if self.confirming {
+            let keys = event::listen_with(|e, _, _| match e {
+                cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                    if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
+                {
+                    match key {
+                        keyboard::Key::Named(keyboard::key::Named::Enter) => Some(Msg::Keep),
+                        keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Msg::Revert),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
+            return Subscription::batch([release, keys]);
+        }
+        if self.drag.is_some() || self.dock_edge_drag.is_some() {
             return release;
         }
         // Hyprland emits no event for a mode, scale or mirror change made
@@ -2430,16 +2568,23 @@ mod tests {
     }
 
     #[test]
-    fn valid_scales_filter_exact_hyprland_divisors() {
-        let fhd = valid_scales(1920, 1080);
-        let fhd_labels: Vec<String> = fhd.iter().map(|&s| scale_label(s)).collect();
-        assert_eq!(fhd_labels, ["1×", "1.2×", "1.25×", "1.33×", "1.5×", "1.6×", "1.67×", "1.875×", "2×", "2.4×", "2.5×", "2.67×", "3×"]);
-        // 1.75 is NOT a valid scale on 1920x1080 or 3840x2160
-        assert!(!fhd.iter().any(|&s| (s - 1.75).abs() < 1e-3));
-        assert_eq!(nearest_scale(&fhd, 1.333333), 3);
-        assert_eq!(nearest_scale(&fhd, 1.2), 1);
+    fn valid_scales_include_standard_fractional_and_exact_divisors() {
+        let qhd = valid_scales(2560, 1440);
+        assert!(qhd.iter().any(|&s| (s - 1.5).abs() < 1e-6), "2560x1440 must include 1.5x");
+        assert_eq!(scale_label_for(1.5, 2560, 1440), "1.5× (1707×960)");
 
-        // 1920x1200 includes 1.07× (128/120 -> 1800x1125)
+        let hd = valid_scales(1366, 768);
+        assert!(hd.iter().any(|&s| (s - 1.25).abs() < 1e-6), "1366x768 must include 1.25x");
+        assert!(hd.iter().any(|&s| (s - 1.5).abs() < 1e-6), "1366x768 must include 1.5x");
+
+        let fhd = valid_scales(1920, 1080);
+        assert!(fhd.iter().any(|&s| (s - 4.0 / 3.0).abs() < 1e-6));
+        assert!(fhd.iter().any(|&s| (s - 1.75).abs() < 1e-6));
+        assert!(fhd.iter().any(|&s| (s - 1.875).abs() < 1e-6));
+        let idx_4_3 = nearest_scale(&fhd, 1.333333);
+        assert!((fhd[idx_4_3] - 4.0 / 3.0).abs() < 1e-6);
+
+        // 1920x1200 includes exact 1.07× (128/120 -> 1800x1125)
         let wuxga = valid_scales(1920, 1200);
         assert!(wuxga.iter().any(|&s| (s - 128.0 / 120.0).abs() < 1e-6));
         assert_eq!(scale_label_for(128.0 / 120.0, 1920, 1200), "1.07× (1800×1125)");

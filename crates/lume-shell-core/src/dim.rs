@@ -778,6 +778,7 @@ mod tests {
             modes: vec!["1920x1080@60.00Hz".into()],
             disabled,
             mirror: None,
+            ..Default::default()
         }
     }
 

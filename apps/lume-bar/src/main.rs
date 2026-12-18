@@ -301,8 +301,7 @@ impl Bar {
     }
 
     /// Every monitor Hyprland reports that has an output here, in logical
-    /// px (a rotated monitor is not swapped yet: hypr::Monitor has no
-    /// transform).
+    /// px (using Hyprland's snapped 1/120 scale, rounding, and rotation swap).
     fn screens(&self) -> Vec<(surfaces::Screen, WlOutput)> {
         let bar = self.wanted_output().and_then(|(n, _)| n.clone());
         self.sv
@@ -311,15 +310,15 @@ impl Bar {
             .iter()
             .filter_map(|m| {
                 let (_, output) = self.outputs.iter().find(|(n, _)| n.as_deref() == Some(m.name.as_str()))?;
-                let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+                let scale = lume_shell_core::monitors::snap_scale(m.scale);
                 if m.focused {
                     lume_ui::scroll::set_display_scale(scale as f32);
                 }
-                let (w, h) = ((m.width as f64 / scale) as f32, (m.height as f64 / scale) as f32);
+                let (lw, lh) = m.logical_size();
                 let screen = surfaces::Screen {
                     name: m.name.clone(),
-                    width: w,
-                    height: h,
+                    width: lw as f32,
+                    height: lh as f32,
                     bar: bar.as_deref() == Some(m.name.as_str()),
                     focused: m.focused,
                 };
@@ -746,13 +745,15 @@ impl Application for Bar {
         })
     }
 
-    // The active theme is swapped right after these: re-read it a moment later.
+    // Theme updates are already driven live by `lume_ui::theme::subscription()`
+    // (`Message::Look`). Avoid firing a second racing redraw/wallpaper-sample
+    // storm from cosmic-config's uncoalesced per-key notifications.
     fn system_theme_update(&mut self, _keys: &[&'static str], _new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
-        theme_soon()
+        Task::none()
     }
 
     fn system_theme_mode_update(&mut self, _keys: &[&'static str], _new: &cosmic::cosmic_theme::ThemeMode) -> Task<Message> {
-        theme_soon()
+        Task::none()
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1129,12 +1130,5 @@ fn run(f: impl std::future::Future<Output = ()> + Send + 'static) -> Task<Messag
     cosmic::task::future(async move {
         f.await;
         Message::Noop
-    })
-}
-
-fn theme_soon() -> Task<Message> {
-    cosmic::task::future(async {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        Message::ThemeChanged
     })
 }

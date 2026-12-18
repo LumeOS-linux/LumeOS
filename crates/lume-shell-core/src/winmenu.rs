@@ -168,11 +168,13 @@ fn tile_lua(sel: &str, side: Side) -> String {
     format!(
         "local w = hl.get_window({sel}) if not (w and w.monitor) then return end \
 local m = w.monitor local s = (m.scale and m.scale > 0) and m.scale or 1 local r = m.reserved or {{}} \
+local rot = ((m.transform or 0) % 2) == 1 \
+local mw, mh = rot and m.height or m.width, rot and m.width or m.height \
 local function g(k) local v = hl.get_config(k) if type(v) == \"table\" then return v.left or 0 end return tonumber(v) or 0 end \
 local go, gi, b = g(\"general.gaps_out\"), g(\"general.gaps_in\"), g(\"general.border_size\") \
 local bar = tonumber(hl.get_config(\"plugin.hyprbars.bar_height\")) or 0 \
 local X, Y = m.x + (r.left or 0) + go, m.y + (r.top or 0) + go \
-local W, H = m.width / s - (r.left or 0) - (r.right or 0) - 2 * go, m.height / s - (r.top or 0) - (r.bottom or 0) - 2 * go \
+local W, H = mw / s - (r.left or 0) - (r.right or 0) - 2 * go, mh / s - (r.top or 0) - (r.bottom or 0) - 2 * go \
 local side = \"{side}\" local x, y, ww, hh = X, Y, W, H \
 if side == \"left\" then ww = (W - 2 * gi) / 2 elseif side == \"right\" then ww = (W - 2 * gi) / 2 x = X + ww + 2 * gi \
 elseif side == \"top\" then hh = (H - 2 * gi) / 2 elseif side == \"bottom\" then hh = (H - 2 * gi) / 2 y = Y + hh + 2 * gi end \
@@ -239,6 +241,8 @@ mod tests {
         let tile = lua(&Action::Tile(Side::Right), &t);
         assert!(tile.contains(r#"local side = "right""#));
         assert!(tile.contains("local r = m.reserved or {}"));
+        assert!(tile.contains("local rot = ((m.transform or 0) % 2) == 1"));
+        assert!(tile.contains("local mw, mh = rot and m.height or m.width, rot and m.width or m.height"));
         assert!(tile.starts_with("function() local w = hl.get_window(\"address:0xabc\")"));
     }
 

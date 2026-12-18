@@ -37,18 +37,20 @@ local function read_edge_barrier()
 
     local dock_enabled = json_bool("dock_enabled", true)
     local split_edge = json_bool("dock_split_edge", true)
-    local mode_str = json_str("dock_edge_barrier", "firm")
-    local mode = (mode_str == "off" and 0) or (mode_str == "soft" and 1) or 2
+    local mode_str = json_str("dock_edge_barrier", "soft")
+    local mode = (mode_str == "off" and 0) or (mode_str == "firm" and 2) or 1
     local a = json_num("dock_edge_handle_a", 30.0)
     local b = json_num("dock_edge_handle_b", 70.0)
     if a > b then a, b = b, a end
     local inside = json_bool("dock_edge_dock_inside", true)
+    local outputs = json_str("dock_edge_barrier_outputs", "")
     return {
         enabled = dock_enabled and split_edge and mode > 0,
         a = a,
         b = b,
         inside = inside,
         mode = mode,
+        outputs = outputs,
     }
 end
 
@@ -68,6 +70,7 @@ hl.config({
             edge_barrier_b = eb.b,
             edge_barrier_inside = eb.inside,
             edge_barrier_mode = eb.mode,
+            edge_barrier_outputs = eb.outputs,
         },
     },
 })

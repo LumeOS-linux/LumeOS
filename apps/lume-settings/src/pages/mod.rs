@@ -171,6 +171,11 @@ macro_rules! pages {
                             p.left();
                         }
                     }
+                    Section::Displays => {
+                        if let Some(p) = &mut self.displays {
+                            p.left();
+                        }
+                    }
                     Section::Motion => {
                         if let Some(p) = &mut self.motion {
                             p.left();

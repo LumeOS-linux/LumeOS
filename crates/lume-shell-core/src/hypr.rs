@@ -124,15 +124,17 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// Logical layout size with scale and rotation applied; falls back to
-    /// 1920x1080 while a new monitor still has no size or scale (`Hypr.logicalSize`).
+    /// Logical layout size with snapped scale, rounding, and rotation applied;
+    /// falls back to 1920x1080 while a new monitor still has no size or scale
+    /// (`Hypr.logicalSize`).
     pub fn logical_size(&self) -> (f32, f32) {
         if !self.scale.is_finite() || self.scale <= 0.0 || self.width <= 0 || self.height <= 0 {
             return (1920.0, 1080.0);
         }
         let rotated = self.transform.rem_euclid(2) == 1;
         let (w, h) = if rotated { (self.height, self.width) } else { (self.width, self.height) };
-        ((w as f64 / self.scale) as f32, (h as f64 / self.scale) as f32)
+        let sc = crate::monitors::snap_scale(self.scale);
+        ((f64::from(w) / sc).round() as f32, (f64::from(h) / sc).round() as f32)
     }
 }
 
@@ -453,5 +455,17 @@ mod null_id_tests {
         assert_eq!(clients[0].size, [1, 2]);
         let r: WorkspaceRef = serde_json::from_str(r#"{"address":"special:min7","type":"special","name":"special:min7"}"#).unwrap();
         assert_eq!(r.id, 0);
+    }
+
+    #[test]
+    fn monitor_logical_size_snaps_scale_rounds_and_swaps_rotated() {
+        let m = Monitor { width: 3840, height: 2160, scale: 1.33, transform: 0, ..Default::default() };
+        assert_eq!(m.logical_size(), (2880.0, 1620.0));
+        let rot = Monitor { width: 3840, height: 2160, scale: 1.33, transform: 1, ..Default::default() };
+        assert_eq!(rot.logical_size(), (1620.0, 2880.0));
+        let eighth = Monitor { width: 3840, height: 2160, scale: 1.88, transform: 3, ..Default::default() };
+        assert_eq!(eighth.logical_size(), (1152.0, 2048.0));
+        let qhd = Monitor { width: 2560, height: 1440, scale: 1.5, transform: 0, ..Default::default() };
+        assert_eq!(qhd.logical_size(), (1707.0, 960.0));
     }
 }

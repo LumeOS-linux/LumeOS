@@ -2186,8 +2186,10 @@ macro_rules! overlays {
 }
 
 overlays! {
+    arrange_wizard => ArrangeWizard,
     brightness_osd => BrightnessOsd,
     clip_toast => ClipToast,
+    display_identify => DisplayIdentify,
     dock => Dock,
     fps => Fps,
     island_toasts => IslandToasts,
