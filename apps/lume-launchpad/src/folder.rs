@@ -108,8 +108,8 @@ pub fn mini_app_icon<'a>(
         Some(a) => (a.name.as_str(), a.wm_class.as_str(), a.icon_file.as_deref()),
         None => (app_id, "", None),
     };
-    if let Some(bytes) = bespoke_svg(app_id, wm_class, name) {
-        return svg(svg::Handle::from_memory(bytes))
+    if let Some(handle) = bespoke_svg(app_id, wm_class, name) {
+        return svg(handle)
             .width(size)
             .height(size)
             .into();
@@ -227,7 +227,6 @@ pub fn open_folder_modal<'a>(
     let title_el: Element<'a, Message> = if folder.editing_name && !folder.read_only {
         let input = widget::text_input::inline_input("Folder Name", folder.name_draft.as_str())
             .id(FOLDER_TITLE_INPUT_ID.clone())
-            .always_active()
             .on_input(Message::FolderNameInput)
             .on_submit(|_| Message::CommitFolderRename)
             .size(lume_ui::text::px(22.0))

@@ -6,11 +6,23 @@
 //! canvas (`0 0 100 100`) with top specular sheen and a subtle 1 px machined
 //! rim, ensuring uniform visual weight across Dock, Topbar, and Spotlight.
 
-/// Returns bespoke LumeOS Squircle SVG bytes for native/core desktop classes
-/// (`lume-files`, `lume-settings`, `ghostty`, `lume-edit`, `lume-monitor`,
-/// `lume-calc`, `lume-calendar`, etc.). Returns `None` for third-party apps so
-/// callers keep their official desktop icon.
-pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
+use std::sync::LazyLock;
+
+use cosmic::iced::widget::svg;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BespokeIcon {
+    Files,
+    Settings,
+    Ghostty,
+    Editor,
+    Monitor,
+    Calc,
+    Calendar,
+    Launchpad,
+}
+
+fn classify(class: &str) -> Option<BespokeIcon> {
     let key = normalize(class);
     match key.as_str() {
         "org.lumeos.files"
@@ -23,7 +35,7 @@ pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
         | "thunar"
         | "dolphin"
         | "nemo"
-        | "finder" => Some(ICON_FILES),
+        | "finder" => Some(BespokeIcon::Files),
 
         "org.lumeos.settings"
         | "lume-settings"
@@ -31,7 +43,7 @@ pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
         | "settings"
         | "gnome-control-center"
         | "org.gnome.settings"
-        | "systemsettings" => Some(ICON_SETTINGS),
+        | "systemsettings" => Some(BespokeIcon::Settings),
 
         "com.mitchellh.ghostty"
         | "ghostty"
@@ -40,7 +52,7 @@ pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
         | "kitty"
         | "alacritty"
         | "foot"
-        | "org.wezfurlong.wezterm" => Some(ICON_GHOSTTY),
+        | "org.wezfurlong.wezterm" => Some(BespokeIcon::Ghostty),
 
         "org.lumeos.edit"
         | "lume-edit"
@@ -48,32 +60,74 @@ pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
         | "lume-notes"
         | "org.gnome.texteditor"
         | "notes"
-        | "editor" => Some(ICON_EDITOR),
+        | "editor" => Some(BespokeIcon::Editor),
 
         "org.lumeos.monitor"
         | "lume-monitor"
         | "gnome-system-monitor"
         | "org.gnome.systemmonitor"
-        | "monitor" => Some(ICON_MONITOR),
+        | "monitor" => Some(BespokeIcon::Monitor),
 
         "org.lumeos.calc"
         | "lume-calc"
         | "org.gnome.calculator"
         | "calculator"
-        | "calc" => Some(ICON_CALC),
+        | "calc" => Some(BespokeIcon::Calc),
 
         "org.lumeos.calendar"
         | "lume-calendar"
         | "org.gnome.calendar"
-        | "calendar" => Some(ICON_CALENDAR),
+        | "calendar" => Some(BespokeIcon::Calendar),
 
         "org.lumeos.launchpad"
         | "lume-launchpad"
         | "lume_launchpad"
-        | "launchpad" => Some(ICON_LAUNCHPAD),
+        | "launchpad" => Some(BespokeIcon::Launchpad),
 
         _ => None,
     }
+}
+
+/// Returns bespoke LumeOS Squircle SVG bytes for native/core desktop classes
+/// (`lume-files`, `lume-settings`, `ghostty`, `lume-edit`, `lume-monitor`,
+/// `lume-calc`, `lume-calendar`, etc.). Returns `None` for third-party apps so
+/// callers keep their official desktop icon.
+pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
+    Some(match classify(class)? {
+        BespokeIcon::Files => ICON_FILES,
+        BespokeIcon::Settings => ICON_SETTINGS,
+        BespokeIcon::Ghostty => ICON_GHOSTTY,
+        BespokeIcon::Editor => ICON_EDITOR,
+        BespokeIcon::Monitor => ICON_MONITOR,
+        BespokeIcon::Calc => ICON_CALC,
+        BespokeIcon::Calendar => ICON_CALENDAR,
+        BespokeIcon::Launchpad => ICON_LAUNCHPAD,
+    })
+}
+
+static HANDLE_FILES: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_FILES));
+static HANDLE_SETTINGS: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_SETTINGS));
+static HANDLE_GHOSTTY: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_GHOSTTY));
+static HANDLE_EDITOR: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_EDITOR));
+static HANDLE_MONITOR: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_MONITOR));
+static HANDLE_CALC: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_CALC));
+static HANDLE_CALENDAR: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_CALENDAR));
+static HANDLE_LAUNCHPAD: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_LAUNCHPAD));
+
+/// Returns a process-wide cached [`svg::Handle`] for bespoke LumeOS Squircle
+/// icons so callers never re-hash SVG bytes or allocate fresh `Arc` handles in
+/// `view()`.
+pub fn svg_handle_for_class(class: &str) -> Option<svg::Handle> {
+    Some(match classify(class)? {
+        BespokeIcon::Files => HANDLE_FILES.clone(),
+        BespokeIcon::Settings => HANDLE_SETTINGS.clone(),
+        BespokeIcon::Ghostty => HANDLE_GHOSTTY.clone(),
+        BespokeIcon::Editor => HANDLE_EDITOR.clone(),
+        BespokeIcon::Monitor => HANDLE_MONITOR.clone(),
+        BespokeIcon::Calc => HANDLE_CALC.clone(),
+        BespokeIcon::Calendar => HANDLE_CALENDAR.clone(),
+        BespokeIcon::Launchpad => HANDLE_LAUNCHPAD.clone(),
+    })
 }
 
 fn normalize(raw: &str) -> String {
@@ -431,6 +485,14 @@ mod tests {
         assert!(svg_for_class("lume-launchpad").is_some());
         assert!(svg_for_class("org.lumeos.Launchpad").is_some());
         assert!(svg_for_class("google-chrome").is_none());
+    }
+
+    #[test]
+    fn cached_svg_handles_reuse_same_id() {
+        let a = svg_handle_for_class("org.lumeos.Files").expect("files handle");
+        let b = svg_handle_for_class("lume-files.desktop").expect("files handle alias");
+        assert_eq!(a.id(), b.id());
+        assert!(svg_handle_for_class("google-chrome").is_none());
     }
 
     #[test]

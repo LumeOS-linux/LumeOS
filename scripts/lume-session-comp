@@ -68,15 +68,57 @@ for pa in /usr/lib/hyprpolkitagent/hyprpolkitagent /usr/lib/polkit-gnome/polkit-
     fi
 done
 
-# 2. Wallpaper (read current wallpaper from ~/.config/hypr/wallpaper.conf if present)
+# 2. Wallpaper (read persisted wallpaper from ~/.config/hypr/wallpaper.conf or ~/.config/lumeos/wallpaper)
+_wall_conf_val() {
+    local key=$1 file=$2
+    awk -v k="$key" '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        {
+            idx = index($0, "=")
+            if (idx == 0) next
+            lhs = substr($0, 1, idx - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+            if (lhs == k) {
+                rhs = substr($0, idx + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", rhs)
+                print rhs
+                exit
+            }
+        }
+    ' "$file"
+}
 WALL=""
-if [[ -f "$HOME/.config/hypr/wallpaper.conf" ]]; then
-    WALL=$(awk -F= '/^[[:space:]]*wallpaper[[:space:]]*=/{sub(/^[[:space:]]+/,"",$2); sub(/[[:space:]]+$/,"",$2); print $2; exit}' "$HOME/.config/hypr/wallpaper.conf")
+FIT_MODE="cover"
+WALL_CONF="$HOME/.config/hypr/wallpaper.conf"
+if [[ -f "$WALL_CONF" ]]; then
+    FIT_MODE=$(_wall_conf_val fit_mode "$WALL_CONF")
+    PER_SCHEME=$(_wall_conf_val per_scheme "$WALL_CONF")
+    if [[ "$PER_SCHEME" == "on" || "$PER_SCHEME" == "true" || "$PER_SCHEME" == "1" ]]; then
+        _scheme=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)
+        if [[ "$_scheme" == *dark* ]]; then
+            WALL=$(_wall_conf_val wallpaper_dark "$WALL_CONF")
+        else
+            WALL=$(_wall_conf_val wallpaper_light "$WALL_CONF")
+        fi
+        WALL="${WALL/#\~/$HOME}"
+    fi
+    if [[ -z "$WALL" || ! -f "$WALL" ]]; then
+        WALL=$(_wall_conf_val wallpaper "$WALL_CONF")
+        WALL="${WALL/#\~/$HOME}"
+    fi
+fi
+if [[ ( -z "$WALL" || ! -f "$WALL" ) && -f "$HOME/.config/lumeos/wallpaper" ]]; then
+    WALL=$(awk '!/^[[:space:]]*#/ && /[^[:space:]]/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$HOME/.config/lumeos/wallpaper")
     WALL="${WALL/#\~/$HOME}"
 fi
+case "${FIT_MODE:-cover}" in
+    contain|fit) SWAYBG_MODE="fit" ;;
+    tile)        SWAYBG_MODE="tile" ;;
+    *)           SWAYBG_MODE="fill" ;;
+esac
 if [[ -n "$WALL" && -f "$WALL" ]]; then
     if command -v swaybg >/dev/null 2>&1; then
-        swaybg -m fill -i "$WALL" >"$LOGDIR/wallpaper.log" 2>&1 &
+        swaybg -c 000000 -m "$SWAYBG_MODE" -i "$WALL" >"$LOGDIR/wallpaper.log" 2>&1 &
     elif command -v cosmic-bg >/dev/null 2>&1; then
         cosmic-bg >"$LOGDIR/wallpaper.log" 2>&1 &
     fi

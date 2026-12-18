@@ -2188,7 +2188,6 @@ impl Launchpad {
         };
         let input = widget::text_input::inline_input("Search", self.query.as_str())
             .id(SEARCH_INPUT_ID.clone())
-            .always_active()
             .on_input(Message::SearchInput)
             .on_submit(move |_| submit_msg.clone())
             .size(lume_ui::text::px(14.5))
@@ -2629,8 +2628,8 @@ impl Launchpad {
         let sh = look.icon_shadow;
         let radius = (size * 0.235).round();
 
-        let inner: Element<'a, Message> = if let Some(bytes) = bespoke_svg(app_id, wm_class, name) {
-            svg(svg::Handle::from_memory(bytes))
+        let inner: Element<'a, Message> = if let Some(handle) = bespoke_svg(app_id, wm_class, name) {
+            svg(handle)
                 .width(size)
                 .height(size)
                 .into()
@@ -2998,8 +2997,8 @@ impl Launchpad {
                 icon_file.as_deref(),
             ),
         };
-        let ghost_icon: Element<'a, Message> = if let Some(bytes) = bespoke_svg(app_id, wm_class, label) {
-            svg(svg::Handle::from_memory(bytes))
+        let ghost_icon: Element<'a, Message> = if let Some(handle) = bespoke_svg(app_id, wm_class, label) {
+            svg(handle)
                 .width(size)
                 .height(size)
                 .into()

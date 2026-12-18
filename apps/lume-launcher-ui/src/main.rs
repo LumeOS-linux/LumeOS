@@ -226,7 +226,9 @@ struct Launcher {
     backend: Option<BackendTx>,
     mode: Mode,
     query: String,
+    calc_val: Option<String>,
     rows: Arc<Response>,
+    row_bespoke_icons: Vec<Option<svg::Handle>>,
     selected: usize,
     hovered: Option<usize>,
     popover: Popover,
@@ -238,33 +240,60 @@ struct Launcher {
     look: Look,
     stats: bool,
     focused: bool,
+    surface_focused: bool,
+    animations_enabled: bool,
     scroll: f32,
     scroll_target: f32,
     scale: f32,
     plate_y: f32,
     last_tick: Option<Instant>,
-    scrim: Option<window::Id>,
     open_anim: Rc<OpenAnim>,
+}
+
+const ANIM_EPS: f32 = 0.5;
+const SCROLL_TAU: f32 = 0.055;
+const PLATE_TAU: f32 = 0.024;
+const OPEN_DURATION_S: f32 = 0.21;
+
+fn ease_toward(cur: f32, to: f32, dt: f32, tau: f32) -> f32 {
+    if (to - cur).abs() <= ANIM_EPS {
+        return to;
+    }
+    let next = cur + (to - cur) * (1.0 - (-dt / tau).exp());
+    if (to - next).abs() <= ANIM_EPS { to } else { next }
 }
 
 /// Native 60/120 FPS GPU open animation state for the Launcher card.
 /// Starts strictly on the window's first `RedrawRequested`/`draw` after Wayland
-/// configure and keeps `scale = 1.0` so fonts & icons never vibrate.
+/// configure, keeps `scale = 1.0` so fonts & icons never vibrate, and latches
+/// `settled = true` once converged so zero idle redraws or clock reads occur.
 struct OpenAnim {
     started: std::cell::Cell<Option<Instant>>,
+    settled: std::cell::Cell<bool>,
 }
 
 impl OpenAnim {
-    fn new() -> Rc<Self> {
-        Rc::new(Self { started: std::cell::Cell::new(None) })
+    fn new(enabled: bool) -> Rc<Self> {
+        Rc::new(Self {
+            started: std::cell::Cell::new(None),
+            settled: std::cell::Cell::new(!enabled),
+        })
+    }
+
+    fn is_settled(&self) -> bool {
+        self.settled.get()
     }
 
     fn eval(&self, now: Instant) -> (f32, f32, bool) {
+        if self.settled.get() {
+            return (0.0, 1.0, false);
+        }
         let Some(t0) = self.started.get() else {
             return (-16.0, 0.0, true);
         };
         let t = now.saturating_duration_since(t0).as_secs_f32();
-        if t >= 0.21 {
+        if t >= OPEN_DURATION_S {
+            self.settled.set(true);
             return (0.0, 1.0, false);
         }
         // Closed-form damped macOS Spotlight spring (ω = 28.0, ζ = 0.86, ~175 ms)
@@ -272,6 +301,10 @@ impl OpenAnim {
         let p = 1.0 - decay * ((14.287 * t).cos() + 1.685 * (14.287 * t).sin());
         let y = -16.0 * (1.0 - p);
         let op = (1.0 - (-26.0 * t).exp()).clamp(0.0, 1.0);
+        if t >= 0.16 && y.abs() < 0.15 && op >= 0.99 {
+            self.settled.set(true);
+            return (0.0, 1.0, false);
+        }
         (y, op, true)
     }
 }
@@ -328,12 +361,13 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Launc
         shell: &mut cosmic::iced::core::Shell<'_, M>,
         viewport: &cosmic::iced::Rectangle,
     ) {
-        if matches!(event, cosmic::iced::Event::Window(window::Event::RedrawRequested(_))) {
-            let now = Instant::now();
+        if !self.anim.is_settled()
+            && let cosmic::iced::Event::Window(window::Event::RedrawRequested(now)) = event
+        {
             if self.anim.started.get().is_none() {
-                self.anim.started.set(Some(now));
+                self.anim.started.set(Some(*now));
             }
-            if self.anim.eval(now).2 {
+            if self.anim.eval(*now).2 {
                 shell.request_redraw();
             }
         }
@@ -359,6 +393,10 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Launc
         cursor: cosmic::iced::mouse::Cursor,
         viewport: &cosmic::iced::Rectangle,
     ) {
+        if self.anim.is_settled() {
+            self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            return;
+        }
         use cosmic::iced::core::renderer::Renderer as _;
         let now = Instant::now();
         if self.anim.started.get().is_none() {
@@ -539,6 +577,8 @@ enum Message {
     Scroll(f32),
     ThemeChanged,
     WarmDone,
+    SurfaceFocused(window::Id),
+    SurfaceUnfocused(window::Id),
     Dismiss,
     Nop,
     Frame,
@@ -559,6 +599,7 @@ impl Application for Launcher {
     }
 
     fn init(core: Core, open_at_boot: bool) -> (Self, Task<Message>) {
+        let animations_enabled = lume_ui::anim::shell_animations();
         (
             Self {
                 core,
@@ -569,7 +610,9 @@ impl Application for Launcher {
                 backend: None,
                 mode: Mode::Apps,
                 query: String::new(),
+                calc_val: None,
                 rows: Arc::new(Response::default()),
+                row_bespoke_icons: Vec::new(),
                 selected: 0,
                 hovered: None,
                 popover: Popover::None,
@@ -581,21 +624,23 @@ impl Application for Launcher {
                 look: Look::read(),
                 stats: std::env::var_os("LUME_LAUNCHER_STATS").is_some(),
                 focused: false,
+                surface_focused: false,
+                animations_enabled,
                 scroll: 0.0,
                 scroll_target: 0.0,
                 scale: 1.0,
                 plate_y: SECTION_H,
                 last_tick: None,
-                scrim: None,
-                open_anim: OpenAnim::new(),
+                open_anim: OpenAnim::new(animations_enabled),
             },
             Task::none(),
         )
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let needs_frames = self.window.is_some() && (self.moving() || !self.focused);
         Subscription::batch([
-            if self.moving() || (self.window.is_some() && !self.focused) {
+            if needs_frames {
                 window::frames().map(|_| Message::Frame)
             } else {
                 Subscription::none()
@@ -603,10 +648,18 @@ impl Application for Launcher {
             lume_ui::theme::subscription().map(|_| Message::ThemeChanged),
             Subscription::run(backend::ipc_server),
             Subscription::run(backend::worker),
-            event::listen_with(|event, status, _id| match event {
+            event::listen_with(|event, status, id| match event {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     Some(Message::Key(key, modifiers, status))
                 }
+                Event::Window(window::Event::Focused) => Some(Message::SurfaceFocused(id)),
+                Event::Window(window::Event::Unfocused) => Some(Message::SurfaceUnfocused(id)),
+                Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    event::wayland::Event::Layer(event::wayland::LayerEvent::Focused, _, layer_id),
+                )) => Some(Message::SurfaceFocused(layer_id)),
+                Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    event::wayland::Event::Layer(event::wayland::LayerEvent::Unfocused, _, layer_id),
+                )) => Some(Message::SurfaceUnfocused(layer_id)),
                 _ => None,
             }),
         ])
@@ -672,6 +725,15 @@ impl Application for Launcher {
                         t.elapsed().as_secs_f64() * 1000.0
                     );
                 }
+                self.row_bespoke_icons = resp
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        r.id.as_deref()
+                            .and_then(lume_ui::lume_icons::svg_handle_for_class)
+                            .or_else(|| lume_ui::lume_icons::svg_handle_for_class(&r.name))
+                    })
+                    .collect();
                 self.rows = resp;
                 self.selected = 0;
                 self.hovered = None;
@@ -691,29 +753,29 @@ impl Application for Launcher {
                 if self.mode == Mode::Apps && !q.is_empty() {
                     if q == "/" {
                         self.mode = Mode::Files;
-                        self.query.clear();
+                        self.set_query(String::new());
                         self.refresh_files();
                         self.send_query();
                         return widget::text_input::focus(INPUT_ID.clone());
                     } else if q == "?" {
                         self.mode = Mode::Running;
-                        self.query.clear();
+                        self.set_query(String::new());
                         self.send_query();
                         return widget::text_input::focus(INPUT_ID.clone());
                     } else if q.starts_with('~') || (q.starts_with('/') && q.len() > 1) {
                         self.mode = Mode::Files;
-                        self.query = q;
+                        self.set_query(q);
                         self.refresh_files();
                         self.send_query();
                         return widget::text_input::focus(INPUT_ID.clone());
                     }
                 }
-                self.query = q;
+                self.set_query(q);
                 self.send_query();
                 Task::none()
             }
             Message::ClearQuery => {
-                self.query.clear();
+                self.set_query(String::new());
                 self.popover = Popover::None;
                 self.send_query();
                 widget::text_input::focus(INPUT_ID.clone())
@@ -742,7 +804,11 @@ impl Application for Launcher {
                     self.popover = pop;
                     self.pop_selected = 0;
                 }
-                Task::none()
+                if self.window.is_some() {
+                    widget::text_input::focus(INPUT_ID.clone())
+                } else {
+                    Task::none()
+                }
             }
             Message::ClosePopover => {
                 self.popover = Popover::None;
@@ -817,7 +883,7 @@ impl Application for Launcher {
                         self.move_selection(-1);
                     }
                     keyboard::Key::Named(Named::Enter) => {
-                        if let Some(val) = eval_math(&self.query) {
+                        if let Some(val) = self.calc_val.clone() {
                             copy_clipboard(&val);
                             return self.hide();
                         }
@@ -839,11 +905,13 @@ impl Application for Launcher {
                     }
                     keyboard::Key::Named(Named::Backspace) if status == event::Status::Ignored => {
                         if !self.query.is_empty() {
+                            let mut next = self.query.clone();
                             if mods.control() {
-                                self.query.clear();
+                                next.clear();
                             } else {
-                                self.query.pop();
+                                next.pop();
                             }
+                            self.set_query(next);
                             self.send_query();
                         }
                         return widget::text_input::focus(INPUT_ID.clone());
@@ -865,6 +933,28 @@ impl Application for Launcher {
                 }
                 Task::none()
             }
+            Message::SurfaceFocused(id) => {
+                if self.window == Some(id) {
+                    self.surface_focused = true;
+                    if !self.focused {
+                        self.focused = true;
+                        if let Some(t) = self.open_requested_at.take() {
+                            eprintln!(
+                                "[lume-launcher-ui] first frame in {:.1} ms",
+                                t.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                        return widget::text_input::focus(INPUT_ID.clone());
+                    }
+                }
+                Task::none()
+            }
+            Message::SurfaceUnfocused(id) => {
+                if self.window == Some(id) && self.surface_focused {
+                    return self.hide();
+                }
+                Task::none()
+            }
             Message::Dismiss => self.hide(),
             Message::Nop => {
                 if self.popover != Popover::None {
@@ -881,7 +971,9 @@ impl Application for Launcher {
                 self.frame()
             }
             Message::Hover(i) => {
-                self.hovered = Some(i);
+                if i != self.selected && self.hovered != Some(i) {
+                    self.hovered = Some(i);
+                }
                 Task::none()
             }
             Message::Unhover(i) => {
@@ -895,14 +987,22 @@ impl Application for Launcher {
                 self.activate(i)
             }
             Message::Scroll(dy) => {
-                if !self.moving() {
+                let next = (self.scroll_target - dy).clamp(0.0, self.max_scroll());
+                if !self.animations_enabled {
+                    self.scroll = next;
+                    self.scroll_target = next;
                     self.last_tick = None;
+                } else {
+                    if !self.moving() {
+                        self.last_tick = None;
+                    }
+                    self.scroll_target = next;
                 }
-                self.scroll_target = (self.scroll_target - dy).clamp(0.0, self.max_scroll());
                 Task::none()
             }
             Message::ThemeChanged => {
                 self.look = Look::read();
+                self.animations_enabled = lume_ui::anim::shell_animations();
                 Task::none()
             }
             Message::WarmDone => match self.warm.take() {
@@ -922,11 +1022,6 @@ impl Application for Launcher {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
-        if Some(id) == self.scrim {
-            return mouse_area(container(widget::Space::new()).width(Length::Fill).height(Length::Fill))
-                .on_press(Message::Dismiss)
-                .into();
-        }
         if Some(id) != self.window {
             return widget::Space::new().into();
         }
@@ -985,9 +1080,13 @@ impl Application for Launcher {
             .into()
         };
 
+        // Never set `.always_active()` here: libcosmic's `TextInput` spins
+        // `shell.request_redraw()` on every `RedrawRequested` whenever
+        // `always_active` is set and focus is temporarily absent. Explicit
+        // `text_input::focus(INPUT_ID)` + key fallback keeps typing instant
+        // with zero idle GPU burn.
         let input = widget::text_input::inline_input(self.mode.placeholder(), self.query.as_str())
             .id(INPUT_ID.clone())
-            .always_active()
             .on_input(Message::Input)
             .on_tab(Message::Nop)
             .size(lume_ui::text::px(18.0))
@@ -1051,7 +1150,7 @@ impl Application for Launcher {
         ];
 
         // ── 2. SCROLLABLE SINGLE-LINE LIST + FLOATING BOTTOM PILLS ─────────
-        let calc_val = eval_math(&self.query);
+        let calc_val = self.calc_val.as_deref();
         let calc_h = if calc_val.is_some() { ROW_H + 6.0 } else { 0.0 };
         let rows = &self.rows.rows;
         let split_favs = self.has_favorites_split();
@@ -1065,7 +1164,8 @@ impl Application for Launcher {
             let mut stack_items: Vec<Element<'_, Message>> = Vec::new();
 
             // Sliding elevated selection card (Tahoe Depth: crisp floating white/elevated plate + soft contact shadow)
-            if !rows.is_empty() && calc_val.is_none() {
+            let plate_screen_y = plate_y - scroll;
+            if !rows.is_empty() && calc_val.is_none() && plate_screen_y + ROW_H >= 0.0 && plate_screen_y <= BODY_H {
                 let sel_bg = look.selection;
                 let sel_edge = look.selection_edge;
                 let sel_shadow = look.selection_shadow;
@@ -1078,14 +1178,14 @@ impl Application for Launcher {
                         shadow: Shadow { color: sel_shadow, offset: Vector::new(0.0, 3.0), blur_radius: 12.0 },
                         ..Default::default()
                     })));
-                stack_items.push(pin(plate).x(ROW_INSET).y(plate_y - scroll).into());
+                stack_items.push(pin(plate).x(ROW_INSET).y(plate_screen_y).into());
             }
 
             // Optional inline calculator row right under header
-            if let Some(ref val) = calc_val {
+            if let Some(val) = calc_val {
                 let accent = look.accent;
                 let sel = look.selection;
-                let val_copy = val.clone();
+                let val_copy = val.to_string();
                 let eq_badge = container(
                     lume_ui::text::styled("=", lume_ui::text::Style::Body, true)
                         .class(cosmic::style::Text::Color(Color::WHITE)),
@@ -1165,24 +1265,6 @@ impl Application for Launcher {
             let fade_plate = look.plate;
             let inner_r = RADIUS_OUTER - 1.0;
             let top_veil_strength = ((scroll - 4.0) / 14.0).clamp(0.0, 1.0);
-            let top_veil = container(widget::Space::new())
-                .width(Length::Fill)
-                .height(12.0)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                    if top_veil_strength <= 0.01 {
-                        return container::Style::default();
-                    }
-                    let top_a = fade_plate.a * 0.88 * top_veil_strength;
-                    let grad = cosmic::iced::gradient::Linear::new(Radians(std::f32::consts::PI))
-                        .add_stop(0.0, Color { a: top_a, ..fade_plate })
-                        .add_stop(0.35, Color { a: top_a * 0.42, ..fade_plate })
-                        .add_stop(0.72, Color { a: top_a * 0.10, ..fade_plate })
-                        .add_stop(1.0, Color { a: 0.0, ..fade_plate });
-                    container::Style {
-                        background: Some(Background::Gradient(Gradient::Linear(grad))),
-                        ..Default::default()
-                    }
-                })));
             let bottom_veil = container(widget::Space::new())
                 .width(Length::Fill)
                 .height(FADE_H)
@@ -1198,21 +1280,42 @@ impl Application for Launcher {
                         ..Default::default()
                     }
                 })));
-            let faded = stack![
-                raw_list,
-                container(top_veil)
+            let mut fade_layers: Vec<Element<'_, Message>> = Vec::with_capacity(3);
+            fade_layers.push(raw_list.into());
+            if top_veil_strength > 0.01 {
+                let top_veil = container(widget::Space::new())
                     .width(Length::Fill)
-                    .height(BODY_H)
-                    .padding(Padding { top: 0.0, right: 1.0, bottom: 0.0, left: 1.0 })
-                    .align_y(Alignment::Start),
+                    .height(12.0)
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| {
+                        let top_a = fade_plate.a * 0.88 * top_veil_strength;
+                        let grad = cosmic::iced::gradient::Linear::new(Radians(std::f32::consts::PI))
+                            .add_stop(0.0, Color { a: top_a, ..fade_plate })
+                            .add_stop(0.35, Color { a: top_a * 0.42, ..fade_plate })
+                            .add_stop(0.72, Color { a: top_a * 0.10, ..fade_plate })
+                            .add_stop(1.0, Color { a: 0.0, ..fade_plate });
+                        container::Style {
+                            background: Some(Background::Gradient(Gradient::Linear(grad))),
+                            ..Default::default()
+                        }
+                    })));
+                fade_layers.push(
+                    container(top_veil)
+                        .width(Length::Fill)
+                        .height(BODY_H)
+                        .padding(Padding { top: 0.0, right: 1.0, bottom: 0.0, left: 1.0 })
+                        .align_y(Alignment::Start)
+                        .into(),
+                );
+            }
+            fade_layers.push(
                 container(bottom_veil)
                     .width(Length::Fill)
                     .height(BODY_H)
                     .padding(Padding { top: 0.0, right: 1.0, bottom: 1.0, left: 1.0 })
-                    .align_y(Alignment::End),
-            ]
-            .width(Length::Fill)
-            .height(BODY_H);
+                    .align_y(Alignment::End)
+                    .into(),
+            );
+            let faded = stack(fade_layers).width(Length::Fill).height(BODY_H);
 
             mouse_area(faded)
                 .on_scroll(|d| {
@@ -1261,7 +1364,7 @@ impl Application for Launcher {
             .on_press(Message::TogglePopover(Popover::Modes));
 
         let primary_label = self.primary_action_label();
-        let primary_msg = if let Some(val) = eval_math(&self.query) {
+        let primary_msg = if let Some(val) = self.calc_val.clone() {
             Message::CopyCalc(val)
         } else {
             Message::Activate(self.selected)
@@ -1462,8 +1565,13 @@ impl Launcher {
         }
     }
 
+    fn set_query(&mut self, next: String) {
+        self.query = next;
+        self.calc_val = eval_math(&self.query);
+    }
+
     fn content_height(&self) -> f32 {
-        let calc_h = if eval_math(&self.query).is_some() { ROW_H + 6.0 } else { 0.0 };
+        let calc_h = if self.calc_val.is_some() { ROW_H + 6.0 } else { 0.0 };
         let n = self.rows.rows.len();
         if n == 0 {
             return calc_h;
@@ -1476,7 +1584,7 @@ impl Launcher {
     }
 
     fn primary_action_label(&self) -> &'static str {
-        if eval_math(&self.query).is_some() {
+        if self.calc_val.is_some() {
             return "Copiar Resultado";
         }
         let row = self.rows.rows.get(self.selected);
@@ -1624,17 +1732,18 @@ impl Launcher {
     }
 
     fn decode_missing_icons(&mut self) -> Task<Message> {
-        let wanted: Vec<String> = self
-            .rows
-            .rows
-            .iter()
-            .filter_map(|r| r.icon_file.clone())
-            .filter(|f| !self.icons.contains_key(f) && !self.icons_pending.contains(f))
-            .collect();
+        let mut wanted: Vec<String> = Vec::new();
+        for r in &self.rows.rows {
+            if let Some(f) = r.icon_file.as_ref()
+                && !self.icons.contains_key(f)
+                && self.icons_pending.insert(f.clone())
+            {
+                wanted.push(f.clone());
+            }
+        }
         if wanted.is_empty() {
             return Task::none();
         }
-        self.icons_pending.extend(wanted.iter().cloned());
         cosmic::task::future(async move { Message::Icons(icons::decode(wanted).await) })
     }
 
@@ -1645,11 +1754,13 @@ impl Launcher {
             return Task::none();
         }
         self.focused = false;
+        self.surface_focused = false;
         self.popover = Popover::None;
         self.hovered = None;
         self.last_tick = None;
         self.open_requested_at = Some(Instant::now());
-        self.open_anim = OpenAnim::new();
+        self.animations_enabled = lume_ui::anim::shell_animations();
+        self.open_anim = OpenAnim::new(self.animations_enabled);
         self.look = Look::read();
         if let Some(scale) = lume_ui::saved_text_scale() {
             lume_ui::text::set_scale(scale);
@@ -1661,27 +1772,12 @@ impl Launcher {
         let max_top = (screen_h - CARD_H as f64 - 24.0).max(BAR_H + 12.0);
         let top = ideal_top.min(max_top) - BLEED_TOP as f64;
 
+        // Only allocate a compact card-sized layer surface (WIDTH x HEIGHT) —
+        // NEVER a full-screen 4K wgpu scrim, because iced_winit redraws every
+        // open window on every update(). Clicking outside dismisses via
+        // LayerEvent::Unfocused / WindowEvent::Unfocused (and clicking the
+        // card's bleed margin dismisses via Message::Dismiss).
         let big = Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0);
-        let scrim = window::Id::unique();
-        self.scrim = Some(scrim);
-        let below_bar = vec![cosmic::iced::Rectangle::new(
-            cosmic::iced::Point::new(0.0, 0.0),
-            cosmic::iced::Size::new(16384.0, 16384.0),
-        )];
-        let scrim_task = get_layer_surface(SctkLayerSurfaceSettings {
-            id: scrim,
-            layer: Layer::Top,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-            output: IcedOutput::Active,
-            namespace: format!("{NAMESPACE}_scrim"),
-            margin: IcedMargin { top: BAR_H as i32, right: 0, bottom: 0, left: 0 },
-            size: Some((None, None)),
-            exclusive_zone: -1,
-            input_zone: Some(below_bar),
-            size_limits: big,
-            ..Default::default()
-        });
         let id = window::Id::unique();
         self.window = Some(id);
         let card_task = get_layer_surface(SctkLayerSurfaceSettings {
@@ -1697,7 +1793,7 @@ impl Launcher {
             size_limits: big,
             ..Default::default()
         });
-        scrim_task.chain(card_task).chain(widget::text_input::focus(INPUT_ID.clone()))
+        card_task.chain(widget::text_input::focus(INPUT_ID.clone()))
     }
 
     fn warm_up(&mut self) -> Task<Message> {
@@ -1744,16 +1840,18 @@ impl Launcher {
     }
 
     fn close_now(&mut self) -> Task<Message> {
-        let scrim = self.scrim.take().map(destroy_layer_surface).unwrap_or_else(Task::none);
-        let Some(id) = self.window.take() else { return scrim };
-        self.query.clear();
+        let Some(id) = self.window.take() else { return Task::none() };
+        self.focused = false;
+        self.surface_focused = false;
+        self.last_tick = None;
+        self.set_query(String::new());
         self.mode = Mode::Apps;
         self.selected = 0;
         self.hovered = None;
         self.popover = Popover::None;
         self.reset_scroll();
         self.send_query();
-        destroy_layer_surface(id).chain(scrim)
+        destroy_layer_surface(id)
     }
 
     // --- list & actions ------------------------------------------------------
@@ -1761,28 +1859,35 @@ impl Launcher {
     fn reset_scroll(&mut self) {
         self.scroll = 0.0;
         self.scroll_target = 0.0;
-        self.plate_y = self.row_y(0);
+        self.plate_y = self.target_plate_y();
+        self.last_tick = None;
     }
 
     fn target_plate_y(&self) -> f32 {
-        let calc_h = if eval_math(&self.query).is_some() { ROW_H + 6.0 } else { 0.0 };
+        let calc_h = if self.calc_val.is_some() { ROW_H + 6.0 } else { 0.0 };
         calc_h + self.row_y(self.selected)
     }
 
     fn moving(&self) -> bool {
-        (self.scroll - self.scroll_target).abs() > 0.3 || (self.plate_y - self.target_plate_y()).abs() > 0.3
+        (self.scroll - self.scroll_target).abs() > ANIM_EPS
+            || (self.plate_y - self.target_plate_y()).abs() > ANIM_EPS
     }
 
     fn tick(&mut self) {
+        if !self.animations_enabled {
+            self.scroll = self.scroll_target;
+            self.plate_y = self.target_plate_y();
+            self.last_tick = None;
+            return;
+        }
         let now = Instant::now();
         let dt = self.last_tick.map(|t| (now - t).as_secs_f32()).unwrap_or(1.0 / 60.0).min(0.05);
         self.last_tick = Some(now);
-        let ease = |cur: f32, to: f32, tau: f32| {
-            let next = cur + (to - cur) * (1.0 - (-dt / tau).exp());
-            if (to - next).abs() < 0.3 { to } else { next }
-        };
-        self.scroll = ease(self.scroll, self.scroll_target, 0.068);
-        self.plate_y = ease(self.plate_y, self.target_plate_y(), 0.026);
+        self.scroll = ease_toward(self.scroll, self.scroll_target, dt, SCROLL_TAU);
+        self.plate_y = ease_toward(self.plate_y, self.target_plate_y(), dt, PLATE_TAU);
+        if !self.moving() {
+            self.last_tick = None;
+        }
     }
 
     fn activate(&mut self, index: usize) -> Task<Message> {
@@ -1841,7 +1946,11 @@ impl Launcher {
             }
             self.send_query();
         }
-        Task::none()
+        if self.window.is_some() {
+            widget::text_input::focus(INPUT_ID.clone())
+        } else {
+            Task::none()
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -1865,7 +1974,10 @@ impl Launcher {
             self.last_tick = None;
         }
         self.selected = s;
-        let calc_h = if eval_math(&self.query).is_some() { ROW_H + 6.0 } else { 0.0 };
+        if self.hovered == Some(s) {
+            self.hovered = None;
+        }
+        let calc_h = if self.calc_val.is_some() { ROW_H + 6.0 } else { 0.0 };
         let top = calc_h + self.row_y(s);
         let bottom = top + ROW_H;
         // Keep selected row clear of top section header and bottom floating pills
@@ -1873,6 +1985,11 @@ impl Launcher {
             self.scroll_target = (top - SECTION_H).max(0.0);
         } else if bottom > self.scroll_target + BODY_H - BOTTOM_PAD {
             self.scroll_target = (bottom - (BODY_H - BOTTOM_PAD)).clamp(0.0, self.max_scroll());
+        }
+        if !self.animations_enabled {
+            self.scroll = self.scroll_target;
+            self.plate_y = self.target_plate_y();
+            self.last_tick = None;
         }
     }
 
@@ -1882,13 +1999,8 @@ impl Launcher {
         let is_selected = i == self.selected;
         let is_hovered = self.hovered == Some(i);
 
-        let bespoke = r
-            .id
-            .as_deref()
-            .and_then(lume_ui::lume_icons::svg_for_class)
-            .or_else(|| lume_ui::lume_icons::svg_for_class(&r.name));
-        let icon: Element<'a, Message> = if let Some(bytes) = bespoke {
-            svg(svg::Handle::from_memory(bytes)).width(ICON_SIZE).height(ICON_SIZE).into()
+        let icon: Element<'a, Message> = if let Some(h) = self.row_bespoke_icons.get(i).and_then(|o| o.as_ref()) {
+            svg(h.clone()).width(ICON_SIZE).height(ICON_SIZE).into()
         } else if let Some(h) = r.icon_file.as_ref().and_then(|f| self.icons.get(f)) {
             image(h.clone()).width(ICON_SIZE).height(ICON_SIZE).border_radius([ICON_RADIUS; 4]).into()
         } else if r.kind == "file" {
@@ -2006,12 +2118,20 @@ impl Launcher {
             ..Default::default()
         })));
 
-        mouse_area(content)
+        let mut area = mouse_area(content)
             .interaction(mouse::Interaction::Pointer)
-            .on_enter(Message::Hover(i))
-            .on_exit(Message::Unhover(i))
-            .on_press(Message::Activate(i))
-            .into()
+            .on_press(Message::Activate(i));
+        // Only emit hover transitions that actually change visual state:
+        // hovering the already-selected row changes nothing, and emitting
+        // no-op Hover/Unhover messages forces iced_winit to rebuild the UI
+        // tree and redraw the surface unnecessarily.
+        if !is_selected && !is_hovered {
+            area = area.on_enter(Message::Hover(i));
+        }
+        if is_hovered {
+            area = area.on_exit(Message::Unhover(i));
+        }
+        area.into()
     }
 
     fn modes_popover(&self, look: Look) -> Element<'_, Message> {
@@ -2288,4 +2408,62 @@ fn focused_monitor_metrics() -> Option<(f64, f32)> {
     let rotated = m["transform"].as_i64().unwrap_or(0) % 2 == 1;
     let h = if rotated { m["width"].as_f64()? } else { m["height"].as_f64()? };
     Some((h / scale, scale as f32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_anim_disabled_is_immediately_settled() {
+        let anim = OpenAnim::new(false);
+        assert!(anim.is_settled());
+        let (y, op, active) = anim.eval(Instant::now());
+        assert_eq!(y, 0.0);
+        assert_eq!(op, 1.0);
+        assert!(!active);
+    }
+
+    #[test]
+    fn open_anim_converges_and_latches_settled_within_210ms() {
+        let anim = OpenAnim::new(true);
+        let t0 = Instant::now();
+        anim.started.set(Some(t0));
+        assert!(!anim.is_settled());
+
+        // Mid-animation: active
+        let (_y, op_mid, active_mid) = anim.eval(t0 + Duration::from_millis(50));
+        assert!(active_mid);
+        assert!(op_mid > 0.5 && op_mid < 1.0);
+
+        // At 210 ms: cleanly converged and permanently latched settled
+        let (y_end, op_end, active_end) = anim.eval(t0 + Duration::from_millis(210));
+        assert_eq!(y_end, 0.0);
+        assert_eq!(op_end, 1.0);
+        assert!(!active_end);
+        assert!(anim.is_settled());
+    }
+
+    #[test]
+    fn ease_toward_converges_within_200ms_for_selection_plate() {
+        let mut cur = 0.0_f32;
+        let target = ROW_H * 6.0;
+        let dt = 1.0 / 60.0;
+        let mut steps = 0;
+        while (cur - target).abs() > ANIM_EPS && steps < 60 {
+            cur = ease_toward(cur, target, dt, PLATE_TAU);
+            steps += 1;
+        }
+        assert_eq!(cur, target);
+        assert!(steps <= 12, "selection plate took {steps} frames (>200ms)");
+    }
+
+    #[test]
+    fn eval_math_handles_expressions_and_rejects_plain_queries() {
+        assert_eq!(eval_math("2 + 3 * 4"), Some("14".into()));
+        assert_eq!(eval_math("(10 - 2) / 4"), Some("2".into()));
+        assert_eq!(eval_math("firefox"), None);
+        assert_eq!(eval_math("42"), None);
+        assert_eq!(eval_math("1 / 0"), None);
+    }
 }

@@ -68,20 +68,20 @@ impl IconCache {
     }
 }
 
-/// Resolves a native bespoke LumeOS Tahoe squircle SVG when available for an app.
-pub fn bespoke_svg(id: &str, wm_class: &str, name: &str) -> Option<&'static [u8]> {
+/// Resolves a cached bespoke LumeOS Tahoe squircle SVG handle when available for an app.
+pub fn bespoke_svg(id: &str, wm_class: &str, name: &str) -> Option<cosmic::widget::svg::Handle> {
     if !id.is_empty()
-        && let Some(bytes) = lume_ui::lume_icons::svg_for_class(id)
+        && let Some(handle) = lume_ui::lume_icons::svg_handle_for_class(id)
     {
-        return Some(bytes);
+        return Some(handle);
     }
     if !wm_class.is_empty()
-        && let Some(bytes) = lume_ui::lume_icons::svg_for_class(wm_class)
+        && let Some(handle) = lume_ui::lume_icons::svg_handle_for_class(wm_class)
     {
-        return Some(bytes);
+        return Some(handle);
     }
     if !name.is_empty() {
-        return lume_ui::lume_icons::svg_for_class(name);
+        return lume_ui::lume_icons::svg_handle_for_class(name);
     }
     None
 }

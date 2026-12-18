@@ -1,12 +1,12 @@
-//! Wallpapers (WallpapersPage.qml): wallpaper folder (settings.json
-//! `wallpaper_folder` with waypaper fallback), fit mode, per-scheme
-//! light/dark wallpapers via `~/.config/hypr/scripts/wallpaper.sh`, and a
-//! non-scrolling thumbnail grid decoded off the UI thread.
+//! Wallpapers page: wallpaper folder (settings.json `wallpaper_folder` with
+//! waypaper / `~/Pictures/Wallpapers` fallback), fit mode, per-scheme
+//! light/dark wallpapers via `lume_settings_core::wallpapers` (native `swaybg`
+//! on `lume-comp`, `hyprpaper` IPC on Hyprland), and a thumbnail grid decoded
+//! off the UI thread.
 //!
-//! Style-switch syncing (`wallpaper.sh sync`) runs in shell.qml, not in the
-//! standalone Settings app (two runs would race); this page watches
-//! `~/.config/hypr/wallpaper.conf` while on screen so external changes appear
-//! live without polling.
+//! This page watches `~/.config/hypr/wallpaper.conf` while on screen so
+//! external changes (e.g. from `lume-files` or theme sync) appear live
+//! without polling.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -108,7 +108,12 @@ fn init_task(read_waypaper: bool) -> Task<Msg> {
     Task::future(async move {
         let (status, waypaper_folder, clock) = tokio::task::spawn_blocking(move || {
             let status = wallpapers::read_status();
-            let waypaper = if read_waypaper { wallpapers::read_waypaper_folder() } else { None };
+            let waypaper = if read_waypaper {
+                wallpapers::read_waypaper_folder()
+                    .or_else(|| wallpapers::default_wallpaper_folder(&status.current, &wallpapers::home_dir()))
+            } else {
+                None
+            };
             let clock = read_local_clock();
             (status, waypaper, clock)
         })
