@@ -23,7 +23,9 @@ export FREETYPE_PROPERTIES="cff:no-stem-darkening=0 autofitter:no-stem-darkening
 # and force tear-free VSync presentation in libcosmic/wgpu apps.
 export COSMIC_DISABLE_DIRECT_SCANOUT="${COSMIC_DISABLE_DIRECT_SCANOUT:-1}"
 export COSMIC_DISABLE_OVERLAY_SCANOUT="${COSMIC_DISABLE_OVERLAY_SCANOUT:-1}"
-export ICED_PRESENT_MODE="${ICED_PRESENT_MODE:-fifo}"
+# Use tear-free Mailbox presentation (never Fifo!) so multi-surface apps like
+# lume-bar (Topbar + Dock + Scrim + Popover) never serialize VSync waits into 15 FPS.
+export ICED_PRESENT_MODE="${ICED_PRESENT_MODE:-mailbox}"
 
 mkdir -p "$HOME/.config/lumeos" "$HOME/.cache/lumeos"
 

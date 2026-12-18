@@ -26,7 +26,24 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static LAST_CURSOR_XY: AtomicU64 = AtomicU64::new(0);
+static DRAGGING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn store_cursor(pos: Point) {
+    let packed = ((pos.x.to_bits() as u64) << 32) | (pos.y.to_bits() as u64);
+    LAST_CURSOR_XY.store(packed, Ordering::Relaxed);
+}
+
+fn load_cursor() -> Point {
+    let packed = LAST_CURSOR_XY.load(Ordering::Relaxed);
+    Point::new(
+        f32::from_bits((packed >> 32) as u32),
+        f32::from_bits((packed & 0xFFFF_FFFF) as u32),
+    )
+}
 
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::alignment::Horizontal;
@@ -641,6 +658,9 @@ impl Application for Launchpad {
                 || self.drag.as_ref().is_some_and(DragState::has_pending_timer)
                 || self.menu_plate.running(Instant::now()));
 
+        let is_dragging = self.drag.is_some();
+        DRAGGING_ACTIVE.store(is_dragging, Ordering::Relaxed);
+
         Subscription::batch([
             if needs_frames {
                 window::frames().map(|_| Message::Frame)
@@ -655,10 +675,19 @@ impl Application for Launchpad {
                     Some(Message::Key(key, modifiers, status))
                 }
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    Some(Message::PointerMoved(position))
+                    store_cursor(position);
+                    if DRAGGING_ACTIVE.load(Ordering::Relaxed) {
+                        Some(Message::PointerMoved(position))
+                    } else {
+                        None
+                    }
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(btn)) => {
-                    Some(Message::PointerReleased(btn))
+                    if DRAGGING_ACTIVE.load(Ordering::Relaxed) {
+                        Some(Message::PointerReleased(btn))
+                    } else {
+                        None
+                    }
                 }
                 Event::Mouse(mouse::Event::Pinched { delta }) => Some(Message::Pinch(delta)),
                 Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
@@ -982,7 +1011,7 @@ impl Application for Launchpad {
                 } else if let DragPayload::FolderApp { folder_id, app_id, .. } = drag.payload {
                     // Dropped outside the folder modal -> immediate eject even before dwell.
                     let mb = folder::modal_bounds(self.monitor.width, self.monitor.height);
-                    if !mb.contains(self.cursor) {
+                    if !mb.contains(load_cursor()) {
                         let target_page = self.pager.page;
                         let cap = self.metrics.capacity();
                         if self.store.eject_from_folder(&folder_id, &app_id, Some(target_page), cap) {
@@ -1032,7 +1061,7 @@ impl Application for Launchpad {
                                 icon_file,
                                 wm_class,
                             },
-                            self.cursor,
+                            load_cursor(),
                         ));
                         return Task::none();
                     }
@@ -1110,7 +1139,7 @@ impl Application for Launchpad {
                 });
 
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { position: self.cursor, entries });
+                self.context_menu = Some(ContextMenu { position: load_cursor(), entries });
                 Task::none()
             }
 
@@ -1131,7 +1160,7 @@ impl Application for Launchpad {
                     });
                 }
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { position: self.cursor, entries });
+                self.context_menu = Some(ContextMenu { position: load_cursor(), entries });
                 Task::none()
             }
 
@@ -1263,7 +1292,7 @@ impl Application for Launchpad {
                             icon_file: row.and_then(|r| r.icon_file.clone()),
                             wm_class: row.map(|r| r.wm_class.clone()).unwrap_or_default(),
                         },
-                        self.cursor,
+                        load_cursor(),
                     ));
                     return Task::none();
                 }

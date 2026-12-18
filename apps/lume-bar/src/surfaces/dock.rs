@@ -117,7 +117,7 @@ const SHOW_MS: u64 = 300;
 const HIDE_MS: u64 = 300;
 /// How softly each icon's size follows the pointer: a time constant, in
 /// seconds.
-const GLASS_TAU: f32 = 0.06;
+const GLASS_TAU: f32 = 0.042;
 /// A press that moves this far drags the icon.
 const DRAG_AT: f32 = 6.0;
 /// Installed apps are read again at most this often, as the dock comes up.
@@ -1144,28 +1144,40 @@ impl Overlay for Dock {
             return Some(Vec::new());
         };
         let l = self.layout_now(up);
+        // Quantize the dock plate's live magnified span to 12px steps so smooth
+        // pointer motion across icons does not spam `set_blur_region` to the
+        // compositor on every mouse event while still tracking plate expansion.
+        let q_min = (l.x / 12.0).floor() * 12.0;
+        let q_max = ((l.x + l.width) / 12.0).ceil() * 12.0;
+        let q_w = (q_max - q_min).max(1.0);
         let plate = match self.position(output) {
             core::DockPosition::Bottom => {
                 let layer_h = self.layer_h();
                 Rectangle::new(
-                    Point::new(l.x, (layer_h - BOTTOM - self.plate_h()).max(0.0)),
-                    Size::new(l.width.max(1.0), self.plate_h()),
+                    Point::new(q_min, (layer_h - BOTTOM - self.plate_h()).max(0.0)),
+                    Size::new(q_w, self.plate_h()),
                 )
             }
             core::DockPosition::Left => Rectangle::new(
-                Point::new(BOTTOM, l.x),
-                Size::new(self.plate_h(), l.width.max(1.0)),
+                Point::new(BOTTOM, q_min),
+                Size::new(self.plate_h(), q_w),
             ),
             core::DockPosition::Right => {
                 let layer_w = self.sidebar_layer_w(output);
                 Rectangle::new(
-                    Point::new((layer_w - BOTTOM - self.plate_h()).max(0.0), l.x),
-                    Size::new(self.plate_h(), l.width.max(1.0)),
+                    Point::new((layer_w - BOTTOM - self.plate_h()).max(0.0), q_min),
+                    Size::new(self.plate_h(), q_w),
                 )
             }
         };
         let mut rects = super::overlay::rounded_blur_rects(plate, PLATE_RADIUS);
-        if let Some((_, _, _, card)) = self.peek(up) {
+        // Drop the peek card's blur region the instant dismissal starts (and while
+        // still fading in below 0.35) so a ghost blur box never lingers behind the
+        // disappearing preview card.
+        if up.peek_closing.is_none()
+            && up.peek_anim.value() > 0.35
+            && let Some((_, _, _, card)) = self.peek(up)
+        {
             rects.extend(super::overlay::rounded_blur_rects(card, 16.0));
         }
         Some(rects)
