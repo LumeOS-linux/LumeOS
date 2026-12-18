@@ -30,9 +30,8 @@ hl.config({
 -- Change this if you use fcitx5 or ibus.
 hl.env("GTK_IM_MODULE", "simple")
 
--- Route GTK3/GTK4 file dialogs through xdg-desktop-portal (e.g. LumeOS Files chooser).
-hl.env("GTK_USE_PORTAL", "1")
-hl.env("GDK_DEBUG", "portals")
+-- Avoid exporting global GTK_USE_PORTAL=1 / GDK_DEBUG=portals into the session
+-- (leaks into xdg-desktop-portal-gtk and can deadlock D-Bus on theme switches).
 
 -- Snappier GTK3/GTK4 transitions without triggering prefers-reduced-motion.
 hl.env("GTK_SLOWDOWN", "0.5")

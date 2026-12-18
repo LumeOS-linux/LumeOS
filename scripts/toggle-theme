@@ -65,7 +65,8 @@ backup_once() {
 apply_wallpaper() {
     local w="$HOME/.config/hypr/scripts/wallpaper.sh"
     [[ -x $w ]] || return 0
-    setsid -f "$w" sync >/dev/null 2>&1
+    # Close lock FD 9 so detached wallpaper/hyprlock children never hold toggle-theme.lock.
+    setsid -f "$w" sync </dev/null >/dev/null 2>&1 9>&-
 }
 
 module() {
@@ -141,7 +142,7 @@ ini_set() {
     local f=$1 k=$2 v=$3 tmp
     [[ -f $f ]] || { mkdir -p -- "$(dirname -- "$f")"; printf '[Settings]\n' > "$f"; }
     grep -q '^\[Settings\]' "$f" || printf '[Settings]\n' >> "$f"
-    tmp=$(mktemp) || return 1
+    tmp=$(mktemp "$(dirname -- "$f")/.ini.XXXXXX") || return 1
     if grep -qE "^[[:space:]]*${k}[[:space:]]*=" "$f"; then
         sed -E "s|^[[:space:]]*${k}[[:space:]]*=.*|${k}=${v}|" "$f" > "$tmp"
     else
@@ -197,7 +198,7 @@ hypr_write_colors_lua() {
     [[ -f $HYPR_COLORS ]] || { warn "not found: $HYPR_COLORS"; return 1; }
     backup_once "$HYPR_COLORS"
     local tmp body
-    tmp=$(mktemp) || return 1
+    tmp=$(mktemp "$(dirname -- "$HYPR_COLORS")/.colors.XXXXXX") || return 1
     awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
         index($0, b) == 1 {skip=1}
         !skip {print}
@@ -215,9 +216,30 @@ apply_hyprland() {
     hypr_write_colors_lua || return 1
     command -v hyprctl >/dev/null || return 0
     [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] || return 0
-    local out
-    out=$(hyprctl reload config-only 2>&1)
-    [[ $out == ok ]] || { warn "hyprctl reload said: $out"; return 1; }
+
+    # Push live color updates in a single batched `hyprctl eval` instead of
+    # `hyprctl reload config-only` (which stalls Hyprland's main render thread,
+    # resets lume-decor/hyprbars GL caches, and collides with wgpu FIFO present).
+    local tab_act tab_inact tab_txt tab_txt_inact bar_col bar_txt bar_inact lua out
+    if [[ $MODE == dark ]]; then
+        tab_act="rgba(48484aff)"; tab_inact="rgba(1c1c1eff)"
+        tab_txt="rgba(f5f5f7ff)"; tab_txt_inact="rgba(aeaeb2ff)"
+        bar_col="rgba(16181eff)"; bar_txt="rgba(ffffffd9)"
+        bar_inact="rgba(4a4a4dff)"
+    else
+        tab_act="rgba(ffffffff)"; tab_inact="rgba(e5e5eaff)"
+        tab_txt="rgba(1d1d1fff)"; tab_txt_inact="rgba(6e6e73ff)"
+        bar_col="rgba(f4f7fcff)"; bar_txt="rgba(000000d9)"
+        bar_inact="rgba(c7c7ccff)"
+    fi
+    lua="THEME_MODE='${MODE}'; BORDER_ACTIVE_1='rgba(${A1})'; BORDER_ACTIVE_2='rgba(${A2})'; BORDER_ANGLE=${BORDER_ANGLE}; BORDER_INACTIVE='rgba(${INACT})'; local cfg={general={col={active_border={colors={'rgba(${A1})','rgba(${A2})'},angle=${BORDER_ANGLE}},inactive_border='rgba(${INACT})'}},group={groupbar={text_color='${tab_txt}',text_color_inactive='${tab_txt_inact}',col={active='${tab_act}',inactive='${tab_inact}',locked_active='${tab_act}',locked_inactive='${tab_inact}'}}}}; if hl.plugin and hl.plugin.hyprbars then cfg.plugin={hyprbars={bar_color='${bar_col}',['col.text']='${bar_txt}',inactive_button_color='${bar_inact}'}} end; hl.config(cfg)"
+    if out=$(timeout 2s hyprctl eval "$lua" 2>&1) && [[ $out != *"error"* && $out != *"Error"* && $out != *"Unknown"* ]]; then
+        return 0
+    fi
+    # Fallback only if Lua eval is unavailable (e.g. non-Lua Hyprland): use keyword batch without reload.
+    timeout 2s hyprctl --batch "keyword general:col.active_border rgba(${A1}) rgba(${A2}) ${BORDER_ANGLE}deg ; keyword general:col.inactive_border rgba(${INACT})" >/dev/null 2>&1 && return 0
+    warn "hyprctl live theme apply failed: ${out:-timeout}"
+    return 1
 }
 
 # ---------------------------------------------------------- module: icons ----
@@ -314,7 +336,7 @@ apply_vscode() {
         then (.["workbench.preferredDarkColorTheme"]  // "Dark Modern")
         else (.["workbench.preferredLightColorTheme"] // "Light Modern") end' "$VSCODE_SETTINGS")
 
-    tmp=$(mktemp) || return 1
+    tmp=$(mktemp "$(dirname -- "$VSCODE_SETTINGS")/.vscode.XXXXXX") || return 1
     jq --arg t "$want" '
           .["window.autoDetectColorScheme"] = true
         | .["workbench.colorTheme"] = $t
@@ -336,7 +358,7 @@ apply_obsidian() {
         f="$vault/.obsidian/appearance.json"
         [[ -f $f ]] || continue
         jq -e . "$f" >/dev/null 2>&1 || { warn "bad JSON, skipped: $f"; continue; }
-        tmp=$(mktemp) || continue
+        tmp=$(mktemp "$(dirname -- "$f")/.obs.XXXXXX") || continue
         jq 'del(.baseTheme) | .theme = "system"' "$f" > "$tmp" || { rm -f -- "$tmp"; continue; }
         if cmp -s -- "$tmp" "$f"; then rm -f -- "$tmp"; continue; fi
         backup_once "$f"
@@ -414,11 +436,12 @@ module vscode    apply_vscode
 module obsidian  apply_obsidian
 module wallpaper apply_wallpaper
 
-mkdir -p -- "$(dirname -- "$STATE")" && printf '%s\n' "$MODE" > "$STATE"
+mkdir -p -- "$(dirname -- "$STATE")" && printf '%s\n' "$MODE" > "$STATE.tmp.$$" && mv -f -- "$STATE.tmp.$$" "$STATE"
+exec 9>&- 2>/dev/null || true
 
 if (( NOTIFY )) && command -v notify-send >/dev/null; then
     icon=$([[ $MODE == dark ]] && echo weather-clear-night-symbolic || echo weather-clear-symbolic)
-    notify-send -a toggle-theme -i "$icon" -t 2000 "${MODE^} mode" "Switched the desktop to $MODE." 2>/dev/null || true
+    timeout 2s notify-send -a toggle-theme -i "$icon" -t 2000 "${MODE^} mode" "Switched the desktop to $MODE." 2>/dev/null || true
 fi
 
 if (( ${#WARNINGS[@]} )); then

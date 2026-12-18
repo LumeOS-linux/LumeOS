@@ -404,6 +404,17 @@ pub(crate) enum FrameStatus {
     Ready,
 }
 
+pub(crate) struct BlurSurface {
+    pub surface: ExtBackgroundEffectSurfaceV1,
+    pub rects: Vec<(i32, i32, i32, i32)>,
+}
+
+impl BlurSurface {
+    pub(crate) fn destroy(self) {
+        self.surface.destroy();
+    }
+}
+
 /// Wrapper to carry sctk state.
 pub struct SctkState {
     pub(crate) connection: Connection,
@@ -432,7 +443,7 @@ pub struct SctkState {
     pub(crate) popmgr: PopupManager,
     pub(crate) subsurfaces: Vec<SctkSubsurface>,
     pub(crate) lock_surfaces: Vec<SctkLockSurface>,
-    pub(crate) blur_surfaces: HashMap<core::window::Id, ExtBackgroundEffectSurfaceV1>,
+    pub(crate) blur_surfaces: HashMap<core::window::Id, BlurSurface>,
     pub(crate) corner_radii: HashMap<core::window::Id, (SctkCornerRadius, Option<CornerRadius>)>,
     pub(crate) touch_points: HashMap<touch::Finger, (WlSurface, Point)>,
     /// List of layer surfaces whose keyboard leave was ignored because focus moved
@@ -1952,38 +1963,60 @@ impl SctkState {
         rectangles: Option<Vec<Rectangle>>,
         s: &WlSurface,
     ) {
+        let rounded: Option<Vec<(i32, i32, i32, i32)>> = rectangles.map(|rs| {
+            rs.into_iter()
+                .map(|r| {
+                    (
+                        r.x.round() as i32,
+                        r.y.round() as i32,
+                        r.width.round() as i32,
+                        r.height.round() as i32,
+                    )
+                })
+                .collect()
+        });
+        // Avoid cross-thread wl_surface.commit() colliding with an in-flight wgpu present:
+        // when a redraw/present is already pending, wgpu's vkQueuePresentKHR will commit
+        // the double-buffered blur region cleanly on the next frame.
+        let commit_now = !matches!(
+            self.frame_status.get(&s.id()),
+            Some(FrameStatus::RequestedRedraw | FrameStatus::Ready)
+        );
         let existing_blur = self.blur_surfaces.entry(id);
 
-        match (existing_blur, rectangles) {
+        match (existing_blur, rounded) {
             (Entry::Occupied(occupied_entry), None) => {
                 let blur_surface = occupied_entry.remove();
                 blur_surface.destroy();
-                s.commit();
+                if commit_now {
+                    s.commit();
+                }
             }
-            (Entry::Occupied(mut occupied_entry), Some(rectangles)) => {
-                let blur_surface = occupied_entry.get_mut();
+            (Entry::Occupied(mut occupied_entry), Some(rects)) => {
+                let entry = occupied_entry.get_mut();
+                if entry.rects == rects {
+                    return;
+                }
                 let region = self
                     .compositor_state
                     .wl_compositor()
                     .create_region(&self.queue_handle, ());
-                for rect in rectangles.into_iter() {
-                    region.add(
-                        rect.x.round() as i32,
-                        rect.y.round() as i32,
-                        rect.width.round() as i32,
-                        rect.height.round() as i32,
-                    );
+                for &(x, y, w, h) in &rects {
+                    region.add(x, y, w, h);
                 }
 
                 // update existing blur surfaces
-                blur_surface.set_blur_region(Some(&region));
+                entry.surface.set_blur_region(Some(&region));
+                entry.rects = rects;
                 region.destroy();
-                s.commit();
+                if commit_now {
+                    s.commit();
+                }
             }
             (Entry::Vacant(..), None) => {
                 // nothing to remove
             }
-            (Entry::Vacant(vacant_entry), Some(rectangles)) => {
+            (Entry::Vacant(vacant_entry), Some(rects)) => {
                 if self.ext_background_effect_manager.is_none() {
                     log::error!("Blur effect is not supported.");
                     return;
@@ -1992,13 +2025,8 @@ impl SctkState {
                     .compositor_state
                     .wl_compositor()
                     .create_region(&self.queue_handle, ());
-                for rect in rectangles {
-                    region.add(
-                        rect.x.round() as i32,
-                        rect.y.round() as i32,
-                        rect.width.round() as i32,
-                        rect.height.round() as i32,
-                    );
+                for &(x, y, w, h) in &rects {
+                    region.add(x, y, w, h);
                 }
 
                 let blur_manager =
@@ -2006,8 +2034,13 @@ impl SctkState {
                 let blur_surface = blur_manager.blur(s, &self.queue_handle);
                 blur_surface.set_blur_region(Some(&region));
                 region.destroy();
-                s.commit();
-                _ = vacant_entry.insert(blur_surface);
+                if commit_now {
+                    s.commit();
+                }
+                _ = vacant_entry.insert(BlurSurface {
+                    surface: blur_surface,
+                    rects,
+                });
             }
         }
     }

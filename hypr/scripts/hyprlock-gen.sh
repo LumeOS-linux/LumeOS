@@ -334,6 +334,8 @@ def phys(m):
 
 if mons:
     blocks = [render(m["name"], float(m.get("scale") or 1), *phys(m)) for m in mons]
+    # Keep a wildcard fallback block so monitors hotplugged while locked still render a lock prompt.
+    blocks.append(render("", 1.0))
 else:
     blocks = [render("", 1.0)]
 
@@ -354,14 +356,31 @@ if pending and not BUILD:
 
 if BUILD and os.path.isdir(CACHE):
     used = set(re.findall(r"path = (\S+)", text))
+    # Preserve cached crops for BOTH light and dark wallpapers so Light <-> Dark switches are 100% cache hits.
+    keep_keys = set()
     wall = wallpaper()
-    keep = wall_key(wall) if wall and os.path.isfile(wall) else None
+    if wall and os.path.isfile(wall):
+        keep_keys.add(wall_key(wall))
+    wconf = os.path.expanduser("~/.config/hypr/wallpaper.conf")
+    if os.path.isfile(wconf):
+        try:
+            for line in open(wconf, encoding="utf-8", errors="ignore"):
+                m_val = re.match(r"^\s*(?:wallpaper(?:_light|_dark)?)\s*=\s*(.+)$", line)
+                if m_val:
+                    wp = os.path.expanduser(m_val.group(1).strip().strip('"').strip("'"))
+                    if wp and os.path.isfile(wp):
+                        keep_keys.add(wall_key(wp))
+        except OSError:
+            pass
     for f in os.listdir(CACHE):
         p = os.path.join(CACHE, f)
         if f.startswith(".") or p in used:
             continue
         m = re.search(r"-([0-9a-f]{8})-[0-9a-f]{12}\.(?:jpg|png)$", f)
-        if m and m.group(1) == keep:
+        if m and m.group(1) in keep_keys:
             continue
-        os.remove(p)
+        try:
+            os.remove(p)
+        except OSError:
+            pass
 PY
