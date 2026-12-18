@@ -854,6 +854,9 @@ impl Application for Launchpad {
                     self.monitor.width = size.width;
                     self.monitor.height = size.height;
                     self.recompute_grid();
+                    if let Some(id) = self.window {
+                        return self.apply_blur(id);
+                    }
                 }
                 Task::none()
             }
@@ -863,6 +866,9 @@ impl Application for Launchpad {
                     self.monitor.scale = scale;
                     lume_ui::scroll::set_display_scale(scale);
                     self.recompute_grid();
+                    if let Some(id) = self.window {
+                        return self.apply_blur(id);
+                    }
                 }
                 Task::none()
             }
