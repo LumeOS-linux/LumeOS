@@ -15,6 +15,11 @@ export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
 export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
 export GTK_IM_MODULE="${GTK_IM_MODULE:-simple}"
 export FREETYPE_PROPERTIES="cff:no-stem-darkening=0 autofitter:no-stem-darkening=0 truetype:interpreter-version=40"
+# Prevent AMD APU DRM overlay/direct-scanout plane-switching flicker on mixed fractional scales
+# and force tear-free VSync presentation in libcosmic/wgpu apps.
+export COSMIC_DISABLE_DIRECT_SCANOUT="${COSMIC_DISABLE_DIRECT_SCANOUT:-1}"
+export COSMIC_DISABLE_OVERLAY_SCANOUT="${COSMIC_DISABLE_OVERLAY_SCANOUT:-1}"
+export ICED_PRESENT_MODE="${ICED_PRESENT_MODE:-fifo}"
 
 mkdir -p "$HOME/.config/lumeos" "$HOME/.cache/lumeos"
 
