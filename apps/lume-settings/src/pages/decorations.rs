@@ -38,6 +38,7 @@ use crate::widgets::{
 use lume_settings_core::decorations::{self as deco, Current, Exception};
 use lume_settings_core::hypr_studio::{self, FocusConfig, MotionConfig, ShortcutOverrides};
 use lume_shell_core::hypr;
+use lume_shell_core::monitors::lume_wm;
 
 const ROWS: [(&str, &[&str]); 2] = [
     ("Focused window", &["active1", "active2"]),
@@ -46,7 +47,7 @@ const ROWS: [(&str, &[&str]); 2] = [
 /// Temporarily locks window opacity at 100% while blur & transparency are being reworked.
 const OPACITY_LOCKED: bool = true;
 const SANDBOX_H: f32 = 184.0;
-const WINDOW_MODES: [&str; 2] = ["Floating (Desktop style)", "Tiled (Dwindle)"];
+const WINDOW_MODES: [&str; 2] = ["Floating (Desktop style)", "Tiled (Auto-split)"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -119,6 +120,7 @@ pub enum Msg {
     Persist(u64),
     ShadowEnabled(bool),
     ShadowIntensity(f32),
+    SsdEnabled(bool),
     Exception(String, f32, f32),
     RemoveException(String),
     AddException(usize),
@@ -133,6 +135,9 @@ pub enum Msg {
 }
 
 async fn read_options(merged: Map<String, Value>) -> Current {
+    if hypr::is_lume_comp() {
+        return Current::from_overrides(&merged);
+    }
     let mut c = Current::default();
     for spec in &deco::SPECS {
         if let Ok(answer) = hypr::request(&format!("j/getoption {}", spec.path)).await {
@@ -150,6 +155,9 @@ fn later(ms: u64, msg: Msg) -> Task<Msg> {
 }
 
 async fn send(req: String) {
+    if hypr::is_lume_comp() {
+        return;
+    }
     match hypr::request(&req).await {
         Ok(r) if !r.trim().is_empty() && r.trim() != "ok" => log::warn!("hyprland `{req}`: {}", r.trim()),
         Err(e) => log::warn!("hyprland: {e}"),
@@ -195,8 +203,28 @@ impl Page {
         let merged = self.merged(ctx);
         Task::future(async move {
             let current = read_options(merged).await;
-            let classes = hypr::request("j/clients").await.map(|j| deco::open_classes(&j)).unwrap_or_default();
-            let opaque = tokio::task::spawn_blocking(deco::opaque_mode_active).await.unwrap_or(false);
+            let classes = if hypr::is_lume_comp() {
+                let mut seen: Vec<String> = lume_wm::lume_comp::snapshot()
+                    .await
+                    .map(|wm| {
+                        wm.windows
+                            .into_iter()
+                            .map(|w| w.app_id)
+                            .filter(|c| !c.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                seen.sort_by_key(|s| s.to_lowercase());
+                seen.dedup();
+                seen
+            } else {
+                hypr::request("j/clients").await.map(|j| deco::open_classes(&j)).unwrap_or_default()
+            };
+            let opaque = if hypr::is_lume_comp() {
+                false
+            } else {
+                tokio::task::spawn_blocking(deco::opaque_mode_active).await.unwrap_or(false)
+            };
             Msg::Read(Box::new(current), classes, opaque)
         })
     }
@@ -211,6 +239,9 @@ impl Page {
 
     fn commit_focus(&self, ctx: &mut Ctx) -> Task<Msg> {
         self.focus.save(&mut ctx.store);
+        if hypr::is_lume_comp() {
+            return Task::none();
+        }
         let motion = MotionConfig::load(&ctx.store);
         let shortcuts = ShortcutOverrides::load(&ctx.store);
         if let Err(e) = hypr_studio::write_gui_overrides(&motion, &self.focus, &shortcuts) {
@@ -386,6 +417,17 @@ impl Page {
                     return Task::none();
                 }
                 let merged = self.merged(ctx);
+                if hypr::is_lume_comp() {
+                    let Some(action) = deco::set_decorations_action(&merged) else {
+                        return Task::none();
+                    };
+                    return Task::future(async move {
+                        if let Err(err) = lume_wm::lume_comp::send_action(action).await {
+                            log::warn!("lume-comp set_decorations: {err}");
+                        }
+                        Msg::Options(Box::new(Current::from_overrides(&merged)))
+                    });
+                }
                 let Some(req) = deco::eval_request(&merged, ctx.look.dark, self.opaque.then_some(1.0)) else {
                     return Task::none();
                 };
@@ -414,6 +456,9 @@ impl Page {
             Msg::ShadowIntensity(pct) => {
                 let color = deco::with_intensity(&self.current.shadow_color, pct.round() as i64);
                 return self.set("shadowColor", json!(color));
+            }
+            Msg::SsdEnabled(on) => {
+                return self.set("ssdEnabled", json!(on));
             }
             Msg::Exception(class, active, inactive) => {
                 let mut list = Self::exceptions(ctx);
@@ -474,6 +519,9 @@ impl Page {
             }
             Msg::ApplyBorders(generation) => {
                 if generation == self.border_gen {
+                    if hypr::is_lume_comp() {
+                        return Task::none();
+                    }
                     return Task::future(async {
                         let _ = tokio::task::spawn_blocking(|| {
                             // toggle-theme rewrites colors.lua for the current mode and reloads Hyprland.
@@ -489,11 +537,25 @@ impl Page {
                 }
             }
             Msg::Reset => {
-                // Only a reload truly gives a key back to decorations.lua.
                 self.staged.clear();
                 self.apply_gen += 1;
                 self.persist_gen += 1;
                 ctx.set("hypr_decorations", json!({}));
+                if hypr::is_lume_comp() {
+                    let def = Current::default();
+                    self.current = def.clone();
+                    return Task::future(async move {
+                        let _ = lume_wm::lume_comp::send_action(lume_wm::WmAction::SetDecorations {
+                            rounding: Some(def.rounding as u8),
+                            border_size: Some(def.border_size as u8),
+                            shadow: Some(def.shadow_enabled),
+                            ssd_enabled: Some(def.ssd_enabled),
+                        })
+                        .await;
+                        Msg::Options(Box::new(def))
+                    });
+                }
+                // Only a reload truly gives a key back to decorations.lua.
                 return Task::future(async {
                     send("reload config-only".into()).await;
                     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -664,6 +726,7 @@ impl Page {
     fn decorations_blocks<'a>(&'a self, ctx: &'a Ctx) -> Vec<Element<'a, Msg>> {
         let look = &ctx.look;
         let c = &self.current;
+        let is_lume = hypr::is_lume_comp();
         let px = |key: &'static str, v: i64, max: f32| -> Element<'a, Msg> {
             stepper(v as f32, 0.0..=max, 1.0, move |x| Msg::Set(key, json!(x)), look).suffix(" px").view()
         };
@@ -673,8 +736,9 @@ impl Page {
                 .view()
         };
 
-        let mut items: Vec<Element<'a, Msg>> = vec![
-            widgets::group_flush(
+        let mut items: Vec<Element<'a, Msg>> = Vec::new();
+        if !is_lume {
+            items.push(widgets::group_flush(
                 "GAPS",
                 card(
                     vec![
@@ -684,34 +748,47 @@ impl Page {
                     look,
                 ),
                 look,
-            ),
-            group("APPEARANCE", card(vec![row("Corner radius", None, px("rounding", c.rounding, 40.0), look)], look), look),
-            group(
-                "SHADOW",
-                card(
-                    vec![
-                        switch_row(
-                            "Window shadows",
-                            Some("Shadow behind windows; costs some GPU on large displays".into()),
-                            c.shadow_enabled,
-                            Msg::ShadowEnabled,
-                            look,
-                        ),
-                        row(
-                            "Intensity",
-                            None,
-                            stepper(c.shadow_intensity() as f32, 0.0..=100.0, 5.0, Msg::ShadowIntensity, look)
-                                .suffix("%")
-                                .enabled(c.shadow_enabled)
-                                .view(),
-                            look,
-                        ),
-                    ],
-                    look,
-                ),
+            ));
+        }
+
+        let mut appearance_rows = vec![row("Corner radius", None, px("rounding", c.rounding, 40.0), look)];
+        if is_lume {
+            appearance_rows.push(switch_row(
+                "Window titlebars (macOS SSD)",
+                Some("Draw native LumeOS titlebars with traffic-light controls on windows".into()),
+                c.ssd_enabled,
+                Msg::SsdEnabled,
                 look,
-            ),
-            group(
+            ));
+        }
+        items.push(if is_lume {
+            widgets::group_flush("APPEARANCE", card(appearance_rows, look), look)
+        } else {
+            group("APPEARANCE", card(appearance_rows, look), look)
+        });
+
+        let mut shadow_rows = vec![switch_row(
+            "Window shadows",
+            Some("Drop shadow behind windows for visual depth".into()),
+            c.shadow_enabled,
+            Msg::ShadowEnabled,
+            look,
+        )];
+        if !is_lume {
+            shadow_rows.push(row(
+                "Intensity",
+                None,
+                stepper(c.shadow_intensity() as f32, 0.0..=100.0, 5.0, Msg::ShadowIntensity, look)
+                    .suffix("%")
+                    .enabled(c.shadow_enabled)
+                    .view(),
+                look,
+            ));
+        }
+        items.push(group("SHADOW", card(shadow_rows, look), look));
+
+        if !is_lume {
+            items.push(group(
                 "OPACITY",
                 card(
                     if OPACITY_LOCKED {
@@ -736,50 +813,57 @@ impl Page {
                     look,
                 ),
                 look,
-            ),
-            group("OPACITY EXCEPTIONS", self.exceptions_card(ctx), look),
-        ];
+            ));
+            items.push(group("OPACITY EXCEPTIONS", self.exceptions_card(ctx), look));
+        }
 
         let mode = if look.dark { "dark" } else { "light" };
         let colors = deco::border_colors(ctx.store.get("border_colors"));
         let mut border_rows = vec![row("Border size", None, px("borderSize", c.border_size, 10.0), look)];
-        for (i, (title, roles)) in ROWS.iter().enumerate() {
-            let stored = deco::border_hex(&colors, mode, roles[0]);
-            let swatch_color = crate::look::parse_hex(&stored).unwrap_or(look.fg_subtle);
-            let edge = look.card_edge;
-            let swatch = widget::mouse_area(
-                widget::container(widget::Space::new())
-                    .width(24)
-                    .height(24)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(swatch_color)),
-                        border: Border { radius: 7.0.into(), width: 1.0, color: edge },
-                        ..Default::default()
-                    }))),
-            )
-            .interaction(mouse::Interaction::Pointer)
-            .on_press(Msg::BorderPick(i));
-            let value = self.border_edit[i].clone().unwrap_or(stored);
-            let input = widget::text_input("#rrggbb", value)
-                .on_input(move |s| Msg::BorderEdit(i, s))
-                .on_submit(move |_| Msg::BorderSubmit(i))
-                .width(Length::Fixed(96.0));
-            let suffix = widget::row::with_children(vec![
-                swatch.into(),
-                widgets::text_field(input, 13.0, widgets::FieldEdge::Filled, look).into(),
-            ])
-            .spacing(8)
-            .align_y(Alignment::Center);
-            let sub = if look.dark { "Color in dark mode" } else { "Color in light mode" };
-            border_rows.push(row(*title, Some(sub.into()), suffix, look));
+        if !is_lume {
+            for (i, (title, roles)) in ROWS.iter().enumerate() {
+                let stored = deco::border_hex(&colors, mode, roles[0]);
+                let swatch_color = crate::look::parse_hex(&stored).unwrap_or(look.fg_subtle);
+                let edge = look.card_edge;
+                let swatch = widget::mouse_area(
+                    widget::container(widget::Space::new())
+                        .width(24)
+                        .height(24)
+                        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                            background: Some(Background::Color(swatch_color)),
+                            border: Border { radius: 7.0.into(), width: 1.0, color: edge },
+                            ..Default::default()
+                        }))),
+                )
+                .interaction(mouse::Interaction::Pointer)
+                .on_press(Msg::BorderPick(i));
+                let value = self.border_edit[i].clone().unwrap_or(stored);
+                let input = widget::text_input("#rrggbb", value)
+                    .on_input(move |s| Msg::BorderEdit(i, s))
+                    .on_submit(move |_| Msg::BorderSubmit(i))
+                    .width(Length::Fixed(96.0));
+                let suffix = widget::row::with_children(vec![
+                    swatch.into(),
+                    widgets::text_field(input, 13.0, widgets::FieldEdge::Filled, look).into(),
+                ])
+                .spacing(8)
+                .align_y(Alignment::Center);
+                let sub = if look.dark { "Color in dark mode" } else { "Color in light mode" };
+                border_rows.push(row(*title, Some(sub.into()), suffix, look));
+            }
         }
         items.push(group("BORDER", card(border_rows, look), look));
 
         if !Self::overrides(ctx).is_empty() || !self.staged.is_empty() {
+            let reset_sub = if is_lume {
+                "Discards this page's tweaks and restores LumeOS defaults"
+            } else {
+                "Discards this page's tweaks and returns to defaults"
+            };
             items.push(card(
                 vec![row(
                     "Restore defaults",
-                    Some("Discards this page's tweaks and returns to decorations.lua".into()),
+                    Some(reset_sub.into()),
                     small_button("Restore", Some(Msg::Reset), look),
                     look,
                 )],

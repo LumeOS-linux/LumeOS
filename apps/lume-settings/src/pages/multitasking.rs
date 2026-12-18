@@ -86,8 +86,46 @@ pub enum Msg {
     Done,
 }
 
-fn read() -> Task<Msg> {
-    Task::future(async {
+fn read(stored: Option<serde_json::Map<String, serde_json::Value>>) -> Task<Msg> {
+    Task::future(async move {
+        if hypr::is_lume_comp() {
+            let mut classes: Vec<String> = lume_shell_core::monitors::lume_wm::lume_comp::snapshot()
+                .await
+                .map(|wm| {
+                    wm.windows
+                        .into_iter()
+                        .map(|w| w.app_id)
+                        .filter(|c| !c.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            classes.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+            classes.dedup();
+            return Msg::Read(ReadResult {
+                workspace_limit: stored
+                    .as_ref()
+                    .and_then(|m| m.get("workspaceLimit"))
+                    .and_then(serde_json::Value::as_i64),
+                workspace_swipe: stored
+                    .as_ref()
+                    .and_then(|m| m.get("workspaceSwipe"))
+                    .and_then(serde_json::Value::as_bool),
+                preserve_split: stored
+                    .as_ref()
+                    .and_then(|m| m.get("preserveSplit"))
+                    .and_then(serde_json::Value::as_bool),
+                force_split: stored
+                    .as_ref()
+                    .and_then(|m| m.get("forceSplit"))
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| v as usize),
+                dim_special: stored
+                    .as_ref()
+                    .and_then(|m| m.get("dimSpecial"))
+                    .and_then(serde_json::Value::as_f64),
+                open_classes: Some(classes),
+            });
+        }
         let (wl, swipe, preserve, force, dim, clients) = tokio::join!(
             hypr::request("j/getoption misc:workspace_limit"),
             hypr::request("j/getoption gestures:workspace_swipe"),
@@ -108,6 +146,9 @@ fn read() -> Task<Msg> {
 }
 
 async fn hypr_send(request: &str, label: &str) {
+    if hypr::is_lume_comp() {
+        return;
+    }
     match hypr::request(request).await {
         Ok(resp) => {
             let r = resp.trim();
@@ -120,6 +161,9 @@ async fn hypr_send(request: &str, label: &str) {
 }
 
 fn apply_hypr(request: String, label: &'static str) -> Task<Msg> {
+    if hypr::is_lume_comp() {
+        return Task::none();
+    }
     Task::future(async move {
         hypr_send(&request, label).await;
         Msg::Done
@@ -132,7 +176,11 @@ impl Page {
             state: MultitaskingState::default(),
             force_split_labels: mt::FORCE_SPLIT_LABELS.iter().map(|s| (*s).to_string()).collect(),
             topbar_style_labels: TOPBAR_STYLE_LABELS.iter().map(|s| (*s).to_string()).collect(),
-            tahoe_ink_labels: TAHOE_INK_LABELS.iter().map(|s| (*s).to_string()).collect(),
+            tahoe_ink_labels: TAHOE_INK_KEYS
+                .iter()
+                .enumerate()
+                .map(|(i, _)| TAHOE_INK_LABELS[i].to_string())
+                .collect(),
             icons: HashMap::new(),
             topbar_radius: None,
             topbar_margin: None,
@@ -141,12 +189,13 @@ impl Page {
             pending_pins: Vec::new(),
         };
         page.cache_icons(&ctx.store.strings(mt::PINNED_APPS_KEY));
-        (page, read())
+        let stored = ctx.store.object(mt::SETTINGS_KEY).cloned();
+        (page, read(stored))
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.cache_icons(&ctx.store.strings(mt::PINNED_APPS_KEY));
-        read()
+        read(ctx.store.object(mt::SETTINGS_KEY).cloned())
     }
 
     fn cache_icons(&mut self, classes: &[String]) {
@@ -553,15 +602,20 @@ impl Page {
         .suffix("%");
         let scratchpad_card = card(vec![row("Special workspace opacity", None, dim_stepper, look)], look);
 
-        page(vec![
+        let mut blocks = vec![
             crate::widgets::group_flush("TOPBAR", topbar_card, look),
             group("TOPBAR MODULES", topbar_modules_card, look),
             group("WORKSPACES", workspaces_card, look),
-            group("LAYOUT", layout_card, look),
-            group("ALWAYS ON EVERY WORKSPACE", pin_card, look),
-            group("SCRATCHPAD", scratchpad_card, look),
-            widget::Space::new().height(Length::Fixed(8.0)).into(),
-        ])
+        ];
+        if !hypr::is_lume_comp() {
+            blocks.push(group("LAYOUT", layout_card, look));
+        }
+        blocks.push(group("ALWAYS ON EVERY WORKSPACE", pin_card, look));
+        if !hypr::is_lume_comp() {
+            blocks.push(group("SCRATCHPAD", scratchpad_card, look));
+        }
+        blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
+        page(blocks)
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {

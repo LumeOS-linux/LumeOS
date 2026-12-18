@@ -66,6 +66,8 @@ pub struct Current {
     /// "rrggbbaa".
     pub shadow_color: String,
     pub shadow_enabled: bool,
+    /// Native LumeOS server-side window titlebar (macOS traffic-light SSD).
+    pub ssd_enabled: bool,
 }
 
 impl Default for Current {
@@ -78,7 +80,8 @@ impl Default for Current {
             active_opacity: 1.0,
             inactive_opacity: 0.95,
             shadow_color: "1a1a1aff".into(),
-            shadow_enabled: false,
+            shadow_enabled: true,
+            ssd_enabled: true,
         }
     }
 }
@@ -103,8 +106,19 @@ impl Current {
                 }
             }
             "shadowEnabled" => self.shadow_enabled = v.as_bool().unwrap_or(self.shadow_enabled),
+            "ssdEnabled" => self.ssd_enabled = v.as_bool().unwrap_or(self.ssd_enabled),
             _ => {}
         }
+    }
+
+    /// Hydrates a [`Current`] directly from sparse `settings.json` overrides
+    /// (used on `lume-comp` where no Hyprland `j/getoption` queries exist).
+    pub fn from_overrides(merged: &Map<String, Value>) -> Self {
+        let mut c = Self::default();
+        for (k, v) in merged {
+            c.set(k, v);
+        }
+        c
     }
 
     /// Shadow intensity: the colour's alpha, 0..100.
@@ -231,6 +245,35 @@ impl Tree {
             .collect();
         format!("{{{}}}", parts.join(","))
     }
+}
+
+/// Converts sparse `hypr_decorations` overrides from `settings.json` into a
+/// native `lume-comp` [`lume_wm::WmAction::SetDecorations`] action when any
+/// supported field is present.
+pub fn set_decorations_action(merged: &Map<String, Value>) -> Option<lume_wm::WmAction> {
+    let rounding = merged
+        .get("rounding")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.round().clamp(0.0, 40.0) as u8);
+    let border_size = merged
+        .get("borderSize")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.round().clamp(0.0, 10.0) as u8);
+    let shadow = merged.get("shadowEnabled").and_then(Value::as_bool);
+    let ssd_enabled = merged.get("ssdEnabled").and_then(Value::as_bool);
+
+    if rounding.is_none() && border_size.is_none() && shadow.is_none() && ssd_enabled.is_none() {
+        return None;
+    }
+
+    Some(lume_wm::WmAction::SetDecorations {
+        rounding,
+        border_size,
+        shadow,
+        ssd_enabled,
+    })
 }
 
 /// The socket request applying `merged` (the overrides), or None when
@@ -465,5 +508,31 @@ mod tests {
         assert_eq!(parse_hex("#82dc"), None);
         let classes = open_classes(r#"[{"class":"kitty"},{"class":"Firefox"},{"class":"kitty"},{"class":"x","mapped":false}]"#);
         assert_eq!(classes, vec!["Firefox", "kitty"]);
+    }
+
+    #[test]
+    fn lume_comp_set_decorations_mapping() {
+        assert_eq!(set_decorations_action(&Map::new()), None);
+
+        let mut m = Map::new();
+        m.insert("rounding".into(), json!(16));
+        m.insert("borderSize".into(), json!(1));
+        m.insert("shadowEnabled".into(), json!(false));
+        m.insert("ssdEnabled".into(), json!(false));
+        assert_eq!(
+            set_decorations_action(&m),
+            Some(lume_wm::WmAction::SetDecorations {
+                rounding: Some(16),
+                border_size: Some(1),
+                shadow: Some(false),
+                ssd_enabled: Some(false),
+            })
+        );
+
+        let c = Current::from_overrides(&m);
+        assert_eq!(c.rounding, 16);
+        assert_eq!(c.border_size, 1);
+        assert!(!c.shadow_enabled);
+        assert!(!c.ssd_enabled);
     }
 }

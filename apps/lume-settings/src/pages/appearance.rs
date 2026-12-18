@@ -18,6 +18,8 @@ use super::Ctx;
 use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::{Look, parse_hex};
 use crate::widgets::{FONT_ROW, FONT_SUB, RADIUS_TOOLBAR, SLIDER_COMPACT_W, card, page, row, slider, switch_row};
+use lume_shell_core::hypr;
+use lume_shell_core::monitors::lume_wm;
 
 /// The accent swatches (the QML's list, in its order).
 const SWATCHES: [&str; 9] =
@@ -78,6 +80,33 @@ pub enum Msg {
     Cursor(usize),
     CursorSize(usize),
     Animations(&'static str, bool),
+    Done,
+}
+
+fn send_lume_action(action: lume_wm::WmAction) -> Task<Msg> {
+    if !hypr::is_lume_comp() {
+        return Task::none();
+    }
+    Task::future(async move {
+        if let Err(err) = lume_wm::lume_comp::send_action(action).await {
+            log::warn!("lume-comp appearance action failed: {err}");
+        }
+        Msg::Done
+    })
+}
+
+fn write_cosmic_dark_mode(dark: bool) {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
+    let path = base.join("cosmic/com.system76.CosmicTheme.Mode/v1/is_dark");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, if dark { "true\n" } else { "false\n" });
 }
 
 fn gsettings_get(key: &str) -> String {
@@ -94,18 +123,23 @@ fn gsettings_get(key: &str) -> String {
 /// toggle-theme (gsettings + COSMIC's mode + kitty, Hyprland, Qt...).
 /// Without the script, at least the gsettings key.
 fn toggle_theme(dark: bool) {
+    if hypr::is_lume_comp() {
+        write_cosmic_dark_mode(dark);
+        gsettings_set("color-scheme", if dark { "prefer-dark" } else { "prefer-light" });
+    }
     let mode = if dark { "dark" } else { "light" };
     let script = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/bin/toggle-theme");
     match Command::new(&script).args(["-q", mode]).stdin(std::process::Stdio::null()).spawn() {
         Ok(mut child) => {
-            // Reaped off the UI thread (it reloads Hyprland, takes a moment).
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
         }
         Err(e) => {
-            log::warn!("{}: {e}", script.display());
-            gsettings_set("color-scheme", if dark { "prefer-dark" } else { "prefer-light" });
+            log::debug!("{}: {e}", script.display());
+            if !hypr::is_lume_comp() {
+                gsettings_set("color-scheme", if dark { "prefer-dark" } else { "prefer-light" });
+            }
         }
     }
 }
@@ -244,14 +278,19 @@ impl Page {
                 toggle_theme(on);
                 self.sys.dark = on;
                 ctx.look = Look::new(on, ctx.look.accent);
+                let accent = {
+                    let stored = ctx.store.str("accent", "");
+                    if stored.is_empty() { "#0088FF".to_string() } else { stored.to_string() }
+                };
+                return send_lume_action(lume_wm::WmAction::SetTheme { dark: on, accent });
             }
-            Msg::Accent(hex) => self.set_accent(hex, ctx),
+            Msg::Accent(hex) => return self.set_accent(hex, ctx),
             Msg::HexInput(s) => self.hex = s,
             Msg::HexSubmit => {
                 let t = self.hex.trim();
                 let t = if t.starts_with('#') { t.to_string() } else { format!("#{t}") };
                 if t.len() == 7 && parse_hex(&t).is_some() {
-                    self.set_accent(&t.to_uppercase(), ctx);
+                    return self.set_accent(&t.to_uppercase(), ctx);
                 } else {
                     self.hex = ctx.store.str("accent", "").to_string();
                 }
@@ -265,17 +304,17 @@ impl Page {
                 {
                     self.picker = None;
                     if let Some(hex) = done {
-                        self.set_accent(&hex, ctx);
+                        return self.set_accent(&hex, ctx);
                     }
                 }
             }
             Msg::Transparency(v) => {
-                if !BLUR_TRANSPARENCY_LOCKED {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
                     self.transparency = Some(v);
                 }
             }
             Msg::TransparencyDone => {
-                if !BLUR_TRANSPARENCY_LOCKED
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp())
                     && let Some(v) = self.transparency.take()
                 {
                     let opacity = ((1.0 - v as f64 / 100.0).clamp(0.5, 1.0) * 100.0).round() / 100.0;
@@ -287,22 +326,23 @@ impl Page {
                 }
             }
             Msg::Blur(on) => {
-                if !BLUR_TRANSPARENCY_LOCKED {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
                     ctx.set("blur_enabled", json!(on));
+                    return send_lume_action(lume_wm::WmAction::SetBlur { enabled: on });
                 }
             }
             Msg::BlurWindows(on) => {
-                if !BLUR_TRANSPARENCY_LOCKED {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
                     ctx.set("blur_windows", json!(on));
                 }
             }
             Msg::BlurLevel(v) => {
-                if !BLUR_TRANSPARENCY_LOCKED {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
                     self.blur_level = Some(v);
                 }
             }
             Msg::BlurLevelDone => {
-                if !BLUR_TRANSPARENCY_LOCKED
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp())
                     && let Some(v) = self.blur_level.take()
                 {
                     let level = v.round().clamp(1.0, 10.0) as i64;
@@ -360,28 +400,41 @@ impl Page {
                     self.apply_cursor();
                 }
             }
-            Msg::Animations(key, on) => ctx.set(key, json!(on)),
+            Msg::Animations(key, on) => {
+                ctx.set(key, json!(on));
+                if key == "hypr_animations" {
+                    return send_lume_action(lume_wm::WmAction::SetAnimations { enabled: on });
+                }
+            }
+            Msg::Done => {}
         }
         Task::none()
     }
 
-    fn set_accent(&mut self, hex: &str, ctx: &mut Ctx) {
+    fn set_accent(&mut self, hex: &str, ctx: &mut Ctx) -> Task<Msg> {
         ctx.set("accent", json!(hex));
         self.hex = hex.to_string();
         if let Some(c) = parse_hex(hex) {
             ctx.look = Look::new(ctx.look.dark, c);
         }
+        send_lume_action(lume_wm::WmAction::SetTheme {
+            dark: ctx.look.dark,
+            accent: hex.to_string(),
+        })
     }
 
     fn apply_cursor(&self) {
         let (theme, size) = (self.sys.cursor_theme.clone(), self.sys.cursor_size);
+        let is_lume = hypr::is_lume_comp();
         std::thread::spawn(move || {
             let gs = |k: &str, v: &str| {
                 let _ = Command::new("gsettings").args(["set", "org.gnome.desktop.interface", k, v]).status();
             };
             gs("cursor-theme", &theme);
             gs("cursor-size", &size.to_string());
-            let _ = Command::new("hyprctl").args(["setcursor", &theme, &size.to_string()]).status();
+            if !is_lume {
+                let _ = Command::new("hyprctl").args(["setcursor", &theme, &size.to_string()]).status();
+            }
         });
     }
 
@@ -428,7 +481,8 @@ impl Page {
         // Transparency and blur: temporarily locked OFF / Opaque while blur &
         // transparency are being reworked.
         let mut rows: Vec<Element<'a, Msg>> = Vec::with_capacity(4);
-        if BLUR_TRANSPARENCY_LOCKED {
+        let is_lume = hypr::is_lume_comp();
+        if BLUR_TRANSPARENCY_LOCKED && !is_lume {
             rows.push(crate::widgets::slider_row_disabled(
                 "Shell transparency",
                 Some("Temporarily disabled while blur & transparency are being reworked".into()),
@@ -454,9 +508,9 @@ impl Page {
         } else {
             let opacity = store.f64("shell_opacity", 1.0).clamp(0.5, 1.0) as f32;
             let transparency = self.transparency.unwrap_or(((1.0 - opacity) * 100.0).round());
-            let blur = store.bool("blur_enabled", false);
+            let blur = store.bool("blur_enabled", is_lume);
             let level = self.blur_level.unwrap_or(store.i64("blur_intensity", 5).clamp(1, 10) as f32);
-            if blur {
+            if blur && !is_lume {
                 let left_col = crate::widgets::slider_column(
                     "Shell transparency",
                     format!("{}%", transparency.round()),
@@ -490,7 +544,7 @@ impl Page {
                 Msg::Blur,
                 look,
             ));
-            if blur {
+            if blur && !is_lume {
                 rows.push(switch_row(
                     "Blur behind windows",
                     Some("Translucent windows frost what is behind them; same intensity, more GPU".into()),
@@ -606,7 +660,7 @@ impl Page {
         // Animations.
         let anim = [
             ("shell_animations", "Shell", "Bar, control center, launcher and popup transitions"),
-            ("hypr_animations", "Windows (Hyprland)", "Window open, close, move and workspace transitions"),
+            ("hypr_animations", "Windows & Compositor", "Window open, close, move and workspace transitions"),
             ("gtk_animations", "GTK apps", "In-app animations of GTK / GNOME programs"),
         ];
         // Its own card: 14 px margins, rows 12 apart (the divider in the gap).

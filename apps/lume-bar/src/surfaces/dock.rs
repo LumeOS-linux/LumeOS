@@ -462,6 +462,9 @@ impl Dock {
     }
 
     fn sync_edge_barrier(&mut self) -> Task<Msg> {
+        if hypr::is_lume_comp() {
+            return Task::none();
+        }
         let mode: u8 = match self.cfg.edge_barrier {
             core::EdgeBarrier::Off => 0,
             core::EdgeBarrier::Soft => 1,
@@ -1371,6 +1374,9 @@ impl Overlay for Dock {
                 }
             }
             Msg::Check(epoch) => {
+                if hypr::is_lume_comp() {
+                    return Task::none();
+                }
                 let Some(up) = self.up.as_ref().filter(|u| epoch == self.epoch && !u.hiding) else { return Task::none() };
                 if up.seen.is_none_or(|t| t.elapsed() < CHECK) {
                     return after(CHECK, Msg::Check(epoch));

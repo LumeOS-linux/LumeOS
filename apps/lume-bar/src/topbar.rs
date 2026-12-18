@@ -2646,6 +2646,11 @@ fn shared_eq_epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
 }
 
+#[derive(Default)]
+struct EqState {
+    next_redraw: Option<Instant>,
+}
+
 struct Equalizer {
     epoch: Instant,
     playing: bool,
@@ -2655,6 +2660,14 @@ struct Equalizer {
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<EqState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(EqState::default())
+    }
+
     fn size(&self) -> Size<Length> {
         // 4 bars × 2.0px + 3 gaps × 1.6px = 12.8px wide
         Size::new(Length::Fixed(12.8), Length::Fixed(self.max_h))
@@ -2671,7 +2684,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
 
     fn update(
         &mut self,
-        _tree: &mut cosmic::iced::core::widget::Tree,
+        tree: &mut cosmic::iced::core::widget::Tree,
         event: &Event,
         _layout: cosmic::iced::core::Layout<'_>,
         _cursor: mouse::Cursor,
@@ -2682,9 +2695,21 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
     ) {
         if self.playing
             && self.animated
-            && matches!(event, Event::Window(cosmic::iced::window::Event::RedrawRequested(_)))
+            && let Event::Window(cosmic::iced::window::Event::RedrawRequested(now)) = event
         {
-            shell.request_redraw();
+            // Throttle equalizer to ~15 FPS (66 ms) via scheduled redraws so
+            // `AutoNoVsync` / multi-monitor compositors never spin at 100%+ CPU.
+            const EQ_INTERVAL: Duration = Duration::from_millis(66);
+            let state = tree.state.downcast_mut::<EqState>();
+            let target = match state.next_redraw {
+                Some(t) if t > *now => t,
+                _ => {
+                    let t = *now + EQ_INTERVAL;
+                    state.next_redraw = Some(t);
+                    t
+                }
+            };
+            shell.request_redraw_at(window::RedrawRequest::At(target));
         }
     }
 

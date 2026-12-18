@@ -35,6 +35,7 @@ use lume_settings_core::hypr_studio::{
     cubic_bezier, eval_spring, write_gui_overrides,
 };
 use lume_shell_core::hypr;
+use lume_shell_core::monitors::lume_wm;
 
 use super::Ctx;
 use crate::look::Look;
@@ -310,10 +311,22 @@ impl Page {
         })
     }
 
-    /// Saves to `ctx.store`, writes `gui_overrides.lua`, and evaluates live in Hyprland.
+    /// Saves to `ctx.store` and applies live to the active compositor.
     fn commit_now(&mut self, ctx: &mut Ctx) -> Task<Msg> {
         self.apply_gen = self.apply_gen.wrapping_add(1);
         self.cfg.save(&mut ctx.store);
+        if hypr::is_lume_comp() {
+            let enabled = self.cfg.enabled;
+            ctx.set("hypr_animations", serde_json::json!(enabled));
+            return Task::future(async move {
+                if let Err(err) =
+                    lume_wm::lume_comp::send_action(lume_wm::WmAction::SetAnimations { enabled }).await
+                {
+                    log::warn!("lume-comp set_animations: {err}");
+                }
+                Msg::Done
+            });
+        }
         let focus = FocusConfig::load(&ctx.store);
         let shortcuts = ShortcutOverrides::load(&ctx.store);
         if let Err(e) = write_gui_overrides(&self.cfg, &focus, &shortcuts) {
@@ -526,14 +539,16 @@ impl Page {
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
 
-        let blocks: Vec<Element<'a, Msg>> = vec![
+        let mut blocks: Vec<Element<'a, Msg>> = vec![
             self.stage_card(look),
             self.preset_strip(look),
             self.global_card(look),
             self.tuning_section(look),
-            self.lua_disclosure_section(look),
-            widget::Space::new().height(8).into(),
         ];
+        if !hypr::is_lume_comp() {
+            blocks.push(self.lua_disclosure_section(look));
+        }
+        blocks.push(widget::Space::new().height(8).into());
 
         page(blocks)
     }
@@ -755,7 +770,7 @@ impl Page {
             vec![
                 switch_row(
                     "Enable compositor animations",
-                    Some("Applies live to Hyprland windows, workspaces, and shell overlays".into()),
+                    Some("Applies live to LumeOS windows, workspaces, and shell overlays".into()),
                     self.cfg.enabled,
                     Msg::SetEnabled,
                     look,

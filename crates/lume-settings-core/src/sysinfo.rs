@@ -147,6 +147,9 @@ fn os_name() -> String {
 }
 
 fn wm_version() -> String {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+        return "LumeOS Compositor (lume-comp)".into();
+    }
     let Some(raw) = output("hyprctl", &["version"]) else { return "Hyprland".into() };
     let first = raw.lines().next().unwrap_or("").trim();
     let t = match first.to_lowercase().find(" built ") {

@@ -102,7 +102,7 @@ const SAMPLE_WINDOWS: [SampleWindow; 6] = [
     },
     SampleWindow {
         app: "Chrome",
-        title: "Hyprland Wiki — Layer Rules",
+        title: "LumeOS Docs — Compositor Guide",
         ws: 2,
         mon: "DP-2",
         icon: "C",

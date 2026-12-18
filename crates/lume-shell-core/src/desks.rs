@@ -13,7 +13,11 @@ use crate::hypr::{self, State};
 const SCRATCH: &str = "special:wsswap";
 
 fn sel(address: &str) -> String {
-    let a = if address.starts_with("0x") { address.to_string() } else { format!("0x{address}") };
+    let a = if address.starts_with("0x") || !address.bytes().all(|b| b.is_ascii_hexdigit()) {
+        address.to_string()
+    } else {
+        format!("0x{address}")
+    };
     format!("'address:{a}'")
 }
 
@@ -23,11 +27,28 @@ pub async fn move_window(address: &str, ws: &str, follow: bool) {
     if address.is_empty() || address == "0x0" {
         return;
     }
+    if hypr::is_lume_comp() {
+        if let Ok(ws_id) = ws.trim().parse::<i32>() {
+            let _ = lume_wm::lume_comp::send_action(lume_wm::WmAction::MoveWindowToWorkspace {
+                id: address.to_string(),
+                workspace: ws_id,
+            })
+            .await;
+            if follow {
+                let _ = lume_wm::lume_comp::send_action(lume_wm::WmAction::FocusWorkspace { id: ws_id }).await;
+            }
+        }
+        return;
+    }
     hypr::dispatch(&format!("hl.dsp.window.move({{window={}, workspace={ws}, follow={follow}}})", sel(address))).await;
 }
 
 async fn focus(address: &str) {
     if address.is_empty() || address == "0x0" {
+        return;
+    }
+    if hypr::is_lume_comp() {
+        hypr::focus_window(address).await;
         return;
     }
     hypr::dispatch(&format!("hl.dsp.focus({{window={}}})", sel(address))).await;
@@ -39,6 +60,16 @@ pub async fn minimize(address: &str, ws: i32) {
     if address.is_empty() || address == "0x0" {
         return;
     }
+    if hypr::is_lume_comp() {
+        if let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::MinimizeWindow {
+            id: address.to_string(),
+        })
+        .await
+        {
+            log::warn!("lume-comp minimize({address}) failed: {err}");
+        }
+        return;
+    }
     let s = sel(address);
     hypr::dispatch(&format!(
         "function() if MinimizeWindow then MinimizeWindow({s}) else hl.dispatch(hl.dsp.window.move({{window={s}, workspace='special:min{ws}', follow=false}})) end end"
@@ -48,6 +79,16 @@ pub async fn minimize(address: &str, ws: i32) {
 
 /// A minimized window back to its desktop, focused.
 pub async fn restore(address: &str, ws: i32) {
+    if hypr::is_lume_comp() {
+        if let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::RestoreWindow {
+            id: address.to_string(),
+        })
+        .await
+        {
+            log::warn!("lume-comp restore({address}) failed: {err}");
+        }
+        return;
+    }
     move_window(address, &ws.to_string(), true).await;
 }
 

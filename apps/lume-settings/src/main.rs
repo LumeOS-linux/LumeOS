@@ -238,9 +238,37 @@ fn lua_for_window(body: &str) -> String {
 }
 
 /// Brings the window to the workspace being looked at, focuses and raises
-/// it and puts the cursor on it (an open on an open window, as the QML's
-/// `open()` does).
+/// it (native `lume-comp` IPC when running under `lume-comp`, else Hyprland Lua).
 fn raise_task() -> Task<Message> {
+    if lume_shell_core::hypr::is_lume_comp() {
+        return cosmic::task::future(async move {
+            if let Ok(wm) = lume_shell_core::monitors::lume_wm::lume_comp::snapshot().await
+                && let Some(win) = wm.windows.iter().find(|w| w.app_id == APP_ID)
+            {
+                let active_ws = wm
+                    .focused_output_ref()
+                    .map(|o| o.active_workspace)
+                    .filter(|&id| id > 0)
+                    .or_else(|| wm.workspaces.iter().find(|ws| ws.active && ws.id > 0).map(|ws| ws.id));
+                if let Some(ws_id) = active_ws
+                    && win.workspace_id != ws_id
+                {
+                    let _ = lume_shell_core::monitors::lume_wm::lume_comp::send_action(
+                        lume_shell_core::monitors::lume_wm::WmAction::MoveWindowToWorkspace {
+                            id: win.id.clone(),
+                            workspace: ws_id,
+                        },
+                    )
+                    .await;
+                }
+                let _ = lume_shell_core::monitors::lume_wm::lume_comp::send_action(
+                    lume_shell_core::monitors::lume_wm::WmAction::FocusWindow { id: win.id.clone() },
+                )
+                .await;
+            }
+            Message::Nop
+        });
+    }
     let body = "local ws = hl.get_active_workspace() \
         if ws and w.workspace and w.workspace.id ~= ws.id then \
         hl.dispatch(hl.dsp.window.move({window=sel, workspace=ws.id, follow=false})) end \
@@ -261,6 +289,20 @@ fn raise_task() -> Task<Message> {
 /// still holds the keyboard, and focus goes back to the previous window when
 /// that layer unmaps: shortly after mapping, take it (the QML's focusKick).
 fn focus_kick() -> Task<Message> {
+    if lume_shell_core::hypr::is_lume_comp() {
+        return cosmic::task::future(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(wm) = lume_shell_core::monitors::lume_wm::lume_comp::snapshot().await
+                && let Some(win) = wm.windows.iter().find(|w| w.app_id == APP_ID && !w.focused)
+            {
+                let _ = lume_shell_core::monitors::lume_wm::lume_comp::send_action(
+                    lume_shell_core::monitors::lume_wm::WmAction::FocusWindow { id: win.id.clone() },
+                )
+                .await;
+            }
+            Message::Nop
+        });
+    }
     let body = "hl.dispatch(hl.dsp.focus({window=sel})) \
         hl.dispatch(hl.dsp.window.alter_zorder({mode='top', window=sel})) \
         hl.dispatch(hl.dsp.cursor.move({x=math.floor(w.at.x + w.size.x / 2), y=math.floor(w.at.y + w.size.y / 2)}))";
@@ -582,9 +624,14 @@ impl App {
             34.0,
             text::<Message>(initials.as_str(), 14.0, Color::WHITE, Weight::Bold).into(),
         );
+        let subtitle = if lume_shell_core::hypr::is_lume_comp() {
+            "LumeOS 1.0"
+        } else {
+            "LumeOS 1.0 · Hyprland"
+        };
         let names = widget::column::with_children(vec![
             text::<Message>(name.as_str(), 13.0, look.fg, Weight::Semibold).wrapping(iced::widget::text::Wrapping::None).into(),
-            text::<Message>("LumeOS 1.0 · Hyprland", 11.0, look.fg_subtle, Weight::Normal).into(),
+            text::<Message>(subtitle, 11.0, look.fg_subtle, Weight::Normal).into(),
         ])
         .spacing(1)
         .width(Length::Fill);

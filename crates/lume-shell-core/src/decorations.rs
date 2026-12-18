@@ -139,7 +139,9 @@ pub fn spawn() -> watch::Receiver<State> {
     *INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(in_tx.clone());
     watch_file_thread("lume-deco-settings", store::default_path(), in_tx.clone(), || Input::Settings);
     watch_file_thread("lume-deco-theme", mode_file(), in_tx.clone(), || Input::Theme);
-    tokio::spawn(watch_reloads(in_tx));
+    if !hypr::is_lume_comp() {
+        tokio::spawn(watch_reloads(in_tx));
+    }
     tokio::spawn(run(tx, in_rx));
     rx
 }
@@ -170,6 +172,7 @@ async fn run(tx: watch::Sender<State>, mut inputs: mpsc::UnboundedReceiver<Input
     publish(&tx, State { opaque: mode.active });
     apply(&settings, &mode, dark, leaving.take()).await;
     apply_blur(&settings).await;
+    apply_animations(&settings).await;
     apply_input(&settings).await;
     apply_layout(&settings).await;
     loop {
@@ -244,6 +247,7 @@ async fn run(tx: watch::Sender<State>, mut inputs: mpsc::UnboundedReceiver<Input
         if reapply_deco {
             apply(&settings, &mode, dark, leaving.take()).await;
             apply_blur(&settings).await;
+            apply_animations(&settings).await;
         }
         if reapply_input {
             apply_input(&settings).await;
@@ -257,6 +261,9 @@ async fn run(tx: watch::Sender<State>, mut inputs: mpsc::UnboundedReceiver<Input
 
 /// Sends one `eval hl.config(...)` over Hyprland's request socket.
 async fn send_eval(tag: &str, req: &str) {
+    if hypr::is_lume_comp() {
+        return;
+    }
     match hypr::request(req).await {
         Ok(answer) if answer.trim().is_empty() || answer.trim() == "ok" => {}
         Ok(answer) => log::warn!("{tag}: {}", answer.trim()),
@@ -264,10 +271,22 @@ async fn send_eval(tag: &str, req: &str) {
     }
 }
 
-/// One `eval hl.config({...})` with every stored key (and the mode's).
+/// Applies window decorations and theme overrides to the active compositor.
 async fn apply(settings: &Store, mode: &Mode, dark: bool, leaving: Option<f64>) {
-    // Not read yet = nothing known to apply: decorations.lua stays.
+    // Not read yet = nothing known to apply.
     if !settings.is_read() {
+        return;
+    }
+    if hypr::is_lume_comp() {
+        let accent = settings.str("accent", "#0088FF").to_string();
+        if let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::SetTheme { dark, accent }).await {
+            log::debug!("lume-comp set_theme: {err}");
+        }
+        if let Some(action) = deco::set_decorations_action(&overrides(settings))
+            && let Err(err) = lume_wm::lume_comp::send_action(action).await
+        {
+            log::debug!("lume-comp set_decorations: {err}");
+        }
         return;
     }
     let Some(req) = deco::eval_request(&overrides(settings), dark, active_override(mode, leaving)) else { return };
@@ -278,10 +297,19 @@ async fn apply(settings: &Store, mode: &Mode, dark: bool, leaving: Option<f64>) 
 /// are being reworked (matches the locked toggles in `lume-settings`).
 const BLUR_LOCKED_OFF: bool = true;
 
-/// Applies Hyprland master blur (`blur_enabled`, `blur_intensity`,
-/// `blur_windows`) from `settings.json`, matching `HyprBlur.qml`.
+/// Applies master blur (`blur_enabled`, `blur_intensity`, `blur_windows`) from
+/// `settings.json`: natively via `WmAction::SetBlur` on `lume-comp`, or
+/// Hyprland `eval` on Hyprland.
 async fn apply_blur(settings: &Store) {
     if !settings.is_read() {
+        return;
+    }
+    if hypr::is_lume_comp() {
+        if let Some(enabled) = settings.get("blur_enabled").and_then(Value::as_bool)
+            && let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::SetBlur { enabled }).await
+        {
+            log::debug!("lume-comp set_blur: {err}");
+        }
         return;
     }
     if BLUR_LOCKED_OFF {
@@ -324,20 +352,43 @@ async fn apply_blur(settings: &Store) {
     send_eval("blur", &req).await;
 }
 
-/// Re-applies Keyboard and Mouse/Touchpad overrides (`hypr_input`) so they
-/// survive Hyprland reloads and restarts.
+/// Applies compositor animation enablement natively on `lume-comp`.
+async fn apply_animations(settings: &Store) {
+    if !settings.is_read() || !hypr::is_lume_comp() {
+        return;
+    }
+    let enabled = settings
+        .object("hypr_motion")
+        .and_then(|m| m.get("enabled"))
+        .and_then(Value::as_bool)
+        .or_else(|| settings.get("hypr_animations").and_then(Value::as_bool));
+    if let Some(enabled) = enabled
+        && let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::SetAnimations { enabled }).await
+    {
+        log::debug!("lume-comp set_animations: {err}");
+    }
+}
+
+/// Re-applies Keyboard and Mouse/Touchpad overrides (`hypr_input`).
 async fn apply_input(settings: &Store) {
     if !settings.is_read() {
+        return;
+    }
+    if hypr::is_lume_comp() {
+        if let Some(action) = hypr_input::set_input_action_from_overrides(&input_overrides(settings))
+            && let Err(err) = lume_wm::lume_comp::send_action(action).await
+        {
+            log::debug!("lume-comp set_input: {err}");
+        }
         return;
     }
     let Some(req) = hypr_input::eval_overrides(&input_overrides(settings)) else { return };
     send_eval("hypr_input", &req).await;
 }
 
-/// Re-applies Multitasking overrides (`hypr_layout`) so they survive
-/// Hyprland reloads and restarts.
+/// Re-applies Multitasking overrides (`hypr_layout`) on Hyprland.
 async fn apply_layout(settings: &Store) {
-    if !settings.is_read() {
+    if !settings.is_read() || hypr::is_lume_comp() {
         return;
     }
     let Some(req) = multitasking::eval_overrides(&layout_overrides(settings)) else { return };
@@ -346,6 +397,9 @@ async fn apply_layout(settings: &Store) {
 
 /// `decoration:active_opacity` as Hyprland has it now.
 async fn effective_active_opacity() -> Option<f64> {
+    if hypr::is_lume_comp() {
+        return None;
+    }
     let answer = hypr::request("j/getoption decoration:active_opacity").await.ok()?;
     serde_json::from_str::<Value>(&answer).ok()?.get("float").and_then(Value::as_f64)
 }

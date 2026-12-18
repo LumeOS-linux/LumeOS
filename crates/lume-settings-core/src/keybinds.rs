@@ -23,8 +23,74 @@ pub fn path() -> PathBuf {
     PathBuf::from(home).join(".config/hypr/config/keybinds.lua")
 }
 
-/// Reads and parses `~/.config/hypr/config/keybinds.lua`.
+/// Native `lume-comp` default keyboard shortcuts (matching `lume-comp/src/lume/keybinds.rs`).
+pub fn lume_comp_defaults() -> Vec<BindGroup> {
+    let bind = |keys: &str, action: &str, repeating: bool| Bind {
+        keys: keys.to_string(),
+        action: action.to_string(),
+        flags: if repeating { "repeating = true".to_string() } else { String::new() },
+        repeating,
+    };
+    vec![
+        BindGroup {
+            title: "WINDOW MANAGEMENT".to_string(),
+            binds: vec![
+                bind("Super + Q", "Close focused window", false),
+                bind("Alt + F4", "Close focused window", false),
+                bind("Super + F", "Toggle fullscreen", false),
+                bind("Super + M", "Toggle maximize", false),
+                bind("Super + V", "Toggle floating window", false),
+                bind("Super + Alt + Space", "Toggle floating window", false),
+                bind("Alt + Tab", "Focus next window", false),
+                bind("Alt + Shift + Tab", "Focus previous window", false),
+            ],
+        },
+        BindGroup {
+            title: "WORKSPACES".to_string(),
+            binds: vec![
+                bind("Super + 1..9", "Switch to workspace", false),
+                bind("Super + Shift + 1..9", "Move window to workspace", false),
+                bind("Super + Tab", "Toggle Desktop Overview", false),
+            ],
+        },
+        BindGroup {
+            title: "APPLICATIONS & SHELL".to_string(),
+            binds: vec![
+                bind("Super + Space", "Toggle Launcher", false),
+                bind("Super + G", "Toggle Launchpad", false),
+                bind("Super + Return", "Open Terminal", false),
+                bind("Super + E", "Open Files", false),
+                bind("Super + C", "Open Calculator", false),
+                bind("Super + ,", "Open Settings", false),
+                bind("Super + L", "Lock session", false),
+                bind("Super + Shift + S", "Take screenshot", false),
+                bind("Print", "Take screenshot", false),
+                bind("Super + Shift + E", "Exit LumeOS session", false),
+            ],
+        },
+        BindGroup {
+            title: "HARDWARE CONTROLS".to_string(),
+            binds: vec![
+                bind("XF86AudioRaiseVolume", "Volume up", true),
+                bind("XF86AudioLowerVolume", "Volume down", true),
+                bind("XF86AudioMute", "Mute audio", false),
+                bind("XF86AudioMicMute", "Mute microphone", false),
+                bind("XF86MonBrightnessUp", "Brightness up", true),
+                bind("XF86MonBrightnessDown", "Brightness down", true),
+                bind("XF86AudioPlay", "Play / pause media", false),
+                bind("XF86AudioNext", "Next media track", false),
+                bind("XF86AudioPrev", "Previous media track", false),
+            ],
+        },
+    ]
+}
+
+/// Reads shortcuts for the active compositor: native `lume-comp` defaults on
+/// `lume-comp`, or `~/.config/hypr/config/keybinds.lua` on Hyprland.
 pub fn read() -> Vec<BindGroup> {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+        return lume_comp_defaults();
+    }
     std::fs::read_to_string(path()).map(|raw| parse(&raw)).unwrap_or_default()
 }
 
@@ -453,5 +519,13 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
         assert_eq!(pretty_action("window.close"), "close window");
         assert_eq!(pretty_action("workspace.toggle_special"), "toggle special workspace");
         assert_eq!(pretty_action("global"), "global");
+    }
+
+    #[test]
+    fn lume_comp_defaults_are_populated() {
+        let groups = lume_comp_defaults();
+        assert_eq!(groups.len(), 4);
+        assert!(groups.iter().all(|g| !g.binds.is_empty()));
+        assert!(groups.iter().any(|g| g.binds.iter().any(|b| b.keys == "Super + Space")));
     }
 }

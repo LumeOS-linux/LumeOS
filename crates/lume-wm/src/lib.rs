@@ -9,7 +9,8 @@ use std::path::Path;
 
 pub use lume_comp::LumeCompBackend;
 pub use protocol::{
-    TouchGesture, WmAction, WmEvent, WmOutput, WmRequest, WmResponse, WmState, WmWindow, WmWorkspace,
+    TouchGesture, WmAction, WmEvent, WmOutput, WmOutputMode, WmOutputSpec, WmRequest, WmResponse, WmState,
+    WmWindow, WmWorkspace,
 };
 
 /// Active Wayland compositor backend detected for the current session.
@@ -114,6 +115,10 @@ mod tests {
                 transform: 0,
                 focused: true,
                 active_workspace: 2,
+                modes: vec![
+                    WmOutputMode { width: 3840, height: 2160, refresh_mhz: 60_000 },
+                    WmOutputMode { width: 2560, height: 1440, refresh_mhz: 60_000 },
+                ],
             }],
             workspaces: vec![WmWorkspace {
                 id: 2,

@@ -135,9 +135,15 @@ fn normalize_address(address: &str) -> Option<String> {
     Some(format!("0x{hex}"))
 }
 
-/// Asks Hyprland to close a window politely over its IPC socket (`Hypr.qml::closeWindow`).
-/// Accepts addresses with or without the leading `"0x"`.
+/// Asks the compositor to close a window politely over its IPC socket.
 pub async fn close_window(address: &str) {
+    if crate::hypr::is_lume_comp() {
+        let id = address.trim();
+        if !id.is_empty() && id != "0x0" {
+            let _ = lume_wm::lume_comp::send_action(lume_wm::WmAction::CloseWindow { id: id.to_string() }).await;
+        }
+        return;
+    }
     let Some(addr) = normalize_address(address) else { return };
     crate::hypr::dispatch(&format!("hl.dsp.window.close({{ window = \"address:{addr}\" }})")).await;
 }

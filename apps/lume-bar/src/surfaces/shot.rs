@@ -144,7 +144,7 @@ impl Surface for Shot {
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
         match (verb, arg) {
             ("cast", "toggle") => Some(Msg::CastToggle),
-            ("shot", "region" | "copy") => Some(Msg::Start(Act::Region)),
+            ("shot", "" | "region" | "copy") => Some(Msg::Start(Act::Region)),
             ("shot", "annotate") => Some(Msg::Start(Act::Annotate)),
             ("shot", "clipboard") => Some(Msg::Start(Act::Clipboard)),
             ("shot", "ocr") => Some(Msg::Start(Act::Ocr)),

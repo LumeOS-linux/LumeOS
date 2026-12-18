@@ -235,6 +235,19 @@ pub enum Msg {
 
 fn read() -> Task<Msg> {
     Task::future(async {
+        if hypr::is_lume_comp() {
+            match monitors::lume_wm::lume_comp::snapshot().await {
+                Ok(wm) => {
+                    let mons = monitors::monitors_from_wm(&wm);
+                    let hypr_monitors = hypr::state_from_wm(&wm).monitors;
+                    return Msg::Read(mons, Some(hypr_monitors));
+                }
+                Err(err) => {
+                    log::warn!("displays: lume-comp snapshot failed: {err}");
+                    return Msg::Read(Vec::new(), None);
+                }
+            }
+        }
         let (mons, hypr_mons) = tokio::join!(monitors::read(), hypr::request("j/monitors"));
         let hypr_monitors = hypr_mons
             .ok()
@@ -1463,7 +1476,7 @@ impl Page {
         let subtitle = if stacked.is_some() {
             "Drag the white handles on the shared edge — then hover along the seam to simulate crossing vs. revealing the Dock"
         } else {
-            "Live display arrangement from Hyprland showing where the Dock sits on each display"
+            "Live display arrangement showing where the Dock sits on each display"
         };
 
         let header = widget::column::with_children(vec![
@@ -2327,7 +2340,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
         let rects = self.monitor_rects(bounds.size());
         if rects.is_empty() {
             frame.fill_text(canvas::Text {
-                content: "Waiting for live display topology from Hyprland…".to_string(),
+                content: "Waiting for live display topology…".to_string(),
                 position: Point::new(w * 0.5, h * 0.5),
                 color: self.fg_subtle,
                 size: Pixels(12.0),

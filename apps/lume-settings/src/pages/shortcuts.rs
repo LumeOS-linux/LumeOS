@@ -31,7 +31,7 @@ const MODAL_RECORD_ID: &str = "__new_shortcut_modal__";
 
 const ACTION_TYPE_LABELS: &[&str] = &[
     "Lume Shell Action",
-    "Hyprland Dispatcher",
+    "Compositor Action",
     "Launch Application",
     "Custom Command",
 ];
@@ -263,6 +263,9 @@ impl Page {
 
     fn persist_and_reload(&mut self, ctx: &mut Ctx, note: impl Into<String>) -> Task<Msg> {
         let _ = self.overrides.save(&mut ctx.store);
+        if lume_shell_core::hypr::is_lume_comp() {
+            return self.set_status(note, false);
+        }
         let motion = MotionConfig::load(&ctx.store);
         let focus = FocusConfig::load(&ctx.store);
         let _ = hypr_studio::write_gui_overrides(&motion, &focus, &self.overrides);
@@ -758,33 +761,35 @@ impl Page {
             blocks.push(empty_message(msg, look));
         }
 
-        // Clean footer with `Open keybinds.lua` for power users.
-        let footer = card_pad(
-            widget::row::with_children(vec![
-                widget::column::with_children(vec![
-                    text::<Msg>("Advanced Keybinds Configuration", 13.0, look.fg, Weight::Medium).into(),
-                    text::<Msg>(
-                        "Click any key pill above to rebind live, or edit ~/.config/hypr/config/keybinds.lua directly.",
-                        11.5,
-                        look.fg_subtle,
-                        Weight::Normal,
-                    )
+        if !lume_shell_core::hypr::is_lume_comp() {
+            // Clean footer with `Open keybinds.lua` for Hyprland power users.
+            let footer = card_pad(
+                widget::row::with_children(vec![
+                    widget::column::with_children(vec![
+                        text::<Msg>("Advanced Keybinds Configuration", 13.0, look.fg, Weight::Medium).into(),
+                        text::<Msg>(
+                            "Click any key pill above to rebind live, or edit ~/.config/hypr/config/keybinds.lua directly.",
+                            11.5,
+                            look.fg_subtle,
+                            Weight::Normal,
+                        )
+                        .into(),
+                    ])
+                    .spacing(2)
+                    .width(Length::Fill)
                     .into(),
+                    text_button("Open keybinds.lua")
+                        .glyph("arrow_up_right_square")
+                        .view(Some(Msg::OpenEditor), look),
                 ])
-                .spacing(2)
-                .width(Length::Fill)
-                .into(),
-                text_button("Open keybinds.lua")
-                    .glyph("arrow_up_right_square")
-                    .view(Some(Msg::OpenEditor), look),
-            ])
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-            12.0,
-            look,
-        );
-        blocks.push(footer);
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+                12.0,
+                look,
+            );
+            blocks.push(footer);
+        }
         blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
         page(blocks)
     }

@@ -63,6 +63,14 @@ impl WmState {
     }
 }
 
+/// Available display mode reported by a compositor output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WmOutputMode {
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: u32,
+}
+
 /// Connected compositor output / monitor.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WmOutput {
@@ -94,6 +102,8 @@ pub struct WmOutput {
     pub focused: bool,
     #[serde(default)]
     pub active_workspace: i32,
+    #[serde(default)]
+    pub modes: Vec<WmOutputMode>,
 }
 
 impl WmOutput {
@@ -192,16 +202,42 @@ pub enum WmAction {
     MoveWindowToWorkspace { id: String, workspace: i32 },
     RestoreWindow { id: String },
     SetInput {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         kb_layout: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         kb_variant: Option<String>,
-        #[serde(default)]
-        natural_scroll: Option<bool>,
-        #[serde(default)]
-        tap_to_click: Option<bool>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kb_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kb_options: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_rate: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_delay: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         accel_speed: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_handed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        natural_scroll: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tap_to_click: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disable_while_typing: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_factor: Option<f64>,
+    },
+    SetDecorations {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rounding: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        border_size: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssd_enabled: Option<bool>,
     },
 }
 
@@ -280,18 +316,32 @@ mod tests {
         let set_input = WmAction::SetInput {
             kb_layout: Some("br".into()),
             kb_variant: Some("abnt2".into()),
+            kb_model: Some("pc105".into()),
+            kb_options: Some("compose:ralt".into()),
+            repeat_rate: Some(30),
+            repeat_delay: Some(400),
+            accel_profile: Some("flat".into()),
+            accel_speed: Some(0.3),
+            left_handed: Some(false),
             natural_scroll: Some(true),
             tap_to_click: Some(false),
-            accel_speed: Some(0.3),
+            disable_while_typing: Some(true),
+            scroll_factor: Some(1.25),
+        };
+        let set_decorations = WmAction::SetDecorations {
+            rounding: Some(14),
+            border_size: Some(2),
+            shadow: Some(true),
+            ssd_enabled: Some(true),
         };
 
-        for action in [&set_outputs, &move_ws, &restore, &set_input] {
+        for action in [&set_outputs, &move_ws, &restore, &set_input, &set_decorations] {
             let json = serde_json::to_string(action).unwrap();
             let decoded: WmAction = serde_json::from_str(&json).unwrap();
             assert_eq!(&decoded, action);
         }
 
-        // Verify wire tags and #[serde(default)] behavior.
+        // Verify wire tags, skip_serializing_if, and #[serde(default)] behavior.
         assert_eq!(
             serde_json::to_string(&move_ws).unwrap(),
             r#"{"type":"move_window_to_workspace","id":"win-42","workspace":3}"#
@@ -307,10 +357,37 @@ mod tests {
             WmAction::SetInput {
                 kb_layout: None,
                 kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: None,
+                accel_profile: None,
+                accel_speed: None,
+                left_handed: None,
                 natural_scroll: Some(true),
                 tap_to_click: None,
-                accel_speed: None,
+                disable_while_typing: None,
+                scroll_factor: None,
             }
+        );
+        assert_eq!(
+            serde_json::to_string(&sparse_input).unwrap(),
+            r#"{"type":"set_input","natural_scroll":true}"#
+        );
+        let sparse_deco = WmAction::SetDecorations {
+            rounding: Some(16),
+            border_size: None,
+            shadow: None,
+            ssd_enabled: Some(false),
+        };
+        assert_eq!(
+            serde_json::to_string(&sparse_deco).unwrap(),
+            r#"{"type":"set_decorations","rounding":16,"ssd_enabled":false}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<WmAction>(r#"{"type":"set_decorations","rounding":16,"ssd_enabled":false}"#)
+                .unwrap(),
+            sparse_deco
         );
         let default_disabled: WmAction = serde_json::from_str(
             r#"{"type":"set_outputs","outputs":[{"name":"eDP-1","x":0,"y":0,"width":1920,"height":1080,"refresh_mhz":60000,"scale":1.0,"transform":0}]}"#,

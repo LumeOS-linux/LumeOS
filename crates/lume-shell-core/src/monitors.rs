@@ -32,7 +32,7 @@ use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 #[doc(hidden)]
@@ -233,8 +233,9 @@ impl Monitor {
 }
 
 /// Target configuration for one output, passed to [`apply`] and persisted to
-/// `~/.config/hypr/monitors.lua`.
-#[derive(Debug, Clone, PartialEq)]
+/// `~/.config/lumeos/monitors.json` (on `lume-comp`) or
+/// `~/.config/hypr/monitors.lua` (on Hyprland).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
     /// Connector name (e.g. `"eDP-1"`, `"HDMI-A-1"`).
     pub name: String,
@@ -251,6 +252,7 @@ pub struct Spec {
     /// True to turn the output off.
     pub disabled: bool,
     /// Connector name of the output to mirror, or `None` for standalone.
+    #[serde(default)]
     pub mirror: Option<String>,
 }
 
@@ -329,6 +331,21 @@ impl HomeStore {
             }
         }
     }
+
+    fn sync_from_lume_disk(&mut self, path: &Path) {
+        let stamp = file_stamp(path);
+        if !self.loaded || stamp != self.file_stamp {
+            self.loaded = true;
+            self.file_stamp = stamp;
+            if stamp.is_some()
+                && let Ok(txt) = std::fs::read_to_string(path)
+            {
+                for (name, pos) in parse_lume_homes(&txt) {
+                    self.homes.insert(name, pos);
+                }
+            }
+        }
+    }
 }
 
 fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
@@ -345,6 +362,56 @@ fn home_store() -> &'static Mutex<HomeStore> {
 pub fn config_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     PathBuf::from(home).join(".config/hypr/monitors.lua")
+}
+
+/// Path to native LumeOS persisted monitor layout (`~/.config/lumeos/monitors.json`).
+pub fn lume_config_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("lumeos/monitors.json");
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home).join(".config/lumeos/monitors.json")
+}
+
+/// Parses standalone home positions from `~/.config/lumeos/monitors.json`.
+pub fn parse_lume_homes(json: &str) -> HashMap<String, (i32, i32)> {
+    let Ok(specs) = serde_json::from_str::<Vec<Spec>>(json) else {
+        return HashMap::new();
+    };
+    specs
+        .into_iter()
+        .filter(|s| !s.name.is_empty())
+        .map(|s| (s.name, (s.x, s.y)))
+        .collect()
+}
+
+/// Atomically persists monitor specs to `~/.config/lumeos/monitors.json`,
+/// filtering out ephemeral `HEADLESS-*` / `FALLBACK` outputs.
+pub fn persist_lume_monitors_to_path(path: &Path, specs: &[Spec]) -> Result<(), String> {
+    let filtered: Vec<&Spec> = specs
+        .iter()
+        .filter(|s| !s.name.starts_with("HEADLESS-") && s.name != "FALLBACK")
+        .collect();
+    let content = serde_json::to_string_pretty(&filtered)
+        .map_err(|e| format!("failed to serialize monitors.json: {e}"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("monitors.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, format!("{content}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to rename {} -> {}: {err}", tmp.display(), path.display()));
+    }
+    Ok(())
 }
 
 // ===== Pure helpers =====
@@ -1017,7 +1084,9 @@ pub fn projection_specs(
 
 // ===== I/O =====
 
-/// Maps a `lume-comp` [`lume_wm::WmState`] snapshot into normalized [`Monitor`] entries.
+/// Maps a `lume-comp` [`lume_wm::WmState`] snapshot into normalized [`Monitor`] entries,
+/// populating all advertised display modes (`"WxH@R.RRHz"`, deduplicated and sorted by
+/// resolution descending, then refresh rate descending, always keeping the current mode).
 pub fn monitors_from_wm(state: &lume_wm::WmState) -> Vec<Monitor> {
     state
         .outputs
@@ -1035,12 +1104,47 @@ pub fn monitors_from_wm(state: &lume_wm::WmState) -> Vec<Monitor> {
             let height = o.height.max(0) as u32;
             let refresh = if o.refresh_hz.is_finite() && o.refresh_hz > 0.0 { o.refresh_hz } else { 60.0 };
             let disabled = width == 0 || height == 0;
-            let mode = if disabled {
-                "preferred".to_string()
-            } else {
-                format!("{width}x{height}@{refresh:.2}Hz")
-            };
-            let modes = if disabled { Vec::new() } else { vec![mode.clone()] };
+
+            let mut mode_entries: Vec<(u32, u32, u32)> = o
+                .modes
+                .iter()
+                .filter(|m| m.width > 0 && m.height > 0)
+                .map(|m| {
+                    let mhz = if m.refresh_mhz > 0 { m.refresh_mhz } else { 60_000 };
+                    (m.width as u32, m.height as u32, mhz)
+                })
+                .collect();
+
+            if !disabled {
+                let cur_mhz = (refresh * 1000.0).round().max(1.0) as u32;
+                let has_current = mode_entries
+                    .iter()
+                    .any(|&(w, h, mhz)| w == width && h == height && mhz.abs_diff(cur_mhz) <= 50);
+                if !has_current {
+                    mode_entries.push((width, height, cur_mhz));
+                }
+            }
+
+            mode_entries.sort_by(|a, b| {
+                let area_a = u64::from(a.0) * u64::from(a.1);
+                let area_b = u64::from(b.0) * u64::from(b.1);
+                area_b
+                    .cmp(&area_a)
+                    .then_with(|| b.0.cmp(&a.0))
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+            });
+
+            let mut modes: Vec<String> = Vec::with_capacity(mode_entries.len());
+            for (w, h, mhz) in mode_entries {
+                let formatted = format!("{w}x{h}@{:.2}Hz", f64::from(mhz) / 1000.0);
+                if !modes.contains(&formatted) {
+                    modes.push(formatted);
+                }
+            }
+
+            let mode = match_mode(&modes, width, height, refresh);
+
             Monitor {
                 name: o.name.clone(),
                 description,
@@ -1071,7 +1175,24 @@ async fn read_checked() -> Result<Vec<Monitor>, String> {
         let state = lume_wm::lume_comp::snapshot()
             .await
             .map_err(|e| format!("lume-comp snapshot: {e}"))?;
-        return Ok(monitors_from_wm(&state));
+        let mut mons = monitors_from_wm(&state);
+        let path = lume_config_path();
+        let mut store = home_store().lock().unwrap_or_else(|e| e.into_inner());
+        store.sync_from_lume_disk(&path);
+        for m in &mons {
+            if !m.disabled && m.name != "FALLBACK" {
+                store.homes.insert(m.name.clone(), (m.x, m.y));
+            }
+        }
+        for m in &mut mons {
+            if m.disabled
+                && let Some(&(hx, hy)) = store.homes.get(&m.name)
+            {
+                m.x = hx;
+                m.y = hy;
+            }
+        }
+        return Ok(mons);
     }
     // Over the socket, no process: the Displays page re-reads every 2 s while
     // it is on screen (Hyprland emits no event for a mode, scale or mirror
@@ -1176,7 +1297,12 @@ async fn apply_with_current(current: &[Monitor], specs: Vec<Spec>, persist: bool
             .await
             .map_err(|e| format!("lume-comp set_outputs failed: {e}"))?;
         if persist {
+            let path = lume_config_path();
+            persist_lume_monitors_to_path(&path, &specs)?;
+            let stamp = file_stamp(&path);
             let mut store = home_store().lock().unwrap_or_else(|e| e.into_inner());
+            store.loaded = true;
+            store.file_stamp = stamp;
             for s in &specs {
                 store.homes.insert(s.name.clone(), (s.x, s.y));
             }
@@ -2023,6 +2149,12 @@ mod tests {
                     transform: 0,
                     focused: true,
                     active_workspace: 1,
+                    modes: vec![
+                        lume_wm::WmOutputMode { width: 1920, height: 1200, refresh_mhz: 60_000 },
+                        lume_wm::WmOutputMode { width: 2880, height: 1800, refresh_mhz: 60_000 },
+                        lume_wm::WmOutputMode { width: 2880, height: 1800, refresh_mhz: 120_000 },
+                        lume_wm::WmOutputMode { width: 2880, height: 1800, refresh_mhz: 120_000 },
+                    ],
                 },
                 lume_wm::WmOutput {
                     id: 1,
@@ -2039,6 +2171,10 @@ mod tests {
                     transform: 0,
                     focused: false,
                     active_workspace: 2,
+                    modes: vec![
+                        lume_wm::WmOutputMode { width: 2560, height: 1440, refresh_mhz: 59_950 },
+                        lume_wm::WmOutputMode { width: 3840, height: 2160, refresh_mhz: 30_000 },
+                    ],
                 },
             ],
             ..Default::default()
@@ -2047,11 +2183,53 @@ mod tests {
         assert_eq!(mons.len(), 2);
         assert_eq!(mons[0].label, "Built-in display");
         assert_eq!(mons[0].mode, "2880x1800@120.00Hz");
+        assert_eq!(
+            mons[0].modes,
+            vec!["2880x1800@120.00Hz", "2880x1800@60.00Hz", "1920x1200@60.00Hz"]
+        );
         assert_eq!(mons[0].logical_size(), (1440, 900));
         assert_eq!(mons[1].label, "Samsung U28E590");
         assert_eq!(mons[1].x, 1440);
         assert_eq!(mons[1].mode, "3840x2160@60.00Hz");
+        assert_eq!(
+            mons[1].modes,
+            vec!["3840x2160@60.00Hz", "3840x2160@30.00Hz", "2560x1440@59.95Hz"]
+        );
         assert!(!mons[1].disabled);
+    }
+
+    #[test]
+    fn persist_lume_monitors_json_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("lume-monitors-json-test-{}", std::process::id()));
+        let path = dir.join("monitors.json");
+        let specs = vec![
+            Spec {
+                name: "DP-1".into(),
+                mode: "3840x2160@60.00Hz".into(),
+                x: 0,
+                y: 0,
+                scale: 1.5,
+                transform: 0,
+                disabled: false,
+                mirror: None,
+            },
+            Spec {
+                name: "eDP-1".into(),
+                mode: "1920x1200@60.00Hz".into(),
+                x: 2560,
+                y: 0,
+                scale: 1.25,
+                transform: 0,
+                disabled: false,
+                mirror: None,
+            },
+        ];
+        persist_lume_monitors_to_path(&path, &specs).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let homes = parse_lume_homes(&written);
+        assert_eq!(homes.get("DP-1"), Some(&(0, 0)));
+        assert_eq!(homes.get("eDP-1"), Some(&(2560, 0)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

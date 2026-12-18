@@ -98,14 +98,10 @@ pub fn eval_request(path: &[&str], key: &str, literal: &str) -> String {
 }
 
 pub fn eval_input(key: &str, literal: &str) -> String {
-    #[cfg(not(test))]
-    forward_kv_if_lume_comp(&["input"], key, literal);
     eval_request(&["input"], key, literal)
 }
 
 pub fn eval_touchpad(key: &str, literal: &str) -> String {
-    #[cfg(not(test))]
-    forward_kv_if_lume_comp(&["input", "touchpad"], key, literal);
     eval_request(&["input", "touchpad"], key, literal)
 }
 
@@ -134,14 +130,22 @@ fn parse_lua_bool_literal(literal: &str) -> Option<bool> {
     }
 }
 
-/// Converts a single Hyprland input/touchpad key-literal pair into a
-/// `lume-comp` [`lume_wm::WmAction::SetInput`] action when supported.
+/// Converts a single input/touchpad key-literal pair into a native `lume-comp`
+/// [`lume_wm::WmAction::SetInput`] action when supported.
 pub fn set_input_action_from_kv(path: &[&str], key: &str, literal: &str) -> Option<lume_wm::WmAction> {
     let mut kb_layout = None;
     let mut kb_variant = None;
+    let mut kb_model = None;
+    let mut kb_options = None;
+    let mut repeat_rate = None;
+    let mut repeat_delay = None;
+    let mut accel_profile = None;
+    let mut accel_speed = None;
+    let mut left_handed = None;
     let mut natural_scroll = None;
     let mut tap_to_click = None;
-    let mut accel_speed = None;
+    let mut disable_while_typing = None;
+    let mut scroll_factor = None;
 
     match (path, key) {
         (["input"], "kb_layout") => {
@@ -149,6 +153,32 @@ pub fn set_input_action_from_kv(path: &[&str], key: &str, literal: &str) -> Opti
         }
         (["input"], "kb_variant") => {
             kb_variant = parse_lua_string_literal(literal);
+        }
+        (["input"], "kb_model") => {
+            kb_model = parse_lua_string_literal(literal);
+        }
+        (["input"], "kb_options") => {
+            kb_options = parse_lua_string_literal(literal);
+        }
+        (["input"], "repeat_rate") => {
+            repeat_rate = literal
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .map(|r| r.clamp(REPEAT_RATE_MIN, REPEAT_RATE_MAX) as u32);
+        }
+        (["input"], "repeat_delay") => {
+            repeat_delay = literal
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .map(|d| d.clamp(REPEAT_DELAY_MIN, REPEAT_DELAY_MAX) as u32);
+        }
+        (["input"], "accel_profile") => {
+            accel_profile = parse_lua_string_literal(literal)
+                .as_deref()
+                .and_then(normalize_accel_profile)
+                .map(str::to_string);
         }
         (["input"], "sensitivity") => {
             accel_speed = literal
@@ -158,20 +188,41 @@ pub fn set_input_action_from_kv(path: &[&str], key: &str, literal: &str) -> Opti
                 .filter(|v| v.is_finite())
                 .map(round_sensitivity);
         }
+        (["input"], "left_handed") => {
+            left_handed = parse_lua_bool_literal(literal);
+        }
         (["input", "touchpad"], "natural_scroll") => {
             natural_scroll = parse_lua_bool_literal(literal);
         }
         (["input", "touchpad"], "tap_to_click") => {
             tap_to_click = parse_lua_bool_literal(literal);
         }
+        (["input", "touchpad"], "disable_while_typing") => {
+            disable_while_typing = parse_lua_bool_literal(literal);
+        }
+        (["input", "touchpad"], "scroll_factor") | (["input"], "scroll_factor") => {
+            scroll_factor = literal
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0);
+        }
         _ => return None,
     }
 
     if kb_layout.is_none()
         && kb_variant.is_none()
+        && kb_model.is_none()
+        && kb_options.is_none()
+        && repeat_rate.is_none()
+        && repeat_delay.is_none()
+        && accel_profile.is_none()
+        && accel_speed.is_none()
+        && left_handed.is_none()
         && natural_scroll.is_none()
         && tap_to_click.is_none()
-        && accel_speed.is_none()
+        && disable_while_typing.is_none()
+        && scroll_factor.is_none()
     {
         return None;
     }
@@ -179,9 +230,17 @@ pub fn set_input_action_from_kv(path: &[&str], key: &str, literal: &str) -> Opti
     Some(lume_wm::WmAction::SetInput {
         kb_layout,
         kb_variant,
+        kb_model,
+        kb_options,
+        repeat_rate,
+        repeat_delay,
+        accel_profile,
+        accel_speed,
+        left_handed,
         natural_scroll,
         tap_to_click,
-        accel_speed,
+        disable_while_typing,
+        scroll_factor,
     })
 }
 
@@ -200,19 +259,57 @@ pub fn set_input_action_from_overrides(stored: &Map<String, Value>) -> Option<lu
         .and_then(Value::as_str)
         .map(str::trim)
         .map(str::to_string);
-    let natural_scroll = stored.get("naturalScroll").and_then(Value::as_bool);
-    let tap_to_click = stored.get("tapToClick").and_then(Value::as_bool);
+    let kb_model = stored
+        .get("kbModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let kb_options = stored
+        .get("kbOptions")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_string);
+    let repeat_rate = stored
+        .get("repeatRate")
+        .and_then(value_i64)
+        .map(|r| r.clamp(REPEAT_RATE_MIN, REPEAT_RATE_MAX) as u32);
+    let repeat_delay = stored
+        .get("repeatDelay")
+        .and_then(value_i64)
+        .map(|d| d.clamp(REPEAT_DELAY_MIN, REPEAT_DELAY_MAX) as u32);
+    let accel_profile = stored
+        .get("accelProfile")
+        .and_then(Value::as_str)
+        .and_then(normalize_accel_profile)
+        .map(str::to_string);
     let accel_speed = stored
         .get("sensitivity")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
         .map(round_sensitivity);
+    let left_handed = stored.get("leftHanded").and_then(Value::as_bool);
+    let natural_scroll = stored.get("naturalScroll").and_then(Value::as_bool);
+    let tap_to_click = stored.get("tapToClick").and_then(Value::as_bool);
+    let disable_while_typing = stored.get("disableWhileTyping").and_then(Value::as_bool);
+    let scroll_factor = stored
+        .get("scrollFactor")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0);
 
     if kb_layout.is_none()
         && kb_variant.is_none()
+        && kb_model.is_none()
+        && kb_options.is_none()
+        && repeat_rate.is_none()
+        && repeat_delay.is_none()
+        && accel_profile.is_none()
+        && accel_speed.is_none()
+        && left_handed.is_none()
         && natural_scroll.is_none()
         && tap_to_click.is_none()
-        && accel_speed.is_none()
+        && disable_while_typing.is_none()
+        && scroll_factor.is_none()
     {
         return None;
     }
@@ -220,9 +317,17 @@ pub fn set_input_action_from_overrides(stored: &Map<String, Value>) -> Option<lu
     Some(lume_wm::WmAction::SetInput {
         kb_layout,
         kb_variant,
+        kb_model,
+        kb_options,
+        repeat_rate,
+        repeat_delay,
+        accel_profile,
+        accel_speed,
+        left_handed,
         natural_scroll,
         tap_to_click,
-        accel_speed,
+        disable_while_typing,
+        scroll_factor,
     })
 }
 
@@ -231,24 +336,9 @@ pub fn send_lume_comp_input(action: lume_wm::WmAction) -> std::io::Result<()> {
     lume_wm::lume_comp::send_action_blocking(action)
 }
 
-#[cfg(not(test))]
-fn forward_kv_if_lume_comp(path: &[&str], key: &str, literal: &str) {
-    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp
-        && let Some(action) = set_input_action_from_kv(path, key, literal)
-        && let Err(err) = send_lume_comp_input(action)
-    {
-        log::warn!("lume-comp set_input ({key}): {err}");
-    }
-}
-
-#[cfg(not(test))]
-fn forward_overrides_if_lume_comp(stored: &Map<String, Value>) {
-    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp
-        && let Some(action) = set_input_action_from_overrides(stored)
-        && let Err(err) = send_lume_comp_input(action)
-    {
-        log::warn!("lume-comp set_input overrides: {err}");
-    }
+/// Sends a live `SetInput` action to `lume-comp` asynchronously.
+pub async fn send_lume_comp_input_async(action: lume_wm::WmAction) -> std::io::Result<()> {
+    lume_wm::lume_comp::send_action(action).await
 }
 
 fn value_i64(v: &Value) -> Option<i64> {
@@ -257,11 +347,8 @@ fn value_i64(v: &Value) -> Option<i64> {
 
 /// Builds a single `eval hl.config({input={...}})` for all sparse Keyboard,
 /// Mouse and Touchpad overrides stored in `settings.json` (`hypr_input`).
-/// On `lume-comp`, also forwards live keyboard/touchpad/pointer updates via
-/// `WmAction::SetInput`. Returns `None` when no valid override is present.
+/// Returns `None` when no valid override is present.
 pub fn eval_overrides(stored: &Map<String, Value>) -> Option<String> {
-    #[cfg(not(test))]
-    forward_overrides_if_lume_comp(stored);
 
     let mut input = Vec::new();
     let mut touchpad = Vec::new();
@@ -334,27 +421,40 @@ pub fn fallback_layouts() -> Vec<String> {
 
 /// What `localectl list-x11-keymap-layouts` lists, from the XKB rules
 /// file (no process); localectl, then the fallback list, when it is missing.
+/// Always includes `"custom"` when a custom XKB symbols file is installed.
 pub fn list_keyboard_layouts() -> Vec<String> {
+    let mut list = Vec::new();
     for path in ["/usr/share/X11/xkb/rules/base.lst", "/usr/share/X11/xkb/rules/evdev.lst"] {
         if let Ok(raw) = std::fs::read_to_string(path) {
-            let list = parse_xkb_layouts_lst(&raw);
+            list = parse_xkb_layouts_lst(&raw);
             if !list.is_empty() {
-                return list;
+                break;
             }
         }
     }
-    if let Ok(out) = Command::new("localectl").arg("list-x11-keymap-layouts").stdin(Stdio::null()).output()
+    if list.is_empty()
+        && let Ok(out) = Command::new("localectl").arg("list-x11-keymap-layouts").stdin(Stdio::null()).output()
         && out.status.success()
     {
-        let mut list: Vec<String> =
-            String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+        list = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
         list.sort();
         list.dedup();
-        if !list.is_empty() {
-            return list;
-        }
     }
-    fallback_layouts()
+    if list.is_empty() {
+        list = fallback_layouts();
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let has_custom = std::path::Path::new("/usr/share/X11/xkb/symbols/custom").exists()
+        || (!home.is_empty() && PathBuf::from(&home).join(".config/xkb/symbols/custom").exists());
+    if has_custom && !list.iter().any(|l| l == "custom") {
+        list.insert(0, "custom".to_string());
+    }
+    list
 }
 
 /// The dropdown's options: `current` first when the list lacks it (a
@@ -409,12 +509,16 @@ pub fn format_sensitivity(v: f64) -> String {
     if (r - r.round()).abs() < 1e-9 { format!("{}", r.round() as i32) } else { format!("{r:.1}") }
 }
 
+/// Human-friendly display labels for [`ACCEL_PROFILES`].
+pub const ACCEL_PROFILE_LABELS: [&str; 2] = ["Adaptive", "Flat"];
+
 pub fn accel_profile_index(profile: &str) -> usize {
     ACCEL_PROFILES.iter().position(|p| *p == profile).unwrap_or(0)
 }
 
 pub fn normalize_accel_profile(profile: &str) -> Option<&'static str> {
-    ACCEL_PROFILES.iter().copied().find(|p| *p == profile.trim())
+    let lower = profile.trim().to_ascii_lowercase();
+    ACCEL_PROFILES.iter().copied().find(|p| *p == lower)
 }
 
 pub fn has_touchpad_in_devices(raw: &str) -> bool {
@@ -518,24 +622,113 @@ hl.config({
     fn lume_comp_set_input_mapping() {
         use serde_json::json;
 
+        let empty = || lume_wm::WmAction::SetInput {
+            kb_layout: None,
+            kb_variant: None,
+            kb_model: None,
+            kb_options: None,
+            repeat_rate: None,
+            repeat_delay: None,
+            accel_profile: None,
+            accel_speed: None,
+            left_handed: None,
+            natural_scroll: None,
+            tap_to_click: None,
+            disable_while_typing: None,
+            scroll_factor: None,
+        };
+
         assert_eq!(
             set_input_action_from_kv(&["input"], "kb_layout", "\"br\""),
-            Some(lume_wm::WmAction::SetInput {
-                kb_layout: Some("br".into()),
-                kb_variant: None,
-                natural_scroll: None,
-                tap_to_click: None,
-                accel_speed: None,
+            Some(match empty() {
+                lume_wm::WmAction::SetInput { .. } => lume_wm::WmAction::SetInput {
+                    kb_layout: Some("br".into()),
+                    kb_variant: None,
+                    kb_model: None,
+                    kb_options: None,
+                    repeat_rate: None,
+                    repeat_delay: None,
+                    accel_profile: None,
+                    accel_speed: None,
+                    left_handed: None,
+                    natural_scroll: None,
+                    tap_to_click: None,
+                    disable_while_typing: None,
+                    scroll_factor: None,
+                },
+                _ => unreachable!(),
             })
         );
         assert_eq!(
-            set_input_action_from_kv(&["input"], "kb_variant", "\"abnt2\""),
+            set_input_action_from_kv(&["input"], "kb_variant", "\"backslash_p\""),
             Some(lume_wm::WmAction::SetInput {
                 kb_layout: None,
-                kb_variant: Some("abnt2".into()),
+                kb_variant: Some("backslash_p".into()),
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: None,
+                accel_profile: None,
+                accel_speed: None,
+                left_handed: None,
                 natural_scroll: None,
                 tap_to_click: None,
+                disable_while_typing: None,
+                scroll_factor: None,
+            })
+        );
+        assert_eq!(
+            set_input_action_from_kv(&["input"], "repeat_rate", "25"),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: Some(25),
+                repeat_delay: None,
+                accel_profile: None,
                 accel_speed: None,
+                left_handed: None,
+                natural_scroll: None,
+                tap_to_click: None,
+                disable_while_typing: None,
+                scroll_factor: None,
+            })
+        );
+        assert_eq!(
+            set_input_action_from_kv(&["input"], "repeat_delay", "450"),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: Some(450),
+                accel_profile: None,
+                accel_speed: None,
+                left_handed: None,
+                natural_scroll: None,
+                tap_to_click: None,
+                disable_while_typing: None,
+                scroll_factor: None,
+            })
+        );
+        assert_eq!(
+            set_input_action_from_kv(&["input"], "accel_profile", "\"flat\""),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: None,
+                accel_profile: Some("flat".into()),
+                accel_speed: None,
+                left_handed: None,
+                natural_scroll: None,
+                tap_to_click: None,
+                disable_while_typing: None,
+                scroll_factor: None,
             })
         );
         assert_eq!(
@@ -543,9 +736,35 @@ hl.config({
             Some(lume_wm::WmAction::SetInput {
                 kb_layout: None,
                 kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: None,
+                accel_profile: None,
+                accel_speed: Some(-0.3),
+                left_handed: None,
                 natural_scroll: None,
                 tap_to_click: None,
-                accel_speed: Some(-0.3),
+                disable_while_typing: None,
+                scroll_factor: None,
+            })
+        );
+        assert_eq!(
+            set_input_action_from_kv(&["input"], "left_handed", "true"),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: None,
+                accel_profile: None,
+                accel_speed: None,
+                left_handed: Some(true),
+                natural_scroll: None,
+                tap_to_click: None,
+                disable_while_typing: None,
+                scroll_factor: None,
             })
         );
         assert_eq!(
@@ -553,9 +772,17 @@ hl.config({
             Some(lume_wm::WmAction::SetInput {
                 kb_layout: None,
                 kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: None,
+                accel_profile: None,
+                accel_speed: None,
+                left_handed: None,
                 natural_scroll: Some(true),
                 tap_to_click: None,
-                accel_speed: None,
+                disable_while_typing: None,
+                scroll_factor: None,
             })
         );
         assert_eq!(
@@ -563,27 +790,68 @@ hl.config({
             Some(lume_wm::WmAction::SetInput {
                 kb_layout: None,
                 kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: None,
+                accel_profile: None,
+                accel_speed: None,
+                left_handed: None,
                 natural_scroll: None,
                 tap_to_click: Some(false),
-                accel_speed: None,
+                disable_while_typing: None,
+                scroll_factor: None,
             })
         );
-        assert_eq!(set_input_action_from_kv(&["input"], "repeat_rate", "25"), None);
+        assert_eq!(
+            set_input_action_from_kv(&["input", "touchpad"], "disable_while_typing", "true"),
+            Some(lume_wm::WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: None,
+                accel_profile: None,
+                accel_speed: None,
+                left_handed: None,
+                natural_scroll: None,
+                tap_to_click: None,
+                disable_while_typing: Some(true),
+                scroll_factor: None,
+            })
+        );
 
         let mut stored = Map::new();
-        stored.insert("kbLayout".into(), json!("us"));
-        stored.insert("kbVariant".into(), json!("intl"));
+        stored.insert("kbLayout".into(), json!("custom"));
+        stored.insert("kbVariant".into(), json!("backslash_p"));
+        stored.insert("kbModel".into(), json!("pc105"));
+        stored.insert("kbOptions".into(), json!("compose:ralt"));
+        stored.insert("repeatRate".into(), json!(35));
+        stored.insert("repeatDelay".into(), json!(400));
+        stored.insert("accelProfile".into(), json!("flat"));
+        stored.insert("sensitivity".into(), json!(0.4));
+        stored.insert("leftHanded".into(), json!(false));
         stored.insert("naturalScroll".into(), json!(true));
         stored.insert("tapToClick".into(), json!(true));
-        stored.insert("sensitivity".into(), json!(0.4));
+        stored.insert("disableWhileTyping".into(), json!(true));
+        stored.insert("scrollFactor".into(), json!(1.5));
         assert_eq!(
             set_input_action_from_overrides(&stored),
             Some(lume_wm::WmAction::SetInput {
-                kb_layout: Some("us".into()),
-                kb_variant: Some("intl".into()),
+                kb_layout: Some("custom".into()),
+                kb_variant: Some("backslash_p".into()),
+                kb_model: Some("pc105".into()),
+                kb_options: Some("compose:ralt".into()),
+                repeat_rate: Some(35),
+                repeat_delay: Some(400),
+                accel_profile: Some("flat".into()),
+                accel_speed: Some(0.4),
+                left_handed: Some(false),
                 natural_scroll: Some(true),
                 tap_to_click: Some(true),
-                accel_speed: Some(0.4),
+                disable_while_typing: Some(true),
+                scroll_factor: Some(1.5),
             })
         );
         assert_eq!(set_input_action_from_overrides(&Map::new()), None);

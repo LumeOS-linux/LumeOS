@@ -20,7 +20,7 @@ use crate::widgets::{
     CARD_PAD_H, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, hover_bg, page, row,
     row_hover_color, slider, switch_row, text,
 };
-use lume_settings_core::hypr_input::{self as hi, ACCEL_PROFILES, MouseState};
+use lume_settings_core::hypr_input::{self as hi, ACCEL_PROFILES, ACCEL_PROFILE_LABELS, MouseState};
 use lume_settings_core::hypr_studio::FocusConfig;
 use lume_shell_core::hypr;
 
@@ -47,8 +47,37 @@ pub enum Msg {
     Done,
 }
 
-fn read() -> Task<Msg> {
-    Task::future(async {
+fn read(stored: Option<serde_json::Map<String, serde_json::Value>>) -> Task<Msg> {
+    Task::future(async move {
+        if hypr::is_lume_comp() {
+            let has_touchpad = tokio::task::spawn_blocking(hi::detect_touchpad).await.unwrap_or(false);
+            let mut st = MouseState { has_touchpad, ..MouseState::default() };
+            if let Some(map) = stored {
+                if let Some(sens) = map.get("sensitivity").and_then(serde_json::Value::as_f64) {
+                    st.sensitivity = hi::round_sensitivity(sens);
+                }
+                if let Some(prof) = map
+                    .get("accelProfile")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(hi::normalize_accel_profile)
+                {
+                    st.accel_profile = prof.to_string();
+                }
+                if let Some(v) = map.get("leftHanded").and_then(serde_json::Value::as_bool) {
+                    st.left_handed = v;
+                }
+                if let Some(v) = map.get("tapToClick").and_then(serde_json::Value::as_bool) {
+                    st.tap_to_click = v;
+                }
+                if let Some(v) = map.get("naturalScroll").and_then(serde_json::Value::as_bool) {
+                    st.natural_scroll = v;
+                }
+                if let Some(v) = map.get("disableWhileTyping").and_then(serde_json::Value::as_bool) {
+                    st.disable_while_typing = v;
+                }
+            }
+            return Msg::Read(st);
+        }
         let (sens, accel, left, tap, natural, dwt, touchpad) = tokio::join!(
             hypr::request("j/getoption input:sensitivity"),
             hypr::request("j/getoption input:accel_profile"),
@@ -78,7 +107,19 @@ fn read() -> Task<Msg> {
     })
 }
 
-fn apply(request: String) -> Task<Msg> {
+fn apply_kv(path: &'static [&'static str], key: &'static str, literal: String) -> Task<Msg> {
+    if hypr::is_lume_comp() {
+        let Some(action) = hi::set_input_action_from_kv(path, key, &literal) else {
+            return Task::none();
+        };
+        return Task::future(async move {
+            if let Err(err) = hi::send_lume_comp_input_async(action).await {
+                log::warn!("lume-comp set_input ({key}): {err}");
+            }
+            Msg::Done
+        });
+    }
+    let request = hi::eval_request(path, key, &literal);
     Task::future(async move {
         match hypr::request(&request).await {
             Ok(resp) => {
@@ -94,18 +135,19 @@ fn apply(request: String) -> Task<Msg> {
 }
 
 impl Page {
-    pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
+    pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let page = Page {
             state: MouseState::default(),
-            accel_profiles: ACCEL_PROFILES.iter().map(|p| p.to_string()).collect(),
+            accel_profiles: ACCEL_PROFILE_LABELS.iter().map(|p| p.to_string()).collect(),
             sens_gen: 0,
             sens_dirty: false,
         };
-        (page, read())
+        let stored = ctx.store.object(hi::SETTINGS_KEY).cloned();
+        (page, read(stored))
     }
 
-    pub fn shown(&mut self, _ctx: &Ctx) -> Task<Msg> {
-        read()
+    pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        read(ctx.store.object(hi::SETTINGS_KEY).cloned())
     }
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
@@ -119,7 +161,7 @@ impl Page {
                     self.sens_gen += 1;
                     let generation = self.sens_gen;
                     return Task::batch([
-                        apply(hi::eval_input("sensitivity", &hi::format_sensitivity(s))),
+                        apply_kv(&["input"], "sensitivity", hi::format_sensitivity(s)),
                         Task::future(async move {
                             tokio::time::sleep(Duration::from_millis(150)).await;
                             Msg::SaveSensitivity(generation)
@@ -146,28 +188,28 @@ impl Page {
                 {
                     self.state.accel_profile = profile.to_string();
                     ctx.set_in_object(hi::SETTINGS_KEY, "accelProfile", json!(profile));
-                    return apply(hi::eval_input("accel_profile", &hi::lua_string(profile)));
+                    return apply_kv(&["input"], "accel_profile", hi::lua_string(profile));
                 }
             }
             Msg::LeftHanded(on) => {
                 self.state.left_handed = on;
                 ctx.set_in_object(hi::SETTINGS_KEY, "leftHanded", json!(on));
-                return apply(hi::eval_input("left_handed", hi::lua_bool(on)));
+                return apply_kv(&["input"], "left_handed", hi::lua_bool(on).into());
             }
             Msg::TapToClick(on) => {
                 self.state.tap_to_click = on;
                 ctx.set_in_object(hi::SETTINGS_KEY, "tapToClick", json!(on));
-                return apply(hi::eval_touchpad("tap_to_click", hi::lua_bool(on)));
+                return apply_kv(&["input", "touchpad"], "tap_to_click", hi::lua_bool(on).into());
             }
             Msg::NaturalScroll(on) => {
                 self.state.natural_scroll = on;
                 ctx.set_in_object(hi::SETTINGS_KEY, "naturalScroll", json!(on));
-                return apply(hi::eval_touchpad("natural_scroll", hi::lua_bool(on)));
+                return apply_kv(&["input", "touchpad"], "natural_scroll", hi::lua_bool(on).into());
             }
             Msg::DisableWhileTyping(on) => {
                 self.state.disable_while_typing = on;
                 ctx.set_in_object(hi::SETTINGS_KEY, "disableWhileTyping", json!(on));
-                return apply(hi::eval_touchpad("disable_while_typing", hi::lua_bool(on)));
+                return apply_kv(&["input", "touchpad"], "disable_while_typing", hi::lua_bool(on).into());
             }
             Msg::OpenWindowFocus => {
                 ctx.goto = Some(crate::sections::Section::Decorations);

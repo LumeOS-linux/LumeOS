@@ -212,6 +212,30 @@ pub fn lua(action: &Action, target: &Target) -> String {
 
 /// Runs `action` on `target`.
 pub async fn run(action: Action, target: Target) {
+    if hypr::is_lume_comp() {
+        let id = target.address;
+        let wm_action = match action {
+            Action::Close => Some(lume_wm::WmAction::CloseWindow { id }),
+            Action::Minimize => Some(lume_wm::WmAction::MinimizeWindow { id }),
+            Action::Fullscreen => Some(lume_wm::WmAction::ToggleFullscreen { id }),
+            Action::Float => Some(lume_wm::WmAction::ToggleFloat { id }),
+            Action::MoveTo(ws) => {
+                let _ = lume_wm::lume_comp::send_action(lume_wm::WmAction::MoveWindowToWorkspace {
+                    id,
+                    workspace: ws,
+                })
+                .await;
+                Some(lume_wm::WmAction::FocusWorkspace { id: ws })
+            }
+            _ => None,
+        };
+        if let Some(act) = wm_action
+            && let Err(err) = lume_wm::lume_comp::send_action(act).await
+        {
+            log::warn!("lume-comp winmenu action failed: {err}");
+        }
+        return;
+    }
     hypr::dispatch(&lua(&action, &target)).await;
 }
 

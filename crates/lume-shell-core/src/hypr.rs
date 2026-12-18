@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
-fn is_lume_comp() -> bool {
+pub fn is_lume_comp() -> bool {
     lume_wm::detect_compositor() == CompositorKind::LumeComp
 }
 
@@ -429,6 +429,9 @@ impl State {
 
 /// Where the pointer is, in the layout's logical pixels.
 pub async fn cursor() -> Option<(i32, i32)> {
+    if is_lume_comp() {
+        return None;
+    }
     #[derive(Deserialize)]
     struct Cursor {
         x: i32,
@@ -610,6 +613,14 @@ pub fn parse_lua_dispatch(expr: &str) -> Option<WmAction> {
         return Some(WmAction::MinimizeWindow { id });
     }
 
+    if trimmed.contains("hl.dsp.window.move(")
+        && let Some(workspace) = extract_workspace_id(trimmed)
+        && workspace > 0
+    {
+        let id = extract_window_address(trimmed).unwrap_or_default();
+        return Some(WmAction::MoveWindowToWorkspace { id, workspace });
+    }
+
     if trimmed.contains("hl.dsp.window.fullscreen(") {
         let id = extract_window_address(trimmed).unwrap_or_default();
         return Some(WmAction::ToggleFullscreen { id });
@@ -666,7 +677,10 @@ fn extract_window_address(expr: &str) -> Option<String> {
             let quote = marker.as_bytes()[0] as char;
             let rest = &expr[idx + marker.len()..];
             if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].to_string());
+                let raw = &rest[..end];
+                // Defensively strip accidental `0x` prepended to `lume-comp` IDs like `win-2`.
+                let cleaned = raw.strip_prefix("0x").filter(|r| r.starts_with("win-")).unwrap_or(raw);
+                return Some(cleaned.to_string());
             }
         }
     }
@@ -889,6 +903,7 @@ mod null_id_tests {
                 transform: 0,
                 focused: true,
                 active_workspace: 2,
+                modes: vec![],
             }],
             workspaces: vec![
                 lume_wm::WmWorkspace { id: 1, name: "1".into(), output: "eDP-1".into(), active: false, windows: 1 },
