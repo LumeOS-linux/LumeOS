@@ -1144,11 +1144,11 @@ impl Overlay for Dock {
             return Some(Vec::new());
         };
         let l = self.layout_now(up);
-        // Quantize the dock plate's live magnified span to 12px steps so smooth
-        // pointer motion across icons does not spam `set_blur_region` to the
-        // compositor on every mouse event while still tracking plate expansion.
-        let q_min = (l.x / 12.0).floor() * 12.0;
-        let q_max = ((l.x + l.width) / 12.0).ceil() * 12.0;
+        // Never round outward past the pill edges (outward ceil causes a visible
+        // blur overhang on the left/right caps). Inset 1px inward so the blurred
+        // region stays strictly inside the rounded Dock glass pill.
+        let q_min = (l.x + 1.0).ceil();
+        let q_max = (l.x + l.width - 1.0).floor().max(q_min + 1.0);
         let q_w = (q_max - q_min).max(1.0);
         let plate = match self.position(output) {
             core::DockPosition::Bottom => {

@@ -142,12 +142,13 @@ impl Surface for Shot {
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
+        let use_native_selector = lume_shell_core::hypr::is_lume_comp();
         match (verb, arg) {
             ("cast", "toggle") => Some(Msg::CastToggle),
-            ("shot", "" | "region" | "copy") => Some(Msg::Start(Act::Region)),
-            ("shot", "annotate") => Some(Msg::Start(Act::Annotate)),
+            ("shot", "" | "region" | "copy") if !use_native_selector => Some(Msg::Start(Act::Region)),
+            ("shot", "annotate") if !use_native_selector => Some(Msg::Start(Act::Annotate)),
             ("shot", "clipboard") => Some(Msg::Start(Act::Clipboard)),
-            ("shot", "ocr") => Some(Msg::Start(Act::Ocr)),
+            ("shot", "ocr") if !use_native_selector => Some(Msg::Start(Act::Ocr)),
             ("shot", "color") | ("color", "pick") => Some(Msg::Start(Act::Color)),
             _ => None,
         }
@@ -221,26 +222,12 @@ async fn capture(run: &Run, serial: u64) {
     match act {
         Act::Region => {
             let out = if is_lume_comp {
-                // On lume-comp with mixed fractional scaling (e.g. 1.5x + 1.0x),
-                // freeze all outputs first with `hyprpicker -r -z -q` (standard
-                // ext-image-copy-capture + wlr-layer-shell), then select with
-                // `slurp -d` and crop pixel-accurately via `grim -g`.
                 sh(
                     run,
                     r#"mkdir -p "$1"
-                       fpid=""
-                       cleanup() { [ -n "$fpid" ] && kill "$fpid" 2>/dev/null || true; }
-                       trap cleanup EXIT INT TERM
-                       if command -v hyprpicker >/dev/null 2>&1; then
-                           hyprpicker -r -z -q >/dev/null 2>&1 &
-                           fpid=$!
-                           sleep 0.12
-                       fi
                        g=$(slurp -d) || exit $?
                        f="$1/$(date +%Y-%m-%d-%H%M%S).png"
                        grim -g "$g" "$f" || exit $?
-                       cleanup
-                       fpid=""
                        wl-copy --type image/png < "$f" >/dev/null 2>&1 || true
                        printf '%s\n' "$f""#,
                     &[&dir],
@@ -257,18 +244,8 @@ async fn capture(run: &Run, serial: u64) {
                     + &format!("/lume-shot-ann-{}-{serial}.png", std::process::id());
                 let captured = sh(
                     run,
-                    r#"fpid=""
-                       cleanup() { [ -n "$fpid" ] && kill "$fpid" 2>/dev/null || true; }
-                       trap cleanup EXIT INT TERM
-                       if command -v hyprpicker >/dev/null 2>&1; then
-                           hyprpicker -r -z -q >/dev/null 2>&1 &
-                           fpid=$!
-                           sleep 0.12
-                       fi
-                       g=$(slurp -d) || exit $?
+                    r#"g=$(slurp -d) || exit $?
                        grim -g "$g" "$1" || exit $?
-                       cleanup
-                       fpid=""
                        printf '%s\n' "$1""#,
                     &[&tmp],
                 )
@@ -316,15 +293,7 @@ async fn capture(run: &Run, serial: u64) {
             // enlarges 1x past scale 1.5; stage 2 knows the output's scale.)
             let text = sh(
                 run,
-                r#"fpid=""
-                   cleanup() { [ -n "$fpid" ] && kill "$fpid" 2>/dev/null || true; }
-                   trap cleanup EXIT INT TERM
-                   if command -v hyprpicker >/dev/null 2>&1; then
-                       hyprpicker -r -z -q >/dev/null 2>&1 &
-                       fpid=$!
-                       sleep 0.12
-                   fi
-                   g=$(slurp -d) || exit $?
+                r#"g=$(slurp -d) || exit $?
                    grim -g "$g" - | magick - -colorspace Gray -resize 200% png:- | tesseract stdin stdout -l "$1""#,
                 &[OCR_LANGS],
             )

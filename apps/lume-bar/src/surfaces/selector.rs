@@ -785,11 +785,12 @@ impl Overlay for Selector {
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
-        if verb != "shot-ui" {
+        let is_shot_alias = verb == "shot" && lume_shell_core::hypr::is_lume_comp();
+        if verb != "shot-ui" && !is_shot_alias {
             return None;
         }
         match arg {
-            "copy" | "region" => Some(Msg::Open(Action::Copy)),
+            "" | "copy" | "region" => Some(Msg::Open(Action::Copy)),
             "annotate" => Some(Msg::Open(Action::Annotate)),
             "ocr" => Some(Msg::Open(Action::Ocr)),
             "cancel" => Some(Msg::Cancel),
