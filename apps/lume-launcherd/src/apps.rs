@@ -62,6 +62,9 @@ struct Cand {
     generic: String,
     comment: String,
     icon: String,
+    categories: Vec<String>,
+    wm_class: String,
+    desktop_file: String,
     name_f: String,
     generic_f: String,
     comment_f: String,
@@ -96,7 +99,13 @@ impl Cand {
                 // Everything the row paints is in the key (the icon name too: the
                 // row resolves it lazily, and a reused delegate would keep the old one).
                 "key": format!("app:{}|{}|{}|{}", self.id, self.name, sub, self.icon),
-                "name": self.name, "sub": sub, "iconName": self.icon, "id": self.id,
+                "name": self.name,
+                "sub": sub,
+                "iconName": self.icon,
+                "id": self.id,
+                "categories": self.categories,
+                "wmClass": self.wm_class,
+                "desktopFile": self.desktop_file,
             })
         };
         if let Some(f) = icon_files.get(self.icon_name()) {
@@ -215,6 +224,14 @@ fn parse_entry(path: &Path, id: &str, locales: &[String]) -> Option<Cand> {
     let kw = loc("Keywords").split(';').filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let generic = loc("GenericName");
     let comment = loc("Comment");
+    let categories: Vec<String> = get("Categories")
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let wm_class = unescape(get("StartupWMClass"));
+    let desktop_file = path.to_string_lossy().into_owned();
     Some(Cand {
         ukey: id.to_string(),
         id: id.to_string(),
@@ -226,6 +243,9 @@ fn parse_entry(path: &Path, id: &str, locales: &[String]) -> Option<Cand> {
         generic,
         comment,
         icon: unescape(get("Icon")),
+        categories,
+        wm_class,
+        desktop_file,
         shell: None,
     })
 }
@@ -339,6 +359,9 @@ impl Apps {
                 generic: String::new(),
                 comment: sh.sub.clone(),
                 icon: String::new(),
+                categories: vec!["Settings".into()],
+                wm_class: String::new(),
+                desktop_file: String::new(),
                 name_f: fold(&sh.name),
                 generic_f: String::new(),
                 comment_f: fold(&sh.sub),

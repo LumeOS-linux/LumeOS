@@ -14,6 +14,7 @@ members = [
     "apps/lume-files",
     "apps/lume-launcher-ui",
     "apps/lume-launcherd",
+    "apps/lume-launchpad",
     "apps/lume-monitor",
     "apps/lume-player",
     "apps/lume-settings",

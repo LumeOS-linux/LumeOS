@@ -20,6 +20,8 @@
 //!   {"id":6,"op":"icon_theme","name":".."}      the icon theme the shell paints with
 //!
 //! An app or shell row carries `iconFile` when its icon has a PNG on disk (icons.rs).
+//! App rows also emit additive metadata fields (`categories`, `wmClass`, `desktopFile`)
+//! used by LumeOS Launchpad while staying 100% backwards-compatible with `lume-launcher-ui`.
 
 mod apps;
 mod files;

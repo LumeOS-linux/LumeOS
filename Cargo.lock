@@ -5660,6 +5660,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-launchpad"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libcosmic",
+ "lume-settings-core",
+ "lume-shell-core",
+ "lume-ui",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lume-monitor"
 version = "0.1.0"
 dependencies = [

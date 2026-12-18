@@ -1,0 +1,728 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Horizontal paging physics, touchpad/wheel gesture handling, keyboard grid
+//! navigation, viewport culling, drag-and-drop dual-zone reorder/folder-merge
+//! state machine, elongating page indicator dots, and hover chevrons.
+
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use cosmic::Element;
+use cosmic::iced::widget::row;
+use cosmic::iced::{Alignment, Border, Color, Length, Point, Shadow, Vector, mouse};
+use cosmic::widget::{self, container, mouse_area, svg};
+use lume_shell_core::launchpad::GridMetrics;
+
+/// Spring natural frequency (rad/s) for page snap transitions.
+pub const SPRING_OMEGA: f32 = 21.0;
+/// Spring damping ratio (near-critical, crisp settle without bounce).
+pub const SPRING_ZETA: f32 = 0.94;
+/// Touchpad pixel-scroll idle timeout (ms) before snapping to nearest page.
+pub const SWIPE_IDLE_MS: u64 = 85;
+/// Mouse wheel / tilt-wheel detent debounce (ms).
+pub const WHEEL_DEBOUNCE_MS: u64 = 150;
+/// Pointer drag activation distance (logical px).
+pub const DRAG_THRESHOLD_PX: f32 = 8.0;
+/// Inner center dwell duration (ms) to trigger folder creation/merge halo.
+pub const MERGE_DWELL_MS: u64 = 220;
+/// Edge-hover dwell duration (ms) to flip pages while dragging.
+pub const EDGE_FLIP_DWELL_MS: u64 = 480;
+
+static ICON_CHEVRON_LEFT: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
+    let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>"#;
+    svg::Handle::from_memory(doc.as_bytes().to_vec())
+});
+
+static ICON_CHEVRON_RIGHT: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
+    let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>"#;
+    svg::Handle::from_memory(doc.as_bytes().to_vec())
+});
+
+/// Horizontal page scrolling & spring-snap controller.
+#[derive(Debug, Clone)]
+pub struct PagerState {
+    /// Active snapped page index (`0..page_count`).
+    pub page: usize,
+    /// Continuous horizontal scroll offset in logical px (`page * page_stride`).
+    pub offset: f32,
+    /// Horizontal velocity (logical px / s) carried into the damped spring.
+    pub velocity: f32,
+    /// True while a 1:1 touchpad pixel-swipe gesture is actively moving.
+    pub swiping: bool,
+    /// Last touchpad scroll event timestamp (drives the 85 ms settle timer).
+    pub last_swipe_at: Option<Instant>,
+    /// Exponential moving average of swipe velocity (px/s).
+    swipe_vx: f32,
+    /// Peak absolute per-event delta in current gesture (for kinetic tail detection).
+    swipe_peak_dx: f32,
+    /// Last discrete wheel page flip timestamp (150 ms detent debounce).
+    last_wheel_at: Option<Instant>,
+    /// Last spring integration timestamp.
+    last_tick: Option<Instant>,
+}
+
+impl Default for PagerState {
+    fn default() -> Self {
+        Self {
+            page: 0,
+            offset: 0.0,
+            velocity: 0.0,
+            swiping: false,
+            last_swipe_at: None,
+            swipe_vx: 0.0,
+            swipe_peak_dx: 0.0,
+            last_wheel_at: None,
+            last_tick: None,
+        }
+    }
+}
+
+impl PagerState {
+    /// Resets immediately to page 0 with zero velocity.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Clamps `page` and `offset` when `page_count` or `stride` changes.
+    pub fn clamp_to(&mut self, page_count: usize, stride: f32) {
+        let max_page = page_count.saturating_sub(1);
+        if self.page > max_page {
+            self.page = max_page;
+        }
+        let max_offset = max_page as f32 * stride;
+        if !self.swiping && !self.is_animating(stride) {
+            self.offset = self.page as f32 * stride;
+            self.velocity = 0.0;
+        } else {
+            self.offset = self.offset.clamp(-stride * 0.45, max_offset + stride * 0.45);
+        }
+    }
+
+    /// Smoothly animates to `target_page` using the `ω=21.0, ζ=0.94` spring.
+    pub fn go_to(&mut self, target_page: usize, page_count: usize, stride: f32, animate: bool) {
+        let max_page = page_count.saturating_sub(1);
+        let next = target_page.min(max_page);
+        self.page = next;
+        self.swiping = false;
+        self.last_swipe_at = None;
+        if !animate {
+            self.offset = next as f32 * stride;
+            self.velocity = 0.0;
+            self.last_tick = None;
+        } else {
+            self.last_tick = Some(Instant::now());
+        }
+    }
+
+    /// Moves relative to the current page (`-1` or `+1`).
+    pub fn step(&mut self, delta: isize, page_count: usize, stride: f32, animate: bool) -> bool {
+        if page_count <= 1 {
+            return false;
+        }
+        let max_page = (page_count - 1) as isize;
+        let next = (self.page as isize + delta).clamp(0, max_page) as usize;
+        if next == self.page && !self.swiping {
+            return false;
+        }
+        self.go_to(next, page_count, stride, animate);
+        true
+    }
+
+    /// Processes mouse wheel or touchpad scroll events.
+    ///
+    /// - `ScrollDelta::Pixels`: 1:1 direct horizontal tracking with rubber-band
+    ///   overscroll and 85 ms idle velocity snap.
+    /// - `ScrollDelta::Lines`: vertical-to-horizontal or tilt horizontal paging
+    ///   with a 150 ms detent debounce.
+    pub fn on_scroll(
+        &mut self,
+        delta: mouse::ScrollDelta,
+        page_count: usize,
+        stride: f32,
+        animate: bool,
+        now: Instant,
+    ) {
+        if page_count <= 1 || stride <= 1.0 {
+            return;
+        }
+        match delta {
+            mouse::ScrollDelta::Lines { x, y } => {
+                if self
+                    .last_wheel_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(WHEEL_DEBOUNCE_MS))
+                {
+                    return;
+                }
+                let dir = if x.abs() > 0.01 {
+                    if x < 0.0 { 1 } else { -1 }
+                } else if y.abs() > 0.01 {
+                    if y < 0.0 { 1 } else { -1 }
+                } else {
+                    0
+                };
+                if dir != 0 {
+                    self.last_wheel_at = Some(now);
+                    self.step(dir, page_count, stride, animate);
+                }
+            }
+            mouse::ScrollDelta::Pixels { x, y } => {
+                // Choose dominant axis: horizontal swipe directly, or vertical
+                // fallback if user scrolls strictly vertically on a trackpad/mouse.
+                let primary = if x.abs() >= y.abs() * 0.55 {
+                    -x
+                } else if !self.swiping && y.abs() > 0.0 {
+                    -y
+                } else {
+                    -x
+                };
+                if primary.abs() < 0.01 {
+                    return;
+                }
+
+                let dt = self
+                    .last_swipe_at
+                    .map(|t| now.saturating_duration_since(t).as_secs_f32().clamp(0.004, 0.05))
+                    .unwrap_or(1.0 / 120.0);
+
+                // Rubber-band damping beyond the first/last page bounds.
+                let max_offset = (page_count - 1) as f32 * stride;
+                let damped = if (self.offset < 0.0 && primary < 0.0)
+                    || (self.offset > max_offset && primary > 0.0)
+                {
+                    let over = if self.offset < 0.0 {
+                        -self.offset
+                    } else {
+                        self.offset - max_offset
+                    };
+                    let resistance = 1.0 / (1.0 + (over / (stride * 0.28)).powf(1.25));
+                    primary * resistance.clamp(0.08, 0.55)
+                } else {
+                    primary
+                };
+
+                if !self.swiping {
+                    self.swiping = true;
+                    self.swipe_vx = 0.0;
+                    self.swipe_peak_dx = 0.0;
+                }
+
+                self.offset = (self.offset + damped).clamp(-stride * 0.36, max_offset + stride * 0.36);
+                let inst_vx = damped / dt;
+                self.swipe_vx = self.swipe_vx * 0.55 + inst_vx * 0.45;
+                self.swipe_peak_dx = self.swipe_peak_dx.max(damped.abs());
+                self.last_swipe_at = Some(now);
+                self.last_tick = Some(now);
+
+                // Kinetic tail detection: if user flicked hard and deltas drop
+                // below 12% of peak while well past midpoint, allow quick settle.
+                if self.swipe_peak_dx > 14.0 && damped.abs() < self.swipe_peak_dx * 0.10 {
+                    let frac = (self.offset / stride) - self.page as f32;
+                    if frac.abs() > 0.42 {
+                        self.finish_swipe(page_count, stride, now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ends an active touchpad swipe and snaps to the projected target page
+    /// with residual velocity carried into the spring.
+    pub fn finish_swipe(&mut self, page_count: usize, stride: f32, now: Instant) {
+        if !self.swiping || stride <= 1.0 {
+            return;
+        }
+        self.swiping = false;
+        self.last_swipe_at = None;
+        let max_page = page_count.saturating_sub(1);
+
+        // Project 130 ms ahead using current velocity (macOS momentum feel).
+        let projected = self.offset + self.swipe_vx * 0.13;
+        let delta_px = projected - self.page as f32 * stride;
+        let target = if delta_px > stride * 0.28 || self.swipe_vx > 340.0 {
+            (self.page + 1).min(max_page)
+        } else if delta_px < -stride * 0.28 || self.swipe_vx < -340.0 {
+            self.page.saturating_sub(1)
+        } else {
+            (self.offset / stride).round().clamp(0.0, max_page as f32) as usize
+        };
+
+        self.page = target;
+        self.velocity = self.swipe_vx.clamp(-3200.0, 3200.0);
+        self.swipe_vx = 0.0;
+        self.swipe_peak_dx = 0.0;
+        self.last_tick = Some(now);
+    }
+
+    /// Advances the spring physics & checks the 85 ms touchpad swipe settle timer.
+    pub fn tick(&mut self, page_count: usize, stride: f32, animate: bool, now: Instant) {
+        if self.swiping {
+            if let Some(last) = self.last_swipe_at
+                && now.saturating_duration_since(last) >= Duration::from_millis(SWIPE_IDLE_MS)
+            {
+                self.finish_swipe(page_count, stride, now);
+            } else {
+                return;
+            }
+        }
+
+        let target = self.page as f32 * stride;
+        if !animate {
+            self.offset = target;
+            self.velocity = 0.0;
+            self.last_tick = None;
+            return;
+        }
+
+        let total_dt = self
+            .last_tick
+            .map(|t| now.saturating_duration_since(t).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.001, 0.05);
+        self.last_tick = Some(now);
+
+        // Substep damped harmonic oscillator (ω = 21.0, ζ = 0.94) for rock-solid
+        // stability across 60 Hz – 240 Hz monitors.
+        let mut rem = total_dt;
+        let w2 = SPRING_OMEGA * SPRING_OMEGA;
+        let c = 2.0 * SPRING_ZETA * SPRING_OMEGA;
+        while rem > 0.0 {
+            let dt = rem.min(0.008);
+            let disp = self.offset - target;
+            let acc = -w2 * disp - c * self.velocity;
+            self.velocity += acc * dt;
+            self.offset += self.velocity * dt;
+            rem -= dt;
+        }
+
+        if (self.offset - target).abs() < 0.25 && self.velocity.abs() < 4.0 {
+            self.offset = target;
+            self.velocity = 0.0;
+            self.last_tick = None;
+        }
+    }
+
+    /// True while animation frames are needed (active swipe or settling spring).
+    pub fn is_animating(&self, stride: f32) -> bool {
+        if self.swiping {
+            return true;
+        }
+        let target = self.page as f32 * stride;
+        (self.offset - target).abs() >= 0.25 || self.velocity.abs() >= 4.0
+    }
+
+    /// Viewport culling: returns only the pages currently intersecting the
+    /// viewport (at most 2 pages normally) with their physical-pixel-snapped
+    /// horizontal translation `dx` via [`lume_ui::scroll::snap_offset`].
+    pub fn visible_pages(&self, page_count: usize, stride: f32) -> Vec<(usize, f32)> {
+        if page_count == 0 || stride <= 1.0 {
+            return Vec::new();
+        }
+        let snapped_offset = lume_ui::scroll::snap_offset(self.offset);
+        let mut out = Vec::with_capacity(2);
+        for p in 0..page_count {
+            let dx = p as f32 * stride - snapped_offset;
+            if dx > -stride && dx < stride {
+                out.push((p, lume_ui::scroll::snap_offset(dx)));
+            }
+        }
+        if out.is_empty() {
+            let clamped = self.page.min(page_count - 1);
+            out.push((clamped, 0.0));
+        }
+        out
+    }
+
+    /// Fractional progress across pages (`0.0 ..= (page_count - 1) as f32`) for
+    /// smoothly elongating the active page indicator dot.
+    pub fn fractional_page(&self, page_count: usize, stride: f32) -> f32 {
+        if page_count <= 1 || stride <= 1.0 {
+            return 0.0;
+        }
+        (self.offset / stride).clamp(0.0, (page_count - 1) as f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drag-and-Drop Dual-Zone State Machine
+// ---------------------------------------------------------------------------
+
+/// What is being dragged on the Launchpad grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DragPayload {
+    /// A top-level item from `(page, index)` on the grid.
+    GridItem {
+        page: usize,
+        index: usize,
+        is_folder: bool,
+        label: String,
+        app_id: Option<String>,
+        icon_file: Option<String>,
+        wm_class: String,
+    },
+    /// An app dragged out of an open folder modal.
+    FolderApp {
+        folder_id: String,
+        app_id: String,
+        label: String,
+        icon_file: Option<String>,
+        wm_class: String,
+    },
+}
+
+/// Active drop preview intent computed from dual-zone hit testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropIntent {
+    /// Outer 28% zone (or empty slot): reorder tile to `(page, index)`.
+    Reorder { page: usize, index: usize },
+    /// Inner 44% center zone held for `>= 220 ms`: create/merge into folder.
+    MergeFolder { page: usize, index: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeDir {
+    Prev,
+    Next,
+}
+
+/// Live pointer drag state across pages and folders.
+#[derive(Debug, Clone)]
+pub struct DragState {
+    pub payload: DragPayload,
+    pub origin: Point,
+    pub cursor: Point,
+    /// Becomes `true` once pointer moves more than [`DRAG_THRESHOLD_PX`].
+    pub active: bool,
+    /// Current dual-zone target while dragging on the grid.
+    pub intent: Option<DropIntent>,
+    /// Candidate inner-zone cell waiting to reach 220 ms dwell.
+    merge_candidate: Option<(usize, usize, Instant)>,
+    /// Edge-hover timer waiting to reach 480 ms dwell to flip pages.
+    edge_dwell: Option<(EdgeDir, Instant)>,
+    /// Dwell timer when dragging a folder app outside the modal bounds (240 ms).
+    pub eject_dwell: Option<Instant>,
+}
+
+impl DragState {
+    pub fn begin(payload: DragPayload, origin: Point) -> Self {
+        Self {
+            payload,
+            origin,
+            cursor: origin,
+            active: false,
+            intent: None,
+            merge_candidate: None,
+            edge_dwell: None,
+            eject_dwell: None,
+        }
+    }
+
+    /// Updates cursor coordinates and activates drag once threshold is crossed.
+    pub fn move_to(&mut self, pos: Point) -> bool {
+        self.cursor = pos;
+        if !self.active {
+            let dx = pos.x - self.origin.x;
+            let dy = pos.y - self.origin.y;
+            if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
+                self.active = true;
+            }
+        }
+        self.active
+    }
+
+    /// Evaluates dual-zone hit testing (inner 44% center dwell vs outer 28%
+    /// reorder) and 480 ms edge-hover page flip.
+    ///
+    /// Returns `Some(EdgeDir)` when an edge dwell completes and the pager
+    /// should flip one page.
+    pub fn evaluate_grid(
+        &mut self,
+        metrics: &GridMetrics,
+        screen_w: f32,
+        current_page: usize,
+        page_item_count: usize,
+        page_count: usize,
+        can_merge_into: impl Fn(usize, usize) -> bool,
+        now: Instant,
+    ) -> Option<EdgeDir> {
+        if !self.active {
+            return None;
+        }
+
+        // 1. Edge-hover 480 ms page flip detection.
+        let edge_zone = (metrics.side_pad * 0.90).clamp(44.0, 120.0);
+        let dir = if self.cursor.x <= edge_zone && current_page > 0 {
+            Some(EdgeDir::Prev)
+        } else if self.cursor.x >= screen_w - edge_zone && current_page < page_count {
+            Some(EdgeDir::Next)
+        } else {
+            None
+        };
+
+        let mut flip = None;
+        match dir {
+            Some(d) => match self.edge_dwell {
+                Some((prev_d, since)) if prev_d == d => {
+                    if now.saturating_duration_since(since) >= Duration::from_millis(EDGE_FLIP_DWELL_MS) {
+                        flip = Some(d);
+                        // Reset dwell timer so continuous holding flips once per 480 ms.
+                        self.edge_dwell = Some((d, now));
+                    }
+                }
+                _ => {
+                    self.edge_dwell = Some((d, now));
+                }
+            },
+            None => self.edge_dwell = None,
+        }
+
+        // 2. Dual-zone cell hit testing inside the grid content rect.
+        let gx = self.cursor.x - metrics.side_pad;
+        let gy = self.cursor.y - metrics.top_pad;
+        let Some((cell_idx, rx, ry)) = metrics.hit_cell(gx, gy) else {
+            self.merge_candidate = None;
+            return flip;
+        };
+
+        let is_source_self = matches!(
+            &self.payload,
+            DragPayload::GridItem { page, index, .. } if *page == current_page && *index == cell_idx
+        );
+        let dragging_folder = matches!(
+            &self.payload,
+            DragPayload::GridItem { is_folder: true, .. }
+        );
+
+        // Inner 44% center zone: [0.28 ..= 0.72] on both axes.
+        let in_center = (0.28..=0.72).contains(&rx) && (0.28..=0.72).contains(&ry);
+
+        if in_center
+            && !dragging_folder
+            && !is_source_self
+            && cell_idx < page_item_count
+            && can_merge_into(current_page, cell_idx)
+        {
+            match self.merge_candidate {
+                Some((p, i, since)) if p == current_page && i == cell_idx => {
+                    if now.saturating_duration_since(since) >= Duration::from_millis(MERGE_DWELL_MS) {
+                        self.intent = Some(DropIntent::MergeFolder {
+                            page: current_page,
+                            index: cell_idx,
+                        });
+                    }
+                }
+                _ => {
+                    self.merge_candidate = Some((current_page, cell_idx, now));
+                }
+            }
+        } else {
+            self.merge_candidate = None;
+            let insert_idx = if cell_idx >= page_item_count {
+                page_item_count
+            } else if rx > 0.72 {
+                (cell_idx + 1).min(page_item_count)
+            } else {
+                cell_idx
+            };
+            self.intent = Some(DropIntent::Reorder {
+                page: current_page,
+                index: insert_idx,
+            });
+        }
+
+        flip
+    }
+
+    /// True when any dwell timer (merge or edge-flip or folder-eject) is active
+    /// and needs frames to fire promptly.
+    pub fn has_pending_timer(&self) -> bool {
+        self.active
+            && (self.merge_candidate.is_some()
+                || self.edge_dwell.is_some()
+                || self.eject_dwell.is_some())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard Navigation Helper
+// ---------------------------------------------------------------------------
+
+/// Computes the next `(page, cell_idx)` for grid arrow navigation, wrapping
+/// seamlessly across adjacent pages when moving past the left or right edge.
+pub fn navigate_grid(
+    current_page: usize,
+    current_idx: usize,
+    dx: isize,
+    dy: isize,
+    cols: usize,
+    page_lengths: &[usize],
+) -> (usize, usize) {
+    if page_lengths.is_empty() || cols == 0 {
+        return (0, 0);
+    }
+    let page = current_page.min(page_lengths.len() - 1);
+    let len = page_lengths[page];
+    if len == 0 {
+        return (page, 0);
+    }
+    let idx = current_idx.min(len - 1);
+    let col = idx % cols;
+    let r = idx / cols;
+
+    if dx != 0 {
+        if dx < 0 {
+            if col > 0 {
+                return (page, idx - 1);
+            } else if page > 0 {
+                let prev_len = page_lengths[page - 1];
+                if prev_len > 0 {
+                    let target_row_end = ((r + 1) * cols).min(prev_len) - 1;
+                    return (page - 1, target_row_end.min(prev_len - 1));
+                }
+            }
+            return (page, idx);
+        } else {
+            let next_in_row = idx + 1;
+            if col + 1 < cols && next_in_row < len {
+                return (page, next_in_row);
+            } else if page + 1 < page_lengths.len() {
+                let next_len = page_lengths[page + 1];
+                if next_len > 0 {
+                    let target = (r * cols).min(next_len - 1);
+                    return (page + 1, target);
+                }
+            }
+            return (page, idx);
+        }
+    }
+
+    if dy != 0 {
+        let next = idx as isize + dy * cols as isize;
+        if next >= 0 && (next as usize) < len {
+            return (page, next as usize);
+        }
+    }
+
+    (page, idx)
+}
+
+// ---------------------------------------------------------------------------
+// UI Controls: Clickable Elongating Page Dots & Hover Chevrons
+// ---------------------------------------------------------------------------
+
+/// Renders macOS-style clickable page indicator dots where the active dot
+/// smoothly elongates (`7 px` circle -> `22 px` pill) with fractional progress.
+pub fn page_dots_view<'a, M: Clone + 'a>(
+    page_count: usize,
+    fractional_page: f32,
+    dark: bool,
+    on_select: impl Fn(usize) -> M + 'a,
+) -> Element<'a, M> {
+    if page_count <= 1 {
+        return widget::Space::new().height(20.0).into();
+    }
+    let mut dots: Vec<Element<'a, M>> = Vec::with_capacity(page_count);
+    for i in 0..page_count {
+        let dist = (fractional_page - i as f32).abs();
+        let active_t = (1.0 - dist).clamp(0.0, 1.0);
+        let w = 7.0 + 15.0 * active_t;
+        let alpha = 0.30 + 0.66 * active_t;
+        let fill = if dark {
+            Color::from_rgba(1.0, 1.0, 1.0, alpha)
+        } else {
+            Color::from_rgba(0.10, 0.12, 0.16, alpha)
+        };
+        let dot = container(widget::Space::new())
+            .width(w)
+            .height(7.0)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(fill.into()),
+                border: Border { radius: 3.5.into(), ..Default::default() },
+                ..Default::default()
+            })));
+        let hit = mouse_area(
+            container(dot)
+                .padding([7.0, 4.0])
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .interaction(mouse::Interaction::Pointer)
+        .on_press(on_select(i));
+        dots.push(hit.into());
+    }
+
+    let pill_bg = if dark {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.22)
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.38)
+    };
+    let pill_edge = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+    } else {
+        Color::from_rgba(0.08, 0.10, 0.16, 0.10)
+    };
+    container(row(dots).spacing(2).align_y(Alignment::Center))
+        .padding([0.0, 10.0])
+        .height(26.0)
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(pill_bg.into()),
+            border: Border { radius: 13.0.into(), width: 1.0, color: pill_edge },
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// Renders a subtle frosted glass left/right page navigation chevron button.
+pub fn chevron_button<'a, M: Clone + 'a>(
+    is_next: bool,
+    hovered: bool,
+    dark: bool,
+    on_press: M,
+    on_enter: M,
+    on_exit: M,
+) -> Element<'a, M> {
+    let icon = if is_next {
+        ICON_CHEVRON_RIGHT.clone()
+    } else {
+        ICON_CHEVRON_LEFT.clone()
+    };
+    let bg = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.20 } else { 0.08 })
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.72 } else { 0.36 })
+    };
+    let edge = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.26 } else { 0.10 })
+    } else {
+        Color::from_rgba(0.08, 0.10, 0.16, if hovered { 0.18 } else { 0.08 })
+    };
+    let fg = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.96 } else { 0.52 })
+    } else {
+        Color::from_rgba(0.08, 0.10, 0.16, if hovered { 0.90 } else { 0.45 })
+    };
+    let sh = Color::from_rgba(0.0, 0.0, 0.0, if hovered { 0.24 } else { 0.0 });
+
+    let btn = container(
+        svg(icon)
+            .width(20)
+            .height(20)
+            .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(fg) }))),
+    )
+    .width(40.0)
+    .height(40.0)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        background: Some(bg.into()),
+        border: Border { radius: 20.0.into(), width: 1.0, color: edge },
+        shadow: Shadow { color: sh, offset: Vector::new(0.0, 4.0), blur_radius: 12.0 },
+        ..Default::default()
+    })));
+
+    mouse_area(btn)
+        .interaction(mouse::Interaction::Pointer)
+        .on_enter(on_enter)
+        .on_exit(on_exit)
+        .on_press(on_press)
+        .into()
+}

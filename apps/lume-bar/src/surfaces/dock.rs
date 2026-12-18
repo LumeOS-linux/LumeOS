@@ -626,9 +626,21 @@ impl Dock {
             .and_then(|p| self.layout_now(up).at(self.axis_coord(&up.output, p)))
     }
 
+    fn build_apps(&mut self, st: &hypr::State) {
+        let mut apps = core::apps(&st.clients, &self.favorites, &mut self.order, &self.index);
+        if self.cfg.show_launchpad {
+            apps.insert(0, core::launchpad_app());
+        }
+        self.apps = apps;
+    }
+
+    fn lp_offset(&self) -> usize {
+        usize::from(self.apps.first().is_some_and(|a| a.key == core::LAUNCHPAD_KEY))
+    }
+
     /// The apps as Hyprland is now; the task draws the icons not had yet.
     fn rebuild(&mut self, st: &hypr::State) -> Task<Msg> {
-        self.apps = core::apps(&st.clients, &self.favorites, &mut self.order, &self.index);
+        self.build_apps(st);
         self.publish_dock_targets(st);
         let scale = st.monitors.iter().map(|m| m.scale as f32).fold(1.0, f32::max);
         let px = (self.icon_size() * (1.0 + self.magnify_scale()) * scale).ceil().max(48.0) as u32;
@@ -1188,7 +1200,7 @@ impl Overlay for Dock {
             self.thumbs.retain(|addr, _| st.clients.iter().any(|c| c.address == *addr));
             if self.up.is_none() {
                 self.favorites = core::favorites();
-                self.apps = core::apps(&st.clients, &self.favorites, &mut self.order, &self.index);
+                self.build_apps(st);
                 self.publish_dock_targets(st);
                 if self.icons.is_empty() && !self.apps.is_empty() {
                     self.rebuild(st)
@@ -1247,14 +1259,14 @@ impl Overlay for Dock {
                 if let Some((i, start)) = up.press
                     && up.drag.is_none()
                     && (axis_p - start).abs() > DRAG_AT
-                    && self.apps.get(i).is_some_and(|a| a.pinned)
+                    && self.apps.get(i).is_some_and(|a| a.pinned && a.key != core::LAUNCHPAD_KEY)
                 {
                     up.drag = Some(Drag { from: i, to: i });
                     up.peek = None;
                     up.magnify = false;
                 }
                 if self.up.as_ref().is_some_and(|u| u.drag.is_some()) {
-                    let to = self.layout(&output, None).drop_at(axis_p, self.pinned());
+                    let to = self.layout(&output, None).drop_at(axis_p, self.pinned()).max(self.lp_offset());
                     if let Some(drag) = self.up.as_mut().and_then(|u| u.drag.as_mut()) {
                         drag.to = to;
                     }
@@ -1412,8 +1424,9 @@ impl Overlay for Dock {
                 let Some(up) = self.up.as_mut() else { return Task::none() };
                 let (press, drag) = (up.press.take(), up.drag.take());
                 if let Some(Drag { from, to }) = drag {
-                    if from != to {
-                        let keys = core::moved(&self.favorites, from, to);
+                    let off = self.lp_offset();
+                    if from != to && from >= off && to >= off {
+                        let keys = core::moved(&self.favorites, from - off, to - off);
                         return self.set_favorites(keys, &cx.shared.sv.hypr);
                     }
                 } else if let Some((i, _)) = press {
@@ -1543,6 +1556,9 @@ impl Overlay for Dock {
             }
             Msg::Pin(key) => {
                 self.close_menu();
+                if key == core::LAUNCHPAD_KEY {
+                    return Task::none();
+                }
                 let mut keys = self.favorites.clone();
                 match keys.iter().position(|k| *k == key) {
                     Some(i) => {

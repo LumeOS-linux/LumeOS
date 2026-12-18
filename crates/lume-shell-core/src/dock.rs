@@ -306,6 +306,8 @@ pub struct DockConfig {
     pub edge_dwell_ms: u32,
     /// Edge resistance feel inside the Dock trigger zone.
     pub edge_barrier: EdgeBarrier,
+    /// Show the built-in Launchpad (all-apps horizontal grid) icon in the Dock.
+    pub show_launchpad: bool,
 }
 
 impl Default for DockConfig {
@@ -330,7 +332,8 @@ impl Default for DockConfig {
             edge_handle_b: 70.0,
             edge_dock_inside: true,
             edge_dwell_ms: 80,
-            edge_barrier: EdgeBarrier::Firm,
+            edge_barrier: EdgeBarrier::Soft,
+            show_launchpad: true,
         }
     }
 }
@@ -375,6 +378,7 @@ impl DockConfig {
             edge_dock_inside: s.bool("dock_edge_dock_inside", d.edge_dock_inside),
             edge_dwell_ms: (s.f64("dock_edge_dwell_ms", f64::from(d.edge_dwell_ms)) as u32).clamp(30, 260),
             edge_barrier: EdgeBarrier::from_key(s.str("dock_edge_barrier", d.edge_barrier.as_key())),
+            show_launchpad: s.bool("dock_show_launchpad", d.show_launchpad),
         }
     }
 }
@@ -682,9 +686,34 @@ pub fn click_with(app: &App, click_minimize: bool) -> Click {
     }
 }
 
+/// Synthetic key for the built-in Launchpad tile pinned at the start of the Dock.
+pub const LAUNCHPAD_KEY: &str = "org.lumeos.launchpad";
+
+/// Returns the synthetic Launchpad Dock entry.
+pub fn launchpad_app() -> App {
+    App {
+        key: LAUNCHPAD_KEY.into(),
+        class: "org.lumeos.Launchpad".into(),
+        name: "Launchpad".into(),
+        entry: None,
+        windows: Vec::new(),
+        pinned: true,
+    }
+}
+
 /// Starts the app (again: a new window, for the apps that open one). Through
 /// Hyprland: a child of the bar's would end with the bar's service.
 pub async fn launch(app: &App) {
+    if app.key == LAUNCHPAD_KEY {
+        let bin = std::env::var("HOME")
+            .ok()
+            .map(|h| std::path::PathBuf::from(h).join(".local/bin/lume-launchpad"))
+            .filter(|p| p.is_file())
+            .map(|p| format!("{} toggle", p.display()))
+            .unwrap_or_else(|| "lume-launchpad toggle".to_string());
+        hypr::dispatch(&format!("hl.dsp.exec_cmd({})", lua_str(&bin))).await;
+        return;
+    }
     let command = match &app.entry {
         Some(e) => clean_exec(&e.exec),
         None => app.key.clone(),
