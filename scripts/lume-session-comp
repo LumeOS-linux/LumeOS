@@ -84,6 +84,9 @@ fi
 if command -v lume-launcherd >/dev/null 2>&1; then
     lume-launcherd serve >"$LOGDIR/launcherd.log" 2>&1 &
 fi
+if command -v lume-launcher-ui >/dev/null 2>&1; then
+    lume-launcher-ui >"$LOGDIR/launcher-ui.log" 2>&1 &
+fi
 if command -v lume-bar >/dev/null 2>&1; then
     lume-bar >"$LOGDIR/bar.log" 2>&1 &
 fi
