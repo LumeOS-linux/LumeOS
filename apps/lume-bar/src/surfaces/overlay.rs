@@ -19,7 +19,7 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_anchor, set_input_zone,
     set_keyboard_interactivity, set_margin, set_size,
 };
-use cosmic::iced::{Limits, Rectangle, Subscription, window};
+use cosmic::iced::{Limits, Point, Rectangle, Size, Subscription, window};
 
 use super::{Event, Shared, chain};
 use crate::{Message, WlOutput};
@@ -252,6 +252,76 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
         }
         chain(tasks)
     }
+}
+
+/// Approximates a rounded rectangle as a compact list of axis-aligned
+/// rectangles strictly inside its rounded border so `ext-background-effect-v1`
+/// (`wl_region`) never leaks blurred square corners outside rounded glass pills.
+pub(super) fn rounded_blur_rects(rect: Rectangle, radius: f32) -> Vec<Rectangle> {
+    // Inset slightly so anti-aliased border edges never bleed blur outside.
+    const INSET: f32 = 1.5;
+    let x0 = rect.x + INSET;
+    let y0 = rect.y + INSET;
+    let w = rect.width - 2.0 * INSET;
+    let h = rect.height - 2.0 * INSET;
+    if w < 2.0 || h < 2.0 {
+        return Vec::new();
+    }
+    let r = (radius - INSET).clamp(0.0, (w * 0.5).min(h * 0.5));
+    if r < 2.0 {
+        return vec![Rectangle::new(Point::new(x0.ceil(), y0.ceil()), Size::new((w - 1.0).max(1.0), (h - 1.0).max(1.0)))];
+    }
+
+    let mut out = Vec::new();
+    let step = 2.0_f32;
+    let r_ceil = r.ceil();
+
+    // Top rounded cap (2 px horizontal bands strictly inside the arc).
+    let mut band_y = 0.0_f32;
+    while band_y < r_ceil {
+        let band_h = step.min(r_ceil - band_y);
+        // Evaluate at the outer edge (top of band) so the whole strip stays inside the arc.
+        let dy = (r - band_y).clamp(0.0, r);
+        let dx = (r - (r * r - dy * dy).max(0.0).sqrt()).ceil();
+        let rw = (w - 2.0 * dx).floor();
+        if rw >= 2.0 {
+            out.push(Rectangle::new(
+                Point::new((x0 + dx).round(), (y0 + band_y).round()),
+                Size::new(rw, band_h.ceil()),
+            ));
+        }
+        band_y += step;
+    }
+
+    // Center straight body.
+    let mid_y = (y0 + r_ceil).round();
+    let mid_bottom = (y0 + h - r_ceil).round();
+    if mid_bottom > mid_y {
+        out.push(Rectangle::new(
+            Point::new(x0.round(), mid_y),
+            Size::new(w.floor(), mid_bottom - mid_y),
+        ));
+    }
+
+    // Bottom rounded cap (mirrored, evaluating at the outer bottom edge of each band).
+    let mut band_y = 0.0_f32;
+    while band_y < r_ceil {
+        let band_h = step.min(r_ceil - band_y);
+        let dist_from_bottom = band_y;
+        let dy = (r - dist_from_bottom).clamp(0.0, r);
+        let dx = (r - (r * r - dy * dy).max(0.0).sqrt()).ceil();
+        let rw = (w - 2.0 * dx).floor();
+        if rw >= 2.0 {
+            let sy = (y0 + h - band_y - band_h).round();
+            out.push(Rectangle::new(
+                Point::new((x0 + dx).round(), sy),
+                Size::new(rw, band_h.ceil()),
+            ));
+        }
+        band_y += step;
+    }
+
+    out
 }
 
 /// Lifts an overlay's task into the bar's.

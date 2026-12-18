@@ -217,13 +217,52 @@ async fn capture(run: &Run, serial: u64) {
     let dir = dir.to_string_lossy();
     let fs = flashshot();
     let fs = fs.to_string_lossy();
+    let is_lume_comp = lume_shell_core::hypr::is_lume_comp();
     match act {
         Act::Region => {
-            let out = output(run, &fs, &["-m", "region", "--silent", "-o", &dir]).await;
+            let out = if is_lume_comp {
+                // On lume-comp with mixed fractional scaling (e.g. 1.5x + 1.0x),
+                // `slurp` + `grim -g` honors `xdg_output` logical coordinates
+                // pixel-accurately, whereas Hyprland-tuned `flashshot` can
+                // offset the crop rectangle.
+                sh(
+                    run,
+                    r#"mkdir -p "$1"
+                       g=$(slurp -d) || exit $?
+                       f="$1/$(date +%Y-%m-%d-%H%M%S).png"
+                       grim -g "$g" "$f" || exit $?
+                       wl-copy --type image/png < "$f" >/dev/null 2>&1 || true
+                       printf '%s\n' "$f""#,
+                    &[&dir],
+                )
+                .await
+            } else {
+                output(run, &fs, &["-m", "region", "--silent", "-o", &dir]).await
+            };
             report_image(act, out).await;
         }
         Act::Annotate => {
-            let out = output(run, &fs, &["-m", "region", "--edit", "--silent", "-o", &dir]).await;
+            let out = if is_lume_comp {
+                let tmp = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())
+                    + &format!("/lume-shot-ann-{}-{serial}.png", std::process::id());
+                let captured = sh(
+                    run,
+                    r#"g=$(slurp -d) || exit $?
+                       grim -g "$g" "$1" || exit $?
+                       printf '%s\n' "$1""#,
+                    &[&tmp],
+                )
+                .await;
+                let res = if captured.is_some() {
+                    output(run, &fs, &["-i", &tmp, "--silent", "-o", &dir]).await
+                } else {
+                    None
+                };
+                let _ = std::fs::remove_file(&tmp);
+                res
+            } else {
+                output(run, &fs, &["-m", "region", "--edit", "--silent", "-o", &dir]).await
+            };
             report_image(act, out).await;
         }
         Act::Clipboard => {

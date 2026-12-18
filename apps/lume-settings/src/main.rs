@@ -640,16 +640,10 @@ impl App {
         let inner = widget::row::with_children(vec![avatar.into(), names.into(), chev.into()])
             .spacing(10)
             .align_y(Alignment::Center);
-        let blur_on = self.ctx.store.bool("blur_enabled", false);
-        let bg = if blur_on {
-            if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.58)
-            }
-        } else {
-            look.card_bg
-        };
+        // Window uses `transparent: false` (opaque swapchain), so sidebar
+        // controls must remain fully opaque (`alpha = 1.0`) to avoid exposing
+        // cycling uninitialized swapchain buffers (flicker).
+        let bg = look.card_bg;
         let edge = look.card_edge;
         let card = widget::container(inner)
             .width(Length::Fill)
@@ -697,16 +691,7 @@ impl App {
                     .on_press(Message::Query(String::new())),
             );
         }
-        let blur_on = self.ctx.store.bool("blur_enabled", false);
-        let bg = if blur_on {
-            if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
-            } else {
-                Color::from_rgba(0.059, 0.090, 0.165, 0.07)
-            }
-        } else {
-            look.sidebar_search
-        };
+        let bg = look.sidebar_search;
         let edge = look.card_edge;
         let capsule = widget::container(row)
             .height(SEARCH_H)
@@ -765,17 +750,10 @@ impl App {
                 nav = nav.push(self.sidebar_item(item));
             }
         }
-        // Full-bleed straight Sequoia/LumeOS frosted glass sidebar with a crisp 1 px right divider.
-        let blur_on = self.ctx.store.bool("blur_enabled", false);
-        let sidebar_alpha = if blur_on {
-            // Subtle frost: noticeably more opaque than floating shell popups
-            // (0.86..=0.94) so the sidebar stays crisp and legible over any window.
-            let base = self.ctx.store.f64("shell_opacity", 0.93) as f32;
-            (0.86 + (base - 0.50).clamp(0.0, 0.50) * 0.16).clamp(0.86, 0.94)
-        } else {
-            1.0
-        };
-        let bg = Color { a: sidebar_alpha, ..look.sidebar_bg };
+        // Keep the sidebar fully opaque (`alpha = 1.0`) while the window uses
+        // `transparent: false` (opaque swapchain) so `wgpu` never blends
+        // semi-transparent pixels over cycling swapchain garbage.
+        let bg = Color { a: 1.0, ..look.sidebar_bg };
 
         let list = lume_ui::shell::fast_wheel::fast_wheel(
             widget::container(nav).padding([4.0, NAV_PAD_X, 12.0, NAV_PAD_X]).width(Length::Fill),

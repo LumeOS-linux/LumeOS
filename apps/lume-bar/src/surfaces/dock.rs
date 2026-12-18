@@ -1140,7 +1140,7 @@ impl Overlay for Dock {
     }
 
     fn blur_region(&self, output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
-        let Some(up) = self.up.as_ref().filter(|u| u.output == output && !u.hiding) else {
+        let Some(up) = self.up.as_ref().filter(|u| u.output == output && !u.hiding && u.slide.value() > 0.85) else {
             return Some(Vec::new());
         };
         let l = self.layout_now(up);
@@ -1164,9 +1164,9 @@ impl Overlay for Dock {
                 )
             }
         };
-        let mut rects = vec![plate];
+        let mut rects = super::overlay::rounded_blur_rects(plate, PLATE_RADIUS);
         if let Some((_, _, _, card)) = self.peek(up) {
-            rects.push(card);
+            rects.extend(super::overlay::rounded_blur_rects(card, 16.0));
         }
         Some(rects)
     }

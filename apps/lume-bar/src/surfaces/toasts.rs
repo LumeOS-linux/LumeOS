@@ -179,7 +179,40 @@ impl Overlay for Toasts {
     }
 
     fn blur_region(&self, output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
-        Some(self.input(output))
+        let now = Instant::now();
+        let keys = self.keys_on(output);
+        let mut y = self.top(output);
+        let mut out = Vec::new();
+        let card_x = BLEED + CLOSE_OVERHANG;
+        let card_w = self.card_w;
+        if keys.len() > 1 && !self.deck_expanded {
+            if let Some(key) = keys.first()
+                && let Some((t, latest)) = self.toast_of(key)
+            {
+                let reveal = self.reveal(t, now);
+                if reveal > 0.15 {
+                    let inner_h = pill::card_inner_height(latest) * reveal;
+                    let rect = Rectangle::new(Point::new(card_x, y + CLOSE_OVERHANG), Size::new(card_w, inner_h));
+                    out.extend(super::overlay::rounded_blur_rects(rect, pill::RADIUS));
+                }
+            }
+            return Some(out);
+        }
+        if keys.len() > 1 && self.deck_expanded {
+            y += 26.0 + 6.0;
+        }
+        for key in keys {
+            let Some((t, _)) = self.toast_of(&key) else { continue };
+            let reveal = self.reveal(t, now);
+            let body = self.body_h(&key, t, now);
+            if reveal > 0.15 {
+                let inner_h = (body - CLOSE_OVERHANG).max(0.0) * reveal;
+                let rect = Rectangle::new(Point::new(card_x, y + CLOSE_OVERHANG), Size::new(card_w, inner_h));
+                out.extend(super::overlay::rounded_blur_rects(rect, pill::RADIUS));
+            }
+            y += (body + 2.0 + GAP) * reveal;
+        }
+        Some(out)
     }
 
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
