@@ -36,11 +36,9 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
             title: "WINDOW MANAGEMENT".to_string(),
             binds: vec![
                 bind("Super + Q", "Close focused window", false),
-                bind("Alt + F4", "Close focused window", false),
                 bind("Super + F", "Toggle fullscreen", false),
                 bind("Super + M", "Toggle maximize", false),
                 bind("Super + V", "Toggle floating window", false),
-                bind("Super + Alt + Space", "Toggle floating window", false),
                 bind("Alt + Tab", "Focus next window", false),
                 bind("Alt + Shift + Tab", "Focus previous window", false),
             ],
@@ -62,10 +60,23 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
                 bind("Super + E", "Open Files", false),
                 bind("Super + C", "Open Calculator", false),
                 bind("Super + ,", "Open Settings", false),
+                bind("Super + N", "Toggle Notifications", false),
+                bind("Super + Shift + V", "Toggle Clipboard History", false),
+                bind("Super + .", "Toggle Emoji Picker", false),
+                bind("Super + Shift + T", "Toggle Light / Dark Theme", false),
                 bind("Super + L", "Lock session", false),
-                bind("Super + Shift + S", "Take screenshot", false),
-                bind("Print", "Take screenshot", false),
                 bind("Super + Shift + E", "Exit LumeOS session", false),
+            ],
+        },
+        BindGroup {
+            title: "UTILITIES".to_string(),
+            binds: vec![
+                bind("Super + Shift + S", "Screenshot (region)", false),
+                bind("Super + Shift + X", "Annotate screenshot", false),
+                bind("Super + Ctrl + S", "Annotate clipboard image", false),
+                bind("Super + Alt + S", "OCR text from region", false),
+                bind("Super + Shift + C", "Color picker", false),
+                bind("Super + Shift + G", "Record screen region", false),
             ],
         },
         BindGroup {
@@ -524,8 +535,14 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
     #[test]
     fn lume_comp_defaults_are_populated() {
         let groups = lume_comp_defaults();
-        assert_eq!(groups.len(), 4);
+        assert_eq!(groups.len(), 5);
         assert!(groups.iter().all(|g| !g.binds.is_empty()));
         assert!(groups.iter().any(|g| g.binds.iter().any(|b| b.keys == "Super + Space")));
+        let mut actions = std::collections::HashSet::new();
+        let mut keys = std::collections::HashSet::new();
+        for b in groups.iter().flat_map(|g| &g.binds) {
+            assert!(actions.insert(b.action.to_lowercase()), "duplicate action: {}", b.action);
+            assert!(keys.insert(b.keys.to_lowercase()), "duplicate keys: {}", b.keys);
+        }
     }
 }
