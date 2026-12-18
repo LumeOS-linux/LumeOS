@@ -1136,11 +1136,36 @@ impl Overlay for Dock {
         self.zones(up)
     }
 
-    fn blur_region(&self, output: &str, geometry: Geometry) -> Option<Vec<Rectangle>> {
-        if !self.up.as_ref().is_some_and(|u| u.output == output) {
+    fn blur_region(&self, output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
+        let Some(up) = self.up.as_ref().filter(|u| u.output == output && !u.hiding) else {
             return Some(Vec::new());
+        };
+        let l = self.layout_now(up);
+        let plate = match self.position(output) {
+            core::DockPosition::Bottom => {
+                let layer_h = self.layer_h();
+                Rectangle::new(
+                    Point::new(l.x, (layer_h - BOTTOM - self.plate_h()).max(0.0)),
+                    Size::new(l.width.max(1.0), self.plate_h()),
+                )
+            }
+            core::DockPosition::Left => Rectangle::new(
+                Point::new(BOTTOM, l.x),
+                Size::new(self.plate_h(), l.width.max(1.0)),
+            ),
+            core::DockPosition::Right => {
+                let layer_w = self.sidebar_layer_w(output);
+                Rectangle::new(
+                    Point::new((layer_w - BOTTOM - self.plate_h()).max(0.0), l.x),
+                    Size::new(self.plate_h(), l.width.max(1.0)),
+                )
+            }
+        };
+        let mut rects = vec![plate];
+        if let Some((_, _, _, card)) = self.peek(up) {
+            rects.push(card);
         }
-        Some(vec![Rectangle::new(Point::ORIGIN, Size::new(geometry.size.0 as f32, geometry.size.1 as f32))])
+        Some(rects)
     }
 
     fn animating(&self) -> bool {
