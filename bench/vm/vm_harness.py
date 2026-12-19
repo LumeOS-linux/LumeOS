@@ -1,0 +1,1242 @@
+#!/usr/bin/env python3
+"""bench/vm/vm_harness.py: runs all LumeOS benchmark scenes inside the lumeos-dev VM.
+
+Called by bench/run on the host over SSH. Sets up the dual-screen topology matching
+Gabriel's real setup (1920x1200@1.0 + 3840x2160@1.5), runs the requested scenes,
+emits one JSON document on stdout, and always restores the VM to its prior state.
+
+Each scene executes in two short phases:
+  1. Clean performance phase (no screen copy overhead): captures true compositor
+     frame_stats (frames, late, worst_ms, average_ms, pointer) and per-process CPU/frame.
+  2. Visual capture phase (ext_image_copy_capture_v1 on the active output): captures
+     edge jitter, input-to-first-frame presentation latency, and #e5e5e5 fill pixels.
+"""
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ALL_SCENES = [
+    "dock",
+    "island",
+    "popover",
+    "launcher",
+    "tiling",
+    "drag",
+    "resize_fast",
+    "resize_chromium",
+    "workspace_switch",
+]
+
+GABRIEL_OUTPUTS_RON = """(
+    config: {
+        [
+            (
+                connector: "Virtual-1",
+                make: "Red Hat, Inc.",
+                model: "QEMU Monitor",
+            ),
+            (
+                connector: "Virtual-2",
+                make: "Unknown",
+                model: "Unknown",
+            ),
+        ]: [
+            (
+                mode: ((3840, 2160), Some(60000)),
+                vrr: r#false,
+                scale: 1.5,
+                transform: Normal,
+                position: (1920, 0),
+                enabled: r#true,
+                xwayland_primary: true,
+            ),
+            (
+                mode: ((1920, 1200), Some(59885)),
+                vrr: r#false,
+                scale: 1.0,
+                transform: Normal,
+                position: (0, 0),
+                enabled: r#true,
+                xwayland_primary: false,
+            ),
+        ],
+    },
+)
+"""
+
+GABRIEL_MOTION_JSON = json.dumps(
+    {
+        "enabled": True,
+        "global_speed": 1.0,
+        "open": {"style": "popin 92%", "dur_ms": 250, "pts": [0.29, 0.92, 0.61, 1.08]},
+        "spring": {"settle_ms": 220.0, "bounce_pct": 0.5},
+        "genie": {"style": "genie", "duration_ms": 310, "curve": 0.95, "grid": 16},
+    }
+)
+
+
+def now_ms() -> float:
+    return time.monotonic() * 1000.0
+
+
+def find_pids_canonical(aliases: dict[str, str], extra: set[str]) -> dict[str, set[int]]:
+    """Map canonical process names to unique PID sets (never double-count a PID)."""
+    targets = {"lume-comp", "lume-bar"} | set(aliases.values()) | {aliases.get(n, n) for n in extra}
+    out: dict[str, set[int]] = {n: set() for n in targets}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            comm = Path(f"/proc/{entry}/comm").read_text().strip()
+        except OSError:
+            continue
+        pid = int(entry)
+        canon = aliases.get(comm)
+        if canon is None:
+            if comm in targets:
+                canon = comm
+            elif comm.startswith("bar-") and "lume-bar" in targets:
+                canon = "lume-bar"
+            elif comm.startswith("comp-") and "lume-comp" in targets:
+                canon = "lume-comp"
+            elif comm.startswith("chrom") and "chromium" in targets:
+                canon = "chromium"
+        if canon and canon in out:
+            out[canon].add(pid)
+    return out
+
+
+def read_proc_cpu_ms(pid: int) -> float:
+    """Read total CPU runtime in ms for all threads of a PID (nanosecond schedstat)."""
+    total_ns = 0
+    task_dir = f"/proc/{pid}/task"
+    try:
+        tids = os.listdir(task_dir)
+    except OSError:
+        return 0.0
+    used_schedstat = False
+    for tid in tids:
+        try:
+            parts = Path(f"{task_dir}/{tid}/schedstat").read_text().split()
+            total_ns += int(parts[0])
+            used_schedstat = True
+        except (OSError, IndexError, ValueError):
+            pass
+    if used_schedstat:
+        return total_ns / 1e6
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        ticks_hz = os.sysconf("SC_CLK_TCK")
+        return (int(fields[11]) + int(fields[12])) * 1000.0 / ticks_hz
+    except (OSError, IndexError, ValueError):
+        return 0.0
+
+
+def snapshot_cpu_ms(aliases: dict[str, str], extra: set[str]) -> dict[str, float]:
+    pids_map = find_pids_canonical(aliases, extra)
+    return {name: sum(read_proc_cpu_ms(p) for p in pids) for name, pids in pids_map.items()}
+
+
+def diff_cpu_ms(before: dict[str, float], after: dict[str, float]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    total = 0.0
+    for name in sorted(set(before) | set(after)):
+        d = max(0.0, after.get(name, 0.0) - before.get(name, 0.0))
+        if d > 0.0 or name in ("lume-comp", "lume-bar"):
+            out[name] = round(d, 3)
+            total += d
+    out["total"] = round(total, 3)
+    return out
+
+
+def parse_frame_log(
+    log_path: str,
+    input_marks_ms: list[float],
+    prefer_rgb: bool,
+    diff_threshold: int = 200,
+) -> dict:
+    frames = []
+    header = ""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("#"):
+                    if not header:
+                        header = line
+                    continue
+                parts = line.split()
+                if len(parts) < 9:
+                    continue
+                idx = int(parts[0])
+                pres_ms = float(parts[1])
+                recv_ms = float(parts[2])
+                rgbs = []
+                for c in range(3):
+                    tok = parts[3 + c]
+                    if tok == "-":
+                        rgbs.append(None)
+                    else:
+                        vals = [int(x) for x in tok.split(",")]
+                        rgbs.append((vals[0], vals[1], vals[0] + vals[2], vals[1] + vals[3]))
+                dtok = parts[6]
+                dbox = None
+                if dtok != "-":
+                    dv = [int(x) for x in dtok.split(",")]
+                    dbox = (dv[0], dv[1], dv[0] + dv[2], dv[1] + dv[3])
+                diff_px = int(parts[7][1:])
+                fill_px = int(parts[8][1:])
+                frames.append(
+                    {
+                        "n": idx,
+                        "pres_ms": pres_ms,
+                        "recv_ms": recv_ms,
+                        "rgbs": rgbs,
+                        "dbox": dbox,
+                        "diff_px": diff_px,
+                        "fill_px": fill_px,
+                    }
+                )
+    except OSError:
+        pass
+
+    def box_jitter(series_list: list[list[tuple[int, int, int, int] | None]]) -> dict:
+        acc: list[int] = []
+        reversals = 0
+        for boxes in series_list:
+            for edge in range(4):
+                xs = [None if b is None else b[edge] for b in boxes]
+                for i in range(1, len(xs) - 1):
+                    a, b, c = xs[i - 1], xs[i], xs[i + 1]
+                    if a is None or b is None or c is None:
+                        continue
+                    s0, s1 = b - a, c - b
+                    if s0 != 0 or s1 != 0:
+                        acc.append(abs(s1 - s0))
+                    if s0 * s1 < 0:
+                        reversals += 1
+        acc.sort()
+        n = len(acc)
+        return {
+            "mean_px": round(sum(acc) / n, 3) if n else 0.0,
+            "p95_px": float(acc[int(n * 0.95)]) if n else 0.0,
+            "max_px": float(acc[-1]) if n else 0.0,
+            "reversals": reversals,
+            "samples": n,
+        }
+
+    rgb_series = [[f["rgbs"][c] for f in frames] for c in range(3)]
+    rgb_has_data = any(any(b is not None for b in s) for s in rgb_series)
+    if prefer_rgb and rgb_has_data:
+        jitter = box_jitter(rgb_series)
+        jitter["source"] = "rgb"
+    else:
+        jitter = box_jitter([[f["dbox"] for f in frames]])
+        jitter["source"] = "diff_bbox"
+
+    # Input-to-first-frame latency: prefer presentation timestamp (excludes SHM copy delay).
+    latencies: list[float] = []
+    for t_in in input_marks_ms:
+        for f in frames:
+            if f["diff_px"] < diff_threshold:
+                continue
+            dt_pres = f["pres_ms"] - t_in
+            dt_recv = f["recv_ms"] - t_in
+            if 0.0 <= dt_pres <= 1000.0:
+                latencies.append(dt_pres)
+                break
+            if 0.0 <= dt_recv <= 1000.0:
+                latencies.append(dt_recv)
+                break
+    latency_ms = round(statistics.median(latencies), 2) if latencies else None
+
+    fills = [f["fill_px"] for f in frames]
+    max_fill = max(fills) if fills else 0
+    total_fill = sum(fills)
+    frames_with_fill = sum(1 for v in fills if v > 3000)
+
+    dts = [
+        frames[i]["pres_ms"] - frames[i - 1]["pres_ms"]
+        for i in range(1, len(frames))
+        if frames[i]["pres_ms"] > frames[i - 1]["pres_ms"]
+    ]
+    cap_late = sum(1 for dt in dts if dt > 25.0)
+    cap_worst = round(max(dts), 2) if dts else 0.0
+    cap_avg = round(sum(dts) / len(dts), 2) if dts else 0.0
+
+    return {
+        "header": header,
+        "captured_frames": len(frames),
+        "jitter": jitter,
+        "input_to_first_frame_ms": latency_ms,
+        "input_latencies_ms": [round(x, 2) for x in latencies],
+        "fill_color_pixels": {
+            "max_frame_px": int(max_fill),
+            "total_px": int(total_fill),
+            "frames_with_fill": int(frames_with_fill),
+        },
+        "capture_timing": {
+            "frames": len(frames),
+            "late": cap_late,
+            "worst_ms": cap_worst,
+            "average_ms": cap_avg,
+        },
+    }
+
+
+class MouseClient:
+    def __init__(self, script_path: str):
+        self.proc = subprocess.Popen(
+            ["sudo", "python3", script_path, "--serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        line = self.proc.stdout.readline()
+        if not line:
+            err = self.proc.stderr.read()
+            raise RuntimeError(f"uinput_mouse failed to start: {err}")
+        info = json.loads(line)
+        if not info.get("ready"):
+            raise RuntimeError(f"uinput_mouse not ready: {info}")
+
+    def send(self, payload: dict) -> dict:
+        assert self.proc.stdin and self.proc.stdout
+        self.proc.stdin.write(json.dumps(payload) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("uinput_mouse closed unexpectedly")
+        return json.loads(line)
+
+    def close(self) -> None:
+        try:
+            self.send({"op": "quit"})
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=2)
+        except Exception:
+            self.proc.kill()
+
+
+class VmHarness:
+    def __init__(self, args: argparse.Namespace):
+        self.work_dir = Path(args.work_dir)
+        self.bar_bin = args.bar
+        self.comp_bin = args.comp
+        self.launcher_bin = args.launcher or str(Path.home() / ".local/bin/lume-launcher-ui")
+        self.scenes = args.scenes.split(",") if args.scenes else list(ALL_SCENES)
+        self.backup_dir = self.work_dir / "backup"
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        self.env: dict[str, str] = {}
+        self.sock_path: str = ""
+        self.mouse: MouseClient | None = None
+        self.bg_proc: subprocess.Popen | None = None
+        self.out_4k: dict = {}
+        self.out_1080: dict = {}
+        self.comp_log = Path("/tmp/lume-comp-tty1.log")
+        self.comp_log_offset = 0
+        self.bar_log = self.work_dir / "bar.log"
+
+        # Process comm names (kernel truncates comm to 15 bytes).
+        self.comp_comm = os.path.basename(self.comp_bin)[:15]
+        self.bar_comm = os.path.basename(self.bar_bin)[:15]
+        self.launcher_comm = os.path.basename(self.launcher_bin)[:15]
+        self.comm_aliases = {
+            self.comp_comm: "lume-comp",
+            self.bar_comm: "lume-bar",
+            self.launcher_comm: "lume-launcher-ui",
+            "lume-launcher-u": "lume-launcher-ui",
+        }
+
+    def ipc(self, obj: dict, timeout: float = 3.0) -> dict:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(timeout)
+        s.connect(self.sock_path)
+        s.sendall((json.dumps(obj) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        return json.loads(buf.split(b"\n")[0])
+
+    def frame_stats(self) -> dict | None:
+        try:
+            res = self.ipc({"op": "frame_stats"})
+            if res.get("ok"):
+                return res
+        except Exception:
+            pass
+        return None
+
+    def snapshot(self) -> dict:
+        return self.ipc({"op": "snapshot"})["state"]
+
+    def wayland_env(self) -> dict[str, str]:
+        e = dict(os.environ)
+        for k in (
+            "XDG_RUNTIME_DIR",
+            "WAYLAND_DISPLAY",
+            "LUME_COMP_SOCK",
+            "WGPU_BACKEND",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_CURRENT_DESKTOP",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+        ):
+            if k in self.env:
+                e[k] = self.env[k]
+        return e
+
+    def kill_test_apps(self) -> None:
+        for proc_name in ("window", "page", "chromium", "foot"):
+            subprocess.run(["pkill", "-x", proc_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if self.env:
+            try:
+                subprocess.run(
+                    [self.launcher_bin, "quit"],
+                    env=self.wayland_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            except Exception:
+                pass
+        for name in (self.launcher_comm, "lume-launcher-u"):
+            subprocess.run(["pkill", "-x", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.2)
+
+    def read_bar_env(self) -> dict[str, str]:
+        pids = []
+        for cand in (self.bar_comm, "lume-bar"):
+            res = subprocess.run(["pgrep", "-x", cand], capture_output=True, text=True)
+            pids = res.stdout.strip().split()
+            if pids:
+                break
+        if not pids:
+            # Handle wrapper scripts that exec another cached bar-* binary.
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    if Path(f"/proc/{entry}/comm").read_text().strip().startswith("bar-"):
+                        pids.append(entry)
+                        break
+                except OSError:
+                    continue
+        if not pids:
+            raise RuntimeError("lume-bar process not found after session restart")
+        raw = Path(f"/proc/{pids[0]}/environ").read_bytes().decode("utf-8", errors="replace")
+        env = {}
+        for item in raw.split("\0"):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                env[k] = v
+        return env
+
+    def setup(self) -> None:
+        home = Path.home()
+        comp_link = home / ".local/bin/lume-comp"
+        bar_link = home / ".local/bin/lume-bar"
+        outputs_ron = home / ".local/state/cosmic-comp/outputs.ron"
+        motion_json = home / ".config/lumeos/motion.json"
+
+        # 1. Back up VM state so teardown always restores cleanly (never overwrite backup with our wrapper).
+        def backup_if_real(src: Path, dst: Path) -> None:
+            if not src.exists():
+                return
+            try:
+                head = src.read_bytes()[:64]
+                if b"# bench-wrapper" in head:
+                    return
+            except OSError:
+                return
+            shutil.copy2(src, dst)
+
+        backup_if_real(comp_link, self.backup_dir / "lume-comp.bak")
+        backup_if_real(bar_link, self.backup_dir / "lume-bar.bak")
+        if outputs_ron.exists() and not (self.backup_dir / "outputs.ron.bak").exists():
+            shutil.copy2(outputs_ron, self.backup_dir / "outputs.ron.bak")
+        if motion_json.exists() and not (self.backup_dir / "motion.json.bak").exists():
+            shutil.copy2(motion_json, self.backup_dir / "motion.json.bak")
+
+        # 2. Apply Gabriel's approved motion config and deterministic dual-screen outputs.ron
+        #    BEFORE restarting the session so lume-comp and lume-bar always anchor identically.
+        motion_json.parent.mkdir(parents=True, exist_ok=True)
+        motion_json.write_text(GABRIEL_MOTION_JSON)
+        outputs_ron.parent.mkdir(parents=True, exist_ok=True)
+        outputs_ron.write_text(GABRIEL_OUTPUTS_RON)
+
+        # 3. Enable Virtual-2 so both screens exist.
+        v2_status = glob.glob("/sys/class/drm/card*-Virtual-2/status")
+        if v2_status:
+            subprocess.run(["sudo", "tee", v2_status[0]], input=b"on\n", stdout=subprocess.DEVNULL, check=True)
+            subprocess.run(
+                ["sudo", "udevadm", "trigger", "--subsystem-match=drm", "--action=change"],
+                stdout=subprocess.DEVNULL,
+                check=True,
+            )
+            time.sleep(1.2)
+
+        # 4. Install temporary wrappers for BOTH lume-comp and lume-bar so the session
+        #    supervises the exact binaries under test (zero duplicate bar processes!).
+        comp_tmp = comp_link.with_name("lume-comp.bench-tmp")
+        comp_tmp.write_text(
+            "#!/usr/bin/env bash\n"
+            "# bench-wrapper\n"
+            "export COSMIC_SOFTWARE_OUTPUT_LIMITS=0\n"
+            f'exec "{self.comp_bin}" "$@"\n'
+        )
+        os.chmod(comp_tmp, 0o755)
+        os.replace(comp_tmp, comp_link)
+
+        self.bar_log.write_bytes(b"")
+        bar_tmp = bar_link.with_name("lume-bar.bench-tmp")
+        bar_tmp.write_text(
+            "#!/usr/bin/env bash\n"
+            "# bench-wrapper\n"
+            f'if [ $# -eq 0 ]; then exec "{self.bar_bin}" >>"{self.bar_log}" 2>&1; '
+            f'else exec "{self.bar_bin}" "$@"; fi\n'
+        )
+        os.chmod(bar_tmp, 0o755)
+        os.replace(bar_tmp, bar_link)
+
+        if self.comp_log.exists():
+            self.comp_log_offset = self.comp_log.stat().st_size
+
+        # Restart compositor cleanly, resetting systemd getty@tty1 burst limit so repeated
+        # alternating runs never hit start-limit-hit.
+        subprocess.run(["sudo", "systemctl", "reset-failed", "getty@tty1.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for name in (self.comp_comm, "lume-comp", self.bar_comm, "lume-bar"):
+            subprocess.run(["pkill", "-x", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.0)
+        subprocess.run(["sudo", "systemctl", "reset-failed", "getty@tty1.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["sudo", "systemctl", "restart", "getty@tty1.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(2.5)
+        for _ in range(40):
+            found = (
+                subprocess.run(["pgrep", "-x", self.bar_comm], stdout=subprocess.DEVNULL).returncode == 0
+                or subprocess.run(["pgrep", "-x", "lume-bar"], stdout=subprocess.DEVNULL).returncode == 0
+                or any(
+                    Path(f"/proc/{e}/comm").read_text().strip().startswith("bar-")
+                    for e in os.listdir("/proc")
+                    if e.isdigit() and Path(f"/proc/{e}/comm").exists()
+                )
+            )
+            if found:
+                break
+            time.sleep(0.25)
+        time.sleep(1.2)
+
+        self.env = self.read_bar_env()
+        self.sock_path = self.env["LUME_COMP_SOCK"]
+
+        # 5. Configure dual outputs matching Gabriel's screens:
+        #    Virtual-2: 1920x1200 @ scale 1.0 at (0, 0)
+        #    Virtual-1: 3840x2160 @ scale 1.5 at (1920, 0)
+        snap = self.snapshot()
+        specs = []
+        for o in snap["outputs"]:
+            if o["name"] == "Virtual-2":
+                hz = next(
+                    (m["refresh_mhz"] for m in o.get("modes", []) if m["width"] == 1920 and m["height"] == 1200),
+                    59885,
+                )
+                specs.append(
+                    {
+                        "name": "Virtual-2",
+                        "x": 0,
+                        "y": 0,
+                        "width": 1920,
+                        "height": 1200,
+                        "refresh_mhz": hz,
+                        "scale": 1.0,
+                        "transform": 0,
+                        "disabled": False,
+                    }
+                )
+            elif o["name"] == "Virtual-1":
+                hz = next(
+                    (m["refresh_mhz"] for m in o.get("modes", []) if m["width"] == 3840 and m["height"] == 2160),
+                    60000,
+                )
+                specs.append(
+                    {
+                        "name": "Virtual-1",
+                        "x": 1920,
+                        "y": 0,
+                        "width": 3840,
+                        "height": 2160,
+                        "refresh_mhz": hz,
+                        "scale": 1.5,
+                        "transform": 0,
+                        "disabled": False,
+                    }
+                )
+        res = self.ipc({"op": "action", "action": {"type": "set_outputs", "outputs": specs}})
+        if not res.get("ok"):
+            raise RuntimeError(f"set_outputs failed: {res}")
+        time.sleep(1.5)
+        self._update_output_geometry(self.snapshot()["outputs"])
+
+        # 6. Solid dark background so RGB and #e5e5e5 detection have zero false positives.
+        subprocess.run(["pkill", "-x", "foot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["pkill", "-x", "swaybg"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        swaybg = shutil.which("swaybg") or ("/tmp/g/swaybg" if os.path.exists("/tmp/g/swaybg") else None)
+        if swaybg:
+            self.bg_proc = subprocess.Popen(
+                [swaybg, "-m", "solid_color", "-c", "#202830"],
+                env=self.wayland_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            time.sleep(0.4)
+
+        # 7. Start persistent uinput helper and deterministically focus Virtual-1 (4K@1.5).
+        self.mouse = MouseClient(str(self.work_dir / "uinput_mouse.py"))
+        self.ensure_focus_virtual1()
+
+    def ensure_focus_virtual1(self) -> None:
+        """Ensure Virtual-1 (4K@1.5, at x=1920) is the focused output so uinput abs targets it."""
+        assert self.mouse
+        for attempt in range(5):
+            snap = self.snapshot()
+            if snap.get("focused_output") == "Virtual-1":
+                self.mouse.send({"op": "abs", "x": 0.5, "y": 0.5, "steps": 4, "step_ms": 8})
+                time.sleep(0.15)
+                if self.snapshot().get("focused_output") == "Virtual-1":
+                    return
+            # Push pointer far right via relative motion to cross from Virtual-2 (x=0..1920)
+            # into Virtual-1 (x=1920..4480), then click to lock output focus.
+            self.mouse.send({"op": "rel", "dx": 2800, "dy": 0, "steps": 14})
+            time.sleep(0.12)
+            self.mouse.send({"op": "btn", "button": "left", "down": True, "device": "rel"})
+            time.sleep(0.04)
+            self.mouse.send({"op": "btn", "button": "left", "down": False, "device": "rel"})
+            time.sleep(0.18)
+        snap = self.snapshot()
+        if snap.get("focused_output") != "Virtual-1":
+            raise RuntimeError(f"could not focus Virtual-1 (focused_output={snap.get('focused_output')})")
+
+    def _update_output_geometry(self, outputs: list[dict]) -> None:
+        for o in outputs:
+            o = dict(o)
+            o["lw"] = o["width"] / o["scale"]
+            o["lh"] = o["height"] / o["scale"]
+            if o["name"] == "Virtual-1":
+                self.out_4k = o
+            elif o["name"] == "Virtual-2":
+                self.out_1080 = o
+        if not self.out_4k and outputs:
+            o = dict(outputs[0])
+            o["lw"] = o["width"] / o["scale"]
+            o["lh"] = o["height"] / o["scale"]
+            self.out_4k = o
+
+    def logical_to_out4k_abs(self, lx: float, ly: float) -> tuple[float, float]:
+        """Convert logical coordinates on Virtual-1 into [0..1] uinput tablet coordinates."""
+        return (
+            (lx - self.out_4k["x"]) / max(self.out_4k["lw"], 1.0),
+            (ly - self.out_4k["y"]) / max(self.out_4k["lh"], 1.0),
+        )
+
+    def teardown(self) -> None:
+        if self.mouse:
+            self.mouse.close()
+            self.mouse = None
+        try:
+            self.kill_test_apps()
+        except Exception:
+            pass
+        if self.bg_proc:
+            try:
+                self.bg_proc.terminate()
+            except Exception:
+                pass
+        subprocess.run(["pkill", "-x", "swaybg"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        v2_status = glob.glob("/sys/class/drm/card*-Virtual-2/status")
+        if v2_status:
+            subprocess.run(["sudo", "tee", v2_status[0]], input=b"off\n", stdout=subprocess.DEVNULL)
+            subprocess.run(["sudo", "udevadm", "trigger", "--subsystem-match=drm", "--action=change"], stdout=subprocess.DEVNULL)
+            time.sleep(0.5)
+
+        home = Path.home()
+        if (self.backup_dir / "motion.json.bak").exists():
+            shutil.copy2(self.backup_dir / "motion.json.bak", home / ".config/lumeos/motion.json")
+            (self.backup_dir / "motion.json.bak").unlink(missing_ok=True)
+        if (self.backup_dir / "outputs.ron.bak").exists():
+            shutil.copy2(self.backup_dir / "outputs.ron.bak", home / ".local/state/cosmic-comp/outputs.ron")
+            (self.backup_dir / "outputs.ron.bak").unlink(missing_ok=True)
+        if (self.backup_dir / "lume-bar.bak").exists():
+            tmp = home / ".local/bin/lume-bar.restore"
+            shutil.copy2(self.backup_dir / "lume-bar.bak", tmp)
+            os.replace(tmp, home / ".local/bin/lume-bar")
+        if (self.backup_dir / "lume-comp.bak").exists():
+            tmp = home / ".local/bin/lume-comp.restore"
+            shutil.copy2(self.backup_dir / "lume-comp.bak", tmp)
+            os.replace(tmp, home / ".local/bin/lume-comp")
+        for name in (self.comp_comm, "lume-comp", self.bar_comm, "lume-bar"):
+            subprocess.run(["pkill", "-x", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.8)
+        subprocess.run(["sudo", "systemctl", "reset-failed", "getty@tty1.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["sudo", "systemctl", "restart", "getty@tty1.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.8)
+
+    def spawn_window(self, color_hex: str, delay_ms: int, title: str, w: int = 520, h: int = 380) -> subprocess.Popen:
+        return subprocess.Popen(
+            [str(self.work_dir / "window"), color_hex, str(delay_ms), title, str(w), str(h)],
+            env=self.wayland_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def wait_window(self, substr: str, timeout: float = 5.0) -> dict | None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for w in self.snapshot().get("windows", []):
+                cid = (w.get("class") or w.get("app_id") or "") + " " + (w.get("title") or "")
+                if substr in cid.lower():
+                    return w
+            time.sleep(0.1)
+        return None
+
+    def measure_scene(
+        self,
+        scene: str,
+        clean_fn,
+        visual_fn=None,
+        visual_sec: float = 1.6,
+        prefer_rgb: bool = False,
+        extra_procs: set[str] | None = None,
+        diff_threshold: int = 200,
+        capture_output: str | None = None,
+    ) -> dict:
+        extra = extra_procs or set()
+
+        # --- Phase 1: Clean performance measurement (no screen-copy overhead) ---
+        self.frame_stats()
+        cpu_before = snapshot_cpu_ms(self.comm_aliases, extra)
+        t_start = time.monotonic()
+        clean_fn()
+        elapsed_s = round(time.monotonic() - t_start, 3)
+        cpu_after = snapshot_cpu_ms(self.comm_aliases, extra)
+        fstats = self.frame_stats()
+
+        cpu_diff = diff_cpu_ms(cpu_before, cpu_after)
+        outputs_stats = (fstats or {}).get("outputs", {})
+        pointer_stats = (fstats or {}).get("pointer", {})
+
+        # Pick the output that actually animated most (usually Virtual-1; Virtual-2 for bar popovers if anchored there).
+        active_output = capture_output or "Virtual-1"
+        if not capture_output and outputs_stats:
+            best_name = max(outputs_stats.items(), key=lambda kv: int(kv[1].get("frames", 0)))[0]
+            if outputs_stats.get("Virtual-1", {}).get("frames", 0) == 0 or outputs_stats[best_name]["frames"] > 1.5 * outputs_stats.get("Virtual-1", {}).get("frames", 0):
+                active_output = best_name
+
+        # --- Phase 2: Visual capture (jitter, input->first-frame latency, fill color pixels) ---
+        log_file = str(self.work_dir / f"frames-{scene}.log")
+        vis_runner = visual_fn or clean_fn
+        cap_proc = subprocess.Popen(
+            [str(self.work_dir / "frames"), f"{visual_sec:.2f}", log_file, "--output", active_output],
+            env=self.wayland_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.14)  # Ensure frame 0 baseline is captured before input.
+        marks = vis_runner()
+        cap_proc.wait(timeout=visual_sec + 8.0)
+
+        cap_info = parse_frame_log(log_file, marks or [], prefer_rgb=prefer_rgb, diff_threshold=diff_threshold)
+
+        # Aggregate frame_stats from the active output (with fallback to capture timings).
+        if outputs_stats and active_output in outputs_stats and int(outputs_stats[active_output].get("frames", 0)) > 0:
+            ao = outputs_stats[active_output]
+            frames_n = int(ao["frames"])
+            late_n = int(ao["late"])
+            worst_ms = round(float(ao["longest_ms"]), 3)
+            avg_ms = round(float(ao["average_ms"]), 3)
+            source = "ipc"
+        elif outputs_stats:
+            frames_n = sum(int(o["frames"]) for o in outputs_stats.values())
+            late_n = sum(int(o["late"]) for o in outputs_stats.values())
+            worst_ms = round(max((float(o["longest_ms"]) for o in outputs_stats.values()), default=0.0), 3)
+            avg_ms = round(
+                sum(float(o["average_ms"]) * int(o["frames"]) for o in outputs_stats.values()) / max(frames_n, 1), 3
+            )
+            source = "ipc"
+        else:
+            ct = cap_info["capture_timing"]
+            frames_n = int(ct["frames"])
+            late_n = int(ct["late"])
+            worst_ms = float(ct["worst_ms"])
+            avg_ms = float(ct["average_ms"])
+            source = "capture"
+
+        denom = max(frames_n, 1)
+        cpu_per_frame = {k: round(v / denom, 4) for k, v in cpu_diff.items()}
+
+        return {
+            "scene": scene,
+            "active_output": active_output,
+            "duration_s": elapsed_s,
+            "frame_stats_source": source,
+            "frames": frames_n,
+            "late_frames": late_n,
+            "worst_frame_ms": worst_ms,
+            "average_frame_ms": avg_ms,
+            "cpu_ms": cpu_diff,
+            "cpu_ms_per_frame": cpu_per_frame,
+            "jitter": cap_info["jitter"],
+            "input_to_first_frame_ms": cap_info["input_to_first_frame_ms"],
+            "fill_color_pixels": cap_info["fill_color_pixels"],
+            "captured_frames": cap_info["captured_frames"],
+            "outputs": outputs_stats,
+            "pointer": pointer_stats,
+        }
+
+    # --- Individual Scenes ---
+
+    def scene_dock(self) -> dict:
+        assert self.mouse
+        # Reveal dock on Virtual-1 (4K) bottom center.
+        for fx, fy in ((0.5, 0.5), (0.5, 0.90), (0.5, 0.998), (0.5, 0.965)):
+            self.mouse.send({"op": "abs", "x": fx, "y": fy, "steps": 6, "step_ms": 10})
+            time.sleep(0.12)
+        time.sleep(0.35)
+
+        def sweep_once(dur: float):
+            r = self.mouse.send({"op": "sweep", "dx": 1.0, "dy": 0.0, "speed": 420.0, "duration": dur, "hold_left": False})
+            return [r["t_first_ms"]] if r.get("t_first_ms") else []
+
+        res = self.measure_scene(
+            "dock",
+            clean_fn=lambda: sweep_once(1.4),
+            visual_fn=lambda: sweep_once(1.2),
+            visual_sec=1.5,
+            prefer_rgb=False,
+            capture_output="Virtual-1",
+        )
+        self.mouse.send({"op": "abs", "x": 0.5, "y": 0.4, "steps": 6, "step_ms": 10})
+        time.sleep(0.3)
+        return res
+
+    def scene_island(self) -> dict:
+        self.ensure_focus_virtual1()
+        env = self.wayland_env()
+        # Warmup one cycle.
+        for _ in range(2):
+            subprocess.run([self.bar_bin, "msg", "toggle", "island"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.55)
+
+        def toggle_cycles(n_cycles: int):
+            marks = []
+            for _ in range(n_cycles):
+                marks.append(now_ms())
+                subprocess.run([self.bar_bin, "msg", "toggle", "island"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.60)
+                marks.append(now_ms())
+                subprocess.run([self.bar_bin, "msg", "toggle", "island"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.60)
+            return marks
+
+        return self.measure_scene(
+            "island",
+            clean_fn=lambda: toggle_cycles(2),
+            visual_fn=lambda: toggle_cycles(1),
+            visual_sec=1.5,
+            prefer_rgb=False,
+        )
+
+    def scene_popover(self) -> dict:
+        self.ensure_focus_virtual1()
+        env = self.wayland_env()
+        for _ in range(2):
+            subprocess.run([self.bar_bin, "msg", "toggle", "sound"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.45)
+
+        def toggle_cycles(n_cycles: int):
+            marks = []
+            for _ in range(n_cycles):
+                marks.append(now_ms())
+                subprocess.run([self.bar_bin, "msg", "toggle", "sound"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.38)
+                marks.append(now_ms())
+                subprocess.run([self.bar_bin, "msg", "toggle", "sound"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.38)
+            return marks
+
+        return self.measure_scene(
+            "popover",
+            clean_fn=lambda: toggle_cycles(3),
+            visual_fn=lambda: toggle_cycles(2),
+            visual_sec=1.8,
+            prefer_rgb=False,
+        )
+
+    def scene_launcher(self) -> dict:
+        assert self.mouse
+        env = self.wayland_env()
+        subprocess.Popen([self.launcher_bin, "open"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(0.9)
+        subprocess.run([self.launcher_bin, "close"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        time.sleep(0.4)
+
+        # Launcher panel top margin is ~16% of screen height (~260..720px on 1440p logical).
+        self.mouse.send({"op": "abs", "x": 0.5, "y": 0.34, "steps": 4, "step_ms": 8})
+        time.sleep(0.12)
+
+        def open_and_scroll():
+            marks = [now_ms()]
+            subprocess.run([self.launcher_bin, "open"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            time.sleep(0.4)
+            r = self.mouse.send({"op": "scroll", "steps": 20, "delta": -1, "interval_ms": 20.0, "reverse": True})
+            if r.get("t_first_ms"):
+                marks.append(r["t_first_ms"])
+            time.sleep(0.2)
+            subprocess.run([self.launcher_bin, "close"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            time.sleep(0.3)
+            return marks
+
+        res = self.measure_scene(
+            "launcher",
+            clean_fn=open_and_scroll,
+            visual_fn=open_and_scroll,
+            visual_sec=2.0,
+            prefer_rgb=False,
+            extra_procs={self.launcher_comm, "lume-launcher-u"},
+            capture_output="Virtual-1",
+        )
+        subprocess.run([self.launcher_bin, "quit"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        time.sleep(0.2)
+        return res
+
+    def scene_tiling(self) -> dict:
+        assert self.mouse
+        self.kill_test_apps()
+        self.mouse.send({"op": "abs", "x": 0.5, "y": 0.5, "steps": 4, "step_ms": 8})
+        self.mouse.send({"op": "click", "button": "left"})
+
+        self.spawn_window("ff0000", 0, "a", 520, 380)
+        wa = self.wait_window("bench.a")
+        self.spawn_window("00ff00", 0, "b", 480, 360)
+        wb = self.wait_window("bench.b")
+        self.spawn_window("0000ff", 0, "c", 500, 340)
+        wc = self.wait_window("bench.c")
+        time.sleep(0.35)
+        if not (wa and wb and wc):
+            raise RuntimeError("tiling windows failed to appear")
+
+        def clean_body():
+            for wid in (wa["id"], wb["id"], wc["id"], wb["id"], wb["id"]):
+                self.ipc({"op": "action", "action": {"type": "toggle_float", "id": wid}})
+                time.sleep(0.38)
+
+        def visual_body():
+            marks = []
+            for wid in (wb["id"], wc["id"], wb["id"]):
+                marks.append(now_ms())
+                self.ipc({"op": "action", "action": {"type": "toggle_float", "id": wid}})
+                time.sleep(0.45)
+            return marks
+
+        res = self.measure_scene(
+            "tiling",
+            clean_fn=clean_body,
+            visual_fn=visual_body,
+            visual_sec=1.6,
+            prefer_rgb=True,
+            extra_procs={"window"},
+            capture_output="Virtual-1",
+        )
+        self.kill_test_apps()
+        return res
+
+    def scene_drag(self) -> dict:
+        assert self.mouse
+        self.kill_test_apps()
+        self.mouse.send({"op": "abs", "x": 0.5, "y": 0.5, "steps": 4, "step_ms": 8})
+        self.mouse.send({"op": "click", "button": "left"})
+
+        self.spawn_window("ff0000", 0, "drag", 640, 420)
+        w = self.wait_window("bench.drag")
+        time.sleep(0.35)
+        if not w:
+            raise RuntimeError("drag window failed to appear")
+        if not w.get("floating", True):
+            self.ipc({"op": "action", "action": {"type": "toggle_float", "id": w["id"]}})
+            time.sleep(0.35)
+            w = self.wait_window("bench.drag")
+        assert w
+
+        def drag_once(dur: float):
+            cur = self.wait_window("bench.drag") or w
+            gx, gy = self.logical_to_out4k_abs(cur["x"] + cur["width"] * 0.5, cur["y"] + 14.0)
+            self.mouse.send({"op": "abs", "x": gx, "y": gy, "steps": 5, "step_ms": 8})
+            time.sleep(0.08)
+            r = self.mouse.send(
+                {"op": "sweep", "dx": 1.0, "dy": 0.25, "speed": 650.0, "duration": dur, "hold_left": True, "flip_period": 0.55}
+            )
+            return [r["t_first_ms"]] if r.get("t_first_ms") else []
+
+        res = self.measure_scene(
+            "drag",
+            clean_fn=lambda: drag_once(1.4),
+            visual_fn=lambda: drag_once(1.2),
+            visual_sec=1.5,
+            prefer_rgb=True,
+            extra_procs={"window"},
+            capture_output="Virtual-1",
+        )
+        self.kill_test_apps()
+        return res
+
+    def scene_resize_fast(self) -> dict:
+        assert self.mouse
+        self.kill_test_apps()
+        self.mouse.send({"op": "abs", "x": 0.5, "y": 0.5, "steps": 4, "step_ms": 8})
+        self.mouse.send({"op": "click", "button": "left"})
+
+        self.spawn_window("ff0000", 0, "fast", 640, 420)
+        w = self.wait_window("bench.fast")
+        time.sleep(0.35)
+        if not w:
+            raise RuntimeError("resize_fast window failed to appear")
+        if not w.get("floating", True):
+            self.ipc({"op": "action", "action": {"type": "toggle_float", "id": w["id"]}})
+            time.sleep(0.35)
+            w = self.wait_window("bench.fast")
+        assert w
+
+        def resize_once(dur: float):
+            cur = self.wait_window("bench.fast") or w
+            rx, ry = self.logical_to_out4k_abs(cur["x"] + cur["width"] + 3.0, cur["y"] + cur["height"] + 3.0)
+            self.mouse.send({"op": "abs", "x": rx, "y": ry, "steps": 5, "step_ms": 8})
+            time.sleep(0.08)
+            r = self.mouse.send(
+                {"op": "sweep", "dx": 1.0, "dy": 0.6, "speed": 450.0, "duration": dur, "hold_left": True, "flip_period": 0.55}
+            )
+            return [r["t_first_ms"]] if r.get("t_first_ms") else []
+
+        res = self.measure_scene(
+            "resize_fast",
+            clean_fn=lambda: resize_once(1.4),
+            visual_fn=lambda: resize_once(1.2),
+            visual_sec=1.5,
+            prefer_rgb=True,
+            extra_procs={"window"},
+            capture_output="Virtual-1",
+        )
+        self.kill_test_apps()
+        return res
+
+    def scene_resize_chromium(self) -> dict:
+        assert self.mouse
+        self.kill_test_apps()
+        self.mouse.send({"op": "abs", "x": 0.5, "y": 0.5, "steps": 4, "step_ms": 8})
+        self.mouse.send({"op": "click", "button": "left"})
+
+        prof_dir = self.work_dir / "chromium-profile"
+        shutil.rmtree(prof_dir, ignore_errors=True)
+        heavy_url = f"file://{self.work_dir / 'heavy.html'}#240"
+        subprocess.Popen(
+            [
+                "chromium",
+                f"--user-data-dir={prof_dir}",
+                "--no-first-run",
+                "--ozone-platform=wayland",
+                f"--app={heavy_url}",
+            ],
+            env=self.wayland_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        wc = self.wait_window("chrom", timeout=10.0) or self.wait_window("heavy", timeout=5.0)
+        self.spawn_window("ff0000", 0, "mate", 520, 380)
+        wm = self.wait_window("bench.mate")
+        time.sleep(0.8)
+        if not (wc and wm):
+            raise RuntimeError("chromium or mate window failed to appear")
+
+        if wc.get("floating", True):
+            self.ipc({"op": "action", "action": {"type": "toggle_float", "id": wc["id"]}})
+            time.sleep(0.6)
+        if wm.get("floating", True):
+            self.ipc({"op": "action", "action": {"type": "toggle_float", "id": wm["id"]}})
+            time.sleep(0.6)
+
+        def divider_and_toggle():
+            marks = []
+            # Drag the tiling divider between Chromium and mate on Virtual-1.
+            r = self.mouse.send(
+                {"op": "drag_abs", "x0": 0.50, "y0": 0.55, "points": [[0.66, 0.55], [0.38, 0.55], [0.50, 0.55]], "duration": 1.1}
+            )
+            if r.get("t_first_ms"):
+                marks.append(r["t_first_ms"])
+            time.sleep(0.25)
+            # Float and re-tile mate so Chromium expands and shrinks cleanly.
+            marks.append(now_ms())
+            self.ipc({"op": "action", "action": {"type": "toggle_float", "id": wm["id"]}})
+            time.sleep(0.6)
+            marks.append(now_ms())
+            self.ipc({"op": "action", "action": {"type": "toggle_float", "id": wm["id"]}})
+            time.sleep(0.6)
+            return marks
+
+        res = self.measure_scene(
+            "resize_chromium",
+            clean_fn=divider_and_toggle,
+            visual_fn=divider_and_toggle,
+            visual_sec=2.9,
+            prefer_rgb=True,
+            extra_procs={"chromium", "window"},
+            capture_output="Virtual-1",
+        )
+        self.kill_test_apps()
+        shutil.rmtree(prof_dir, ignore_errors=True)
+        return res
+
+    def scene_workspace_switch(self) -> dict:
+        assert self.mouse
+        self.kill_test_apps()
+        self.mouse.send({"op": "abs", "x": 0.5, "y": 0.5, "steps": 4, "step_ms": 8})
+        self.mouse.send({"op": "click", "button": "left"})
+
+        self.ipc({"op": "action", "action": {"type": "focus_workspace", "id": 1}})
+        time.sleep(0.25)
+        self.spawn_window("ff0000", 0, "ws1", 640, 420)
+        self.wait_window("bench.ws1")
+        time.sleep(0.25)
+        self.ipc({"op": "action", "action": {"type": "focus_workspace", "id": 2}})
+        time.sleep(0.25)
+        self.spawn_window("00ff00", 0, "ws2", 640, 420)
+        self.wait_window("bench.ws2")
+        time.sleep(0.25)
+        self.ipc({"op": "action", "action": {"type": "focus_workspace", "id": 1}})
+        time.sleep(0.35)
+
+        def switch_seq(seq):
+            marks = []
+            for ws_id in seq:
+                marks.append(now_ms())
+                self.ipc({"op": "action", "action": {"type": "focus_workspace", "id": ws_id}})
+                time.sleep(0.40)
+            return marks
+
+        res = self.measure_scene(
+            "workspace_switch",
+            clean_fn=lambda: switch_seq((2, 1, 2, 1)),
+            visual_fn=lambda: switch_seq((2, 1)),
+            visual_sec=1.1,
+            prefer_rgb=True,
+            extra_procs={"window"},
+            capture_output="Virtual-1",
+        )
+        self.kill_test_apps()
+        return res
+
+    def count_panics(self) -> dict[str, int]:
+        bar_p = 0
+        if self.bar_log.exists():
+            txt = self.bar_log.read_text(errors="replace").lower()
+            bar_p = txt.count("panicked at") + txt.count("panic:")
+        comp_p = 0
+        if self.comp_log.exists():
+            with open(self.comp_log, "rb") as fh:
+                fh.seek(self.comp_log_offset)
+                txt = fh.read().decode("utf-8", errors="replace").lower()
+            comp_p = txt.count("panicked at") + txt.count("panic:")
+        return {"lume-comp": comp_p, "lume-bar": bar_p}
+
+    def run_all(self) -> dict:
+        dispatch = {
+            "dock": self.scene_dock,
+            "island": self.scene_island,
+            "popover": self.scene_popover,
+            "launcher": self.scene_launcher,
+            "tiling": self.scene_tiling,
+            "drag": self.scene_drag,
+            "resize_fast": self.scene_resize_fast,
+            "resize_chromium": self.scene_resize_chromium,
+            "workspace_switch": self.scene_workspace_switch,
+        }
+        results = {}
+        try:
+            self.setup()
+            for name in self.scenes:
+                if name not in dispatch:
+                    raise ValueError(f"unknown scene: {name}")
+                results[name] = dispatch[name]()
+            panics = self.count_panics()
+            outputs_meta = [
+                {
+                    "name": o.get("name"),
+                    "width": o.get("width"),
+                    "height": o.get("height"),
+                    "scale": o.get("scale"),
+                    "x": o.get("x"),
+                    "y": o.get("y"),
+                }
+                for o in (self.out_1080, self.out_4k)
+                if o
+            ]
+        finally:
+            self.teardown()
+
+        return {
+            "schema_version": 1,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "outputs": outputs_meta,
+            "panics": panics,
+            "scenes": results,
+        }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--work-dir", required=True)
+    ap.add_argument("--bar", required=True)
+    ap.add_argument("--comp", required=True)
+    ap.add_argument("--launcher", default="")
+    ap.add_argument("--scenes", default="")
+    args = ap.parse_args()
+
+    harness = VmHarness(args)
+
+    def handle_sig(signum, frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    out = harness.run_all()
+    print("__BENCH_JSON_START__")
+    print(json.dumps(out, indent=2))
+    print("__BENCH_JSON_END__")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
