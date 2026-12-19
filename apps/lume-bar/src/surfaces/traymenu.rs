@@ -319,7 +319,7 @@ impl Surface for TrayMenu {
             _ => None,
         });
         if self.plate.running(Instant::now()) {
-            Subscription::batch([keys, cosmic::iced::window::frames().map(|_| Msg::Frame)])
+            Subscription::batch([keys, lume_ui::anim::frames().map(|_| Msg::Frame)])
         } else {
             keys
         }

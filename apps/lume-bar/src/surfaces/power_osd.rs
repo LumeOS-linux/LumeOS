@@ -88,7 +88,7 @@ pub(super) fn subscription<M: 'static>(
     }
     let keys = event::listen_with(decode_key).map(on_key);
     if moving {
-        Subscription::batch([keys, window::frames().map(move |(_, now)| on_frame(now))])
+        Subscription::batch([keys, lume_ui::anim::frames().map(on_frame)])
     } else {
         keys
     }

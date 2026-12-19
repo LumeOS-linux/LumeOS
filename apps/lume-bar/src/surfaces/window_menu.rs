@@ -498,7 +498,7 @@ impl Surface for WindowMenu {
             return Subscription::none();
         }
         let keys = event::listen_with(key);
-        if self.moving() { Subscription::batch([keys, window::frames().map(|_| Msg::Frame)]) } else { keys }
+        if self.moving() { Subscription::batch([keys, lume_ui::anim::frames().map(|_| Msg::Frame)]) } else { keys }
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {

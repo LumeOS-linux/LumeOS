@@ -3329,7 +3329,7 @@ impl Surface for Island {
             Subscription::none()
         };
         let morph = if open && self.morphing() {
-            window::frames().map(|_| Msg::MorphFrame)
+            lume_ui::anim::frames().map(|_| Msg::MorphFrame)
         } else {
             Subscription::none()
         };

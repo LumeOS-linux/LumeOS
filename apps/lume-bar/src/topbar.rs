@@ -1665,7 +1665,7 @@ impl Topbar {
                 Subscription::none()
             },
             if animating {
-                window::frames().map(|_| Message::Topbar(Msg::Frame))
+                anim::frames().map(|_| Message::Topbar(Msg::Frame))
             } else {
                 Subscription::none()
             },

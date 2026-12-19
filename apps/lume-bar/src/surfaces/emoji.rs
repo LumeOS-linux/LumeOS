@@ -135,7 +135,7 @@ impl Surface for Emoji {
             return Subscription::none();
         }
         if self.slide.running() {
-            return Subscription::batch([keyboard_subscription(), window::frames().map(|_| Msg::Frame)]);
+            return Subscription::batch([keyboard_subscription(), lume_ui::anim::frames().map(|_| Msg::Frame)]);
         }
         keyboard_subscription()
     }

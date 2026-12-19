@@ -2730,7 +2730,7 @@ impl Surface for Switcher {
         }
         let inputs = event::listen_with(input_event);
         if self.moving() {
-            Subscription::batch([inputs, window::frames().map(|_| Msg::Frame)])
+            Subscription::batch([inputs, lume_ui::anim::frames().map(|_| Msg::Frame)])
         } else {
             inputs
         }

@@ -503,7 +503,7 @@ impl Surface for NotificationCenter {
         // A screenshot card's thumbnail decodes off the UI thread: redraw when it lands.
         let thumbs = Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::ThumbReady);
         if self.group_springs.values().any(GroupSpring::running) {
-            Subscription::batch([cosmic::iced::window::frames().map(|_| Msg::AnimTick), thumbs])
+            Subscription::batch([lume_ui::anim::frames().map(|_| Msg::AnimTick), thumbs])
         } else {
             thumbs
         }

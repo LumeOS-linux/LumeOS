@@ -31,6 +31,7 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_input_zone,
     set_keyboard_interactivity,
 };
+use cosmic::iced::platform_specific::shell::commands::motion::{self, Curve, Look as SurfaceLook, Motion};
 use cosmic::iced::{Color, Length, Limits, Padding, Point, Rectangle, Size, Subscription, Vector, window};
 use cosmic::widget::{self, container, mouse_area};
 // Aliased: `surfaces!` may declare a surface module named `media`.
@@ -400,34 +401,46 @@ pub(crate) fn container_bounds(
     })
 }
 
-/// Modal topbar popovers & menus that receive our crisp macOS/iOS spring
-/// open/close animation in place directly under their own topbar button.
-fn uses_popover_spring(name: &str, placement: Placement, modal: bool) -> bool {
-    name != "island"
-        && modal
-        && matches!(placement, Placement::UnderPill | Placement::TopRight | Placement::TopLeft | Placement::TopCenter)
+/// How long a surface takes to come in and to go, in ms; None for one that
+/// moves by itself (the island's morph, the switcher, the pickers).
+fn dissolve_ms(name: &str, placement: Placement, modal: bool, menu: bool) -> Option<(u64, u64)> {
+    if name == "island" || !modal {
+        return None;
+    }
+    match placement {
+        // As a Mac's menus: at once, out with a fade.
+        _ if menu => Some((anim::MENU_IN, anim::MENU_OUT)),
+        Placement::UnderPill | Placement::TopRight | Placement::TopLeft | Placement::TopCenter => {
+            Some((anim::BAR_POPUP_FADE_IN, anim::BAR_POPUP_OUT))
+        }
+        Placement::Spotlight => Some((anim::POPUP_IN, anim::POPUP_OUT)),
+        Placement::Center | Placement::TopEdge => None,
+    }
 }
 
-/// Shared state between `Host` and the per-popover GPU `PopoverMotion` widget.
-/// Driven strictly by the popover window's own `RedrawRequested` VSync callback
-/// (zero `App::update`, zero `App::view`, zero `Tree::diff`, zero `lume_bar`
-/// redraws) and starts its clock on the popover's VERY FIRST real frame after
-/// Wayland configure so no frames are ever dropped during surface creation.
+/// A popover's dissolve.
+///
+/// `lume-comp` runs it on the whole surface, its glass included: the popover
+/// draws one frame, as it is at rest, and neither it nor the bar does anything
+/// until it is over (`lume_surface_motion_v1`). Elsewhere [`PopoverMotion`]
+/// draws it frame by frame, on the popover's own redraws.
 struct PopoverAnim {
-    animated: bool,
-    slide_from_right: bool,
-    glide_dx: f32,
+    by_compositor: bool,
+    fade_in: u64,
+    fade_out: u64,
     open_started: std::cell::Cell<Option<Instant>>,
-    close_started: std::cell::Cell<Option<(Instant, f32, f32, f32)>>,
+    /// When it was told to go, and how opaque it was.
+    close_started: std::cell::Cell<Option<(Instant, f32)>>,
+    /// Which opening it belongs to: a late end of an older one is ignored.
     close_gen: u64,
 }
 
 impl PopoverAnim {
-    fn open(animated: bool, slide_from_right: bool, glide_dx: f32, close_gen: u64) -> std::rc::Rc<Self> {
+    fn open(by_compositor: bool, fade_in: u64, fade_out: u64, close_gen: u64) -> std::rc::Rc<Self> {
         std::rc::Rc::new(Self {
-            animated,
-            slide_from_right,
-            glide_dx,
+            by_compositor,
+            fade_in,
+            fade_out,
             open_started: std::cell::Cell::new(None),
             close_started: std::cell::Cell::new(None),
             close_gen,
@@ -435,97 +448,50 @@ impl PopoverAnim {
     }
 
     fn start_close(&self, now: Instant) {
-        if self.close_started.get().is_some() {
-            return;
+        if self.close_started.get().is_none() {
+            self.close_started.set(Some((now, self.eval(now).0)));
         }
-        let (x, y, op, _) = self.eval(now);
-        self.close_started.set(Some((now, x, y, op)));
     }
 
     fn is_closing(&self) -> bool {
         self.close_started.get().is_some()
     }
 
-    /// Evaluates `(offset_x, offset_y, opacity, still_animating)` analytically at `now`.
-    fn eval(&self, now: Instant) -> (f32, f32, f32, bool) {
-        if !self.animated {
-            return if self.close_started.get().is_some() {
-                (0.0, 0.0, 0.0, false)
-            } else {
-                (0.0, 0.0, 1.0, false)
-            };
+    /// The clock starts with the first frame drawn, not with the click: what
+    /// the surface took to come up is not time it was seen.
+    fn start_clock(&self, now: Instant) {
+        if self.open_started.get().is_none() {
+            self.open_started.set(Some(now));
         }
-        if let Some((t0, x0, y0, op0)) = self.close_started.get() {
-            let t = now.saturating_duration_since(t0).as_secs_f32();
-            if self.slide_from_right {
-                // macOS Notification Center: smooth slide out toward the right screen edge.
-                let u = (t / 0.18).clamp(0.0, 1.0);
-                let ease = 1.0 - (1.0 - u).powi(3);
-                let x = x0 + (54.0 - x0) * ease;
-                let y = y0 * (1.0 - ease);
-                let op = (op0 * (1.0 - ease)).clamp(0.0, 1.0);
-                return (x, y, op, u < 1.0 && op > 0.008);
-            }
-            let u = (t / 0.125).clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - u).powi(3);
-            let x = x0 * (1.0 - ease);
-            let y = y0 + (-10.0 - y0) * ease;
-            let op = (op0 * (1.0 - ease)).clamp(0.0, 1.0);
-            return (x, y, op, u < 1.0 && op > 0.008);
-        }
-        let is_glide = !self.slide_from_right && self.glide_dx.abs() >= 4.0;
-        let Some(t0) = self.open_started.get() else {
-            return if self.slide_from_right {
-                (56.0, 0.0, 0.0, true)
-            } else if is_glide {
-                (self.glide_dx, -3.0, 0.35, true)
-            } else {
-                (0.0, -12.0, 0.0, true)
-            };
-        };
-        let t = now.saturating_duration_since(t0).as_secs_f32();
-        if self.slide_from_right {
-            if t >= 0.28 {
-                return (0.0, 0.0, 1.0, false);
-            }
-            // macOS Notification Center: silky right-edge drawer spring (ω = 21.0, ζ = 0.88).
-            let decay = (-18.48 * t).exp();
-            let p = 1.0 - decay * ((9.974 * t).cos() + 1.853 * (9.974 * t).sin());
-            let x = 56.0 * (1.0 - p);
-            let op = (1.0 - (-20.0 * t).exp()).clamp(0.0, 1.0);
-            return (x, 0.0, op, true);
-        }
-        if is_glide {
-            if t >= 0.23 {
-                return (0.0, 0.0, 1.0, false);
-            }
-            // Silky horizontal glide spring between adjacent topbar icons (ω = 26.0, ζ = 0.84)
-            let decay = (-21.84 * t).exp();
-            let p = 1.0 - decay * ((14.106 * t).cos() + 1.548 * (14.106 * t).sin());
-            let x = self.glide_dx * (1.0 - p);
-            let y = -3.0 * (1.0 - p);
-            let op = (0.35 + 0.65 * (1.0 - (-28.0 * t).exp())).clamp(0.0, 1.0);
-            return (x, y, op, true);
-        }
-        if t >= 0.21 {
-            return (0.0, 0.0, 1.0, false);
-        }
-        // Closed-form damped spring (ω = 28.0, ζ = 0.86, ~175ms crisp settle, zero wobble)
-        let decay = (-24.08 * t).exp();
-        let p = 1.0 - decay * ((14.287 * t).cos() + 1.685 * (14.287 * t).sin());
-        let y = -12.0 * (1.0 - p);
-        let op = (1.0 - (-26.0 * t).exp()).clamp(0.0, 1.0);
-        (0.0, y, op, true)
     }
 
-    fn is_active(&self, now: Instant) -> bool {
-        self.eval(now).3
+    /// The opacity to draw with at `now`, and whether it still changes.
+    fn eval(&self, now: Instant) -> (f32, bool) {
+        if self.by_compositor {
+            return (1.0, false);
+        }
+        let frac = |start: Instant, ms: u64| {
+            if ms == 0 { 1.0 } else { (now.saturating_duration_since(start).as_secs_f32() * 1000.0 / ms as f32).min(1.0) }
+        };
+        if let Some((start, from)) = self.close_started.get() {
+            let u = frac(start, self.fade_out);
+            return (from * (1.0 - anim::ease::in_out_quad(u)), u < 1.0);
+        }
+        match self.open_started.get() {
+            Some(start) => {
+                let u = frac(start, self.fade_in);
+                (anim::ease::reduce_motion(u), u < 1.0)
+            }
+            None => (if self.fade_in == 0 { 1.0 } else { 0.0 }, true),
+        }
     }
 }
 
-/// Self-driving native 60/120 FPS GPU animation wrapper for topbar popovers.
-/// Keeps `scale = 1.0` so fonts and SVG icons stay razor-sharp with zero
-/// re-rasterization glitches, and redraws ONLY its own popover window.
+const GONE: SurfaceLook = SurfaceLook::new().opacity(0.0);
+const SHOWN: SurfaceLook = SurfaceLook::new().opacity(1.0);
+
+/// Draws a popover's dissolve where the compositor does not, redrawing only
+/// the popover's own window; and keeps one on its way out from being used.
 struct PopoverMotion<'a, M> {
     content: Element<'a, M>,
     anim: std::rc::Rc<PopoverAnim>,
@@ -586,17 +552,21 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Popov
         shell: &mut cosmic::iced::core::Shell<'_, M>,
         viewport: &Rectangle,
     ) {
-        if matches!(event, cosmic::iced::Event::Window(window::Event::RedrawRequested(_))) {
-            let now = Instant::now();
-            if self.anim.animated
-                && self.anim.open_started.get().is_none()
-                && self.anim.close_started.get().is_none()
+        match event {
+            cosmic::iced::Event::Window(window::Event::RedrawRequested(_)) => {
+                let now = Instant::now();
+                self.anim.start_clock(now);
+                if self.anim.eval(now).1 {
+                    shell.request_redraw();
+                }
+            }
+            // What is fading away is not there to be clicked.
+            cosmic::iced::Event::Mouse(_) | cosmic::iced::Event::Touch(_) | cosmic::iced::Event::Keyboard(_)
+                if self.anim.is_closing() =>
             {
-                self.anim.open_started.set(Some(now));
+                return;
             }
-            if self.anim.is_active(now) {
-                shell.request_redraw();
-            }
+            _ => {}
         }
         self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
     }
@@ -624,30 +594,15 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Popov
     ) {
         use cosmic::iced::core::renderer::Renderer as _;
         let now = Instant::now();
-        if self.anim.animated
-            && self.anim.open_started.get().is_none()
-            && self.anim.close_started.get().is_none()
-        {
-            self.anim.open_started.set(Some(now));
-        }
-        let (x, y, opacity, active) = self.anim.eval(now);
-        if opacity <= 0.005 {
-            return;
-        }
-        let draw_inner = |renderer: &mut cosmic::Renderer| {
-            if !active && x.abs() < 0.05 && y.abs() < 0.05 {
-                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
-            } else {
-                let vp = viewport.expand(self.anim.glide_dx.abs() + 32.0);
-                renderer.with_translation(Vector::new(x, y), |renderer| {
-                    self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &vp);
-                });
-            }
-        };
+        self.anim.start_clock(now);
+        let (opacity, _) = self.anim.eval(now);
+        let content = self.content.as_widget();
         if opacity >= 0.995 {
-            draw_inner(renderer);
-        } else {
-            renderer.with_opacity(opacity, draw_inner);
+            content.draw(tree, renderer, theme, style, layout, cursor, viewport);
+        } else if opacity > 0.005 {
+            renderer.with_opacity(opacity, |renderer| {
+                content.draw(tree, renderer, theme, style, layout, cursor, viewport);
+            });
         }
     }
 
@@ -705,11 +660,9 @@ struct Host {
     origin: Option<f32>,
     /// The card's height as last measured (0 until then).
     card_h: f32,
-    /// Smooth macOS/iOS GPU spring animation for topbar popovers in place under their button.
+    /// The card's dissolve; still there after `reveal` while it goes.
     popover_anim: Option<std::rc::Rc<PopoverAnim>>,
     popover_gen: u64,
-    /// Last screen center X of this card (for smooth horizontal Glide between adjacent topbar icons).
-    card_cx: Option<f32>,
 }
 
 impl Host {
@@ -757,6 +710,11 @@ impl Host {
     fn id(&self) -> Option<window::Id> {
         self.window.as_ref().map(|(id, _)| *id)
     }
+
+    /// Its window and the mirrored ones.
+    fn window_ids(&self) -> Vec<window::Id> {
+        self.id().into_iter().chain(self.extra_windows.iter().map(|w| w.0)).collect()
+    }
 }
 
 pub struct Slot<S: Surface> {
@@ -781,6 +739,38 @@ fn lift<M: Send + 'static>(task: Task<M>, wrap: fn(M) -> SurfaceMsg) -> Task<Mes
 
 fn card_id(name: &'static str) -> WidgetId {
     WidgetId::new(format!("card-{name}"))
+}
+
+/// A frame at 60 Hz.
+const FRAME: Duration = Duration::from_millis(17);
+/// A surface on its way out is unmapped this long after its time even if the
+/// compositor never says that it is gone.
+const EXIT_GRACE: Duration = Duration::from_millis(400);
+/// The same for one that waits for its successor's first frame.
+const REPLACED_MAX: Duration = Duration::from_millis(400);
+
+/// Takes `going` away once `end` is over, or after `limit`. Whichever comes
+/// second finds nothing left to do.
+fn gone_after(
+    end: cosmic::iced::Task<()>,
+    limit: Duration,
+    going: Vec<(&'static str, u64)>,
+) -> Task<Message> {
+    let closed = move |going: &[(&'static str, u64)]| {
+        Task::batch(
+            going
+                .iter()
+                .map(|&(name, gen_id)| {
+                    Task::done(cosmic::Action::App(Message::Surfaces(Event::PopoverClosed(name, gen_id))))
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let late = going.clone();
+    Task::batch([
+        end.then(move |()| closed(&going)),
+        cosmic::iced::Task::future(tokio::time::sleep(limit)).then(move |()| closed(&late)),
+    ])
 }
 
 fn chain(tasks: Vec<Task<Message>>) -> Task<Message> {
@@ -1328,6 +1318,11 @@ impl Registry {
         if slot.host().is_open() {
             return Task::none();
         }
+        // Opened again while it fades: it turns around where it is.
+        if let Some(back) = self.turn_back(name, shared) {
+            return back;
+        }
+        let Some(slot) = self.slot(name) else { return Task::none() };
         // A pill's card opens on the bar's screen; anything else on the
         // focused monitor (or primary/all per `Surface::monitor`), unless it
         // anchors under the bar's pills.
@@ -1355,21 +1350,26 @@ impl Registry {
             .unwrap_or(screen.width);
 
         let modal = slot.modal();
+        let dissolve = dissolve_ms(name, slot.placement(), modal, slot.menu());
         let mut tasks: Vec<Task<Message>> = Vec::new();
         let mut parked = Vec::new();
-        let mut prev_cx: Option<f32> = None;
+        let mut replaced = Vec::new();
         for s in self.slots_mut() {
             if modal && s.modal() && s.name() != name && (s.host().reveal.is_some() || s.host().popover_anim.is_some()) {
-                if s.host().is_open() {
-                    if prev_cx.is_none()
-                        && uses_popover_spring(s.name(), s.placement(), s.modal())
-                        && s.host().window.as_ref().is_some_and(|(_, o)| *o == output_name)
-                    {
-                        prev_cx = s.host().card_cx;
-                    }
+                let was_open = s.host().is_open();
+                if was_open {
                     s.closing();
                 }
                 s.host_mut().reveal = None;
+                // It stays as it is until the new one is on screen: taken
+                // away now, the desktop showed between the two.
+                if was_open
+                    && let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.by_compositor && !a.is_closing())
+                {
+                    anim.start_close(Instant::now());
+                    replaced.push((s.name(), anim.close_gen));
+                    continue;
+                }
                 s.host_mut().popover_anim = None;
                 parked.push(s.name());
             }
@@ -1383,7 +1383,6 @@ impl Registry {
         }
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         let w = slot.width(shared, &screen);
-        let spring_pop = uses_popover_spring(name, slot.placement(), slot.modal());
         slot.host_mut().screen = Some(screen.clone());
         let corner = screen_w - w / 2.0 - 16.0;
         let center = match slot.placement() {
@@ -1394,27 +1393,9 @@ impl Registry {
         };
         let anchor = slot.anchor(&screen);
         let card_x = anchor.map_or(center - w / 2.0, |p| p.x).clamp(EDGE, (screen_w - w - EDGE).max(EDGE));
-        let new_cx = card_x + w / 2.0;
-        let glide_dx = if spring_pop && shared.animations && anchor.is_none()
-            && let Some(old_cx) = prev_cx
-        {
-            let raw = (old_cx - new_cx).clamp(-180.0, 180.0);
-            if raw.abs() >= 6.0 {
-                let max_l = (card_x - BLEED).max(0.0);
-                let max_r = (screen_w - (card_x + w) - BLEED).max(0.0);
-                raw.clamp(-max_l, max_r)
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        let extra_l = (-glide_dx).max(0.0).ceil();
-        let extra_r = glide_dx.max(0.0).ceil();
-        let left = (card_x - BLEED - extra_l).max(0.0).round();
+        let left = (card_x - BLEED).max(0.0).round();
         let inset = card_x - left;
-        let (base_sw, sh) = slot.size(shared, Some(&screen));
-        let sw = base_sw + extra_l as u32 + extra_r as u32;
+        let (sw, sh) = slot.size(shared, Some(&screen));
         // Start bar-anchored popups strictly at `BAR_H` (below `lume_bar`) so
         // their layer surface and blur pass never overlap or glitch the topbar.
         let placed = match slot.placement() {
@@ -1465,15 +1446,27 @@ impl Registry {
         let host = slot.host_mut();
         host.inset = inset;
         host.origin = origin;
-        host.card_cx = Some(new_cx);
         host.popover_gen = host.popover_gen.wrapping_add(1);
         let gen_id = host.popover_gen;
-        host.popover_anim = if spring_pop {
-            Some(PopoverAnim::open(shared.animations, name == "notifications", glide_dx, gen_id))
-        } else {
-            None
-        };
+        let by_compositor = motion::is_supported();
+        // In the place of another one it shows at once, as it replaces it.
+        let fade_in = dissolve.map_or(0, |(fade_in, _)| {
+            if fade_in == 0 || !replaced.is_empty() { 0 } else { anim::open_ms(fade_in, shared.animations) }
+        });
+        host.popover_anim = dissolve
+            .map(|(_, fade_out)| PopoverAnim::open(by_compositor, fade_in, anim::exit_ms(fade_out, shared.animations), gen_id));
         host.reveal_open(false, false, true);
+        let windows = host.window_ids();
+        let mut motions = Vec::new();
+        if by_compositor && fade_in > 0 {
+            let entrance =
+                Motion::to(SHOWN).from(GONE).over(Duration::from_millis(fade_in), Curve::Settle).with_frame();
+            motions.extend(windows.iter().map(|id| motion::surface_motion(*id, entrance).discard()));
+        } else if !replaced.is_empty() {
+            // Nothing to move: it tells when the first frame is on screen.
+            let seen = motion::surface_motion(id, Motion::to(SHOWN).with_frame());
+            motions.push(gone_after(seen, REPLACED_MAX, replaced));
+        }
         let opened = slot.opened(shared, &screen);
         for n in parked {
             tasks.push(self.unmap_when_up(n));
@@ -1483,11 +1476,13 @@ impl Registry {
             tasks.push(self.scrim_stretch(&output_name, output, &env.screens, bar_name));
         }
         let measure = if name == "island" { Task::none() } else { self.measure_soon(name) };
-        Task::batch([chain(tasks).chain(measure), opened])
+        motions.push(chain(tasks).chain(measure));
+        motions.push(opened);
+        Task::batch(motions)
     }
 
-    /// Closes `name`: topbar popovers lift & fade smoothly back toward their button;
-    /// other surfaces unmap immediately.
+    /// Closes `name`: a popover dissolves where it is, any other surface is
+    /// unmapped at once.
     pub fn close(&mut self, name: &str) -> Task<Message> {
         let Some(s) = self.slot_mut(name) else { return Task::none() };
         if s.host().reveal.is_none() {
@@ -1497,22 +1492,65 @@ impl Registry {
             s.closing();
         }
         s.host_mut().reveal = None;
-        let static_name = s.name();
-        if let Some(anim) = s.host().popover_anim.as_ref()
-            && anim.animated
-        {
+        let name = s.name();
+        if let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.fade_out > 0) {
             anim.start_close(Instant::now());
-            let gen_id = anim.close_gen;
-            let close_ms = if anim.slide_from_right { 195 } else { 135 };
-            let unmap = cosmic::iced::Task::future(tokio::time::sleep(Duration::from_millis(close_ms)))
-                .map(move |()| cosmic::Action::App(Message::Surfaces(Event::PopoverClosed(static_name, gen_id))));
-            return Task::batch([self.scrim_release(), unmap]);
+            let out = Duration::from_millis(anim.fade_out);
+            let going = vec![(name, anim.close_gen)];
+            let gone = if anim.by_compositor {
+                let exit = Motion::to(GONE).over(out, Curve::InOutQuad);
+                let mut windows = s.host().window_ids().into_iter().map(|id| motion::surface_motion(id, exit));
+                let first = windows.next().unwrap_or_else(cosmic::iced::Task::none);
+                Task::batch([gone_after(first, out + EXIT_GRACE, going), Task::batch(windows.map(|w| w.discard()))])
+            } else {
+                let drawn = cosmic::iced::Task::future(tokio::time::sleep(out + FRAME));
+                gone_after(drawn, out + EXIT_GRACE, going)
+            };
+            // What is typed from now on is for the window underneath.
+            let keys = match s.host().id() {
+                Some(id) if !matches!(s.keyboard(), KeyboardInteractivity::None) => {
+                    set_keyboard_interactivity(id, KeyboardInteractivity::None)
+                }
+                _ => Task::none(),
+            };
+            return Task::batch([keys, self.scrim_release(), gone]);
         }
         s.host_mut().popover_anim = None;
-        self.unmap_when_up(static_name).chain(self.scrim_release())
+        self.unmap_when_up(name).chain(self.scrim_release())
     }
 
-    /// Closes `name` immediately without spring exit.
+    /// Turns a popover on its way out around, from what is on screen. None
+    /// when it is not going, or belongs somewhere else now.
+    fn turn_back(&mut self, name: &'static str, shared: &Shared) -> Option<Task<Message>> {
+        // Another one took its place: it has to go first.
+        if self.slots().iter().any(|s| s.modal() && s.host().is_open()) {
+            return None;
+        }
+        let slot = self.slot_mut(name)?;
+        let screen = slot.host().screen.clone()?;
+        // A menu opens where the pointer is.
+        if slot.menu() || slot.anchor(&screen).is_some() {
+            return None;
+        }
+        let host = slot.host_mut();
+        let going = host.popover_anim.as_ref().filter(|a| a.by_compositor && a.is_closing())?;
+        let (fade_in, fade_out) = (going.fade_in.max(anim::FLOOR_MS), going.fade_out);
+        host.popover_gen = host.popover_gen.wrapping_add(1);
+        host.popover_anim = Some(PopoverAnim::open(true, fade_in, fade_out, host.popover_gen));
+        host.reveal_open(false, false, true);
+        let back = Motion::to(SHOWN).over(Duration::from_millis(fade_in), Curve::Settle);
+        let mut tasks: Vec<_> =
+            host.window_ids().into_iter().map(|id| motion::surface_motion(id, back).discard()).collect();
+        if let Some(id) = host.id() {
+            tasks.push(set_keyboard_interactivity(id, slot.keyboard()));
+        }
+        tasks.push(slot.opened(shared, &screen));
+        tasks.push(self.scrims_back());
+        tasks.push(self.measure_soon(name));
+        Some(Task::batch(tasks))
+    }
+
+    /// Closes `name` at once, with no exit.
     fn snap_close(&mut self, name: &str) -> Task<Message> {
         if let Some(s) = self.slot_mut(name) {
             s.host_mut().popover_anim = None;
@@ -1650,6 +1688,20 @@ impl Registry {
         )
     }
 
+    /// The scrims again as before the last release.
+    fn scrims_back(&mut self) -> Task<Message> {
+        self.scrim_epoch += 1;
+        let full_area = vec![Rectangle::new(Point::new(0.0, 0.0), Size::new(16384.0, 16384.0))];
+        let mut tasks = Vec::new();
+        for s in &mut self.scrims {
+            if !s.active {
+                s.active = true;
+                tasks.push(set_input_zone(s.id, Some(full_area.clone())));
+            }
+        }
+        chain(tasks)
+    }
+
     fn scrim_park(&mut self, epoch: u64) -> Task<Message> {
         let any_live = self.slots().iter().any(|s| s.modal() && s.host().reveal.is_some());
         if self.scrim_epoch != epoch || self.scrims.is_empty() || any_live || self.press.down {
@@ -1752,7 +1804,7 @@ impl Registry {
         Subscription::batch([
             self.surface_subscriptions(),
             self.overlays.subscriptions(&self.pieces),
-            if moving { window::frames().map(|_| Message::Surfaces(Event::Frame)) } else { Subscription::none() },
+            if moving { anim::frames().map(|_| Message::Surfaces(Event::Frame)) } else { Subscription::none() },
         ])
     }
 
@@ -1763,7 +1815,9 @@ impl Registry {
             if !self.press.waiting.contains(&name) {
                 self.press.waiting.push(name);
             }
-            return Task::none();
+            // Out of sight meanwhile.
+            let windows = self.slot(name).map(|s| s.host().window_ids()).unwrap_or_default();
+            return Task::batch(windows.into_iter().map(|id| motion::surface_motion(id, Motion::to(GONE)).discard()));
         }
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         let mut tasks = Vec::new();
@@ -1856,7 +1910,7 @@ impl Registry {
                 }
                 _ => None,
             }),
-            if moving { window::frames().map(|_| Message::Surfaces(Event::Frame)) } else { Subscription::none() },
+            if moving { anim::frames().map(|_| Message::Surfaces(Event::Frame)) } else { Subscription::none() },
         ])
     }
 }
@@ -2206,4 +2260,48 @@ overlays! {
 /// Runs a service call, nothing to report back.
 pub fn run<M: Send + 'static>(f: impl std::future::Future<Output = ()> + Send + 'static) -> Task<M> {
     cosmic::iced::Task::future(f).discard()
+}
+
+#[cfg(test)]
+mod popover_tests {
+    use super::*;
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn the_compositor_gets_one_still_frame() {
+        let anim = PopoverAnim::open(true, 260, 200, 1);
+        let t0 = Instant::now();
+        assert_eq!(anim.eval(t0), (1.0, false));
+        anim.start_clock(t0);
+        assert_eq!(anim.eval(at(t0, 20)), (1.0, false));
+        anim.start_close(at(t0, 40));
+        assert!(anim.is_closing());
+        assert_eq!(anim.eval(at(t0, 60)), (1.0, false), "it stays drawn while it goes");
+    }
+
+    #[test]
+    fn drawn_here_it_dissolves_from_the_first_frame_and_turns_around_where_it_is() {
+        let anim = PopoverAnim::open(false, 260, 200, 1);
+        let t0 = Instant::now();
+        assert_eq!(anim.eval(at(t0, 500)), (0.0, true), "the wait for the surface does not count");
+        anim.start_clock(t0);
+        let (half, moving) = anim.eval(at(t0, 60));
+        assert!(half > 0.1 && half < 1.0 && moving);
+        anim.start_close(at(t0, 60));
+        let (first, _) = anim.eval(at(t0, 60));
+        assert!((first - half).abs() < 1e-4, "{first} after {half}");
+        assert_eq!(anim.eval(at(t0, 260)), (0.0, false));
+    }
+
+    #[test]
+    fn menus_show_at_once_and_leave_with_a_fade() {
+        assert_eq!(dissolve_ms("system_menu", Placement::TopLeft, true, true), Some((0, anim::MENU_OUT)));
+        assert_eq!(dissolve_ms("sound", Placement::UnderPill, true, false), Some((260, 200)));
+        assert_eq!(dissolve_ms("island", Placement::TopEdge, true, false), None);
+        let menu = PopoverAnim::open(false, 0, anim::MENU_OUT, 1);
+        assert_eq!(menu.eval(Instant::now()).0, 1.0);
+    }
 }

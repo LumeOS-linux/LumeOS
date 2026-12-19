@@ -260,7 +260,7 @@ impl Surface for AppMenu {
         }
         let keys = event::listen_with(key);
         if self.plate.running(Instant::now()) {
-            Subscription::batch([keys, window::frames().map(|_| Msg::Frame)])
+            Subscription::batch([keys, lume_ui::anim::frames().map(|_| Msg::Frame)])
         } else {
             keys
         }

@@ -1192,7 +1192,7 @@ impl Surface for ControlCenter {
         };
         // Frames run only while non-dragged tiles are sliding (`anim::QUICK`), never at rest.
         let frames = if !self.slides.is_empty() {
-            window::frames().map(|(_, now)| Msg::Frame(now))
+            lume_ui::anim::frames().map(Msg::Frame)
         } else {
             Subscription::none()
         };
