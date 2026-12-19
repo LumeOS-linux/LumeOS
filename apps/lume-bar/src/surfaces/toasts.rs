@@ -481,13 +481,9 @@ impl Overlay for Toasts {
 
     fn subscription(&self) -> Subscription<Msg> {
         let state = Subscription::run(state_stream);
-        let tick = if self.toasts.values().any(|t| t.exit_at.is_some()) {
-            cosmic::iced::time::every(Duration::from_millis(16)).map(|_| Msg::Tick)
-        } else if !self.toasts.is_empty() {
-            cosmic::iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick)
-        } else {
-            Subscription::none()
-        };
+        // The motion is drawn by the host's frames (`animating`); this only
+        // ends lives and exits, each at its moment.
+        let tick = wake_at(self.next_due()).map(|()| Msg::Tick);
         // A screenshot card's thumbnail decodes off the UI thread: redraw when it lands.
         let thumbs = if self.toasts.is_empty() {
             Subscription::none()
@@ -498,6 +494,9 @@ impl Overlay for Toasts {
     }
 
     fn animating(&self) -> bool {
+        if !self.animations {
+            return false;
+        }
         let now = Instant::now();
         let enter_dur = Duration::from_millis(TOAST_IN_MS + 20);
         let expand_dur = Duration::from_millis(TOAST_EXPAND_MS + 20);
@@ -510,7 +509,32 @@ impl Overlay for Toasts {
     }
 }
 
+/// When a toast's exit is over, counted from its start.
+const EXIT_DONE: Duration = Duration::from_millis(TOAST_OUT_MS + 20);
+
+/// One wake at `at`, none without it: a card standing still needs no clock.
+/// Should what was due not be done by then, again every quarter of a second.
+pub(super) fn wake_at(at: Option<Instant>) -> Subscription<()> {
+    let Some(at) = at else { return Subscription::none() };
+    Subscription::run_with(at, |at| {
+        let at = *at;
+        cosmic::iced::stream::channel(1, async move |mut out: cosmic::iced::futures::channel::mpsc::Sender<()>| {
+            use cosmic::iced::futures::SinkExt;
+            tokio::time::sleep_until(at.into()).await;
+            while out.send(()).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+    })
+}
+
 impl Toasts {
+    /// The next moment `reap` has something to do: a life that runs out or an
+    /// exit that ends. None while every card is held, or there is none.
+    fn next_due(&self) -> Option<Instant> {
+        self.toasts.values().filter_map(|t| t.exit_at.map(|at| at + EXIT_DONE).or(t.deadline)).min()
+    }
+
     fn toast_width(&self) -> f32 {
         if self.card_w > 0.0 {
             self.card_w + CLOSE_OVERHANG
@@ -692,9 +716,8 @@ impl Toasts {
         for k in expired {
             self.start_exit(&k, now);
         }
-        let done = Duration::from_millis(TOAST_OUT_MS + 20);
         let finished: Vec<String> =
-            self.toasts.iter().filter(|(_, t)| t.exit_at.is_some_and(|at| now.duration_since(at) >= done)).map(|(k, _)| k.clone()).collect();
+            self.toasts.iter().filter(|(_, t)| t.exit_at.is_some_and(|at| now.duration_since(at) >= EXIT_DONE)).map(|(k, _)| k.clone()).collect();
         for k in finished {
             let Some(t) = self.toasts.remove(&k) else { continue };
             for output in &t.held_sent {
@@ -848,6 +871,26 @@ mod tests {
         assert!(t.toasts["a"].exit_at.is_some());
         t.reap(now + Duration::from_millis(5000 + TOAST_OUT_MS + 25));
         assert!(t.toasts.is_empty());
+    }
+
+    #[test]
+    fn wakes_only_when_something_is_due() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("a", 1, 1, 0), popup("b", 1, 1, 30_000)]);
+        assert_eq!(t.next_due(), None);
+        t.sync(now);
+        // The shortest life first, then its exit's end, then the other's life.
+        assert_eq!(t.next_due(), Some(now + DEFAULT_LIFE));
+        t.reap(now + DEFAULT_LIFE);
+        assert_eq!(t.next_due(), Some(now + DEFAULT_LIFE + EXIT_DONE));
+        t.reap(now + DEFAULT_LIFE + EXIT_DONE);
+        assert!(!t.toasts.contains_key("a"));
+        t.state.popups.retain(|p| p.key == "b");
+        assert_eq!(t.next_due(), Some(now + Duration::from_secs(30)));
+        // Held: nothing runs, nothing wakes.
+        t.state.holds.insert("b".into(), BTreeSet::from(["DP-1".to_string()]));
+        t.sync(now + Duration::from_secs(1));
+        assert_eq!(t.next_due(), None);
     }
 
     #[test]
