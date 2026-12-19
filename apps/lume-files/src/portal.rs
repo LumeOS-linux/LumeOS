@@ -208,15 +208,14 @@ async fn spawn_and_wait(
         }
     };
 
-    let mut child = match Command::new(&exe)
-        .arg("--chooser")
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--chooser")
         .arg("--chooser-in")
         .arg(&pair.in_path)
         .arg("--chooser-out")
         .arg(&pair.out_path)
-        .stdin(std::process::Stdio::null())
-        .spawn()
-    {
+        .stdin(std::process::Stdio::null());
+    let mut child = match crate::gsettings::spawn_tied(cmd) {
         Ok(c) => c,
         Err(err) => {
             log::warn!("failed to spawn lume-files --chooser: {err}");

@@ -158,6 +158,11 @@ impl Model {
                 for id in popped {
                     self.close_live(id, DISMISSED, &mut fx);
                 }
+                // Close any remaining live id so nothing stays tracked after ClearAll.
+                let rest: Vec<u32> = self.live.keys().copied().collect();
+                for id in rest {
+                    self.forget(id, DISMISSED, &mut fx);
+                }
             }
             Command::Activate(id) => self.activate(id, &mut fx),
             Command::InvokeAction(id, action) => self.invoke(id, &action, &mut fx),
@@ -402,12 +407,19 @@ impl Model {
             let was_in = p.members.contains(&id);
             p.members.retain(|x| *x != id);
             p.members.insert(0, id);
-            p.members.truncate(POPUP_MEMBERS);
+            let cut = if p.members.len() > POPUP_MEMBERS {
+                p.members.split_off(POPUP_MEMBERS)
+            } else {
+                Vec::new()
+            };
             if !was_in {
                 p.count += 1;
             }
             p.touched = now;
             p.screen = screen.to_string();
+            for dropped in cut {
+                self.expire_if_transient(dropped, fx);
+            }
             return;
         }
         self.popups.insert(0, PopupSlot { key: key.clone(), screen: screen.to_string(), members: vec![id], count: 1, touched: now });
@@ -753,5 +765,38 @@ mod tests {
         assert_eq!(fx, vec![Effect::ShotOpen("/tmp/s.png".into())]);
         m.command(Command::DismissShotsOf("/tmp/s.png".into()), 0);
         assert!(m.state().list.is_empty());
+    }
+
+    #[test]
+    fn trimmed_transient_popup_members_expire_and_clear_all_closes_all_live() {
+        let mut m = Model::new();
+        let mut ids = Vec::new();
+        let mut all_fx = Vec::new();
+        for i in 0..(POPUP_MEMBERS + 5) {
+            let mut t = n("System", &format!("t{i}"), "");
+            t.transient = true;
+            let (id, fx) = m.notify(t, 0, i as i64, &[], "DP-1");
+            ids.push(id);
+            all_fx.extend(fx);
+        }
+        // The 5 oldest transient notifications pushed past POPUP_MEMBERS must have expired.
+        for &id in &ids[..5] {
+            assert!(!m.is_live(id), "trimmed transient id {id} must not stay live");
+            assert!(all_fx.contains(&Effect::Closed { id, reason: EXPIRED }));
+        }
+        assert_eq!(m.live.len(), POPUP_MEMBERS);
+        assert_eq!(m.store.len(), POPUP_MEMBERS);
+
+        let fx = m.command(Command::ClearAll, 100);
+        assert_eq!(fx.len(), POPUP_MEMBERS);
+        assert!(m.live.is_empty());
+        assert!(m.store.is_empty());
+
+        // ClearAll also closes any stray live id not referenced by list or popups.
+        m.live.insert(999, vec!["orphan".into()]);
+        let fx = m.command(Command::ClearAll, 200);
+        assert_eq!(fx, vec![Effect::Closed { id: 999, reason: DISMISSED }]);
+        assert!(m.live.is_empty());
+        assert!(m.store.is_empty());
     }
 }

@@ -443,11 +443,16 @@ impl ClipboardManager {
     }
 
     async fn push_history(&self, entry: HistoryEntry) {
+        let mut evicted_files = Vec::new();
         let items: Vec<HistoryEntry> = {
             let mut h = self.history.write().await;
             h.push_front(entry);
             while h.len() > MAX_HISTORY_ITEMS {
-                h.pop_back();
+                if let Some(evicted) = h.pop_back()
+                    && let Some(path) = evicted.miniatura_arquivo
+                {
+                    evicted_files.push(path);
+                }
             }
             h.iter().cloned().collect()
         };
@@ -455,7 +460,18 @@ impl ClipboardManager {
             "itens": items,
             "ts": chrono::Utc::now().timestamp_millis(),
         });
-        atomic_write_json(&self.runtime_dir.join("clipsync-historico.json"), &payload).await;
+        let written =
+            atomic_write_json(&self.runtime_dir.join("clipsync-historico.json"), &payload).await;
+        if written {
+            for path in evicted_files {
+                if !items
+                    .iter()
+                    .any(|item| item.miniatura_arquivo.as_deref() == Some(path.as_str()))
+                {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -656,12 +672,13 @@ async fn convert_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-async fn atomic_write_json(path: &Path, val: &serde_json::Value) {
-    let Ok(raw) = serde_json::to_string(val) else { return };
+async fn atomic_write_json(path: &Path, val: &serde_json::Value) -> bool {
+    let Ok(raw) = serde_json::to_string(val) else { return false };
     let tmp = path.with_extension("json.tmp");
     if tokio::fs::write(&tmp, raw).await.is_ok() {
-        let _ = tokio::fs::rename(&tmp, path).await;
+        return tokio::fs::rename(&tmp, path).await.is_ok();
     }
+    false
 }
 
 fn display_name(id: &str) -> &str {
@@ -670,5 +687,108 @@ fn display_name(id: &str) -> &str {
         "phone" => "Phone",
         "tablet" | "tab" => "Tablet",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image_entry(id: i64, img_path: &Path) -> HistoryEntry {
+        HistoryEntry {
+            id,
+            ts: 1_000 + id,
+            de: "desktop".into(),
+            para: vec![],
+            kind: "image".into(),
+            mime: "image/png".into(),
+            size: 4,
+            previa: String::new(),
+            segredo: false,
+            disponivel: true,
+            miniatura_arquivo: Some(img_path.to_string_lossy().to_string()),
+            raw_text: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn push_history_deletes_only_evicted_image_after_json_and_leaves_older_files() {
+        let dir = std::env::temp_dir()
+            .join(format!("lume-desktop-clip-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Pre-existing untracked file on disk must never be swept.
+        let untracked = dir.join("clipsync-img-000001.png");
+        std::fs::write(&untracked, b"keep").unwrap();
+
+        let mgr = ClipboardManager::new(dir.clone(), "desktop".into());
+        let total = MAX_HISTORY_ITEMS + 10;
+        let mut paths = Vec::with_capacity(total);
+        for i in 0..total {
+            let p = dir.join(format!("clipsync-img-{}.png", 1000 + i));
+            std::fs::write(&p, b"png!").unwrap();
+            mgr.push_history(image_entry(i as i64 + 1, &p)).await;
+            paths.push(p);
+        }
+
+        // JSON lists only the MAX_HISTORY_ITEMS newest entries, and every one exists on disk.
+        let raw = std::fs::read_to_string(dir.join("clipsync-historico.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let itens = parsed["itens"].as_array().unwrap();
+        assert_eq!(itens.len(), MAX_HISTORY_ITEMS);
+        for item in itens {
+            let file = item["miniaturaArquivo"].as_str().unwrap();
+            assert!(Path::new(file).exists(), "retained thumbnail missing: {file}");
+        }
+
+        // The 10 evicted files were removed.
+        for evicted in &paths[..10] {
+            assert!(!evicted.exists(), "evicted thumbnail leaked: {}", evicted.display());
+        }
+        // The 50 retained files remain.
+        for kept in &paths[10..] {
+            assert!(kept.exists(), "retained thumbnail disappeared: {}", kept.display());
+        }
+        // The pre-existing untracked file was NOT touched.
+        assert!(untracked.exists(), "pre-existing untracked image must not be swept");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn push_history_keeps_evicted_image_if_json_write_fails() {
+        let dir = std::env::temp_dir()
+            .join(format!("lume-desktop-clip-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mgr = ClipboardManager::new(dir.clone(), "desktop".into());
+        let first = dir.join("clipsync-img-1.png");
+        std::fs::write(&first, b"first").unwrap();
+        mgr.push_history(image_entry(1, &first)).await;
+
+        for i in 2..=MAX_HISTORY_ITEMS {
+            let p = dir.join(format!("clipsync-img-{i}.png"));
+            std::fs::write(&p, b"png!").unwrap();
+            mgr.push_history(image_entry(i as i64, &p)).await;
+        }
+        assert!(first.exists());
+
+        // Block atomic_write_json by replacing the target JSON path with a directory.
+        let json_path = dir.join("clipsync-historico.json");
+        let _ = std::fs::remove_file(&json_path);
+        std::fs::create_dir_all(&json_path).unwrap();
+
+        let extra = dir.join("clipsync-img-extra.png");
+        std::fs::write(&extra, b"extra").unwrap();
+        mgr.push_history(image_entry((MAX_HISTORY_ITEMS + 1) as i64, &extra)).await;
+
+        assert!(
+            first.exists(),
+            "evicted image must not be deleted before clipsync-historico.json is written"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -55,12 +55,21 @@ pub fn meter_level(rms: f32) -> f32 {
 }
 
 async fn run_cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
+    run_cmd_stdout_timeout(program, args, Duration::from_secs(3)).await
+}
+
+async fn run_cmd_stdout_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
     let out = tokio::time::timeout(
-        Duration::from_secs(3),
+        timeout,
         Command::new(program)
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -100,15 +109,13 @@ impl StreamEvents {
 
     async fn line(&mut self) -> Option<String> {
         if self.0.is_none() {
-            let mut child = Command::new("pactl")
-                .arg("subscribe")
+            let mut cmd = Command::new("pactl");
+            cmd.arg("subscribe")
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .ok()?;
+                .stderr(Stdio::null());
+            let mut child = lume_shell_core::tied::spawn(cmd).ok()?;
             let lines = BufReader::new(child.stdout.take()?).lines();
             self.0 = Some((child, lines));
         }
@@ -706,5 +713,128 @@ mod tests {
         assert_eq!(mics.len(), 2);
         assert_eq!(mics[0].id, "alsa_input.pci");
         assert_eq!(mics[1].id, "bluez_input.AA_BB");
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit(") ").next().is_some_and(|rest| !rest.starts_with('Z')))
+    }
+
+    #[tokio::test]
+    async fn run_cmd_stdout_kills_child_on_timeout() {
+        let pid_file =
+            std::env::temp_dir().join(format!("plumed-audio-timeout-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let pid_arg = pid_file.to_string_lossy().into_owned();
+
+        let res = run_cmd_stdout_timeout(
+            "/bin/sh",
+            &["-c", "echo $$ >\"$1\"; exec /bin/sleep 30", "_", &pid_arg],
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(res.is_none(), "timed-out command should return None");
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("child should have written its pid before timing out")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let _ = std::fs::remove_file(&pid_file);
+
+        let start = Instant::now();
+        while pid_alive(pid) && start.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let still_alive = pid_alive(pid);
+        if still_alive {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        assert!(!still_alive, "timed-out child {pid} survived timeout");
+    }
+
+    const STREAM_EVENTS_PARENT_ENV: &str = "PLUMED_TIED_STREAM_EVENTS_PARENT";
+
+    #[test]
+    fn stream_events_parent() {
+        if std::env::var_os(STREAM_EVENTS_PARENT_ENV).is_none() {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut events = StreamEvents::default();
+            let _ = events.line().await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+    }
+
+    #[test]
+    fn stream_events_child_dies_when_parent_is_sigkilled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir()
+            .join(format!("plumed-stream-events-tied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let pid_file = dir.join("pactl.pid");
+        let pactl = bin_dir.join("pactl");
+        let script = format!(
+            "#!/bin/sh\necho $$ >'{}'\necho \"Event 'new' on sink-input #1\"\nexec /bin/sleep 60\n",
+            pid_file.display()
+        );
+        std::fs::write(&pactl, script).unwrap();
+        std::fs::set_permissions(&pactl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "audio::tests::stream_events_parent"])
+            .env(STREAM_EVENTS_PARENT_ENV, "1")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let start = Instant::now();
+        let child_pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+                && pid_alive(pid)
+            {
+                break pid;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = parent.kill();
+                let _ = parent.wait();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("fake pactl did not start in time");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(pid_alive(child_pid), "pactl child must stay alive while parent lives");
+
+        parent.kill().unwrap(); // SIGKILL
+        parent.wait().unwrap();
+
+        let kill_start = Instant::now();
+        while pid_alive(child_pid) && kill_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let still_alive = pid_alive(child_pid);
+        if still_alive {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", &child_pid.to_string()])
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !still_alive,
+            "StreamEvents pactl child {child_pid} survived parent SIGKILL"
+        );
     }
 }

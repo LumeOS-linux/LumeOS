@@ -217,6 +217,12 @@ fn unframe_later() -> Task<Message> {
     })
 }
 
+/// Removes a tab and releases its per-tab thumbnail request tracking.
+pub(crate) fn remove_tab(tabs: &mut Vec<Tab>, index: usize) {
+    let tab = tabs.remove(index);
+    thumbs::forget(&tab);
+}
+
 /// Reads a folder's subfolders for the path field, off the UI thread.
 fn list_task((listing_gen, dir): pathbar::ListRequest) -> Task<Message> {
     cosmic::task::future(async move {
@@ -1305,7 +1311,7 @@ impl App {
                     };
                 }
                 if i < self.tabs.len() {
-                    self.tabs.remove(i);
+                    remove_tab(&mut self.tabs, i);
                     if self.active >= self.tabs.len() || self.active > i {
                         self.active = self.active.saturating_sub(1);
                     }
@@ -2041,7 +2047,7 @@ impl App {
                     }
                 };
                 if placeholder && self.tabs.len() > 1 {
-                    self.tabs.remove(0);
+                    remove_tab(&mut self.tabs, 0);
                     self.active = self.active.saturating_sub(1);
                     tasks.push(self.update_title());
                 }

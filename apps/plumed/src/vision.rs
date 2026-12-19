@@ -37,18 +37,27 @@ pub async fn capture_active_screen(capturer: Option<&Capturer>) -> Result<(Strin
     capture_via_grim().await
 }
 
-async fn query_active_window_address() -> Option<String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(1),
-        Command::new("hyprctl")
-            .args(["activewindow", "-j"])
+async fn run_cmd_output(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    tokio::time::timeout(
+        timeout,
+        Command::new(program)
+            .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
     .ok()?
-    .ok()?;
+    .ok()
+}
+
+async fn query_active_window_address() -> Option<String> {
+    let out = run_cmd_output("hyprctl", &["activewindow", "-j"], Duration::from_secs(1)).await?;
     if !out.status.success() {
         return None;
     }
@@ -61,17 +70,7 @@ async fn query_active_window_address() -> Option<String> {
 }
 
 async fn query_focused_monitor() -> Option<String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(1),
-        Command::new("hyprctl")
-            .args(["monitors", "-j"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let out = run_cmd_output("hyprctl", &["monitors", "-j"], Duration::from_secs(1)).await?;
     if !out.status.success() {
         return None;
     }
@@ -88,17 +87,7 @@ async fn query_focused_monitor() -> Option<String> {
 }
 
 async fn run_grim(args: &[&str]) -> Option<Vec<u8>> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new("grim")
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let out = run_cmd_output("grim", args, Duration::from_secs(3)).await?;
     (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
 }
 
@@ -168,5 +157,45 @@ mod tests {
         let b64 = encode_rgba_to_jpeg_base64(32, 24, &rgba).expect("jpeg encode");
         let bytes = BASE64.decode(&b64).expect("valid base64");
         assert!(bytes.starts_with(&[0xFF, 0xD8]), "expected JPEG SOI magic");
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit(") ").next().is_some_and(|rest| !rest.starts_with('Z')))
+    }
+
+    #[tokio::test]
+    async fn run_cmd_output_kills_child_on_timeout() {
+        let pid_file =
+            std::env::temp_dir().join(format!("plumed-vision-timeout-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let pid_arg = pid_file.to_string_lossy().into_owned();
+
+        let res = run_cmd_output(
+            "/bin/sh",
+            &["-c", "echo $$ >\"$1\"; exec /bin/sleep 30", "_", &pid_arg],
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(res.is_none(), "timed-out command should return None");
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("child should have written its pid before timing out")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let _ = std::fs::remove_file(&pid_file);
+
+        let start = std::time::Instant::now();
+        while pid_alive(pid) && start.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let still_alive = pid_alive(pid);
+        if still_alive {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        assert!(!still_alive, "timed-out child {pid} survived timeout");
     }
 }

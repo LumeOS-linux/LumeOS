@@ -230,28 +230,15 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
     fn delete_range(&mut self, start: Cursor, end: Cursor) {
         let change_item = self.with_buffer_mut(|buffer| {
-            // Collect removed data for change tracking
-            let mut change_lines = Vec::new();
+            // Collect removed data for change tracking in O(n)
+            let mut change_lines = Vec::with_capacity(end.line.saturating_sub(start.line) + 1);
 
-            // Delete the selection from the last line
+            // Split the surviving tail from the last line before draining
             let end_line_opt = if end.line > start.line {
-                // Get part of line after selection
-                let after = buffer.lines[end.line].split_off(end.index);
-
-                // Remove end line
-                let removed = buffer.lines.remove(end.line);
-                change_lines.insert(0, removed);
-
-                Some(after)
+                Some(buffer.lines[end.line].split_off(end.index))
             } else {
                 None
             };
-
-            // Delete interior lines (in reverse for safety)
-            for line_i in (start.line + 1..end.line).rev() {
-                let removed = buffer.lines.remove(line_i);
-                change_lines.insert(0, removed);
-            }
 
             // Delete the selection from the first line
             {
@@ -266,7 +253,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
                 // Delete selected part of line
                 let removed = line.split_off(start.index);
-                change_lines.insert(0, removed);
+                change_lines.push(removed);
 
                 // Re-add part of line after selection
                 if let Some(after) = after_opt {
@@ -283,7 +270,16 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                 }
             }
 
-            let mut text = String::new();
+            // Drain interior lines and the removed prefix of the end line in one O(n) shift
+            if end.line > start.line {
+                change_lines.extend(buffer.lines.drain(start.line + 1..=end.line));
+            }
+
+            let text_len: usize = change_lines
+                .iter()
+                .map(|line| line.text().len() + line.ending().as_str().len())
+                .sum();
+            let mut text = String::with_capacity(text_len);
             let mut last_ending: Option<LineEnding> = None;
             for line in change_lines {
                 if let Some(ending) = last_ending {
@@ -889,5 +885,125 @@ impl BorrowedWithFontSystem<'_, Editor<'_>> {
             selected_text_color,
             f,
         );
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::{Buffer, Metrics};
+
+    fn make_editor(text: &str) -> Editor<'static> {
+        let mut buffer = Buffer::new_empty(Metrics::new(14.0, 20.0));
+        buffer.set_text(text, &Attrs::new(), Shaping::Basic, None);
+        Editor::new(buffer)
+    }
+
+    fn buffer_text(editor: &Editor<'_>) -> String {
+        editor.with_buffer(|buffer| {
+            let mut out = String::new();
+            for line in &buffer.lines {
+                out.push_str(line.text());
+                out.push_str(line.ending().as_str());
+            }
+            out
+        })
+    }
+
+    fn make_numbered_lines(count: usize) -> String {
+        let mut text = String::with_capacity(count * 16);
+        for i in 0..count {
+            if i > 0 {
+                text.push('\n');
+            }
+            use core::fmt::Write as _;
+            let _ = write!(&mut text, "line-{i:06}-abc");
+        }
+        text
+    }
+
+    #[test]
+    fn delete_range_preserves_order_and_roundtrips_change() {
+        // Multi-line interior deletion (middle of file)
+        let original = "alpha\nbeta\ngamma\ndelta\nepsilon";
+        let mut editor = make_editor(original);
+        editor.start_change();
+        editor.delete_range(Cursor::new(1, 2), Cursor::new(3, 3));
+        let mut change = editor.finish_change().expect("recorded change");
+
+        assert_eq!(buffer_text(&editor), "alpha\nbeta\nepsilon");
+        assert_eq!(change.items.len(), 1);
+        assert_eq!(change.items[0].text, "ta\ngamma\ndel");
+
+        // Reversing and applying the recorded change restores the exact original text.
+        change.reverse();
+        assert!(editor.apply_change(&change));
+        assert_eq!(buffer_text(&editor), original);
+
+        // Single-line partial deletion
+        let mut single = make_editor("abcdef");
+        single.start_change();
+        single.delete_range(Cursor::new(0, 1), Cursor::new(0, 4));
+        let mut change = single.finish_change().expect("recorded change");
+        assert_eq!(buffer_text(&single), "aef");
+        assert_eq!(change.items[0].text, "bcd");
+        change.reverse();
+        assert!(single.apply_change(&change));
+        assert_eq!(buffer_text(&single), "abcdef");
+
+        // Whole-line deletion with CRLF preserved
+        let crlf = "one\r\ntwo\r\nthree\r\nfour";
+        let mut editor = make_editor(crlf);
+        editor.start_change();
+        editor.delete_range(Cursor::new(1, 0), Cursor::new(3, 0));
+        let mut change = editor.finish_change().expect("recorded change");
+        assert_eq!(buffer_text(&editor), "one\r\nfour");
+        assert_eq!(change.items[0].text, "two\r\nthree\r\n");
+        change.reverse();
+        assert!(editor.apply_change(&change));
+        assert_eq!(buffer_text(&editor), crlf);
+    }
+
+    #[test]
+    fn delete_range_linear_on_10k_and_100k_lines() {
+        for &count in &[10_000usize, 100_000usize] {
+            let text = make_numbered_lines(count);
+            let mut editor = make_editor(&text);
+            let last_line = count - 1;
+            let last_len = editor.with_buffer(|b| b.lines[last_line].text().len());
+
+            editor.start_change();
+            let t0 = std::time::Instant::now();
+            editor.delete_range(Cursor::new(0, 0), Cursor::new(last_line, last_len));
+            let full_elapsed = t0.elapsed();
+            let change = editor.finish_change().expect("recorded change");
+            assert_eq!(buffer_text(&editor), "");
+            assert_eq!(change.items[0].text.len(), text.len());
+
+            // Also test deleting the first half (exercises interior removal with trailing lines).
+            let mut half_editor = make_editor(&text);
+            let mid = count / 2;
+            half_editor.start_change();
+            let t1 = std::time::Instant::now();
+            half_editor.delete_range(Cursor::new(0, 0), Cursor::new(mid, 0));
+            let half_elapsed = t1.elapsed();
+            let half_change = half_editor.finish_change().expect("recorded change");
+            assert_eq!(half_editor.with_buffer(|b| b.lines.len()), count - mid);
+            assert!(half_change.items[0].text.starts_with("line-000000-abc\n"));
+
+            eprintln!(
+                "delete_range {count} lines: full={:.2} ms, first_half={:.2} ms",
+                full_elapsed.as_secs_f64() * 1000.0,
+                half_elapsed.as_secs_f64() * 1000.0,
+            );
+
+            // Quadratic delete_range took ~546 ms (10k) and ~80 s (100k) in release;
+            // linear drain + push finishes well under 1 s even for 100k lines.
+            let budget = std::time::Duration::from_secs(2);
+            assert!(
+                full_elapsed < budget && half_elapsed < budget,
+                "delete_range({count}) exceeded linear budget: full={full_elapsed:?}, half={half_elapsed:?}"
+            );
+        }
     }
 }

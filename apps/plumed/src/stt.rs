@@ -4,7 +4,6 @@
 //! with a zero-ML pure-Rust RMS energy VAD chunker.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -14,7 +13,8 @@ use plume_core::config::ResolvedSecrets;
 use plume_core::types::{SpeakerChannel, SttProvider};
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -537,6 +537,9 @@ async fn run_elevenlabs_realtime(
     }
 }
 
+const MAX_BATCH_IN_FLIGHT: usize = 2;
+const MAX_BATCH_PENDING: usize = 64;
+
 async fn run_batch_vad_loop(
     client: reqwest::Client,
     cfg: SttChannelConfig,
@@ -557,35 +560,76 @@ async fn run_batch_vad_loop(
     }
 
     let mut chunker = VadChunker::default();
-    let sem = Arc::new(Semaphore::new(2));
+    let mut pending: VecDeque<Vec<i16>> = VecDeque::new();
+    let mut in_flight: JoinSet<()> = JoinSet::new();
 
-    while let Some(samples) = pcm_rx.recv().await {
-        if let Some(utterance) = chunker.push(&samples) {
-            dispatch_batch_utterance(&client, &cfg, &sem, &event_tx, utterance);
+    let enqueue = |pending: &mut VecDeque<Vec<i16>>,
+                   in_flight: &mut JoinSet<()>,
+                   utterance: Vec<i16>| {
+        if pending.len() >= MAX_BATCH_PENDING {
+            pending.pop_front();
+            log::warn!(
+                "stt batch ({:?}, {:?}): pending queue full ({MAX_BATCH_PENDING}); dropped oldest utterance",
+                cfg.channel,
+                cfg.provider
+            );
+        }
+        pending.push_back(utterance);
+        while in_flight.len() < MAX_BATCH_IN_FLIGHT
+            && let Some(next) = pending.pop_front()
+        {
+            spawn_batch_utterance(in_flight, &client, &cfg, &event_tx, next);
+        }
+    };
+
+    loop {
+        tokio::select! {
+            biased;
+            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {
+                while in_flight.len() < MAX_BATCH_IN_FLIGHT
+                    && let Some(next) = pending.pop_front()
+                {
+                    spawn_batch_utterance(&mut in_flight, &client, &cfg, &event_tx, next);
+                }
+            }
+            pcm = pcm_rx.recv() => {
+                match pcm {
+                    Some(samples) => {
+                        if let Some(utterance) = chunker.push(&samples) {
+                            enqueue(&mut pending, &mut in_flight, utterance);
+                        }
+                    }
+                    None => break,
+                }
+            }
         }
     }
 
     if let Some(utterance) = chunker.flush() {
-        dispatch_batch_utterance(&client, &cfg, &sem, &event_tx, utterance);
+        enqueue(&mut pending, &mut in_flight, utterance);
+    }
+
+    while in_flight.join_next().await.is_some() {
+        while in_flight.len() < MAX_BATCH_IN_FLIGHT
+            && let Some(next) = pending.pop_front()
+        {
+            spawn_batch_utterance(&mut in_flight, &client, &cfg, &event_tx, next);
+        }
     }
 }
 
-fn dispatch_batch_utterance(
+fn spawn_batch_utterance(
+    in_flight: &mut JoinSet<()>,
     client: &reqwest::Client,
     cfg: &SttChannelConfig,
-    sem: &Arc<Semaphore>,
     event_tx: &mpsc::Sender<SttEvent>,
     utterance: Vec<i16>,
 ) {
     let client = client.clone();
     let cfg = cfg.clone();
-    let sem = sem.clone();
     let event_tx = event_tx.clone();
 
-    tokio::spawn(async move {
-        let Ok(_permit) = sem.acquire_owned().await else {
-            return;
-        };
+    in_flight.spawn(async move {
         let wav = encode_wav_16k_mono_i16(&utterance);
         match transcribe_wav_with_provider(
             &client,
@@ -927,5 +971,267 @@ mod tests {
             ),
             ElevenLabsWsMsg::FatalAuthOrQuota(_)
         ));
+    }
+
+    async fn read_http_post_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Some(buf.split_off(header_end))
+    }
+
+    fn test_pyxis_cfg(addr: std::net::SocketAddr) -> SttChannelConfig {
+        SttChannelConfig {
+            channel: SpeakerChannel::Me,
+            provider: SttProvider::PyxisDictation,
+            language: "en".to_string(),
+            pyxis_hub_url: format!("http://{addr}"),
+            pyxis_hub_reachable: true,
+            secrets: ResolvedSecrets::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_vad_abort_cancels_in_flight_and_drops_pending() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let (seen_tx, mut seen_rx) = tokio::sync::watch::channel(0usize);
+        let (closed_tx, mut closed_rx) = tokio::sync::watch::channel(0usize);
+
+        let req_c = requests.clone();
+        let closed_c = closed.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let req_c = req_c.clone();
+                let closed_c = closed_c.clone();
+                let seen_tx = seen_tx.clone();
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    if read_http_post_body(&mut stream).await.is_none() {
+                        return;
+                    }
+                    let count = req_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = seen_tx.send(count);
+                    // Hold the connection open without answering until the client disconnects.
+                    let mut drain = [0u8; 64];
+                    let _ = stream.read(&mut drain).await;
+                    let c = closed_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = closed_tx.send(c);
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (pcm_tx, pcm_rx) = mpsc::channel(4);
+        let (ev_tx, _ev_rx) = mpsc::channel(32);
+
+        let handle = tokio::spawn(run_batch_vad_loop(
+            client,
+            test_pyxis_cfg(addr),
+            pcm_rx,
+            ev_tx,
+        ));
+
+        // Feed 20 full 8-second utterances so 2 are in flight and the rest queue up.
+        let utterance = vec![5000i16; SAMPLE_RATE as usize * 8];
+        for _ in 0..20 {
+            pcm_tx.send(utterance.clone()).await.unwrap();
+        }
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            seen_rx.wait_for(|&n| n >= MAX_BATCH_IN_FLIGHT),
+        )
+        .await
+        .expect("expected 2 in-flight requests to reach mock server")
+        .unwrap();
+
+        // Give run_batch_vad_loop a moment to pull any buffered chunks from pcm_rx.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Abort the STT channel task (what ListeningHandles::drop does on StopListening).
+        handle.abort();
+        let _ = handle.await;
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            closed_rx.wait_for(|&n| n >= MAX_BATCH_IN_FLIGHT),
+        )
+        .await
+        .expect("in-flight HTTP connections must close immediately on abort")
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            MAX_BATCH_IN_FLIGHT,
+            "queued utterances must not keep sending HTTP requests after abort"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_vad_caps_pending_queue_dropping_oldest() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let received_ids = Arc::new(Mutex::new(Vec::<i16>::new()));
+        let (seen_tx, mut seen_rx) = tokio::sync::watch::channel(0usize);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+        let ids_c = received_ids.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ids_c = ids_c.clone();
+                let seen_tx = seen_tx.clone();
+                let mut release_rx = release_rx.clone();
+                tokio::spawn(async move {
+                    let Some(body) = read_http_post_body(&mut stream).await else {
+                        return;
+                    };
+                    if body.len() >= 46 {
+                        let sample = i16::from_le_bytes([body[44], body[45]]);
+                        let count = {
+                            let mut guard = ids_c.lock().unwrap();
+                            guard.push(sample);
+                            guard.len()
+                        };
+                        let _ = seen_tx.send(count);
+                    }
+                    let _ = release_rx.wait_for(|&open| open).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"text\":\"ok\"}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let overflow = 4usize;
+        let expected_count = MAX_BATCH_IN_FLIGHT + MAX_BATCH_PENDING;
+        let total = expected_count + overflow;
+        let amp_for = |k: usize| -> i16 { 3000 + (k as i16) * 100 };
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (pcm_tx, pcm_rx) = mpsc::channel(2);
+        let (ev_tx, mut ev_rx) = mpsc::channel(expected_count + 16);
+
+        let handle = tokio::spawn(run_batch_vad_loop(
+            client,
+            test_pyxis_cfg(addr),
+            pcm_rx,
+            ev_tx,
+        ));
+
+        // Send `expected_count + overflow` distinct 8-second utterances.
+        for k in 0..total {
+            pcm_tx
+                .send(vec![amp_for(k); SAMPLE_RATE as usize * 8])
+                .await
+                .unwrap();
+        }
+        drop(pcm_tx);
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            seen_rx.wait_for(|&n| n >= MAX_BATCH_IN_FLIGHT),
+        )
+        .await
+        .expect("expected initial in-flight requests to reach mock server")
+        .unwrap();
+
+        // Let the loop drain pcm_rx and cap the pending queue while the first requests are held.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = release_tx.send(true);
+
+        tokio::time::timeout(Duration::from_secs(15), handle)
+            .await
+            .expect("batch loop should finish once server responds")
+            .unwrap();
+
+        let mut got = received_ids.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(
+            got.len(),
+            expected_count,
+            "expected at most {expected_count} requests ({MAX_BATCH_IN_FLIGHT} in flight + {MAX_BATCH_PENDING} pending), got {}",
+            got.len()
+        );
+        // The first MAX_BATCH_IN_FLIGHT ran immediately; of the remaining queued utterances,
+        // the `overflow` oldest must be dropped and the newest MAX_BATCH_PENDING preserved.
+        for k in 0..MAX_BATCH_IN_FLIGHT {
+            assert!(
+                got.contains(&amp_for(k)),
+                "initial in-flight utterance {k} should have completed"
+            );
+        }
+        for k in MAX_BATCH_IN_FLIGHT..(MAX_BATCH_IN_FLIGHT + overflow) {
+            assert!(
+                !got.contains(&amp_for(k)),
+                "oldest queued utterance {k} should have been dropped"
+            );
+        }
+        for k in (MAX_BATCH_IN_FLIGHT + overflow)..total {
+            assert!(
+                got.contains(&amp_for(k)),
+                "recent utterance {k} should have been kept"
+            );
+        }
+
+        let mut finals = 0usize;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, SttEvent::Final { .. }) {
+                finals += 1;
+            }
+        }
+        assert_eq!(finals, expected_count);
+        server.abort();
     }
 }

@@ -247,6 +247,11 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
         self.editor.theme()
     }
 
+    /// Number of per-line parse states currently held in the syntax cache.
+    pub fn syntax_cache_len(&self) -> usize {
+        self.editor.syntax_cache_len()
+    }
+
     /// Get changed flag
     pub fn changed(&self) -> bool {
         self.changed
@@ -267,7 +272,7 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
     ///
     /// Undoing or redoing changes beyond the pivot point sets the editor to changed.
     pub fn save_point(&mut self) {
-        self.save_pivot = Some(self.commands.current_command_index().unwrap_or_default());
+        self.save_pivot = self.commands.current_command_index();
         self.changed = false;
     }
 
@@ -282,6 +287,19 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
     /// Get current vi parser
     pub fn parser(&self) -> &ViParser {
         &self.parser
+    }
+
+    /// Total text bytes stored in the undo/redo command history.
+    pub fn undo_history_bytes(&self) -> usize {
+        self.commands
+            .iter()
+            .map(|item| match item {
+                cosmic_undo_2::CommandItem::Command(change) => {
+                    change.items.iter().map(|c| c.text.len()).sum()
+                }
+                cosmic_undo_2::CommandItem::Undo(_) => 0,
+            })
+            .sum()
     }
 
     /// Redo a change

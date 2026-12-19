@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""bench/freeze-recorder: low-overhead (<1% of 1 core) 20s in-memory flight recorder.
+
+Read-only with respect to the session. Keeps the last N seconds (default 20 s)
+purely in RAM with zero disk I/O until `dump` (or SIGUSR1) is called.
+
+Important: `lume-comp` IPC `frame_stats` currently resets the compositor's
+counters on every read (`take_frame_stats`). Therefore this daemon refuses to
+start if another measurement tool (`cpu.py`, `real.py`, `vigia.py`,
+`vm_harness.py`, or another `freeze-recorder`) is already running.
+
+Low-CPU design:
+  - Keeps /proc/<pid>/stat, /proc/<pid>/schedstat (process-level, never per-thread),
+    and DRM sysfs file descriptors open and reads them via os.pread().
+  - Keeps one persistent Unix socket connection to LUME_COMP_SOCK.
+  - Adapts polling interval automatically: 200 ms while active, backing off to
+    500 ms and 1000 ms while idle (0 frames and ~0 CPU).
+
+Usage:
+  bench/freeze-recorder daemon [--window 20] [--interval-ms 200] [--idle-interval-ms 1000] [--out-dir DIR]
+  bench/freeze-recorder dump [note...]     # Trigger dump (bind this to a shortcut)
+  bench/freeze-recorder status             # Show daemon status and buffer occupancy
+  bench/freeze-recorder stop               # Stop the running daemon cleanly
+"""
+
+import argparse
+import collections
+import fcntl
+import glob
+import json
+import os
+import select
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+TRACKED_PROCS = (
+    "lume-comp",
+    "lume-bar",
+    "lume-dive",
+    "lume-launchpad",
+    "lume-launcher-u",
+    "lume-launcher-ui",
+)
+
+# Scripts/tools known to call destructive `frame_stats` on the same session.
+CONFLICTING_TOOLS = (
+    "cpu.py",
+    "real.py",
+    "vigia.py",
+    "vm_harness.py",
+    "ab.py",
+)
+
+CLK_TCK_MS = 1000.0 / os.sysconf("SC_CLK_TCK")
+
+
+def default_runtime_dir() -> str:
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/lume-bench-{os.getuid()}"
+
+
+def default_sock_path() -> str:
+    return os.path.join(default_runtime_dir(), "lume-freeze-recorder.sock")
+
+
+def default_stats_lock_path() -> str:
+    return os.path.join(default_runtime_dir(), "lume-frame-stats.lock")
+
+
+def default_out_dir() -> str:
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return os.path.join(state, "lume-bench", "freezes")
+
+
+def find_conflicting_measurers(extra_patterns: tuple[str, ...] = ()) -> list[tuple[int, str]]:
+    """Return running processes (other than self) that consume destructive frame_stats."""
+    my_pid = os.getpid()
+    target_names = set(CONFLICTING_TOOLS) | set(extra_patterns)
+    conflicts: list[tuple[int, str]] = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+        try:
+            raw_args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
+        except OSError:
+            continue
+        args = [a.decode("utf-8", errors="replace") for a in raw_args if a]
+        if not args:
+            continue
+        for arg in args[1:] if len(args) > 1 else args:
+            base = os.path.basename(arg)
+            if base not in target_names:
+                continue
+            # Avoid false positives on unrelated scripts sharing a basename (e.g. vigia-cota/vigia.py):
+            # if the script path is readable, confirm it actually talks to frame_stats.
+            script_path = arg
+            if not os.path.isabs(script_path):
+                try:
+                    cwd = os.readlink(f"/proc/{pid}/cwd")
+                    script_path = os.path.join(cwd, script_path)
+                except OSError:
+                    pass
+            if os.path.isfile(script_path):
+                try:
+                    with open(script_path, "rb") as sfh:
+                        head = sfh.read(16384)
+                    if b"frame_stats" not in head:
+                        continue
+                except OSError:
+                    pass
+            conflicts.append((pid, " ".join(args)[:120]))
+            break
+    return conflicts
+
+
+def discover_procs() -> dict[str, int]:
+    """Return one primary PID per tracked process name (process-level tracking)."""
+    found: dict[str, int] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/comm", "rb") as fh:
+                comm = fh.read(32).decode("utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if comm in TRACKED_PROCS and comm not in found:
+            found[comm] = int(entry)
+    return found
+
+
+def discover_comp_sock(procs: dict[str, int]) -> str | None:
+    env_sock = os.environ.get("LUME_COMP_SOCK")
+    if env_sock and os.path.exists(env_sock):
+        return env_sock
+    for name in ("lume-bar", "lume-comp"):
+        pid = procs.get(name)
+        if not pid:
+            continue
+        try:
+            raw = Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for item in raw.split("\0"):
+            if item.startswith("LUME_COMP_SOCK="):
+                val = item.split("=", 1)[1]
+                if val and os.path.exists(val):
+                    return val
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    cand = os.path.join(runtime, "lume-comp.sock")
+    return cand if os.path.exists(cand) else None
+
+
+class OpenProcHandle:
+    """Keeps /proc/<pid>/stat (whole-process CPU across all threads) and /proc/<pid>/schedstat open."""
+
+    __slots__ = ("name", "pid", "stat_fd", "sched_fd")
+
+    def __init__(self, name: str, pid: int):
+        self.name = name
+        self.pid = pid
+        self.stat_fd = os.open(f"/proc/{pid}/stat", os.O_RDONLY)
+        try:
+            self.sched_fd = os.open(f"/proc/{pid}/schedstat", os.O_RDONLY)
+        except OSError:
+            self.sched_fd = -1
+
+    def read_ms(self) -> tuple[float, float] | None:
+        """Return (process_cpu_ms, main_wait_queue_ms) using pread() on open FDs."""
+        try:
+            raw = os.pread(self.stat_fd, 512, 0)
+        except OSError:
+            return None
+        if not raw:
+            return None
+        try:
+            idx = raw.rfind(b") ")
+            if idx < 0:
+                return None
+            fields = raw[idx + 2 :].split()
+            # fields[11]=utime, fields[12]=stime (process-wide sum of all threads in clock ticks).
+            cpu_ms = (int(fields[11]) + int(fields[12])) * CLK_TCK_MS
+        except (IndexError, ValueError):
+            return None
+
+        wait_ms = 0.0
+        if self.sched_fd >= 0:
+            try:
+                sraw = os.pread(self.sched_fd, 128, 0)
+                sparts = sraw.split()
+                if len(sparts) >= 2:
+                    wait_ms = int(sparts[1]) / 1e6
+            except (OSError, ValueError):
+                pass
+        return cpu_ms, wait_ms
+
+    def close(self) -> None:
+        for fd in (self.stat_fd, self.sched_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.stat_fd = -1
+        self.sched_fd = -1
+
+
+class PersistentCompIpc:
+    """Maintains one persistent Unix socket connection to lume-comp."""
+
+    def __init__(self):
+        self.sock_path: str | None = None
+        self.sock: socket.socket | None = None
+        self.buf = b""
+
+    def set_path(self, path: str | None) -> None:
+        if path != self.sock_path:
+            self.close()
+            self.sock_path = path
+
+    def _ensure_connected(self) -> bool:
+        if self.sock is not None:
+            return True
+        if not self.sock_path:
+            return False
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.35)
+        try:
+            s.connect(self.sock_path)
+            self.sock = s
+            self.buf = b""
+            return True
+        except OSError:
+            s.close()
+            return False
+
+    def query(self, raw_line: bytes) -> dict | None:
+        for _ in range(2):
+            if not self._ensure_connected():
+                return None
+            assert self.sock is not None
+            try:
+                self.sock.sendall(raw_line)
+                while b"\n" not in self.buf:
+                    chunk = self.sock.recv(65536)
+                    if not chunk:
+                        raise ConnectionResetError("eof")
+                    self.buf += chunk
+                line, self.buf = self.buf.split(b"\n", 1)
+                return json.loads(line)
+            except (OSError, ValueError):
+                self.close()
+        return None
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            self.buf = b""
+
+
+class OpenGpuReader:
+    """Keeps DRM gpu_busy_percent and pp_dpm_sclk FDs open (zero glob in the hot loop)."""
+
+    def __init__(self):
+        self.busy_fd = -1
+        self.sclk_fd = -1
+        busy = glob.glob("/sys/class/drm/card*/device/gpu_busy_percent")
+        if busy:
+            try:
+                self.busy_fd = os.open(busy[0], os.O_RDONLY)
+            except OSError:
+                pass
+        sclk = glob.glob("/sys/class/drm/card*/device/pp_dpm_sclk")
+        if sclk:
+            try:
+                self.sclk_fd = os.open(sclk[0], os.O_RDONLY)
+            except OSError:
+                pass
+
+    def read(self) -> dict:
+        out = {}
+        if self.busy_fd >= 0:
+            try:
+                val = os.pread(self.busy_fd, 32, 0).strip()
+                if val:
+                    out["busy_pct"] = int(val)
+            except (OSError, ValueError):
+                pass
+        if self.sclk_fd >= 0:
+            try:
+                raw = os.pread(self.sclk_fd, 512, 0).decode("ascii", errors="ignore")
+                for line in raw.splitlines():
+                    if "*" in line:
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            out["sclk"] = parts[1]
+                        break
+            except OSError:
+                pass
+        return out
+
+    def close(self) -> None:
+        for fd in (self.busy_fd, self.sclk_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.busy_fd = -1
+        self.sclk_fd = -1
+
+
+class FreezeRecorderDaemon:
+    def __init__(
+        self,
+        window_s: float,
+        interval_ms: int,
+        idle_interval_ms: int,
+        out_dir: str,
+        sock_path: str,
+        stats_lock_path: str,
+    ):
+        self.window_s = window_s
+        self.active_interval_s = max(0.05, interval_ms / 1000.0)
+        self.idle_interval_s = max(self.active_interval_s, idle_interval_ms / 1000.0)
+        self.cur_interval_s = self.active_interval_s
+        self.idle_streak = 0
+        self.out_dir = Path(out_dir)
+        self.sock_path = sock_path
+        self.stats_lock_path = stats_lock_path
+        self.stats_lock_fd = -1
+        self.ring: collections.deque[dict] = collections.deque()
+        self.running = True
+        self.pending_signal_dump = False
+
+        self.handles: dict[str, OpenProcHandle] = {}
+        self.ipc = PersistentCompIpc()
+        self.gpu = OpenGpuReader()
+        self.last_cpu: dict[str, tuple[float, float]] = {}
+        self.last_mono = time.monotonic()
+        self.last_discover = 0.0
+        self.last_dump_path: str | None = None
+
+    def _acquire_stats_lock(self) -> bool:
+        Path(self.stats_lock_path).parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.stats_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()} freeze-recorder\n".encode())
+        self.stats_lock_fd = fd
+        return True
+
+    def _release_stats_lock(self) -> None:
+        if self.stats_lock_fd >= 0:
+            try:
+                fcntl.flock(self.stats_lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.stats_lock_fd)
+            except OSError:
+                pass
+            self.stats_lock_fd = -1
+
+    def _refresh_procs(self, now: float, force: bool = False) -> None:
+        if not force and (now - self.last_discover < 10.0) and self.handles:
+            return
+        procs = discover_procs()
+        # Close dead or replaced handles, open new ones.
+        for name in list(self.handles):
+            if procs.get(name) != self.handles[name].pid:
+                self.handles[name].close()
+                del self.handles[name]
+                self.last_cpu.pop(name, None)
+        for name, pid in procs.items():
+            if name not in self.handles:
+                try:
+                    self.handles[name] = OpenProcHandle(name, pid)
+                except OSError:
+                    pass
+        self.ipc.set_path(discover_comp_sock(procs))
+        self.last_discover = now
+
+    def _sample_procs(self) -> tuple[dict[str, tuple[float, float]], bool]:
+        out: dict[str, tuple[float, float]] = {}
+        need_refresh = False
+        for name, handle in list(self.handles.items()):
+            vals = handle.read_ms()
+            if vals is None:
+                handle.close()
+                del self.handles[name]
+                self.last_cpu.pop(name, None)
+                need_refresh = True
+            else:
+                out[name] = vals
+        return out, need_refresh
+
+    def sample_once(self) -> None:
+        now = time.monotonic()
+        self._refresh_procs(now)
+        cur, dead = self._sample_procs()
+        if dead:
+            self._refresh_procs(now, force=True)
+
+        dt_ms = (now - self.last_mono) * 1000.0
+        proc_deltas = {}
+        active = False
+        for name, (c1, w1) in cur.items():
+            prev = self.last_cpu.get(name)
+            if prev is not None:
+                dc = max(0.0, c1 - prev[0])
+                dw = max(0.0, w1 - prev[1])
+                if dc > 0.0 or dw > 0.0:
+                    proc_deltas[name] = {"cpu_ms": round(dc, 2), "wait_ms": round(dw, 2)}
+                if dc >= 10.0 or dw >= 5.0:
+                    active = True
+
+        fstats = self.ipc.query(b'{"op":"frame_stats"}\n')
+        outputs = {}
+        pointer = None
+        total_frames = 0
+        if fstats and fstats.get("ok"):
+            for k, v in fstats.get("outputs", {}).items():
+                fr = int(v.get("frames", 0))
+                total_frames += fr
+                if fr > 0:
+                    outputs[k] = {
+                        "frames": fr,
+                        "late": int(v.get("late", 0)),
+                        "avg_ms": round(float(v.get("average_ms", 0.0)), 2),
+                        "worst_ms": round(float(v.get("longest_ms", 0.0)), 2),
+                        "elements_ms": round(float(v.get("elements_ms", 0.0)), 2),
+                        "draw_ms": round(float(v.get("draw_ms", 0.0)), 2),
+                    }
+            ptr = fstats.get("pointer")
+            if ptr and ptr.get("frames", 0) > 0:
+                pointer = ptr
+        if total_frames > 0:
+            active = True
+
+        sample = {
+            "t_epoch": round(time.time(), 3),
+            "t_mono": round(now, 3),
+            "dt_ms": round(dt_ms, 1),
+            "procs": proc_deltas,
+            "outputs": outputs,
+            "gpu": self.gpu.read(),
+        }
+        if pointer:
+            sample["pointer"] = pointer
+        self.ring.append(sample)
+
+        # Keep strictly the rolling window_s in memory.
+        cutoff = now - self.window_s
+        while self.ring and self.ring[0]["t_mono"] < cutoff:
+            self.ring.popleft()
+
+        # Adaptive backoff: slow down when idle so resting CPU stays well under 1% of 1 core.
+        if active:
+            self.idle_streak = 0
+            self.cur_interval_s = self.active_interval_s
+        else:
+            self.idle_streak += 1
+            if self.idle_streak >= 8:
+                self.cur_interval_s = self.idle_interval_s
+            elif self.idle_streak >= 3:
+                self.cur_interval_s = min(self.idle_interval_s, max(self.active_interval_s * 2.5, 0.5))
+
+        self.last_cpu = cur
+        self.last_mono = now
+
+    def dump_now(self, note: str = "") -> str:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out_path = self.out_dir / f"freeze-{stamp}.json"
+        snap = self.ipc.query(b'{"op":"snapshot"}\n')
+        focused = None
+        if snap and isinstance(snap.get("state"), dict):
+            st = snap["state"]
+            fid = st.get("focused_window")
+            focused_win = next((w for w in st.get("windows", []) if w.get("id") == fid), None)
+            focused = {
+                "output": st.get("focused_output"),
+                "window": focused_win,
+                "outputs": [
+                    {k: o.get(k) for k in ("name", "width", "height", "scale", "x", "y", "active_workspace")}
+                    for o in st.get("outputs", [])
+                ],
+            }
+
+        samples = list(self.ring)
+        worst_frame = 0.0
+        total_late = 0
+        peak_cpu: dict[str, float] = {}
+        for s in samples:
+            for o in s.get("outputs", {}).values():
+                worst_frame = max(worst_frame, float(o.get("worst_ms", 0.0)))
+                total_late += int(o.get("late", 0))
+            for pname, pval in s.get("procs", {}).items():
+                peak_cpu[pname] = max(peak_cpu.get(pname, 0.0), float(pval.get("cpu_ms", 0.0)))
+
+        payload = {
+            "schema_version": 2,
+            "dumped_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "note": note,
+            "window_s": self.window_s,
+            "active_interval_ms": int(round(self.active_interval_s * 1000)),
+            "idle_interval_ms": int(round(self.idle_interval_s * 1000)),
+            "sample_count": len(samples),
+            "summary": {
+                "worst_frame_ms": round(worst_frame, 2),
+                "total_late_frames": total_late,
+                "peak_cpu_ms_per_interval": {k: round(v, 2) for k, v in peak_cpu.items()},
+            },
+            "focused_at_dump": focused,
+            "samples": samples,
+        }
+        tmp = out_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n")
+        os.replace(tmp, out_path)
+        self.last_dump_path = str(out_path)
+        return str(out_path)
+
+    def serve(self, allow_conflict: bool = False) -> int:
+        if not allow_conflict:
+            conflicts = find_conflicting_measurers()
+            if conflicts:
+                desc = "; ".join(f"pid {p}: {cmd}" for p, cmd in conflicts[:3])
+                print(
+                    "freeze-recorder: refusing to start because another frame_stats consumer is running "
+                    f"({desc}). `frame_stats` resets compositor counters on every read.",
+                    file=sys.stderr,
+                )
+                return 2
+
+        if not self._acquire_stats_lock():
+            print(
+                f"freeze-recorder: refusing to start because {self.stats_lock_path} is held by another measurement.",
+                file=sys.stderr,
+            )
+            return 2
+
+        Path(self.sock_path).parent.mkdir(parents=True, exist_ok=True)
+        if os.path.exists(self.sock_path):
+            if self._ping_existing():
+                self._release_stats_lock()
+                print(f"freeze-recorder: already running on {self.sock_path}", file=sys.stderr)
+                return 1
+            os.unlink(self.sock_path)
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        os.chmod(self.sock_path, 0o600)
+        srv.listen(8)
+        srv.setblocking(False)
+
+        def on_term(signum, frame):
+            self.running = False
+
+        def on_usr1(signum, frame):
+            self.pending_signal_dump = True
+
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGINT, on_term)
+        signal.signal(signal.SIGUSR1, on_usr1)
+
+        # Prime baselines without polluting the ring buffer.
+        self._refresh_procs(time.monotonic(), force=True)
+        self.last_cpu, _ = self._sample_procs()
+        self.last_mono = time.monotonic()
+        self.ipc.query(b'{"op":"frame_stats"}\n')
+
+        next_tick = time.monotonic() + self.cur_interval_s
+        try:
+            while self.running:
+                if self.pending_signal_dump:
+                    self.pending_signal_dump = False
+                    self.dump_now(note="SIGUSR1")
+
+                timeout = max(0.0, next_tick - time.monotonic())
+                rlist, _, _ = select.select([srv], [], [], timeout)
+                if rlist:
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        conn = None
+                    if conn:
+                        self._handle_client(conn)
+
+                now = time.monotonic()
+                if now >= next_tick:
+                    self.sample_once()
+                    next_tick = now + self.cur_interval_s
+        finally:
+            srv.close()
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+            for h in self.handles.values():
+                h.close()
+            self.handles.clear()
+            self.ipc.close()
+            self.gpu.close()
+            self._release_stats_lock()
+        return 0
+
+    def _ping_existing(self) -> bool:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(0.3)
+        try:
+            s.connect(self.sock_path)
+            s.sendall(b'{"op":"status"}\n')
+            return bool(s.recv(4096))
+        except OSError:
+            return False
+        finally:
+            s.close()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(1.0)
+            raw = b""
+            while b"\n" not in raw:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+            req = json.loads(raw.decode("utf-8", errors="replace").strip() or "{}")
+            op = req.get("op")
+            if op == "dump":
+                path = self.dump_now(note=str(req.get("note", "")))
+                reply = {"ok": True, "path": path, "samples": len(self.ring)}
+            elif op == "status":
+                reply = {
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "samples": len(self.ring),
+                    "window_s": self.window_s,
+                    "current_interval_ms": int(round(self.cur_interval_s * 1000)),
+                    "open_proc_handles": len(self.handles),
+                    "comp_sock": self.ipc.sock_path,
+                    "last_dump": self.last_dump_path,
+                }
+            elif op == "stop":
+                self.running = False
+                reply = {"ok": True, "stopping": True}
+            else:
+                reply = {"ok": False, "error": f"unknown op: {op}"}
+            conn.sendall((json.dumps(reply) + "\n").encode())
+        except Exception as exc:
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode())
+            except OSError:
+                pass
+        finally:
+            conn.close()
+
+
+def send_control(sock_path: str, payload: dict) -> dict:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(5.0)
+    try:
+        s.connect(sock_path)
+        s.sendall((json.dumps(payload) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return json.loads(buf.decode("utf-8", errors="replace").strip())
+    finally:
+        s.close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="bench/freeze-recorder")
+    ap.add_argument("--sock", default=default_sock_path(), help="Control Unix socket path")
+    ap.add_argument("--stats-lock", default=default_stats_lock_path(), help="Exclusive lock path for frame_stats")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_d = sub.add_parser("daemon", help="Run background in-memory ring-buffer collector")
+    p_d.add_argument("--window", type=float, default=20.0, help="Ring buffer length in seconds (default: 20)")
+    p_d.add_argument("--interval-ms", type=int, default=200, help="Active sampling interval in ms (default: 200)")
+    p_d.add_argument("--idle-interval-ms", type=int, default=1000, help="Idle sampling interval in ms (default: 1000)")
+    p_d.add_argument("--out-dir", default=default_out_dir(), help="Directory where freeze dumps are saved")
+    p_d.add_argument(
+        "--allow-conflict",
+        action="store_true",
+        help="Bypass the running-measurer check (not recommended; frame_stats resets counters)",
+    )
+
+    p_dump = sub.add_parser("dump", aliases=["trigger"], help="Flush the last 20s from memory to a JSON file")
+    p_dump.add_argument("note", nargs="*", help="Optional short note recorded in the dump")
+
+    sub.add_parser("status", help="Show daemon status")
+    sub.add_parser("stop", help="Stop the daemon")
+
+    args = ap.parse_args()
+    if args.cmd == "daemon":
+        daemon = FreezeRecorderDaemon(
+            args.window,
+            args.interval_ms,
+            args.idle_interval_ms,
+            args.out_dir,
+            args.sock,
+            args.stats_lock,
+        )
+        return daemon.serve(allow_conflict=args.allow_conflict)
+
+    if args.cmd in ("dump", "trigger"):
+        note = " ".join(args.note).strip()
+        try:
+            res = send_control(args.sock, {"op": "dump", "note": note})
+        except OSError as exc:
+            print(f"freeze-recorder: daemon not reachable at {args.sock}: {exc}", file=sys.stderr)
+            return 1
+        if res.get("ok"):
+            print(res["path"])
+            return 0
+        print(f"freeze-recorder: dump failed: {res}", file=sys.stderr)
+        return 1
+
+    if args.cmd == "status":
+        try:
+            res = send_control(args.sock, {"op": "status"})
+        except OSError as exc:
+            print(f"freeze-recorder: not running ({exc})", file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "stop":
+        try:
+            res = send_control(args.sock, {"op": "stop"})
+        except OSError as exc:
+            print(f"freeze-recorder: not running ({exc})", file=sys.stderr)
+            return 1
+        print(json.dumps(res))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

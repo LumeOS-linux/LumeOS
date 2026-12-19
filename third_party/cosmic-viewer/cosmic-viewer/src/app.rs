@@ -283,7 +283,8 @@ impl CosmicViewer {
             .and_then(|path| self.cache.get_full(path))
             .map(|cached| cached.image);
 
-        if let Some(mut base) = original {
+        if let Some(original) = original {
+            let mut base = (*original).clone();
             for op in self.viewport.operations() {
                 if let Some(rotate) = op.as_any().downcast_ref::<RotateOperation>() {
                     base = match rotate.direction {
@@ -356,7 +357,7 @@ impl CosmicViewer {
         } else {
             Task::none()
         };
-        if self.cache.get_full(&path).is_some() || self.cache.is_pending(&path) {
+        if self.cache.contains_full(&path) || self.cache.is_pending(&path) {
             return window_title;
         }
 
@@ -370,7 +371,7 @@ impl CosmicViewer {
                         loaded.path.clone(),
                         CachedImage {
                             frames: loaded.frames,
-                            image: loaded.image,
+                            image: std::sync::Arc::new(loaded.image),
                             frame_delays: loaded.frame_delays,
                             width: loaded.width,
                             height: loaded.height,
@@ -1016,7 +1017,7 @@ impl CosmicViewer {
             // `working_image` already has the geometric ops (rotate/crop) baked in by
             // `rebuild_working_image`/`CropApply`. Re-applying them here would double-crop or
             // double-rotate the saved file, so flatten only the overlay (annotation) ops on top.
-            let mut image = working.clone();
+            let mut image = (**working).clone();
             for op in self.viewport.operations() {
                 if op.as_any().is::<RotateOperation>() || op.as_any().is::<CropOperation>() {
                     continue;
@@ -1027,7 +1028,7 @@ impl CosmicViewer {
         } else {
             // No baked working image (nothing edited): flatten every op onto the cached original.
             let current = self.nav.current()?;
-            let mut image = self.cache.get_full(current)?.image;
+            let mut image = (*self.cache.get_full(current)?.image).clone();
             for op in self.viewport.operations() {
                 op.apply(&mut image);
             }
@@ -2768,7 +2769,7 @@ impl Application for CosmicViewer {
                             let dist = idx.abs_diff(adj_idx);
                             if dist != 0
                                 && dist <= 1
-                                && self.cache.get_full(adj_path).is_none()
+                                && !self.cache.contains_full(adj_path)
                                 && !self.cache.is_pending(adj_path)
                             {
                                 tasks.push(self.load_full_image(adj_path.clone()));
@@ -2818,7 +2819,7 @@ impl Application for CosmicViewer {
                         }
 
                         if let Some(path) = self.nav.current().cloned()
-                            && self.cache.get_full(&path).is_none()
+                            && !self.cache.contains_full(&path)
                         {
                             tasks.push(self.load_full_image(path));
                         }
