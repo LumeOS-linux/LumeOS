@@ -121,6 +121,7 @@ impl Overlay for Toasts {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_notification_popup";
     const PIECE: Option<&'static str> = Some("notifications");
+    const SERVICES: &'static [&'static str] = &[];
     /// Same corner as the centre and the CC, which list them anyway.
     const HIDE_UNDER: &'static [&'static str] = &["notifications", "cc"];
 

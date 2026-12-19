@@ -94,6 +94,7 @@ impl Surface for Shot {
     const NAMESPACE: &'static str = "lume_shot";
     const WIDTH: f32 = 1.0;
     const MAX_HEIGHT: f32 = 1.0;
+    const SERVICES: &'static [&'static str] = &[];
     const SHORTCUTS: &'static [(&'static str, &'static str, &'static str, &'static str)] = &[
         ("shot-region", "Screenshot: drag, click a window, F = monitor; copies and saves", "shot", "region"),
         ("shot-annotate", "Annotate: the shot just taken, else select a region first", "shot", "annotate"),

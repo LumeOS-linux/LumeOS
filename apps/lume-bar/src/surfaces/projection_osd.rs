@@ -121,6 +121,7 @@ impl Surface for ProjectionOsd {
     const NAMESPACE: &'static str = "lume_projection_osd";
     const WIDTH: f32 = CARD_W;
     const MAX_HEIGHT: f32 = CARD_H;
+    const SERVICES: &'static [&'static str] = &[];
     const PLACEMENT: Placement = Placement::Center;
     const KEYBOARD_EXCLUSIVE: bool = true;
     const PIECE: Option<&'static str> = Some("display-mode");

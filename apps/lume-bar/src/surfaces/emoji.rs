@@ -123,6 +123,7 @@ impl Surface for Emoji {
     const NAMESPACE: &'static str = "lume_emoji";
     const WIDTH: f32 = CARD_W;
     const MAX_HEIGHT: f32 = CARD_H;
+    const SERVICES: &'static [&'static str] = &[];
     const PLACEMENT: Placement = Placement::Spotlight;
     const KEYBOARD: bool = true;
     const RADIUS: f32 = 22.0;

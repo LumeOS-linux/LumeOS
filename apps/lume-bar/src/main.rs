@@ -855,7 +855,9 @@ impl Application for Bar {
                 let prev_anim = self.animations;
                 self.take_settings();
                 if self.config == prev_cfg && self.animations == prev_anim {
-                    window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
+                    let mut ids = self.surfaces.clock_windows();
+                    ids.extend(self.surface.as_ref().map(|(bar, _)| *bar));
+                    window::changed(ids);
                 }
             }
             Message::ClockSecond => {

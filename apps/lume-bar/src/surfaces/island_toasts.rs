@@ -81,6 +81,7 @@ impl Overlay for IslandToasts {
     const NAMESPACE: &'static str = "lume_island_banner";
     const PIECE: Option<&'static str> = Some("notifications");
     const HIDE_UNDER: &'static [&'static str] = &["notifications", "cc", "island"];
+    const SERVICES: &'static [&'static str] = &[];
 
     fn outputs(&self) -> Vec<String> {
         self.monitors

@@ -157,6 +157,7 @@ impl Surface for AppMenu {
     const NAMESPACE: &'static str = "lume_app_menu";
     const WIDTH: f32 = CARD_W;
     const PLACEMENT: Placement = Placement::TopLeft;
+    const SERVICES: &'static [&'static str] = &[];
     const KEYBOARD: bool = true;
     const MENU: bool = true;
     const RADIUS: f32 = CARD_RADIUS;

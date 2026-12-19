@@ -136,6 +136,7 @@ impl Surface for Clipsync {
     const NAMESPACE: &'static str = "lume_clipsync_island";
     type Msg = Msg;
     const WIDTH: f32 = 340.0;
+    const SERVICES: &'static [&'static str] = &[];
 
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         // One-shot initial snapshot of peers & clipboard history; stream drops immediately.

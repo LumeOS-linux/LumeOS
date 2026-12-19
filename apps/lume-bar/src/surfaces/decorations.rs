@@ -23,6 +23,7 @@ impl Surface for Decorations {
     const NAMESPACE: &'static str = "lume_decorations";
     const WIDTH: f32 = 1.0;
     const MAX_HEIGHT: f32 = 1.0;
+    const SERVICES: &'static [&'static str] = &[];
     const SHORTCUTS: &'static [(&'static str, &'static str, &'static str, &'static str)] =
         &[("decorations-opaque", "Focused window: toggle fully opaque", "decorations", "opaque")];
 

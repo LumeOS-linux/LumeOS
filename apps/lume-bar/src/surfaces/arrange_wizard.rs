@@ -350,6 +350,7 @@ impl Overlay for ArrangeWizard {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_arrange_wizard";
     const LAYER: Layer = Layer::Overlay;
+    const SERVICES: &'static [&'static str] = &[];
 
     fn outputs(&self) -> Vec<String> {
         let Some(s) = &self.session else {

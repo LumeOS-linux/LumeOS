@@ -122,6 +122,7 @@ impl Surface for TrayMenu {
     const NAMESPACE: &'static str = "lume_tray_menu";
     const WIDTH: f32 = 240.0;
     const RADIUS: f32 = tm::CARD_RADIUS;
+    const SERVICES: &'static [&'static str] = &[];
     const MENU: bool = true;
 
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {

@@ -101,8 +101,9 @@ pub trait Overlay: Default + 'static {
     fn take_absorbed(&mut self) -> bool {
         false
     }
-    /// Services whose updates change this overlay's view (empty if none).
-    const SERVICES: &'static [&'static str] = &[];
+    /// Services whose updates change this overlay's view (`&[]` if none).
+    /// Required on every overlay so new overlays cannot silently miss updates.
+    const SERVICES: &'static [&'static str];
     /// Whether this overlay has visible content that needs redrawing for `changed`.
     /// Parked 1×1 overlays (auto-hidden dock, hidden OSDs, idle clip toast) can
     /// override this to skip redraws when nothing on screen changed.

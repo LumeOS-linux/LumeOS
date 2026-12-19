@@ -165,8 +165,9 @@ pub trait Surface: Default + 'static {
     /// `ipc(verb, "<arg>:up")` (the window switcher's Alt release bind).
     const SHORTCUT_RELEASES: &'static [&'static str] = &[];
     /// Services whose updates change this surface's view (its field name in
-    /// `services.rs`, or `"media"`). Empty if none.
-    const SERVICES: &'static [&'static str] = &[];
+    /// `services.rs`, or `"media"`). Required on every surface (`&[]` if none)
+    /// so new surfaces cannot silently miss updates.
+    const SERVICES: &'static [&'static str];
 
     /// The card's width on `screen`, read as it opens (the window switcher
     /// grows with its windows) and while it draws; `shared` for a card whose
@@ -1026,6 +1027,20 @@ impl Registry {
     /// A popup open (a MODAL one: the scrim is theirs).
     pub fn any_open(&self) -> bool {
         self.slots().iter().any(|s| s.modal() && s.host().is_open())
+    }
+
+    /// Windows of open surfaces that display wall-clock time or date
+    /// (`notifications` live glance/calendar and `island` focus tab).
+    pub fn clock_windows(&self) -> Vec<window::Id> {
+        let mut ids = Vec::new();
+        for name in ["notifications", "island"] {
+            if let Some(slot) = self.slot(name)
+                && slot.host().is_open()
+            {
+                ids.extend(slot.host().window_ids());
+            }
+        }
+        ids
     }
 
     pub fn handle(&mut self, event: Event, shared: &Shared, env: Env) -> Task<Message> {
