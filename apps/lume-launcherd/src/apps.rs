@@ -330,8 +330,12 @@ impl Apps {
             .collect()
     }
 
-    pub fn set_icon_files(&mut self, files: HashMap<String, String>) {
+    pub fn set_icon_files(&mut self, files: HashMap<String, String>) -> bool {
+        if self.icon_files == files {
+            return false;
+        }
         self.icon_files = files;
+        true
     }
 
     pub fn icon_file_count(&self) -> usize {

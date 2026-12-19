@@ -77,6 +77,25 @@ pub fn base_dirs() -> Vec<PathBuf> {
     out
 }
 
+/// Reads the live icon theme from GSettings (`org.gnome.desktop.interface icon-theme`).
+pub fn theme_from_gsettings() -> Option<String> {
+    let out = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "icon-theme"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .trim_matches('\'')
+        .trim_matches('"')
+        .to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 /// The icon theme to resolve app icons against: `QS_ICON_THEME` / `LUME_ICON_THEME`
 /// if set, falling back to GTK's `settings.ini` (`gtk-icon-theme-name`), then
 /// `gsettings org.gnome.desktop.interface icon-theme`, then `"hicolor"`.
@@ -109,22 +128,8 @@ pub fn theme_from_env() -> String {
             }
         }
     }
-    if let Ok(out) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "icon-theme"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            let name = String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .trim_matches('\'')
-                .trim_matches('"')
-                .to_string();
-            if !name.is_empty() {
-                return name;
-            }
-        }
+    if let Some(name) = theme_from_gsettings() {
+        return name;
     }
     "hicolor".to_string()
 }

@@ -929,6 +929,7 @@ enum Message {
     MonitorMetrics((f64, f32)),
     Results(Arc<Response>),
     Icons(Vec<(String, Option<image::Handle>)>),
+    IconsChanged,
     Input(String),
     ClearQuery,
     CopyCalc(String),
@@ -1054,8 +1055,11 @@ impl Application for Launcher {
         ])
     }
 
-    fn system_theme_update(&mut self, _keys: &[&'static str], _new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
+    fn system_theme_update(&mut self, keys: &[&'static str], new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
         self.look = Look::read();
+        if keys.contains(&"icon_theme") && !new.icon_theme.is_empty() {
+            self.send_icon_theme(&new.icon_theme);
+        }
         Task::none()
     }
 
@@ -1139,6 +1143,7 @@ impl Application for Launcher {
                 self.selected = 0;
                 self.hovered = None;
                 self.reset_scroll();
+                self.prune_icons();
                 self.decode_missing_icons()
             }
             Message::Icons(list) => {
@@ -1152,6 +1157,14 @@ impl Application for Launcher {
                             self.icons_failed.insert(path);
                         }
                     }
+                }
+                Task::none()
+            }
+            Message::IconsChanged => {
+                if self.mode == Mode::Apps {
+                    self.send_query();
+                } else {
+                    self.needs_default_refresh = true;
                 }
                 Task::none()
             }
@@ -2167,11 +2180,33 @@ impl Launcher {
         }
     }
 
+    fn send_icon_theme(&self, name: &str) {
+        if let Some(tx) = &self.backend {
+            let req = serde_json::json!({ "id": 0, "op": "icon_theme", "name": name });
+            let _ = tx.0.send(req.to_string());
+        }
+    }
+
     fn record_open(&self, kind: &str, key: &str) {
         if let Some(tx) = &self.backend {
             let req = serde_json::json!({ "id": 0, "op": "opened", "kind": kind, "key": key });
             let _ = tx.0.send(req.to_string());
         }
+    }
+
+    /// Drops cached icon handles and failure markers no longer referenced by the
+    /// full app catalog (empty-query Apps response).
+    fn prune_icons(&mut self) {
+        if self.mode != Mode::Apps || !self.query.is_empty() {
+            return;
+        }
+        if self.icons.is_empty() && self.icons_failed.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<&str> =
+            self.rows.rows.iter().filter_map(|r| r.icon_file.as_deref()).collect();
+        self.icons.retain(|path, _| live.contains(path.as_str()));
+        self.icons_failed.retain(|path| live.contains(path.as_str()));
     }
 
     /// Decodes only missing raster icons within the visible viewport plus a
@@ -3081,5 +3116,125 @@ mod tests {
         assert_eq!(eval_math("firefox"), None);
         assert_eq!(eval_math("42"), None);
         assert_eq!(eval_math("1 / 0"), None);
+    }
+
+    fn app_row(id: &str, icon_file: &str) -> Row {
+        Row {
+            kind: "app".into(),
+            name: id.into(),
+            sub: String::new(),
+            icon_file: Some(icon_file.into()),
+            id: Some(id.into()),
+            path: None,
+            is_dir: None,
+            address: None,
+        }
+    }
+
+    #[test]
+    fn full_apps_results_prune_stale_icons_and_failures() {
+        let (mut app, _) = Launcher::init(Core::default(), false);
+        let dummy = || image::Handle::from_rgba(1, 1, vec![0; 4]);
+
+        for round in 0..5usize {
+            let mut rows = Vec::new();
+            let mut decoded = Vec::new();
+            for i in 0..8usize {
+                let path = format!("/tmp/icon-{i}-gen-{round}.png");
+                rows.push(app_row(&format!("app.{i}"), &path));
+                decoded.push((path, Some(dummy())));
+            }
+            for i in 0..3usize {
+                let path = format!("/tmp/bad-{i}-gen-{round}.png");
+                rows.push(app_row(&format!("bad.{i}"), &path));
+                decoded.push((path, None));
+            }
+
+            let req_id = app.next_id;
+            app.next_id += 1;
+            let _ = app.update(Message::Results(Arc::new(Response {
+                id: req_id,
+                rows,
+                ms: 0.1,
+                ..Response::default()
+            })));
+            let _ = app.update(Message::Icons(decoded));
+
+            assert_eq!(app.icons.len(), 8, "round {round}: stale icon handles must be pruned");
+            assert_eq!(app.icons_failed.len(), 3, "round {round}: stale failed paths must be pruned");
+        }
+
+        // Filtered queries and non-Apps modes carry a partial catalog and must
+        // not evict icons cached for the full app list.
+        app.query = "app.0".into();
+        let req_id = app.next_id;
+        app.next_id += 1;
+        let _ = app.update(Message::Results(Arc::new(Response {
+            id: req_id,
+            rows: vec![app_row("app.0", "/tmp/icon-0-gen-4.png")],
+            ms: 0.1,
+            ..Response::default()
+        })));
+        assert_eq!(app.icons.len(), 8);
+        assert_eq!(app.icons_failed.len(), 3);
+
+        app.query.clear();
+        app.mode = Mode::Files;
+        let req_id = app.next_id;
+        app.next_id += 1;
+        let _ = app.update(Message::Results(Arc::new(Response {
+            id: req_id,
+            rows: Vec::new(),
+            ms: 0.1,
+            ..Response::default()
+        })));
+        assert_eq!(app.icons.len(), 8);
+        assert_eq!(app.icons_failed.len(), 3);
+
+        // Returning to the full empty-query Apps list with a smaller catalog prunes removed apps.
+        app.mode = Mode::Apps;
+        let req_id = app.next_id;
+        app.next_id += 1;
+        let _ = app.update(Message::Results(Arc::new(Response {
+            id: req_id,
+            rows: vec![app_row("app.0", "/tmp/icon-0-gen-4.png")],
+            ms: 0.1,
+            ..Response::default()
+        })));
+        assert_eq!(app.icons.len(), 1);
+        assert!(app.icons.contains_key("/tmp/icon-0-gen-4.png"));
+        assert!(app.icons_failed.is_empty());
+    }
+
+    #[test]
+    fn icons_changed_and_system_theme_update_propagate_icon_theme() {
+        let (mut app, _) = Launcher::init(Core::default(), false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = app.update(Message::BackendReady(BackendTx(tx)));
+
+        // Explicit icon_theme key change notifies lume-launcherd; mode flips (empty keys) do not.
+        let mut theme = cosmic::cosmic_theme::Theme::dark_default();
+        theme.icon_theme = "MacTahoe-dark".into();
+        let _ = app.system_theme_update(&[], &theme);
+        assert!(rx.try_recv().is_err(), "empty keys must not override live icon theme");
+
+        let _ = app.system_theme_update(&["icon_theme"], &theme);
+        let msg: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("icon_theme op")).unwrap();
+        assert_eq!(msg["op"], "icon_theme");
+        assert_eq!(msg["name"], "MacTahoe-dark");
+
+        // Push notification in Apps mode immediately re-queries apps.
+        let _ = app.update(Message::IconsChanged);
+        let q: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("apps refresh query")).unwrap();
+        assert_eq!(q["op"], "query");
+        assert_eq!(q["mode"], "apps");
+        assert_eq!(q["q"], "");
+
+        // In Files mode, IconsChanged defers the Apps refresh instead of hijacking the file list.
+        app.mode = Mode::Files;
+        app.needs_default_refresh = false;
+        let _ = app.update(Message::IconsChanged);
+        assert!(rx.try_recv().is_err());
+        assert!(app.needs_default_refresh);
     }
 }
