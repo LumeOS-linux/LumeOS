@@ -20,6 +20,8 @@
 mod backdrop;
 mod backend;
 mod folder;
+#[cfg(test)]
+mod harness;
 mod icons;
 mod motion;
 mod pager;
