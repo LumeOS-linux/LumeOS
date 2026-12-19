@@ -1138,6 +1138,7 @@ impl Switcher {
         }
     }
 
+    #[cfg(test)]
     fn moving(&self) -> bool {
         let ring_ms = self.profile.effective_ring_ms();
         (self.active_style() == SwitcherStyle::TahoeCards
@@ -2707,7 +2708,7 @@ impl Surface for Switcher {
         };
         let card = kit::card_frame(card_w, CARD_RADIUS, look, inner);
         let dur_ms = if shared.animations { self.profile.effective_entrance_ms() } else { 0 };
-        match self.open_started {
+        let out = match self.open_started {
             Some(started) if dur_ms > 0 => Element::new(SwitcherMotion {
                 content: card,
                 started,
@@ -2716,7 +2717,12 @@ impl Surface for Switcher {
                 dur_ms,
             }),
             _ => card,
-        }
+        };
+        let busy = (self.active_style() == SwitcherStyle::TahoeCards
+            && self.profile.effective_ring_ms() > 0
+            && self.slide.is_some())
+            || self.thumbs.values().any(|t| t.since.is_some());
+        kit::paced(out, busy, |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
@@ -2728,12 +2734,7 @@ impl Surface for Switcher {
                 cosmic::iced::time::every(THUMB_RELEASE).map(|_| Msg::Release)
             };
         }
-        let inputs = event::listen_with(input_event);
-        if self.moving() {
-            Subscription::batch([inputs, lume_ui::anim::frames().map(|_| Msg::Frame)])
-        } else {
-            inputs
-        }
+        event::listen_with(input_event)
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {

@@ -1168,10 +1168,11 @@ impl Surface for ControlCenter {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
-        match self.view {
+        let body = match self.view {
             View::Main => self.main_view(shared),
             View::Audio => self.audio_view(shared),
-        }
+        };
+        kit::paced(body, !self.slides.is_empty(), Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
@@ -1179,7 +1180,7 @@ impl Surface for ControlCenter {
             return Subscription::none();
         }
         // Keyboard is only held while a sub-view is open (for Esc back to main).
-        let keys = if self.view != View::Main {
+        if self.view != View::Main {
             event::listen_with(|ev, _, _| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -1189,14 +1190,7 @@ impl Surface for ControlCenter {
             })
         } else {
             Subscription::none()
-        };
-        // Frames run only while non-dragged tiles are sliding (`anim::QUICK`), never at rest.
-        let frames = if !self.slides.is_empty() {
-            lume_ui::anim::frames().map(Msg::Frame)
-        } else {
-            Subscription::none()
-        };
-        Subscription::batch([keys, frames])
+        }
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {

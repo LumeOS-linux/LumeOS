@@ -650,3 +650,170 @@ pub fn column<M: 'static>(mut col: Vec<Element<'static, M>>) -> Element<'static,
         .padding(cosmic::iced::Padding { top: PAD, bottom: 0.0, left: 0.0, right: 0.0 })
         .into()
 }
+
+/// Drives a window's animation on its own `RedrawRequested` events: publishes
+/// `on_frame(now)` at most once per refresh while `busy` is true, and when
+/// `busy` stays true after that step asks the compositor for the next refresh.
+/// At rest (`busy == false`) it publishes nothing and asks for no redraws.
+pub fn paced<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    busy: bool,
+    on_frame: impl Fn(std::time::Instant) -> M + 'a,
+) -> Element<'a, M> {
+    Element::new(Paced { content: content.into(), busy, on_frame: Box::new(on_frame) })
+}
+
+struct Paced<'a, M> {
+    content: Element<'a, M>,
+    busy: bool,
+    on_frame: Box<dyn Fn(std::time::Instant) -> M + 'a>,
+}
+
+#[derive(Debug, Default)]
+struct PaceState {
+    frame: Option<std::time::Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PaceAction {
+    Nothing,
+    Step(std::time::Instant),
+    Wait,
+}
+
+impl PaceState {
+    fn on_redraw(&mut self, now: std::time::Instant, busy: bool) -> PaceAction {
+        if self.frame != Some(now) {
+            self.frame = Some(now);
+            if busy { PaceAction::Step(now) } else { PaceAction::Nothing }
+        } else if busy {
+            PaceAction::Wait
+        } else {
+            PaceAction::Nothing
+        }
+    }
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Paced<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<PaceState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(PaceState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if let Event::Window(cosmic::iced::window::Event::RedrawRequested(now)) = event {
+            let state = tree.state.downcast_mut::<PaceState>();
+            match state.on_redraw(*now, self.busy) {
+                PaceAction::Nothing => {}
+                PaceAction::Step(at) => shell.publish((self.on_frame)(at)),
+                PaceAction::Wait => shell.request_redraw(),
+            }
+        }
+        self.content
+            .as_widget_mut()
+            .update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{PaceAction, PaceState};
+
+    #[test]
+    fn paced_steps_once_per_frame_and_draws_final_state() {
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_millis(16 * n);
+        let mut s = PaceState::default();
+        // At rest: no step, no redraw.
+        assert_eq!(s.on_redraw(at(0), false), PaceAction::Nothing);
+        // Active animation: one step per frame, then Wait for the next refresh.
+        for n in 1..4 {
+            assert_eq!(s.on_redraw(at(n), true), PaceAction::Step(at(n)));
+            assert_eq!(s.on_redraw(at(n), true), PaceAction::Wait);
+        }
+        // Final frame: Step advances state to rest; second pass sees busy=false
+        // and stops cleanly without requesting another redraw.
+        assert_eq!(s.on_redraw(at(4), true), PaceAction::Step(at(4)));
+        assert_eq!(s.on_redraw(at(4), false), PaceAction::Nothing);
+        // If a child starts a new animation during an idle frame, the second
+        // pass in the same refresh sees busy=true and immediately asks for the
+        // next refresh without any pause.
+        assert_eq!(s.on_redraw(at(5), false), PaceAction::Nothing);
+        assert_eq!(s.on_redraw(at(5), true), PaceAction::Wait);
+        assert_eq!(s.on_redraw(at(6), true), PaceAction::Step(at(6)));
+    }
+}

@@ -223,13 +223,13 @@ impl Surface for ProjectionOsd {
                         }
                     })
                     .collect();
-                picker_card("Display Mode", &self.picker, colors, tiles, Msg::Hover, Msg::Press)
+                picker_card("Display Mode", &self.picker, colors, tiles, Msg::Hover, Msg::Press, Msg::Frame)
             }
         }
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
-        subscription(open, self.picker.moving(), map_key, Msg::Frame)
+        subscription(open, map_key)
     }
 }
 

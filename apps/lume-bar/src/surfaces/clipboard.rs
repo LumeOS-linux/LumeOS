@@ -184,9 +184,6 @@ impl Surface for Clipboard {
         if !open {
             return Subscription::none();
         }
-        if self.slide.running() {
-            return Subscription::batch([keyboard_subscription(), lume_ui::anim::frames().map(|_| Msg::Frame)]);
-        }
         keyboard_subscription()
     }
 
@@ -217,15 +214,15 @@ impl Surface for Clipboard {
                 .height(BODY_H - 1.0)
                 .into(),
         ]);
-        widget::column::with_children(vec![
+        let card = widget::column::with_children(vec![
             self.header(look),
             hairline(look, 14.0),
             body.into(),
             self.footer(look),
         ])
         .width(CARD_W)
-        .height(CARD_H)
-        .into()
+        .height(CARD_H);
+        kit::paced(card, self.slide.running(), |_| Msg::Frame)
     }
 }
 

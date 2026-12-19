@@ -251,19 +251,14 @@ impl Surface for AppMenu {
             }
         }
         let list = kit::plated(look, &self.plate, now, CARD_W, PAD, rows, spans, Msg::HoverRow, Msg::LeaveRows);
-        container(list).padding([PAD, 0.0]).width(Length::Fill).into()
+        kit::paced(container(list).padding([PAD, 0.0]).width(Length::Fill), self.plate.running(now), |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         if !open {
             return Subscription::none();
         }
-        let keys = event::listen_with(key);
-        if self.plate.running(Instant::now()) {
-            Subscription::batch([keys, lume_ui::anim::frames().map(|_| Msg::Frame)])
-        } else {
-            keys
-        }
+        event::listen_with(key)
     }
 }
 

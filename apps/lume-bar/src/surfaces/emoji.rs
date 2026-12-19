@@ -134,9 +134,6 @@ impl Surface for Emoji {
         if !open {
             return Subscription::none();
         }
-        if self.slide.running() {
-            return Subscription::batch([keyboard_subscription(), lume_ui::anim::frames().map(|_| Msg::Frame)]);
-        }
         keyboard_subscription()
     }
 
@@ -151,15 +148,15 @@ impl Surface for Emoji {
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
         let results = self.results();
-        widget::column::with_children(vec![
+        let card = widget::column::with_children(vec![
             self.header(look),
             self.section(look, &results),
             self.grid(look, &results),
             self.tabs(look),
         ])
         .width(CARD_W)
-        .height(CARD_H)
-        .into()
+        .height(CARD_H);
+        kit::paced(card, self.slide.running(), |_| Msg::Frame)
     }
 }
 

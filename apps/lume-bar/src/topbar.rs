@@ -1485,7 +1485,18 @@ impl Topbar {
     /// Tray/Load/Connections + Status/Search/CC + Clock/Notifications right.
     pub fn view<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         self.sync_presence(s);
-        self.ws_switch.borrow_mut().see(s.sv.hypr.active, self.animations, Instant::now());
+        let now = Instant::now();
+        let switching = {
+            let mut sw = self.ws_switch.borrow_mut();
+            sw.see(s.sv.hypr.active, self.animations, now);
+            sw.running(now)
+        };
+        let recording = s.sv.sys.screenrec.is_some() || s.sv.sys.voice.is_some();
+        let animating = (recording && self.animations)
+            || !self.group_slides.is_empty()
+            || self.presence_animating()
+            || switching
+            || self.island_absorb_at.is_some();
         let radius = s.config.topbar_radius;
         let dark = s.base_look.dark;
         let opaque_mode = s.base_look.card.bg.a >= 0.995;
@@ -1586,38 +1597,21 @@ impl Topbar {
             .align_x(Alignment::Center)
             .align_y(center_align);
 
-        stack![base, center]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        crate::surfaces::kit::paced(
+            stack![base, center]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            animating,
+            |_| Msg::Frame,
+        )
     }
 
     pub fn subscription(&self, s: &Ctx<'_>) -> Subscription<Message> {
-        self.sync_presence(s);
-        let now = Instant::now();
-        let switching = {
-            let mut sw = self.ws_switch.borrow_mut();
-            sw.see(s.sv.hypr.active, self.animations, now);
-            sw.running(now)
-        };
         let recording = s.sv.sys.screenrec.is_some() || s.sv.sys.voice.is_some();
-        let absorbing = self
-            .island_absorb_at
-            .is_some_and(|t0| now.saturating_duration_since(t0) < Duration::from_millis(440));
-        let animating = (recording && self.animations)
-            || !self.group_slides.is_empty()
-            || self.presence_animating()
-            || switching
-            || absorbing;
         let tray_key = self.tray_layout_key(s);
         Subscription::batch([
             if recording {
                 Subscription::run(seconds_stream)
-            } else {
-                Subscription::none()
-            },
-            if animating {
-                anim::frames().map(|_| Message::Topbar(Msg::Frame))
             } else {
                 Subscription::none()
             },
