@@ -24,7 +24,7 @@ use crate::{
 };
 
 use cctk::{
-    cosmic_protocols::corner_radius::v1::client::cosmic_corner_radius_manager_v1::CosmicCornerRadiusManagerV1, sctk::reexports::calloop_wayland_source::WaylandSource, toplevel_info::ToplevelInfoState
+    cosmic_protocols::corner_radius::v1::client::cosmic_corner_radius_manager_v1::CosmicCornerRadiusManagerV1, sctk::reexports::calloop_wayland_source::WaylandSource
 };
 use cctk::{
     sctk::{
@@ -44,7 +44,6 @@ use cctk::{
         shell::{WaylandSurface, wlr_layer::LayerShell, xdg::XdgShell},
         shm::Shm,
     },
-    toplevel_management::ToplevelManagerState,
 };
 use raw_window_handle::HasDisplayHandle;
 use state::{FrameStatus, SctkWindow, send_event};
@@ -380,19 +379,16 @@ impl SctkEventLoop {
                         session_lock: None,
                         overlap_notify: OverlapNotifyV1::bind(&globals, &qh)
                             .ok(),
-                        toplevel_info: ToplevelInfoState::try_new(
-                            &registry_state,
-                            &qh,
-                        ),
+                        // lume: nobody here asks about other windows, and to
+                        // be told of them wakes every app each time any of
+                        // them changes its title, its focus or its geometry.
+                        toplevel_info: None,
                         corner_radius_manager: registry_state.bind_one::<CosmicCornerRadiusManagerV1, _, _>(
                             &qh,
                             1..=2,
                             (),
                         ).ok(),
-                        toplevel_manager: ToplevelManagerState::try_new(
-                            &registry_state,
-                            &qh,
-                        ),
+                        toplevel_manager: None,
                         inhibitor_manager: registry_state.bind_one::<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1, _, _>(
                             &qh,
                             1..=1,
