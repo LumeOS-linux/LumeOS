@@ -18,7 +18,7 @@ use cosmic::iced::widget::canvas::gradient::Linear;
 use cosmic::iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Gradient, Path, Stroke};
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Font, Length, Pixels, Point, Rectangle, Size,
-    Subscription, Task, Vector, mouse, window,
+    Subscription, Task, Vector, mouse,
 };
 use cosmic::widget::{self, container};
 
@@ -454,7 +454,7 @@ impl Page {
 
     pub fn subscription(&self) -> Subscription<Msg> {
         if self.open_anim_start.is_some() || self.glide_anim.is_some() {
-            window::frames().map(|_| Msg::AnimTick)
+            lume_ui::anim::frames().map(|_| Msg::AnimTick)
         } else {
             Subscription::none()
         }

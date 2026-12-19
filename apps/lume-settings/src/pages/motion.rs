@@ -1,7 +1,7 @@
 //! Motion & Animations Studio (Samsung One UI Home Up–inspired live studio):
 //! - Live 60 fps GPU preview stage (`Open / Close`, `Move (Spring)`,
 //!   `Minimize`, `Workspaces`, `Popups`) with `0.25× Slow-Mo` & Replay;
-//!   `window::frames()` runs ONLY while a playback is active (zero idle CPU).
+//!   `lume_ui::anim::frames()` runs ONLY while a playback is active (zero idle CPU).
 //! - 5 Home Up–style preset cards (`Lume Default`, `macOS Smooth`, `Snappy`,
 //!   `Elastic`, `Reduced`) with miniature curve plots.
 //! - Global enable switch & speed multiplier (`0.50× – 1.60×`).
@@ -28,7 +28,7 @@ use cosmic::iced::widget::scrollable::{Direction, Scrollbar};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Font, Length, Pixels, Point, Rectangle, Size,
-    Subscription, Task, mouse, window,
+    Subscription, Task, mouse,
 };
 use cosmic::widget::{self, container};
 
@@ -561,7 +561,7 @@ impl Page {
 
     pub fn subscription(&self) -> Subscription<Msg> {
         if self.playing {
-            window::frames().map(|(_, now)| Msg::Frame(now))
+            lume_ui::anim::frames().map(Msg::Frame)
         } else {
             Subscription::none()
         }

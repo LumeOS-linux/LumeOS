@@ -1009,12 +1009,12 @@ impl Application for Launcher {
     fn subscription(&self) -> Subscription<Message> {
         let is_open = self.window.is_some();
         // Selection plate slides GPU-directly inside SelectionPlate::update;
-        // window::frames() is only needed while smooth scrolling or waiting for
+        // the frame ticks are only needed while smooth scrolling or waiting for
         // the very first frame focus latch. Zero ticks at rest or while hidden.
         let needs_frames = is_open && (self.scrolling() || !self.focused);
         Subscription::batch([
             if needs_frames {
-                window::frames().map(|_| Message::Frame)
+                lume_ui::anim::frames().map(|_| Message::Frame)
             } else {
                 Subscription::none()
             },

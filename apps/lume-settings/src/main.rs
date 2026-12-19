@@ -1381,7 +1381,7 @@ impl Application for App {
                 Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
                 _ => None,
             }),
-            if self.animating() { window::frames().map(|_| Message::Frame) } else { Subscription::none() },
+            if self.animating() { lume_ui::anim::frames().map(|_| Message::Frame) } else { Subscription::none() },
             // Hidden, the pages cost nothing.
             if self.win.is_some() { self.pages.subscription(self.section).map(Message::Page) } else { Subscription::none() },
             if self.win.is_some() { Subscription::run(select::requests).map(Message::SelectOpen) } else { Subscription::none() },

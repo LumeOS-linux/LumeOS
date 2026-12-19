@@ -23,7 +23,7 @@ use cosmic::iced::widget::canvas::{
 use cosmic::iced::widget::text::Alignment as TextAlign;
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Length, Pixels, Point, Radians, Rectangle, Size,
-    Subscription, Task, mouse, window,
+    Subscription, Task, mouse,
 };
 use cosmic::widget;
 use serde_json::{Map, Value, json};
@@ -922,7 +922,7 @@ impl Page {
 
     pub fn subscription(&self) -> Subscription<Msg> {
         if self.tab == Tab::Focus && self.sandbox_pending.is_some() {
-            window::frames().map(|_| Msg::SandboxFrame)
+            lume_ui::anim::frames().map(|_| Msg::SandboxFrame)
         } else {
             Subscription::none()
         }
