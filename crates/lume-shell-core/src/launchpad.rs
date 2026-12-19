@@ -15,8 +15,11 @@ use serde::{Deserialize, Serialize};
 /// Current schema version of `~/.config/lumeos/launchpad.json`.
 pub const STORE_VERSION: u32 = 1;
 
-/// Default idle daemon auto-exit timeout in seconds (5 minutes).
-pub const DEFAULT_IDLE_EXIT_SECS: u64 = 300;
+/// Seconds until an idle Launchpad exits by default: never, where there is
+/// memory for it. Starting it takes longer than its whole entrance.
+pub fn default_idle_exit_secs() -> u64 {
+    if crate::shell::roomy() { 0 } else { 300 }
+}
 
 /// Maximum logical grid width on ultrawide displays (px).
 pub const ULTRAWIDE_MAX_GRID_W: f32 = 1680.0;
@@ -122,7 +125,7 @@ impl Default for LaunchpadConfig {
         Self {
             density: LaunchpadDensity::Standard,
             default_sort: LaunchpadSortMode::Custom,
-            idle_exit_secs: DEFAULT_IDLE_EXIT_SECS,
+            idle_exit_secs: default_idle_exit_secs(),
             blur: true,
         }
     }

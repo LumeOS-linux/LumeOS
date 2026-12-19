@@ -734,17 +734,9 @@ impl Application for Bar {
             tokio::time::sleep(surfaces::WARM_AFTER).await;
             Message::Surfaces(surfaces::Event::Warm)
         });
-        // Prewarm Monitor and Settings only on machines with > 8 GiB RAM so
+        // Prewarm Monitor, Launchpad and Settings only on machines with > 8 GiB RAM so
         // 4–8 GiB laptops keep ~100 MB RAM + ~60 MB VRAM free until opened.
-        let high_ram = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find(|l| l.starts_with("MemTotal:"))
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .and_then(|v| v.parse::<u64>().ok())
-            })
-            .is_some_and(|kb| kb > 8 * 1024 * 1024);
+        let high_ram = lume_shell_core::shell::roomy();
         let monitor = if high_ram {
             run(topbar::monitor_launch("prewarm"))
         } else {
@@ -758,8 +750,16 @@ impl Application for Bar {
         } else {
             Task::none()
         };
+        let launchpad = if high_ram {
+            run(async {
+                tokio::time::sleep(LAUNCHPAD_PREWARM_AFTER).await;
+                lume_shell_core::shell::prewarm_launchpad();
+            })
+        } else {
+            Task::none()
+        };
         let sample_wall = bar.sample_wallpaper();
-        (bar, Task::batch([place, warm, monitor, settings, sample_wall]))
+        (bar, Task::batch([place, warm, monitor, launchpad, settings, sample_wall]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1226,10 +1226,12 @@ fn glyph<M>(name: &'static str, size: f32, color: Color) -> Element<'static, M> 
         .into()
 }
 
-/// Runs a service call, nothing to report back.
-/// How long after the bar starts the Settings app is prewarmed.
+/// How long after the bar starts the Launchpad and the Settings app are
+/// prewarmed, one after the other.
+const LAUNCHPAD_PREWARM_AFTER: Duration = Duration::from_secs(4);
 const SETTINGS_PREWARM_AFTER: Duration = Duration::from_secs(8);
 
+/// Runs a service call, nothing to report back.
 fn run(f: impl std::future::Future<Output = ()> + Send + 'static) -> Task<Message> {
     cosmic::task::future(async move {
         f.await;

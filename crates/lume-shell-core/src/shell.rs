@@ -109,6 +109,30 @@ pub fn shell_path() -> PathBuf {
     PathBuf::from("/usr/share/lumeos")
 }
 
+/// Whether this machine has more than 8 GiB of RAM: enough to keep apps ready
+/// that aren't open. Each takes about 100 MB, and some of the GPU's memory.
+pub fn roomy() -> bool {
+    static ROOMY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("MemTotal:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .is_some_and(|kb| kb > 8 * 1024 * 1024)
+    });
+    *ROOMY
+}
+
+/// Starts the Launchpad hidden, detached. Nothing happens if it already runs.
+pub fn prewarm_launchpad() {
+    let installed = PathBuf::from(format!("{}/.local/bin/lume-launchpad", home()));
+    let bin = if installed.exists() { installed } else { PathBuf::from("lume-launchpad") };
+    crate::detached::launch(&bin.to_string_lossy(), [] as [&str; 0]);
+}
+
 /// The Settings app at `section` (lume-settings [SECTION]: opens it, or
 /// raises the running one there), detached. By its full path: the graphical
 /// session's PATH has no ~/.local/bin.
