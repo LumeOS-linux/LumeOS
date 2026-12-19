@@ -90,7 +90,7 @@ pub struct Rotated {
 pub enum Message {
     Open(PathBuf),
     Scanned(PathBuf, Vec<PathBuf>, Option<PathBuf>),
-    Loaded(PathBuf, Result<(), String>),
+    Loaded(PathBuf, Result<CachedImage, String>),
     PrefetchSkipped(PathBuf),
     Prev,
     Next,
@@ -209,15 +209,7 @@ impl App {
     }
 
     fn set_from_cache(&mut self, cached: CachedImage) {
-        let image = CanvasImage {
-            frames: cached.frames,
-            frame_delays: cached.frame_delays,
-            width: cached.width,
-            height: cached.height,
-        };
-        // Not "fit to window": zoom 1 is the best fit that never enlarges.
-        self.viewport.set_image(Some(image), Some(cached.image), false);
-        self.canvas_cache.clear();
+        apply_cached(&mut self.viewport, &mut self.canvas_cache, cached);
     }
 
     fn load(&self, path: PathBuf) -> Task<Message> {
@@ -232,17 +224,10 @@ impl App {
             let _ = tokio::task::spawn_blocking(move || mtimes.record(&mtime_path)).await;
             let result = match load_image(path.clone()).await {
                 Ok(loaded) => {
-                    cache.insert_full(
-                        loaded.path.clone(),
-                        CachedImage {
-                            frames: loaded.frames,
-                            image: Arc::new(loaded.image),
-                            frame_delays: loaded.frame_delays,
-                            width: loaded.width,
-                            height: loaded.height,
-                        },
-                    );
-                    Ok(())
+                    let key = loaded.path.clone();
+                    let cached = cached_from_loaded(loaded);
+                    cache.insert_full(key, cached.clone());
+                    Ok(cached)
                 }
                 Err(e) => {
                     cache.clear_pending(&path);
@@ -267,17 +252,10 @@ impl App {
                 Ok(Some(loaded)) => {
                     let mtime_path = path.clone();
                     let _ = tokio::task::spawn_blocking(move || mtimes.record(&mtime_path)).await;
-                    cache.insert_full(
-                        loaded.path.clone(),
-                        CachedImage {
-                            frames: loaded.frames,
-                            image: Arc::new(loaded.image),
-                            frame_delays: loaded.frame_delays,
-                            width: loaded.width,
-                            height: loaded.height,
-                        },
-                    );
-                    Message::Loaded(path, Ok(()))
+                    let key = loaded.path.clone();
+                    let cached = cached_from_loaded(loaded);
+                    cache.insert_full(key, cached.clone());
+                    Message::Loaded(path, Ok(cached))
                 }
                 Ok(None) => {
                     cache.clear_pending(&path);
@@ -488,6 +466,49 @@ fn display_handle(image: &DynamicImage) -> cosmic::widget::image::Handle {
     cosmic::widget::image::Handle::from_rgba(w, h, rgba.into_raw())
 }
 
+fn cached_from_loaded(loaded: viewer_core::LoadedImage) -> CachedImage {
+    CachedImage {
+        frames: loaded.frames,
+        image: Arc::new(loaded.image),
+        frame_delays: loaded.frame_delays,
+        width: loaded.width,
+        height: loaded.height,
+    }
+}
+
+fn apply_cached(viewport: &mut ViewportManager, canvas_cache: &mut Cache, cached: CachedImage) {
+    let image = CanvasImage {
+        frames: cached.frames,
+        frame_delays: cached.frame_delays,
+        width: cached.width,
+        height: cached.height,
+    };
+    // Not "fit to window": zoom 1 is the best fit that never enlarges.
+    viewport.set_image(Some(image), Some(cached.image), false);
+    canvas_cache.clear();
+}
+
+fn apply_loaded(
+    current: Option<&PathBuf>,
+    viewport: &mut ViewportManager,
+    canvas_cache: &mut Cache,
+    error: &mut Option<String>,
+    path: &PathBuf,
+    result: Result<CachedImage, String>,
+) {
+    if current != Some(path) {
+        return;
+    }
+    match result {
+        Ok(cached) => apply_cached(viewport, canvas_cache, cached),
+        Err(e) => {
+            log::warn!("{}: {e}", path.display());
+            viewport.set_image(None, None, false);
+            *error = Some(e);
+        }
+    }
+}
+
 /// The file's name, for messages.
 pub fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -546,21 +567,14 @@ impl Application for App {
                 return self.show_current();
             }
             Message::Loaded(path, result) => {
-                if self.current() != Some(&path) {
-                    return Task::none();
-                }
-                match result {
-                    Ok(()) => {
-                        if let Some(cached) = self.cache.get_full(&path) {
-                            self.set_from_cache(cached);
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("{}: {e}", path.display());
-                        self.viewport.set_image(None, None, false);
-                        self.error = Some(e);
-                    }
-                }
+                apply_loaded(
+                    self.nav.current(),
+                    &mut self.viewport,
+                    &mut self.canvas_cache,
+                    &mut self.error,
+                    &path,
+                    result,
+                );
             }
             Message::PrefetchSkipped(path) => {
                 // If the user already navigated onto this animated neighbor while
@@ -931,5 +945,66 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_displays_current_even_after_neighbor_prefetch_evicts_it() {
+        // Budget 100_000 bytes fits one 100x100 RGBA image (80_000 bytes), not two.
+        let cache = ImageCache::new(4, 1).with_max_bytes(100_000);
+        let current = PathBuf::from("/tmp/viewer-race/current.png");
+        let neighbor = PathBuf::from("/tmp/viewer-race/neighbor.png");
+        let third = PathBuf::from("/tmp/viewer-race/third.png");
+
+        let mut viewport = ViewportManager::new();
+        let mut canvas_cache = Cache::new();
+        let mut error = None;
+
+        // Previous image still shown on screen while `current` is decoding.
+        let (prev_cached, _) = make_cached(64, 64);
+        apply_cached(&mut viewport, &mut canvas_cache, prev_cached);
+        assert_eq!(viewport.image().unwrap().width, 64);
+
+        // `load(current)` finishes and inserts into cache, carrying `CachedImage` in `Loaded`.
+        let (cached_current, current_arc) = make_cached(100, 100);
+        cache.insert_full(current.clone(), cached_current.clone());
+        let loaded_current = Ok(cached_current);
+
+        // Before `Loaded(current)` is delivered on the UI thread, `prefetch(neighbor)` finishes
+        // and evicts `current` from the byte-bounded cache.
+        let (cached_neighbor, neighbor_arc) = make_cached(120, 80);
+        cache.insert_full(neighbor.clone(), cached_neighbor.clone());
+        let loaded_neighbor = Ok(cached_neighbor);
+        assert!(!cache.contains_full(&current), "neighbor must have evicted current");
+        assert!(cache.contains_full(&neighbor));
+
+        // Delivering `Loaded(current)` must still show `current` rather than staying on 64x64.
+        apply_loaded(
+            Some(&current),
+            &mut viewport,
+            &mut canvas_cache,
+            &mut error,
+            &current,
+            loaded_current,
+        );
+        assert!(error.is_none());
+        let shown = viewport.image().expect("current image displayed");
+        assert_eq!((shown.width, shown.height), (100, 100));
+        assert!(Arc::ptr_eq(viewport.working_image().unwrap(), &current_arc));
+
+        // Same guarantee for the prefetch path when the user navigated to `neighbor`
+        // and another insertion evicted `neighbor` before its `Loaded` message arrived.
+        cache.insert_full(third, make_cached(100, 100).0);
+        assert!(!cache.contains_full(&neighbor));
+        apply_loaded(
+            Some(&neighbor),
+            &mut viewport,
+            &mut canvas_cache,
+            &mut error,
+            &neighbor,
+            loaded_neighbor,
+        );
+        let shown = viewport.image().expect("prefetched neighbor displayed");
+        assert_eq!((shown.width, shown.height), (120, 80));
+        assert!(Arc::ptr_eq(viewport.working_image().unwrap(), &neighbor_arc));
     }
 }
