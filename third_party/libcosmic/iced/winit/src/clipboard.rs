@@ -1,6 +1,7 @@
 //! Access the clipboard.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{any::Any, borrow::Cow};
 
 use crate::Control;
@@ -22,6 +23,9 @@ use window_clipboard::{
 /// applications.
 pub struct Clipboard {
     state: State,
+    /// lume: tells this connection from any other. What was registered with
+    /// one is unknown to the next.
+    connection: u64,
     pub(crate) requested_logical_size: Arc<Mutex<Option<LogicalSize<f32>>>>,
 }
 
@@ -96,6 +100,8 @@ impl Clipboard {
                 })
                 .unwrap_or(State::Unavailable);
 
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
         #[cfg(wayland_platform)]
         if let State::Connected { clipboard, .. } = &state {
             clipboard.init_dnd(Box::new(sender));
@@ -103,8 +109,14 @@ impl Clipboard {
 
         Clipboard {
             state,
+            connection: NEXT.fetch_add(1, Ordering::Relaxed),
             requested_logical_size: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// lume: which connection this is, if there is one.
+    pub(crate) fn connection(&self) -> Option<u64> {
+        matches!(self.state, State::Connected { .. }).then_some(self.connection)
     }
 
     pub(crate) fn proxy(&self) -> Option<winit::event_loop::EventLoopProxy> {
@@ -141,6 +153,7 @@ impl Clipboard {
     pub fn unconnected() -> Clipboard {
         Clipboard {
             state: State::Unavailable,
+            connection: 0,
             requested_logical_size: Arc::new(Mutex::new(None)),
         }
     }

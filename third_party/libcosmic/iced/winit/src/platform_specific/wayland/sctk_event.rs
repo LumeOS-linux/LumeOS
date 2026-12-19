@@ -850,7 +850,7 @@ impl SctkEvent {
                         logical_size,
                         surface_id,
                         window.raw.clone(),
-                        window.prev_dnd_destination_rectangles_count,
+                        &mut window.dnd_destinations,
                         clipboard,
                     );
 
@@ -1060,7 +1060,7 @@ impl SctkEvent {
                             logical_size,
                             surface_id,
                             window.raw.clone(),
-                            window.prev_dnd_destination_rectangles_count,
+                            &mut window.dnd_destinations,
                             clipboard,
                         );
 
@@ -1318,7 +1318,7 @@ impl SctkEvent {
                     logical_size,
                     surface_id,
                     window.raw.clone(),
-                    window.prev_dnd_destination_rectangles_count,
+                    &mut window.dnd_destinations,
                     clipboard,
                 );
 
@@ -1654,7 +1654,7 @@ impl SctkEvent {
                         logical_size,
                         surface_id,
                         window.raw.clone(),
-                        window.prev_dnd_destination_rectangles_count,
+                        &mut window.dnd_destinations,
                         clipboard,
                     );
 

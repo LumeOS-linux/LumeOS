@@ -887,7 +887,7 @@ async fn run_instance<P>(
                         $window.state.logical_size(),
                         $id,
                         $window.raw.clone(),
-                        $window.prev_dnd_destination_rectangles_count,
+                        &mut $window.dnd_destinations,
                         &mut clipboard,
                     ),
                 );
@@ -1023,7 +1023,7 @@ async fn run_instance<P>(
                         logical_size,
                         id,
                         window.raw.clone(),
-                        window.prev_dnd_destination_rectangles_count,
+                        &mut window.dnd_destinations,
                         &mut clipboard,
                     ),
                 );
@@ -2174,7 +2174,7 @@ fn build_user_interface<'a, P: Program>(
     size: Size,
     id: window::Id,
     raw: Arc<dyn winit::window::Window>,
-    prev_dnd_destination_rectangles_count: usize,
+    dnd_destinations: &mut window::DndDestinations,
     clipboard: &mut Clipboard,
 ) -> UserInterface<'a, P::Message, P::Theme, P::Renderer>
 where
@@ -2188,16 +2188,13 @@ where
     let user_interface = UserInterface::build(view, size, cache, renderer);
     layout_span.finish();
 
-    let dnd_rectangles = user_interface
-        .dnd_rectangles(prev_dnd_destination_rectangles_count, renderer);
-    let new_dnd_rectangles_count = dnd_rectangles.as_ref().len();
-    if new_dnd_rectangles_count > 0 || prev_dnd_destination_rectangles_count > 0
-    {
-        clipboard.register_dnd_destination(
-            DndSurface(Arc::new(Box::new(raw.clone()))),
-            dnd_rectangles.into_rectangles(),
-        );
-    }
+    let dnd_rectangles =
+        user_interface.dnd_rectangles(dnd_destinations.len(), renderer);
+    dnd_destinations.register(
+        clipboard,
+        &raw,
+        dnd_rectangles.into_rectangles(),
+    );
 
     user_interface
 }
@@ -2788,7 +2785,7 @@ where
                         size,
                         id,
                         window.raw.clone(),
-                        window.prev_dnd_destination_rectangles_count,
+                        &mut window.dnd_destinations,
                         clipboard,
                     ),
                 );
@@ -2901,7 +2898,7 @@ where
                     window.state.logical_size(),
                     id,
                     window.raw.clone(),
-                    window.prev_dnd_destination_rectangles_count,
+                    &mut window.dnd_destinations,
                     clipboard,
                 ),
             ))
