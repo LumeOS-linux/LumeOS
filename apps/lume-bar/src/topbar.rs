@@ -1597,7 +1597,7 @@ impl Topbar {
             .align_x(Alignment::Center)
             .align_y(center_align);
 
-        crate::surfaces::kit::paced(
+        lume_ui::pace::paced(
             stack![base, center]
                 .width(Length::Fill)
                 .height(Length::Fill),

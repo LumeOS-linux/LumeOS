@@ -364,7 +364,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
     let tiles_box = container(tiles_stack)
         .padding(Padding { top: 0.0, left: PAD, right: PAD, bottom: PAD - 2.0 });
 
-    kit::paced(column![header, tiles_box].width(CARD_W).height(CARD_H), picker.moving(), on_frame)
+    lume_ui::pace::paced(column![header, tiles_box].width(CARD_W).height(CARD_H), picker.moving(), on_frame)
 }
 
 // ---- PowerOsd ---------------------------------------------------------------

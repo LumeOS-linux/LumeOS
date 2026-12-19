@@ -171,7 +171,7 @@ impl Surface for Emoji {
         .width(CARD_W)
         .height(CARD_H);
         drop(cache);
-        kit::paced(card, self.slide.running(), |_| Msg::Frame)
+        lume_ui::pace::paced(card, self.slide.running(), |_| Msg::Frame)
     }
 }
 

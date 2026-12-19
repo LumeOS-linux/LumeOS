@@ -240,12 +240,12 @@ impl Overlay for IslandToasts {
             .padding(Padding { top: TOP_GAP, right: BLEED, left: BLEED, bottom: 0.0 })
             .width(Length::Fill)
             .align_x(Alignment::Center);
-        kit::paced(body, busy, |_| Msg::Tick)
+        lume_ui::pace::paced(body, busy, |_| Msg::Tick)
     }
 
     fn subscription(&self) -> Subscription<Msg> {
         let state = Subscription::run(state_stream);
-        // Per-window `kit::paced` draws the motion; this ends lives and exits.
+        // Per-window `lume_ui::pace::paced` draws the motion; this ends lives and exits.
         let tick = super::toasts::wake_at(self.next_due()).map(|()| Msg::Tick);
         Subscription::batch([state, tick])
     }

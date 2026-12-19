@@ -1057,7 +1057,7 @@ impl Registry {
             task = Task::batch([self.sync_overlays(&screens), task]);
         }
         match std::mem::take(&mut self.reach) {
-            Reach::Everything => {}
+            Reach::Everything => window::all_changed(),
             Reach::Nothing => window::changed(None),
             Reach::Only(names) => window::changed(self.windows_of(&names, bar)),
         }

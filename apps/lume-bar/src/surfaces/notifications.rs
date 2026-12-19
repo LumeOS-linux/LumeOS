@@ -495,7 +495,7 @@ impl Surface for NotificationCenter {
             .width(Length::Fill)
             .height(Length::Fixed(max_h));
         let busy = self.group_springs.values().any(GroupSpring::running);
-        kit::paced(body, busy, |_| Msg::AnimTick)
+        lume_ui::pace::paced(body, busy, |_| Msg::AnimTick)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {

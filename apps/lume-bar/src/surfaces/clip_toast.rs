@@ -622,7 +622,7 @@ impl Overlay for ClipToast {
             .width(MAX_W + 2.0 * BLEED)
             .height(TOP_GAP + CARD_H + TRAVEL + BLEED_BELOW)
             .align_x(Alignment::Center);
-        kit::paced(body, busy, |_| Msg::Step)
+        lume_ui::pace::paced(body, busy, |_| Msg::Step)
     }
 
     fn take_absorbed(&mut self) -> bool {

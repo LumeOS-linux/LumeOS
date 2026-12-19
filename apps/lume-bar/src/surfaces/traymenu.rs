@@ -306,7 +306,7 @@ impl Surface for TrayMenu {
                 .width(Length::Fill)
                 .into()
         };
-        kit::paced(content, self.plate.running(now), |_| Msg::Frame)
+        lume_ui::pace::paced(content, self.plate.running(now), |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {

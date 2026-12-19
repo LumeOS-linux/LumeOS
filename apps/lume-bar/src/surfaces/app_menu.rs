@@ -252,7 +252,7 @@ impl Surface for AppMenu {
             }
         }
         let list = kit::plated(look, &self.plate, now, CARD_W, PAD, rows, spans, Msg::HoverRow, Msg::LeaveRows);
-        kit::paced(container(list).padding([PAD, 0.0]).width(Length::Fill), self.plate.running(now), |_| Msg::Frame)
+        lume_ui::pace::paced(container(list).padding([PAD, 0.0]).width(Length::Fill), self.plate.running(now), |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {

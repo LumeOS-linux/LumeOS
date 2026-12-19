@@ -490,7 +490,7 @@ impl Surface for WindowMenu {
                 shadow: Shadow { color: shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
                 ..Default::default()
             })));
-        kit::paced(card, self.moving_at(now), |_| Msg::Frame)
+        lume_ui::pace::paced(card, self.moving_at(now), |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {

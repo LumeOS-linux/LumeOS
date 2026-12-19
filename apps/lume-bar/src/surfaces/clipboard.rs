@@ -260,7 +260,7 @@ impl Surface for Clipboard {
         ])
         .width(CARD_W)
         .height(CARD_H);
-        kit::paced(card, self.slide.running(), |_| Msg::Frame)
+        lume_ui::pace::paced(card, self.slide.running(), |_| Msg::Frame)
     }
 }
 

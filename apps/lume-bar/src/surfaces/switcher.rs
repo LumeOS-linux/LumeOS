@@ -2723,7 +2723,7 @@ impl Surface for Switcher {
             && self.profile.effective_ring_ms() > 0
             && self.slide.is_some())
             || self.thumbs.values().any(|t| t.since.is_some());
-        kit::paced(out, busy, |_| Msg::Frame)
+        lume_ui::pace::paced(out, busy, |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {

@@ -235,7 +235,7 @@ impl Osd {
         } else {
             cosmic::iced::widget::stack([card, Element::new(Drawn(&self.drawn))]).into()
         };
-        super::kit::paced(content, busy, move |_| step.clone())
+        lume_ui::pace::paced(content, busy, move |_| step.clone())
     }
 
 }

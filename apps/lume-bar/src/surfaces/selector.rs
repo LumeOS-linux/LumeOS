@@ -150,7 +150,7 @@ pub enum Msg {
     FinishClose(u64),
     /// Watchdog check for session `serial`.
     Watchdog(u64),
-    /// Per-window animation step requested by `kit::paced`.
+    /// Per-window animation step requested by `lume_ui::pace::paced`.
     Step,
 }
 
@@ -1485,7 +1485,7 @@ impl Overlay for Selector {
 
         let busy = session.closing.as_ref().is_some_and(|f| f.output == output)
             || (session.animations && (session.guide_expand.is_running() || frame.ui.animating()));
-        kit::paced(
+        lume_ui::pace::paced(
             stack([base_image, overlay_surface, target_layer, size_layer, guide_layer, loupe_layer, toolbar_layer])
                 .width(Length::Fill)
                 .height(Length::Fill),

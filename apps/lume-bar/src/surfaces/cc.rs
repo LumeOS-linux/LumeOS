@@ -1175,7 +1175,7 @@ impl Surface for ControlCenter {
             View::Main => self.main_view(shared),
             View::Audio => self.audio_view(shared),
         };
-        kit::paced(body, !self.slides.is_empty(), Msg::Frame)
+        lume_ui::pace::paced(body, !self.slides.is_empty(), Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {

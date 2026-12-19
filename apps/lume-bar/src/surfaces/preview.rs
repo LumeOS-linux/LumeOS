@@ -180,7 +180,7 @@ pub enum Msg {
     CapturerReady(Option<Capturer>),
     SlotCaptured { slot: usize, capture_gen: u64, member: usize, frame: Option<Frame> },
     TipCaptured { gen_id: u64, address: String, frame: Option<Frame> },
-    /// A per-window animation step requested by `kit::paced`.
+    /// A per-window animation step requested by `lume_ui::pace::paced`.
     Step,
 }
 
@@ -2053,7 +2053,7 @@ impl Overlay for Preview {
             None => if self.win_open || self.tip_open { (1.0, 0.0, 1.0) } else { (0.0, 0.0, 1.0) },
         };
         if opacity <= 0.001 {
-            return super::kit::paced(widget::Space::new(), busy, |_| Msg::Step);
+            return lume_ui::pace::paced(widget::Space::new(), busy, |_| Msg::Step);
         }
 
         let card = match self.mode {
@@ -2061,7 +2061,7 @@ impl Overlay for Preview {
             ActiveMode::Workspace => self.view_workspace_card(shared, now),
         };
         let Some(card) = card else {
-            return super::kit::paced(widget::Space::new(), busy, |_| Msg::Step);
+            return lume_ui::pace::paced(widget::Space::new(), busy, |_| Msg::Step);
         };
 
         self.drawn.set(true);
@@ -2086,7 +2086,7 @@ impl Overlay for Preview {
             .padding(Padding { top: 0.0, left: inset_x, right: 0.0, bottom: 0.0 })
             .width(Length::Fill)
             .height(Length::Fill);
-        super::kit::paced(surface, busy, |_| Msg::Step)
+        lume_ui::pace::paced(surface, busy, |_| Msg::Step)
     }
 }
 
