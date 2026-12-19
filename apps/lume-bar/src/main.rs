@@ -14,6 +14,7 @@
 
 mod glyphs;
 mod halo;
+mod hover;
 mod left;
 mod logging;
 mod preview_app;
@@ -335,6 +336,7 @@ impl Bar {
         self.config = topbar::TopbarConfig::read();
         self.topbar.read_settings();
         self.animations = read_animations();
+        hover::set_animated(self.animations);
     }
 
     fn surfaces(&mut self, event: surfaces::Event) -> Task<Message> {
@@ -720,6 +722,7 @@ impl Application for Bar {
             topbar: topbar::Topbar::new(look),
         };
         bar.topbar.rebuild_glyphs(&ctx!(bar));
+        hover::set_animated(bar.animations);
         // Outputs arrive as events; the bar is placed once they settled.
         let place = cosmic::task::future(async {
             tokio::time::sleep(Duration::from_millis(300)).await;

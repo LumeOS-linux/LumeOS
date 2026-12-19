@@ -212,6 +212,7 @@ impl Application for Preview {
             surfaces,
             topbar: None,
         };
+        crate::hover::set_animated(preview.animations);
         if preview.flags.name == "bar" {
             preview.topbar = Some(crate::topbar::Topbar::new(preview.look));
         }

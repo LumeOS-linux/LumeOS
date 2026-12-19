@@ -485,36 +485,21 @@ fn radio_indicator<'a>(selected: bool, active: Color, ring: Color) -> Element<'a
 /// A row's button. `plated`, it sits on the list's plate (no hover veil of
 /// its own); otherwise (the Back row) it keeps the veil.
 fn row_button<'a>(look: &Look, content: impl Into<Element<'a, Msg>>, on_press: Msg, plated: bool) -> Element<'a, Msg> {
-    let (fg, hover, pressed) = (look.fg, look.card.row_hover, look.card.row_pressed);
-    let veil = move |bg: Option<Color>| {
-        let mut s = widget::button::Style::new();
-        s.background = bg.map(Background::Color);
-        s.border_radius = tm::HIGHLIGHT_RADIUS.into();
-        s.text_color = Some(fg);
-        s.icon_color = Some(fg);
-        s
-    };
-    container(
-        widget::button::custom(
-            container(content)
-                .padding(ROW_PAD)
-                .height(ROW_H)
-                .width(Length::Fill)
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding(0)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| veil(None)),
-            disabled: Box::new(move |_| veil(None)),
-            hovered: Box::new(move |_, _| veil((!plated).then_some(hover))),
-            // On a plate the accent shows the press; a grey veil would cover it.
-            pressed: Box::new(move |_, _| veil((!plated).then_some(pressed))),
-        })
-        .on_press(on_press),
+    let button = widget::button::custom(
+        container(content)
+            .padding(ROW_PAD)
+            .height(ROW_H)
+            .width(Length::Fill)
+            .align_y(Alignment::Center),
     )
-    .padding(Padding { top: 0.0, bottom: 0.0, left: tm::CARD_PAD, right: tm::CARD_PAD })
-    .into()
+    .width(Length::Fill)
+    .padding(0)
+    .class(kit::bare_button(look.fg, tm::HIGHLIGHT_RADIUS))
+    .on_press(on_press);
+    // On a plate the accent shows the hover and the press; a grey veil would cover it.
+    let row: Element<'a, Msg> =
+        if plated { button.into() } else { kit::row_veil(look, button, tm::HIGHLIGHT_RADIUS).into() };
+    container(row).padding(Padding { top: 0.0, bottom: 0.0, left: tm::CARD_PAD, right: tm::CARD_PAD }).into()
 }
 
 /// Filters hidden entries, blank filler entries, and leading/trailing/duplicate separators.

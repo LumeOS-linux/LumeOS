@@ -5,15 +5,17 @@ use std::time::Instant;
 
 use cosmic::iced::widget::{pin, row, stack};
 use cosmic::iced::{Alignment, Color, Length, mouse};
-use cosmic::widget::{self, container, image, mouse_area, svg};
+use cosmic::widget::{self, MouseArea, container, image, mouse_area, svg};
 use cosmic::Element;
 
 use lume_shell_core::dock;
 use lume_shell_core::hypr::Client;
 
 use crate::surfaces::preview;
-use crate::topbar::{AppIcon, Ctx, Dragged, Msg, Topbar, bar_hit, bar_hit_x};
+use crate::topbar::{AppIcon, Ctx, Dragged, HOVER_PREVIEWS, Msg, Topbar, bar_hit, bar_hit_x, item_veil};
 use crate::{APP_ICON, Look, PILL_H, Seg, fill, halo, label, mix};
+
+type Area<'a> = MouseArea<'a, Msg, cosmic::Theme, cosmic::Renderer>;
 
 /// Sentinel workspace id representing Hyprland's default special workspace (`special:special`, Super+A).
 pub(crate) const SPECIAL_WS: i32 = 0;
@@ -30,32 +32,18 @@ impl Topbar {
             })
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "LumeOS".to_string());
-        let chip_hover_bg = if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.08)
-        };
 
-        let sys_hovered = self.hover == Some(Seg::SystemMenu);
         let system_chip_box = container(svg(crate::glyphs::lume_logo(look.fg)).width(15).height(15))
             .id(Seg::SystemMenu.id())
             .height(PILL_H)
             .padding([0, 7])
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: sys_hovered.then_some(chip_hover_bg.into()),
-                border: cosmic::iced::Border { radius: 7.0.into(), ..Default::default() },
-                ..Default::default()
-            })));
+            .align_y(Alignment::Center);
         let system_chip = bar_hit(
-            mouse_area(system_chip_box)
+            mouse_area(item_veil(&look, system_chip_box))
                 .interaction(mouse::Interaction::Pointer)
-                .on_enter(Msg::Hover(Some(Seg::SystemMenu)))
-                .on_exit(Msg::HoverExit(Seg::SystemMenu))
                 .on_press(Msg::Press(Seg::SystemMenu)),
         );
 
-        let app_hovered = self.hover == Some(Seg::AppMenu);
         let app_chip_box = container(
             widget::text(app_name)
                 .size(lume_ui::text::px(13.0))
@@ -66,17 +54,10 @@ impl Topbar {
         .id(Seg::AppMenu.id())
         .height(PILL_H)
         .padding([0, 7])
-        .align_y(Alignment::Center)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: app_hovered.then_some(chip_hover_bg.into()),
-            border: cosmic::iced::Border { radius: 7.0.into(), ..Default::default() },
-            ..Default::default()
-        })));
+        .align_y(Alignment::Center);
         let app_chip = bar_hit(
-            mouse_area(app_chip_box)
+            mouse_area(item_veil(&look, app_chip_box))
                 .interaction(mouse::Interaction::Pointer)
-                .on_enter(Msg::Hover(Some(Seg::AppMenu)))
-                .on_exit(Msg::HoverExit(Seg::AppMenu))
                 .on_press(Msg::Press(Seg::AppMenu)),
         );
 
@@ -152,6 +133,9 @@ impl Topbar {
                 mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
             })
         }));
+        if !HOVER_PREVIEWS {
+            return interactive;
+        }
         preview::strip_tracker(interactive, self.preview_in_strip, Msg::PreviewStripMove, Msg::PreviewStripLeave)
     }
 
@@ -194,7 +178,7 @@ impl Topbar {
             .size(lume_ui::text::px(13.0))
             .font(cosmic::font::bold())
             .class(cosmic::style::Text::Color(num_color));
-        let num: Element<'a, Msg> = if has {
+        let num: Element<'a, Msg> = if has && HOVER_PREVIEWS {
             preview::hover_probe(
                 num_text,
                 id as u64,
@@ -246,8 +230,12 @@ impl Topbar {
                     let area = mouse_area(icon)
                         .on_press(Msg::DragStart(Dragged::App { addresses: addresses.clone(), ws: id, minimized }))
                         .on_right_press(Msg::ToggleMinimized(addresses, id, minimized));
+                    let icon = bar_hit_x(area, pad_l, pad_r);
+                    if !HOVER_PREVIEWS {
+                        return icon;
+                    }
                     preview::hover_probe(
-                        bar_hit_x(area, pad_l, pad_r),
+                        icon,
                         key,
                         (pad_l, pad_r),
                         move |x| Msg::PreviewApp(enter.clone(), Some(x)),
@@ -320,14 +308,11 @@ impl Topbar {
             pill = pill.id(Seg::WsActive.id());
         }
         let pill: Element<'a, Msg> = if source { widget::motion(pill).opacity(0.5).into() } else { pill.into() };
-        bar_hit(
-            mouse_area(pill)
-                .interaction(if drag.is_some() { mouse::Interaction::Grabbing } else { mouse::Interaction::Pointer })
-                .on_enter(Msg::WsHover(id, true))
-                .on_exit(Msg::WsHover(id, false))
-                .on_press(Msg::DragStart(Dragged::Desk(id)))
-                .on_right_press(Msg::WsToMonitor(id)),
-        )
+        let area = mouse_area(pill)
+            .interaction(if drag.is_some() { mouse::Interaction::Grabbing } else { mouse::Interaction::Pointer })
+            .on_press(Msg::DragStart(Dragged::Desk(id)))
+            .on_right_press(Msg::WsToMonitor(id));
+        bar_hit(self.drop_target(area, id))
     }
 
     /// Pill for Hyprland's default special workspace / scratchpad (`special:special`, Super+A).
@@ -383,8 +368,12 @@ impl Topbar {
                     let exit = addresses[0].clone();
                     let area = mouse_area(icon)
                         .on_press(Msg::DragStart(Dragged::App { addresses: addresses.clone(), ws: SPECIAL_WS, minimized: false }));
+                    let icon = bar_hit_x(area, pad_l, pad_r);
+                    if !HOVER_PREVIEWS {
+                        return icon;
+                    }
                     preview::hover_probe(
-                        bar_hit_x(area, pad_l, pad_r),
+                        icon,
                         key,
                         (pad_l, pad_r),
                         move |x| Msg::PreviewApp(enter.clone(), Some(x)),
@@ -445,13 +434,19 @@ impl Topbar {
                 },
                 ..Default::default()
             })));
-        bar_hit(
-            mouse_area(pill)
-                .interaction(if drag_app.is_some() { mouse::Interaction::Grabbing } else { mouse::Interaction::Pointer })
-                .on_enter(Msg::WsHover(SPECIAL_WS, true))
-                .on_exit(Msg::WsHover(SPECIAL_WS, false))
-                .on_press(Msg::ToggleSpecial),
-        )
+        let area = mouse_area(pill)
+            .interaction(if drag_app.is_some() { mouse::Interaction::Grabbing } else { mouse::Interaction::Pointer })
+            .on_press(Msg::ToggleSpecial);
+        bar_hit(self.drop_target(area, SPECIAL_WS))
+    }
+
+    /// A pill as a drag's drop target. A pill has no look of its own under the
+    /// pointer, so without a drag there is nothing to tell the bar.
+    fn drop_target<'a>(&self, area: Area<'a>, ws: i32) -> Area<'a> {
+        if self.drag.is_none() {
+            return area;
+        }
+        area.on_enter(Msg::WsHover(ws, true)).on_exit(Msg::WsHover(ws, false))
     }
 }
 

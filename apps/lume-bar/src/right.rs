@@ -13,7 +13,7 @@ use lume_shell_core::{hypr, net, tray};
 
 use cosmic::app::Task;
 
-use crate::topbar::{Ctx, Dragged, Msg, Topbar, bar_hit, color_rgba8, is_svg, reveal_box};
+use crate::topbar::{Ctx, Dragged, Msg, Topbar, bar_hit, color_rgba8, is_svg, item_veil, reveal_box};
 use crate::{F7_SCALE, Look, Message, PILL_H, Seg, glyph, glyphs, label, pill_class, run, symbols, trayglyphs};
 
 /// Sentinel index for `Seg::Tray(_)` marking the Mouseless entry (which is
@@ -91,29 +91,22 @@ fn segment<'a>(
     on_middle: Option<Msg>,
 ) -> Element<'a, Msg> {
     let group_drag = bar.is_group_dragging() && group_id(seg).is_some();
-    let hovered = bar.hover == Some(seg) && !group_drag;
-    let hover = if s.look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-    } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.08)
-    };
     let boxed = container(content)
         .id(seg.id())
         .padding(Padding { top: 0.0, bottom: 0.0, left: pad.0, right: pad.1 })
         .height(PILL_H)
-        .align_y(Alignment::Center)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: hovered.then_some(hover.into()),
-            border: Border { radius: 7.0.into(), ..Default::default() },
-            ..Default::default()
-        })));
-    let mut area = mouse_area(boxed)
+        .align_y(Alignment::Center);
+    let mut area = mouse_area(item_veil(&s.look, boxed).enabled(!group_drag))
         .interaction(if group_drag { mouse::Interaction::Grabbing } else { mouse::Interaction::Pointer })
-        .on_enter(Msg::Hover(Some(seg)))
-        .on_exit(Msg::HoverExit(seg))
         // A group segment is pressed as a possible drag: released in place
         // it is a click (topbar.rs, Msg::DragEnd).
         .on_press(if group_id(seg).is_some() { Msg::DragStart(Dragged::Group(seg)) } else { Msg::Press(seg) });
+    // The veil keeps to itself; the bar is told only of what it acts on: the
+    // Monitor warms while the pointer rests on the usage pill, and a group
+    // drag takes its target from here until the slots are measured.
+    if seg == Seg::Ram || (bar.drag.is_some() && group_id(seg).is_some()) {
+        area = area.on_enter(Msg::Hover(Some(seg))).on_exit(Msg::HoverExit(seg));
+    }
     if let Some(m) = on_right {
         area = area.on_right_press(m);
     }
@@ -810,27 +803,14 @@ impl Topbar {
                 .into(),
             );
         }
-        let hovered = self.hover == Some(Seg::Bell);
-        let hover_bg = if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.08)
-        };
         let btn = container(row(parts).spacing(6).align_y(Alignment::Center))
             .id(Seg::Bell.id())
             .padding([0, 8])
             .height(PILL_H)
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: hovered.then_some(hover_bg.into()),
-                border: Border { radius: 7.0.into(), ..Default::default() },
-                ..Default::default()
-            })));
+            .align_y(Alignment::Center);
         bar_hit(
-            mouse_area(btn)
+            mouse_area(item_veil(&look, btn))
                 .interaction(mouse::Interaction::Pointer)
-                .on_enter(Msg::Hover(Some(Seg::Bell)))
-                .on_exit(Msg::HoverExit(Seg::Bell))
                 .on_press(Msg::Press(Seg::Bell)),
         )
     }
@@ -879,30 +859,17 @@ impl Topbar {
             None => cc,
         };
         segs.push((Seg::ControlCenter, cc));
-        let hover_bg = if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.08)
-        };
         let items: Vec<Element<'a, Msg>> = segs
             .into_iter()
             .map(|(seg, el)| {
-                let hovered = self.hover == Some(seg);
                 let pad_x = if seg == Seg::Battery { 7.0 } else { 6.5 };
                 let seg_box = container(el)
                     .id(seg.id())
                     .padding([0.0, pad_x])
                     .height(PILL_H)
-                    .align_y(Alignment::Center)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: hovered.then_some(hover_bg.into()),
-                        border: Border { radius: 7.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })));
-                let area = mouse_area(seg_box)
+                    .align_y(Alignment::Center);
+                let area = mouse_area(item_veil(&look, seg_box))
                     .interaction(mouse::Interaction::Pointer)
-                    .on_enter(Msg::Hover(Some(seg)))
-                    .on_exit(Msg::HoverExit(seg))
                     .on_press(Msg::Press(seg));
                 if seg == Seg::Sound {
                     bar_hit(area.on_scroll(|d| {

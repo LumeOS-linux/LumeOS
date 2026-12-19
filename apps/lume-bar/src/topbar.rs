@@ -6,7 +6,7 @@
 //! not opened or closed here either: that goes back to main as a message
 //! (`Message::Press` for the popover segments, `Message::ClosePopup`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -604,7 +604,7 @@ pub enum Msg {
     DragMove(Point),
     /// The left button released anywhere.
     DragEnd,
-    /// The pointer over a workspace pill (the drop target).
+    /// The pointer over a workspace pill (the drop target), during a drag.
     WsHover(i32, bool),
     /// Right click on a pill: its desktop to the next monitor.
     WsToMonitor(i32),
@@ -659,6 +659,13 @@ pub enum Msg {
     IslandAbsorb,
 }
 
+/// The window previews over the bar's workspaces and icons: off, at the
+/// user's request (a click goes straight there). While off nothing opens the
+/// preview, so neither the probes that would feed it nor the presses it would
+/// hold its input for are sent: each was a message, and a message rebuilds
+/// every window's view.
+pub(crate) const HOVER_PREVIEWS: bool = false;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PreviewTarget {
@@ -667,6 +674,9 @@ enum PreviewTarget {
 }
 
 pub struct Topbar {
+    /// The hovered segment, of those the bar acts on (the island, which wakes;
+    /// the usage pill, which warms the Monitor). The veil under the others is
+    /// the widget's own (hover.rs).
     pub hover: Option<Seg>,
     /// What main must do within the same update (`Bar::update`).
     pub forward: Option<Message>,
@@ -736,6 +746,9 @@ pub struct Topbar {
     orb_drag_layout: Option<OrbLayout>,
     /// Start timestamp of the liquid swallow pulse when a popup is absorbed by the island.
     island_absorb_at: Option<Instant>,
+    /// Whether the island was last drawn as the dormant handle, the only look
+    /// the wake spring moves.
+    island_dormant: Cell<bool>,
     /// Smoothly animated wake progress for the dormant frosted idle island (`0.0` = 48×7 handle, `1.0` = 88×23 "Open Hub").
     island_idle_hover: f32,
     /// Velocity for the 2nd-order spring waking/sleeping the idle handle.
@@ -789,6 +802,7 @@ impl Topbar {
             island_bounds: None,
             orb_drag_layout: None,
             island_absorb_at: None,
+            island_dormant: Cell::new(false),
             island_idle_hover: 0.0,
             island_idle_vel: 0.0,
             island_idle_anim_at: None,
@@ -886,6 +900,7 @@ impl Topbar {
     fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         use lume_ui::text::{self as ui_text, Style as TextStyle};
 
+        self.island_dormant.set(false);
         if !s.config.island_enabled {
             return widget::Space::new().width(0).height(0).into();
         }
@@ -1198,6 +1213,7 @@ impl Topbar {
             })
             .unwrap_or(0.0);
 
+        self.island_dormant.set(is_idle && !s.island_open);
         let idle_h = if s.island_open { 0.0 } else { self.island_idle_hover.clamp(0.0, 1.0) };
         let inner: Element<'a, Msg> = if is_idle {
             if idle_h >= 0.35 {
@@ -1624,10 +1640,19 @@ impl Topbar {
             },
             event::listen_with(|event, _, _| match event {
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::Topbar(Msg::DragEnd)),
-                Event::Mouse(mouse::Event::ButtonReleased(_)) => Some(Message::Topbar(Msg::PointerUp)),
-                Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Topbar(Msg::PointerLeft)),
+                Event::Mouse(mouse::Event::ButtonReleased(_)) if HOVER_PREVIEWS => Some(Message::Topbar(Msg::PointerUp)),
                 _ => None,
             }),
+            // Leaving ANY of the process's windows (a toast, the dock) says
+            // this: worth a message only with a hover here to end.
+            if self.hover.is_some() || self.ws_hover.is_some() {
+                event::listen_with(|event, _, _| match event {
+                    Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Topbar(Msg::PointerLeft)),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
             if self.drag.is_some() {
                 event::listen_with(|event, _, _| match event {
                     Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::Topbar(Msg::DragMove(position))),
@@ -1826,6 +1851,8 @@ impl Topbar {
             Msg::DragEndInner => {
                 let Some(d) = self.drag.take() else { return Task::none() };
                 let over = self.group_over.take();
+                // The pills tell of the pointer only while a drag runs.
+                let target = self.ws_hover.take();
                 self.group_slots.clear();
                 self.group_slides.clear();
                 if !d.active {
@@ -1907,7 +1934,7 @@ impl Topbar {
                     }
                     return Task::none();
                 }
-                let Some(target) = self.ws_hover else { return Task::none() };
+                let Some(target) = target else { return Task::none() };
                 let state = s.sv.hypr.clone();
                 match d.what {
                     Dragged::Desk(src) if src != target && target != left::SPECIAL_WS => {
@@ -2227,7 +2254,9 @@ impl Topbar {
 
     fn sync_island_idle_hover(&mut self) {
         let target = if self.hover == Some(Seg::Island) { 1.0 } else { 0.0 };
-        if !self.animations {
+        // Only the dormant handle shows the spring: over a live pill it ran
+        // some 400 ms of frames, every window's, that changed nothing.
+        if !self.animations || !self.island_dormant.get() {
             self.island_idle_hover = target;
             self.island_idle_vel = 0.0;
             self.island_idle_anim_at = None;
@@ -2508,6 +2537,17 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for BarHit<'_, M> {
     }
 }
 
+/// The hover veil of a bare bar item: 7 px corners, right on the bar
+/// (docs/topbar-tahoe.html `.bi`).
+pub(crate) fn item_veil<'a>(look: &Look, item: impl Into<Element<'a, Msg>>) -> crate::hover::Veil<'a, Msg> {
+    let tint = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.08)
+    };
+    crate::hover::veil(item, tint, 7.0)
+}
+
 /// Whatever popover is open closes (main owns them).
 fn close_popup() -> Task<Message> {
     Task::done(cosmic::Action::App(Message::ClosePopup))
@@ -2559,6 +2599,9 @@ pub(crate) async fn screenrec_stop() {
 }
 
 fn preview_msg(msg: surfaces::preview::Msg) -> Task<Message> {
+    if !HOVER_PREVIEWS {
+        return Task::none();
+    }
     Task::done(cosmic::Action::App(Message::Surfaces(surfaces::Event::Overlay(surfaces::OverlayMsg::preview(msg)))))
 }
 

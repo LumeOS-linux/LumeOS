@@ -12,14 +12,14 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::iced::{
-    Alignment, Background, Border, ContentFit, Event as IcedEvent, Length, Subscription, event, keyboard, mouse,
+    Alignment, ContentFit, Event as IcedEvent, Length, Subscription, event, keyboard, mouse,
 };
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use lume_ui::palette::over;
 use lume_ui::tokens::RADIUS_CTL;
 
 use super::kit;
-use super::{Cx, Event, Request, Screen, Shared, Surface, SurfaceMsg};
+use super::{Cx, Event, Request, Shared, Surface, SurfaceMsg};
 use crate::{Look, Message, right};
 
 /// Maximum grid columns (`SysTray.qml` `flyout.cols`).
@@ -67,10 +67,6 @@ fn emit_action(cx: &mut Cx, action: Action) {
 pub enum Msg {
     /// Replaces the displayed tray entries with pre-resolved bar handles.
     SetItems(Vec<Entry>),
-    /// Pointer entered a grid cell (`Some(slot)`) or left (`None`).
-    Hover(Option<usize>),
-    /// Pointer left a specific grid cell.
-    HoverExit(usize),
     /// Left click on a tray entry.
     Activate(usize),
     /// Middle click on a tray entry.
@@ -84,7 +80,6 @@ pub enum Msg {
 #[derive(Default)]
 pub struct TrayFlyout {
     entries: Vec<Entry>,
-    hovered: Option<usize>,
 }
 
 impl Surface for TrayFlyout {
@@ -93,32 +88,14 @@ impl Surface for TrayFlyout {
     const WIDTH: f32 = CARD_W;
     const MAX_HEIGHT: f32 = 400.0;
 
-    fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
-        self.hovered = None;
-        Task::none()
-    }
-
-    fn on_close(&mut self) {
-        self.hovered = None;
-    }
-
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
         match msg {
             Msg::SetItems(entries) => {
                 self.entries = entries;
-                if self.hovered.is_some_and(|i| i >= self.entries.len()) {
-                    self.hovered = None;
-                }
                 if self.entries.is_empty() {
                     cx.close();
                 } else {
                     cx.remeasure();
-                }
-            }
-            Msg::Hover(slot) => self.hovered = slot,
-            Msg::HoverExit(slot) => {
-                if self.hovered == Some(slot) {
-                    self.hovered = None;
                 }
             }
             Msg::Activate(index) => {
@@ -150,15 +127,8 @@ impl Surface for TrayFlyout {
 
         let single_short_row = self.entries.len() < MAX_COLS;
         let mut rows: Vec<Element<'a, Msg>> = Vec::with_capacity(self.entries.len().div_ceil(MAX_COLS));
-        for (row_idx, chunk) in self.entries.chunks(MAX_COLS).enumerate() {
-            let cells: Vec<Element<'a, Msg>> = chunk
-                .iter()
-                .enumerate()
-                .map(|(col_idx, entry)| {
-                    let slot = row_idx * MAX_COLS + col_idx;
-                    cell_view(look, entry, slot, self.hovered == Some(slot))
-                })
-                .collect();
+        for chunk in self.entries.chunks(MAX_COLS) {
+            let cells: Vec<Element<'a, Msg>> = chunk.iter().map(|entry| cell_view(look, entry)).collect();
             let line = widget::row::with_children(cells).align_y(Alignment::Center);
             if single_short_row {
                 rows.push(container(line).width(Length::Fill).center_x(Length::Fill).into());
@@ -209,20 +179,15 @@ pub fn close_task() -> Task<Message> {
     Task::done(cosmic::Action::App(Message::Surfaces(Event::Request(Request::Close("trayflyout")))))
 }
 
-fn cell_view<'a>(look: &Look, entry: &'a Entry, slot: usize, hovered: bool) -> Element<'a, Msg> {
+fn cell_view<'a>(look: &Look, entry: &'a Entry) -> Element<'a, Msg> {
     let hover_bg = over(look.card.bg, look.fg, 0.08);
     let icon = render_icon(&entry.icon, look);
     let inner = container(icon)
         .width(CELL - 2.0)
         .height(CELL - 2.0)
         .center_x(CELL - 2.0)
-        .center_y(CELL - 2.0)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: hovered.then_some(Background::Color(hover_bg)),
-            border: Border { radius: RADIUS_CTL.into(), ..Default::default() },
-            ..Default::default()
-        })));
-    let cell = container(inner)
+        .center_y(CELL - 2.0);
+    let cell = container(crate::hover::veil(inner, hover_bg, RADIUS_CTL))
         .width(CELL)
         .height(CELL)
         .center_x(CELL)
@@ -230,8 +195,6 @@ fn cell_view<'a>(look: &Look, entry: &'a Entry, slot: usize, hovered: bool) -> E
 
     let mut area = mouse_area(cell)
         .interaction(mouse::Interaction::Pointer)
-        .on_enter(Msg::Hover(Some(slot)))
-        .on_exit(Msg::HoverExit(slot))
         // On release, never on press: the flyout closes on these, and a
         // surface going with a button held leaves Hyprland's pointer stuck.
         .on_release(Msg::Activate(entry.index))
