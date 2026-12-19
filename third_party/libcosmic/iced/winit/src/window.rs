@@ -99,6 +99,7 @@ where
                 viewport_version: 0,
                 redraw_requested: false,
                 resize_enabled: false,
+                autosizes: false,
                 keeps_frames: false,
                 max_size,
             },
@@ -209,6 +210,8 @@ where
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
     pub resize_enabled: bool,
+    /// lume: its contents ask for the size they need.
+    pub autosizes: bool,
     /// lume: a frame that looks like the one on screen is not presented; the
     /// surface is only committed, for its frame callback.
     pub keeps_frames: bool,

@@ -802,6 +802,9 @@ async fn run_instance<P>(
     // changed. They are built when there is something to do for them.
     let mut asleep: FxHashMap<window::Id, user_interface::Cache> =
         FxHashMap::default();
+    // lume: the widgets of any window may be in another state (focused,
+    // scrolled) since the last message: the next one changes them all.
+    let mut operated = false;
     let mut clipboard = Clipboard::unconnected();
     let mut cur_dnd_surface: Option<window::Id> = None;
 
@@ -915,11 +918,15 @@ async fn run_instance<P>(
             break;
         };
 
+        // Any other event knows whom it needs. The pointer's are the many: on a
+        // layer surface each one is `PlatformSpecific`.
         match &event {
-            // These know whom they need.
-            Event::Winit(..) | Event::AboutToWait | Event::NewEvents(_) => {}
-            Event::UserEvent(action) if !needs_interfaces(action) => {}
-            _ => wake_all!(),
+            Event::StartDnd => wake_all!(),
+            Event::UserEvent(action) if needs_interfaces(action) => {
+                wake_all!();
+                operated = true;
+            }
+            _ => {}
         }
 
         match event {
@@ -1006,6 +1013,7 @@ async fn run_instance<P>(
 
                 let logical_size = window.state.logical_size();
 
+                let _ = asleep.remove(&id);
                 let _ = user_interfaces.insert(
                     id,
                     build_user_interface(
@@ -1078,7 +1086,15 @@ async fn run_instance<P>(
                 }
             }
             Event::UserEvent(action) => {
+                let operates = matches!(action, Action::Widget(_));
                 let exited = run_action!(action);
+                if operates {
+                    // What it focused or scrolled shows, though no message may
+                    // come after it.
+                    for (_id, window) in window_manager.iter_mut() {
+                        window.raw.request_redraw();
+                    }
+                }
                 if exited {
                     runtime.track(None.into_iter());
                 }
@@ -1209,6 +1225,8 @@ async fn run_instance<P>(
 
                         let (actions, changed) =
                             update(&mut program, &mut runtime, &mut messages);
+                        let changed =
+                            changed.filter(|_| !std::mem::take(&mut operated));
                         // It is about to be drawn, whoever was changed.
                         let is_changed = |window: window::Id| {
                             window == id
@@ -1236,14 +1254,20 @@ async fn run_instance<P>(
                             }
                             if needs_interfaces(&action) {
                                 wake_all!();
+                                operated = true;
                             }
 
                             _ = run_action!(action);
                         }
 
+                        let operated = std::mem::take(&mut operated);
                         for (window_id, window) in window_manager.iter_mut() {
                             // We are already redrawing this window
-                            if window_id == id || !is_changed(window_id) {
+                            if window_id == id
+                                || !(operated
+                                    || window.autosizes
+                                    || is_changed(window_id))
+                            {
                                 continue;
                             }
 
@@ -1503,6 +1527,9 @@ async fn run_instance<P>(
                 }
 
                 let mut uis_stale = false;
+                // Who had something to say: a widget that publishes a message
+                // counts on being drawn after it (a button let go).
+                let mut told = Vec::new();
                 let mut resized = false;
                 for (id, window) in window_manager.iter_mut() {
                     if skip && !window.resize_enabled {
@@ -1532,6 +1559,7 @@ async fn run_instance<P>(
                         ),
                     ));
 
+                    let message_count = messages.len();
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
                         .expect("Get user interface")
@@ -1542,11 +1570,15 @@ async fn run_instance<P>(
                             &mut clipboard,
                             &mut messages,
                         );
+                    if messages.len() > message_count {
+                        told.push(id);
+                    }
                     // Whoever is changed by the messages is drawn after that.
                     let mut needs_redraw = false;
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
+                        window.autosizes = true;
                         let requested_physical_size: PhysicalSize<u32> =
                             winit::dpi::PhysicalSize::from_logical(
                                 requested_size.cast::<u32>(),
@@ -1661,11 +1693,14 @@ async fn run_instance<P>(
 
                     let (actions, changed) =
                         update(&mut program, &mut runtime, &mut messages);
-                    let changed = changed.filter(|_| !uis_stale);
+                    let changed = changed.filter(|_| {
+                        !std::mem::take(&mut operated) && !uis_stale
+                    });
                     let is_changed = |window: window::Id| {
-                        changed
-                            .as_ref()
-                            .is_none_or(|ids| ids.contains(&window))
+                        told.contains(&window)
+                            || changed
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(&window))
                     };
 
                     user_interfaces = ManuallyDrop::new(build_user_interfaces(
@@ -1680,6 +1715,7 @@ async fn run_instance<P>(
                     for action in actions {
                         if needs_interfaces(&action) {
                             wake_all!();
+                            operated = true;
                         }
                         let exited = run_action!(action);
                         if exited {
@@ -1692,8 +1728,9 @@ async fn run_instance<P>(
                             || dnd_surface_id == Some(id)
                     });
 
+                    let operated = std::mem::take(&mut operated);
                     for (id, window) in window_manager.iter_mut() {
-                        if is_changed(id) {
+                        if operated || window.autosizes || is_changed(id) {
                             window.raw.request_redraw();
                         }
                     }
@@ -1806,6 +1843,8 @@ async fn run_instance<P>(
                     },
                 )
                 .await;
+                // What it built is new.
+                asleep.retain(|id, _| !user_interfaces.contains_key(id));
             }
             Event::StartDnd => {
                 let compositor = match compositor.as_mut() {
@@ -2214,7 +2253,8 @@ where
     (actions, changed)
 }
 
-/// Whether the interfaces of all windows have to be there for an action.
+/// Whether the interfaces of all windows have to be there for an action, which
+/// may leave any of them in another state.
 fn needs_interfaces<Message>(action: &Action<Message>) -> bool {
     matches!(
         action,
@@ -2826,8 +2866,13 @@ where
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
+    // One that sizes itself to its contents is always asked what it needs.
+    let is_changed = |id: window::Id, window: &window::Window<P, C>| {
+        window.autosizes || is_changed(id)
+    };
+
     for (id, window) in window_manager.iter_mut() {
-        if is_changed(id) {
+        if is_changed(id, window) {
             window.state.synchronize(program, id, window.raw.as_ref());
         }
     }
@@ -2842,7 +2887,7 @@ where
         .iter_mut()
         .filter_map(|(id, window)| {
             let cache = cached_user_interfaces.remove(&id)?;
-            if !is_changed(id) {
+            if !is_changed(id, window) {
                 let _ = asleep.insert(id, cache);
                 return None;
             }

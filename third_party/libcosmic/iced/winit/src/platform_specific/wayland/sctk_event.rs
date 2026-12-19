@@ -869,6 +869,7 @@ impl SctkEvent {
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
+                        window.autosizes = true;
                         let requested_physical_size =
                             winit::dpi::PhysicalSize::new(
                                 (requested_size.width as f64
@@ -1081,6 +1082,7 @@ impl SctkEvent {
                             .unwrap()
                             .take()
                         {
+                            window.autosizes = true;
                             let requested_physical_size =
                                 winit::dpi::PhysicalSize::new(
                                     (requested_size.width as f64
@@ -1335,6 +1337,7 @@ impl SctkEvent {
                 if let Some(requested_size) =
                     clipboard.requested_logical_size.lock().unwrap().take()
                 {
+                    window.autosizes = true;
                     let requested_physical_size = winit::dpi::PhysicalSize::new(
                         (requested_size.width as f64
                             * window.state.scale_factor())
@@ -1670,6 +1673,7 @@ impl SctkEvent {
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
+                        window.autosizes = true;
                         let requested_physical_size =
                             winit::dpi::PhysicalSize::new(
                                 (requested_size.width as f64
