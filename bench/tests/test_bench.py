@@ -15,16 +15,17 @@ BENCH_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BENCH_DIR))
 sys.path.insert(0, str(BENCH_DIR / "vm"))
 
-from lib.stats import compare_runs  # noqa: E402
+from lib.stats import compare_runs, format_compare_table  # noqa: E402
 from vm_harness import parse_frame_log  # noqa: E402
 
 
-def make_run(overrides: dict | None = None, panics: int = 0) -> dict:
+def make_run(overrides: dict | None = None, panics: int = 0, source: str = "ipc") -> dict:
     base_scene = {
+        "frame_stats_source": source,
         "frames": 100,
         "late_frames": 1,
         "worst_frame_ms": 18.0,
-        "cpu_ms_per_frame": {"lume-comp": 1.2, "lume-bar": 0.8, "total": 2.0},
+        "cpu_ms_per_frame": {"lume-comp": 5.0, "lume-bar": 2.0, "total": 7.0},
         "jitter": {"mean_px": 1.0, "p95_px": 2.0, "max_px": 4.0, "reversals": 1},
         "input_to_first_frame_ms": 20.0,
         "fill_color_pixels": {"max_frame_px": 0, "total_px": 0, "frames_with_fill": 0},
@@ -87,6 +88,65 @@ class StatsTests(unittest.TestCase):
         rep = compare_runs(a, b)
         self.assertFalse(rep["passed"])
         self.assertTrue(rep["panics"]["regression"])
+
+    def test_fewer_than_two_pairs_is_no_data_and_fails(self):
+        rep = compare_runs([make_run()], [make_run()])
+        self.assertFalse(rep["passed"])
+        self.assertEqual(rep["overall"], "no_data")
+        for sc in rep["scenes"].values():
+            self.assertEqual(sc["verdict"], "no_data")
+
+    def test_missing_scene_or_metric_in_new_is_no_data_and_fails(self):
+        a = [make_run() for _ in range(2)]
+        b = [make_run() for _ in range(2)]
+        del b[0]["scenes"]["dock"]
+        del b[1]["scenes"]["dock"]
+        rep = compare_runs(a, b)
+        self.assertFalse(rep["passed"])
+        self.assertEqual(rep["overall"], "no_data")
+        self.assertEqual(rep["scenes"]["dock"]["verdict"], "no_data")
+
+        # Missing metric in new while base had it -> no_data and fails.
+        b2 = [make_run({"island": {"input_to_first_frame_ms": None}}) for _ in range(2)]
+        rep2 = compare_runs(a, b2)
+        self.assertFalse(rep2["passed"])
+        self.assertEqual(rep2["overall"], "no_data")
+        self.assertEqual(rep2["scenes"]["island"]["verdict"], "no_data")
+
+    def test_mismatched_frame_stats_source_is_no_data(self):
+        a = [make_run(source="ipc") for _ in range(3)]
+        b = [make_run(source="capture") for _ in range(3)]
+        rep = compare_runs(a, b)
+        self.assertFalse(rep["passed"])
+        self.assertEqual(rep["overall"], "no_data")
+        for sc in rep["scenes"].values():
+            self.assertEqual(sc["verdict"], "no_data")
+            by_k = {m["metric"]: m for m in sc["metrics"]}
+            self.assertEqual(by_k["late_frames"]["verdict"], "no_data")
+            self.assertEqual(by_k["worst_frame_ms"]["verdict"], "no_data")
+            # Capture-based latency still evaluates normally.
+            self.assertEqual(by_k["input_to_first_frame_ms"]["verdict"], "same")
+
+    def test_tight_floors_catch_20ms_latency_and_20pct_cpu_and_show_limits(self):
+        a = [make_run() for _ in range(3)]
+        b = [
+            make_run(
+                {
+                    "dock": {"input_to_first_frame_ms": 40.0},  # +20 ms (> 17 ms floor)
+                    "tiling": {"cpu_ms_per_frame": {"lume-comp": 6.0, "lume-bar": 2.0, "total": 8.4}},  # +20% CPU
+                }
+            )
+            for _ in range(3)
+        ]
+        rep = compare_runs(a, b)
+        self.assertFalse(rep["passed"])
+        self.assertEqual(rep["scenes"]["dock"]["verdict"], "worse")
+        self.assertEqual(rep["scenes"]["tiling"]["verdict"], "worse")
+        self.assertEqual(rep["scenes"]["island"]["verdict"], "same")
+        table = format_compare_table(rep)
+        self.assertIn("≤17.0ms", table)
+        self.assertIn("≤5.0ms", table)
+        self.assertIn("≤2.0f", table)
 
 
 class FrameLogTests(unittest.TestCase):
@@ -229,29 +289,56 @@ class LumeRemoteTests(unittest.TestCase):
 
 
 class FreezeRecorderTests(unittest.TestCase):
-    def test_daemon_status_dump_stop(self):
+    def test_daemon_status_dump_stop_and_conflict_guard(self):
         fr = str(BENCH_DIR / "freeze-recorder")
         with tempfile.TemporaryDirectory() as td:
             sock = os.path.join(td, "rec.sock")
+            lock = os.path.join(td, "stats.lock")
             out_dir = os.path.join(td, "freezes")
             daemon = subprocess.Popen(
-                [fr, "--sock", sock, "daemon", "--window", "2", "--interval-ms", "100", "--out-dir", out_dir],
+                [
+                    fr,
+                    "--sock",
+                    sock,
+                    "--stats-lock",
+                    lock,
+                    "daemon",
+                    "--window",
+                    "2",
+                    "--interval-ms",
+                    "80",
+                    "--idle-interval-ms",
+                    "300",
+                    "--out-dir",
+                    out_dir,
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
             try:
-                for _ in range(30):
+                for _ in range(40):
                     if os.path.exists(sock):
                         break
                     time.sleep(0.05)
-                time.sleep(0.35)
+                time.sleep(0.45)
                 st = subprocess.run([fr, "--sock", sock, "status"], capture_output=True, text=True, check=True)
                 info = json.loads(st.stdout)
                 self.assertTrue(info["ok"])
                 self.assertGreaterEqual(info["samples"], 2)
                 # Zero files written before dump is triggered.
                 self.assertFalse(os.path.exists(out_dir))
+
+                # A second daemon sharing the stats lock must refuse to start (exit 2).
+                sock2 = os.path.join(td, "rec2.sock")
+                dup = subprocess.run(
+                    [fr, "--sock", sock2, "--stats-lock", lock, "daemon"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(dup.returncode, 2)
+                self.assertIn("refusing to start", dup.stderr.lower())
 
                 dp = subprocess.run([fr, "--sock", sock, "dump", "unit", "test"], capture_output=True, text=True, check=True)
                 saved = Path(dp.stdout.strip())
@@ -266,6 +353,28 @@ class FreezeRecorderTests(unittest.TestCase):
                     daemon.stdout.close()
                 if daemon.stderr:
                     daemon.stderr.close()
+
+    def test_refuses_to_start_when_conflicting_measurer_runs(self):
+        fr = str(BENCH_DIR / "freeze-recorder")
+        with tempfile.TemporaryDirectory() as td:
+            sock = os.path.join(td, "rec.sock")
+            lock = os.path.join(td, "stats.lock")
+            fake_cpu_py = os.path.join(td, "cpu.py")
+            Path(fake_cpu_py).write_text("# uses frame_stats\nimport time\ntime.sleep(5)\n")
+            conflict = subprocess.Popen([sys.executable, fake_cpu_py])
+            try:
+                time.sleep(0.15)
+                res = subprocess.run(
+                    [fr, "--sock", sock, "--stats-lock", lock, "daemon"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("cpu.py", res.stderr)
+            finally:
+                conflict.terminate()
+                conflict.wait(timeout=3)
 
 
 if __name__ == "__main__":

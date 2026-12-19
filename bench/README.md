@@ -1,6 +1,6 @@
 # LumeOS Automated Fluidity Bench (`bench/`)
 
-Self-contained benchmark suite, noise-aware A/B gate, real-session freeze recorder, and multi-host remote build runner. Zero hardcoded `/tmp/lume-bench` paths.
+Self-contained benchmark suite, noise-aware A/B gate, low-overhead real-session freeze recorder, and multi-host remote build runner. Zero hardcoded `/tmp/lume-bench` paths.
 
 > **Important (virtual GPU caveat):** `lumeos-dev` runs on a virtual GPU (`virtio`/`QEMU`). This bench catches **stutters, frame pacing drops, edge jitter, input-to-first-frame latency, exposed fill-color pixels, CPU-per-frame regressions, and panics**. It does **not** measure real shader/blur weight on Gabriel's physical GPU — validate GPU load separately on the real machine with read-only tools.
 
@@ -23,11 +23,15 @@ Each scene emits a JSON object (and `<out-dir>/<scene>.json` with `--out-dir`) c
 bench/compare <base> <new> [-n 3] [--scenes ...] [--out diff.json]
 ```
 
-`<base>` and `<new>` can each be a directory containing `lume-bar` + `lume-comp` (e.g., `~/.local/share/lume-fluido/antes` and `novo`) or `bar_bin:comp_bin[:launcher_bin]`. Runs alternating counterbalanced pairs (`AB, BA, AB`), measures per-metric noise, prints `better` / `same` / `worse` per scene, and exits `1` **only** when a scene regresses beyond noise (or adds a panic).
+`<base>` and `<new>` can each be a directory containing `lume-bar` + `lume-comp` (e.g., `~/.local/share/lume-fluido/antes` and `novo`) or `bar_bin:comp_bin[:launcher_bin]`. Runs alternating counterbalanced pairs (`AB, BA, AB`) with at least 2 pairs, prints the detection limit (`≤limit`) for every metric, and returns one of four verdicts per scene:
+
+- `better` (`melhor`) / `same` (`igual`, no regression larger than the shown limit) → passes (exit `0`).
+- `worse` (`pior`) → fails (exit `1`). Minimum floors: latency **17 ms** (1 frame at 60 Hz), worst frame **5 ms**, late frames **2**, CPU/frame **12%**. Increase `-n` if VM noise widens a limit.
+- `no_data` (`sem dados`) → missing scene/metric, fewer than 2 pairs, or mismatched `frame_stats_source` (`ipc` vs `capture`). Never passes (exit `1`).
 
 ## 3. Real-session "froze right now" recorder (`bench/freeze-recorder`)
 
-Read-only ring buffer keeping the last 20 s of compositor frame stats, per-process CPU/runqueue wait, and GPU load **purely in RAM** (zero disk writes until triggered):
+Low-overhead (<1% of 1 core) in-memory ring buffer keeping the last 20 s of compositor frame stats, process-level CPU/wait, and GPU load **purely in RAM** (zero disk writes until triggered; keeps FDs and IPC socket open and backs off to 1 Hz when idle):
 
 ```bash
 bench/freeze-recorder daemon                     # run in session background
@@ -35,6 +39,8 @@ bench/freeze-recorder dump "dragged chromium"    # bind this command to a shortc
 bench/freeze-recorder status                     # check daemon & buffer occupancy
 bench/freeze-recorder stop                       # clean shutdown
 ```
+
+> **Destructive counter warning (`frame_stats`):** `lume-comp`'s `frame_stats` IPC currently resets the compositor's counters on every read (`take_frame_stats`). Running `freeze-recorder` alongside `cpu.py`, `real.py`, `vigia.py`, or any other `frame_stats` reader corrupts their readings. `freeze-recorder` holds an exclusive lock (`$XDG_RUNTIME_DIR/lume-frame-stats.lock`) and refuses to start if another measurement tool is detected.
 
 Dumps are saved atomically to `~/.local/state/lume-bench/freezes/freeze-YYYYMMDD-HHMMSS.json`. Sending `SIGUSR1` to the daemon also triggers a dump.
 
