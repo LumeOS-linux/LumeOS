@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""bench/run <bar_bin> <comp_bin> [options]
+
+Runs all LumeOS fluidity benchmark scenes on the lumeos-dev VM configured with
+Gabriel's dual screens (1920x1200@1.0 and 3840x2160@1.5) and writes JSON metrics.
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.common import format_run_table, run_benchmark_once
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="bench/run",
+        description="Run LumeOS fluidity benchmark scenes on the lumeos-dev VM.",
+    )
+    ap.add_argument("bar", help="Path to lume-bar binary")
+    ap.add_argument("comp", help="Path to lume-comp binary")
+    ap.add_argument("--launcher", default="", help="Optional path to lume-launcher-ui binary")
+    ap.add_argument(
+        "--scenes",
+        default="",
+        help="Comma-separated subset of scenes (default: all 9 scenes)",
+    )
+    ap.add_argument("--out", default="", help="Write full JSON output to this file")
+    ap.add_argument(
+        "--out-dir",
+        default="",
+        help="Write one JSON file per scene (<dir>/<scene>.json) plus summary.json",
+    )
+    ap.add_argument("--json", action="store_true", help="Print JSON only on stdout")
+    args = ap.parse_args()
+
+    scenes = [s.strip() for s in args.scenes.split(",") if s.strip()] if args.scenes else None
+    launcher = Path(args.launcher) if args.launcher else None
+
+    data = run_benchmark_once(Path(args.bar), Path(args.comp), launcher_bin=launcher, scenes=scenes)
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(data, indent=2) + "\n")
+
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "summary.json").write_text(json.dumps(data, indent=2) + "\n")
+        for name, sc in data.get("scenes", {}).items():
+            (out_dir / f"{name}.json").write_text(json.dumps(sc, indent=2) + "\n")
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(format_run_table(data))
+        if args.out:
+            print(f"\nSaved JSON: {args.out}")
+        if args.out_dir:
+            print(f"Saved per-scene JSONs in: {args.out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

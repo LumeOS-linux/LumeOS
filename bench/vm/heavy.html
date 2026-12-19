@@ -1,0 +1,28 @@
+<!doctype html><meta charset=utf-8><title>heavy</title>
+<style>
+html { background: #e5e5e5; }
+body { margin: 0; display: flex; height: 100vh; background: #fff; font: 15px sans-serif; }
+aside { width: 18%; background: #f2f2f4; overflow: hidden; }
+main { flex: 1; overflow: hidden; }
+p { max-width: 60ch; margin: 12px auto; }
+</style>
+<aside id="a"></aside><main id="m"></main>
+<script>
+const delayMs = +(location.hash.slice(1) || 120);
+const a = document.getElementById('a');
+const m = document.getElementById('m');
+for (let i = 0; i < 60; i++) {
+  a.insertAdjacentHTML('beforeend', '<div style="padding:8px">Conversation ' + i + '</div>');
+}
+for (let i = 0; i < 40; i++) {
+  m.insertAdjacentHTML('beforeend', '<p>Paragraph ' + i + ': compositor holds the previous content until reflow finishes so no #e5e5e5 fill color is exposed.</p>');
+}
+let w = innerWidth, h = innerHeight;
+addEventListener('resize', () => {
+  if (innerWidth === w && innerHeight === h) return;
+  w = innerWidth;
+  h = innerHeight;
+  const until = performance.now() + delayMs;
+  while (performance.now() < until) {}
+});
+</script>
