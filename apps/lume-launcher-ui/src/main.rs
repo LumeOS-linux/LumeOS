@@ -26,6 +26,7 @@ use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_margin,
 };
+use cosmic::iced::platform_specific::shell::commands::motion::{self, Curve, Look as SurfaceLook, Motion};
 use cosmic::iced::widget::{column, row, stack};
 use cosmic::iced::{
     self, Alignment, Background, Border, Color, Event, Gradient, Length, Limits, Padding, Point, Radians, Rectangle,
@@ -268,6 +269,9 @@ const ANIM_EPS: f32 = 0.5;
 const SCROLL_TAU: f32 = 0.036;
 const PLATE_TAU: f32 = 0.022;
 const OPEN_DURATION_S: f32 = 0.145;
+/// Where the card comes from: px above its place, and how opaque. Never blank:
+/// the first frame already shows it.
+const OPEN_FROM: (f32, f32) = (-10.0, 0.35);
 
 fn ease_toward(cur: f32, to: f32, dt: f32, tau: f32) -> f32 {
     if (to - cur).abs() <= ANIM_EPS {
@@ -309,7 +313,7 @@ impl OpenAnim {
         }
         let Some(t0) = self.started.get() else {
             // Immediately visible on Frame 1 (no skipped blank frame on open).
-            return (-10.0, 0.35, true);
+            return (OPEN_FROM.0, OPEN_FROM.1, true);
         };
         let t = now.saturating_duration_since(t0).as_secs_f32();
         if t >= OPEN_DURATION_S {
@@ -2223,7 +2227,10 @@ impl Launcher {
         self.hovered = None;
         self.last_tick = None;
         self.open_requested_at = Some(Instant::now());
-        self.open_anim = OpenAnim::new(self.animations_enabled);
+        // The compositor brings the surface in, its glass included; elsewhere
+        // the card does it itself, frame by frame.
+        let by_compositor = motion::is_supported();
+        self.open_anim = OpenAnim::new(self.animations_enabled && !by_compositor);
         self.plate_anim.set_enabled(self.animations_enabled);
         self.plate_anim.snap_to(self.target_plate_y());
 
@@ -2258,7 +2265,17 @@ impl Launcher {
             size_limits: big,
             ..Default::default()
         });
+        let entrance = if by_compositor && self.animations_enabled {
+            let (y, opacity) = OPEN_FROM;
+            let away = SurfaceLook::new().opacity(opacity).offset(Vector::new(0.0, y));
+            let there = SurfaceLook::new().opacity(1.0).offset(Vector::ZERO);
+            let ms = Duration::from_secs_f32(OPEN_DURATION_S);
+            motion::surface_motion(id, Motion::to(there).from(away).over(ms, Curve::Spring).with_frame()).discard()
+        } else {
+            Task::none()
+        };
         Task::batch([
+            entrance,
             card_task.chain(widget::text_input::focus(INPUT_ID.clone())),
             fetch_monitor_metrics_task(),
         ])
