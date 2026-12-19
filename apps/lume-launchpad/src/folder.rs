@@ -202,8 +202,8 @@ pub fn closed_folder_icon<'a>(
             },
             shadow: Shadow {
                 color: sh,
-                offset: Vector::new(0.0, 5.0),
-                blur_radius: 14.0,
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 10.0,
             },
             ..Default::default()
         })))
@@ -315,7 +315,7 @@ pub fn open_folder_modal<'a>(
                 let interactive = mouse_area(tile)
                     .interaction(mouse::Interaction::Pointer)
                     .on_enter(Message::FolderHover(Some(slot_idx)))
-                    .on_exit(Message::FolderHover(None))
+                    .on_exit(Message::FolderHoverExit(slot_idx))
                     .on_press(Message::FolderTilePress {
                         folder_id: folder.folder_id.clone(),
                         app_id: id_for_press,

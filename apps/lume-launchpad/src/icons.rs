@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! High-resolution app icon decoding off the UI thread.
 //!
-//! Reads `lume-launcherd`'s pre-rasterized 256×256 PNG icon cache, downscales
-//! cleanly to 176×176 (crisp up to 2× HiDPI), masks into the uniform LumeOS
-//! Tahoe superellipse squircle, and stores handles in a bounded cache cleared
-//! when the daemon goes idle.
+//! Reads `lume-launcherd`'s pre-rasterized icon cache, downscales cleanly to
+//! `128×128` (crisp up to 2× HiDPI while fitting up to 256 icons inside a
+//! single 2048×2048 `iced_wgpu` texture atlas), masks into the uniform LumeOS
+//! Tahoe superellipse squircle, and stores handles in a bounded cache kept
+//! warm across opens and cleared when the daemon goes idle.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use cosmic::iced::widget::image::Handle;
 
-/// Raster decode resolution (logical 88 px at 2× HiDPI; sits inside 160–192 px).
-pub const ICON_DECODE_PX: u32 = 176;
+/// Raster decode resolution (128×128 RGBA = 64 KB/icon; fits 256 icons in a
+/// single 2048×2048 GPU texture atlas with crisp bilinear sampling up to 2×).
+pub const ICON_DECODE_PX: u32 = 128;
 
 /// Maximum number of decoded RGBA handles kept resident while warm.
 const MAX_CACHED_ICONS: usize = 256;
@@ -30,14 +32,16 @@ impl IconCache {
     }
 
     /// Marks paths not yet cached or pending and returns the batch to decode.
-    pub fn claim_missing(&mut self, paths: impl IntoIterator<Item = String>) -> Vec<String> {
+    /// Allocates zero strings for paths that are already warm or in-flight.
+    pub fn claim_missing<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         let mut batch = Vec::new();
         for p in paths {
-            if p.is_empty() || self.handles.contains_key(&p) || self.pending.contains(&p) {
+            if p.is_empty() || self.handles.contains_key(p) || self.pending.contains(p) {
                 continue;
             }
-            self.pending.insert(p.clone());
-            batch.push(p);
+            let owned = p.to_string();
+            self.pending.insert(owned.clone());
+            batch.push(owned);
         }
         batch
     }
@@ -112,4 +116,21 @@ pub async fn decode_batch(paths: Vec<String>) -> Vec<(String, Handle)> {
     })
     .await
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_missing_deduplicates_cached_and_pending() {
+        let mut cache = IconCache::default();
+        let batch = cache.claim_missing(["", "/a.png", "/b.png", "/a.png"]);
+        assert_eq!(batch, vec!["/a.png", "/b.png"]);
+        assert!(cache.claim_missing(["/a.png", "/b.png"]).is_empty());
+
+        cache.insert_batch(vec![("/a.png".into(), Handle::from_rgba(1, 1, vec![0; 4]))]);
+        assert!(cache.get("/a.png").is_some());
+        assert!(cache.claim_missing(["/a.png"]).is_empty());
+    }
 }

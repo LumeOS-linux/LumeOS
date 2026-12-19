@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::iced::widget::row;
-use cosmic::iced::{Alignment, Border, Color, Length, Point, Shadow, Vector, mouse};
+use cosmic::iced::{Alignment, Border, Color, Point, Shadow, Vector, mouse};
 use cosmic::widget::{self, container, mouse_area, svg};
 use lume_shell_core::launchpad::GridMetrics;
 
@@ -24,8 +24,10 @@ pub const WHEEL_DEBOUNCE_MS: u64 = 150;
 pub const DRAG_THRESHOLD_PX: f32 = 8.0;
 /// Inner center dwell duration (ms) to trigger folder creation/merge halo.
 pub const MERGE_DWELL_MS: u64 = 220;
-/// Edge-hover dwell duration (ms) to flip pages while dragging.
-pub const EDGE_FLIP_DWELL_MS: u64 = 480;
+/// Position snap threshold (logical px) for spring settle.
+const SETTLE_POS_EPS: f32 = 0.5;
+/// Velocity snap threshold (logical px/s) for spring settle.
+const SETTLE_VEL_EPS: f32 = 8.0;
 
 static ICON_CHEVRON_LEFT: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
     let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>"#;
@@ -76,12 +78,10 @@ impl Default for PagerState {
     }
 }
 
-impl PagerState {
-    /// Resets immediately to page 0 with zero velocity.
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
+/// Edge-hover dwell duration (ms) to flip pages while dragging.
+pub const EDGE_FLIP_DWELL_MS: u64 = 480;
 
+impl PagerState {
     /// Clamps `page` and `offset` when `page_count` or `stride` changes.
     pub fn clamp_to(&mut self, page_count: usize, stride: f32) {
         let max_page = page_count.saturating_sub(1);
@@ -255,17 +255,19 @@ impl PagerState {
     /// Advances the spring physics & checks the 85 ms touchpad swipe settle timer.
     pub fn tick(&mut self, page_count: usize, stride: f32, animate: bool, now: Instant) {
         if self.swiping {
-            if let Some(last) = self.last_swipe_at
-                && now.saturating_duration_since(last) >= Duration::from_millis(SWIPE_IDLE_MS)
-            {
-                self.finish_swipe(page_count, stride, now);
-            } else {
-                return;
+            match self.last_swipe_at {
+                Some(last) if now.saturating_duration_since(last) >= Duration::from_millis(SWIPE_IDLE_MS) => {
+                    self.finish_swipe(page_count, stride, now);
+                }
+                Some(_) => return,
+                None => {
+                    self.finish_swipe(page_count, stride, now);
+                }
             }
         }
 
         let target = self.page as f32 * stride;
-        if !animate {
+        if !animate || stride <= 1.0 || !self.offset.is_finite() || !self.velocity.is_finite() {
             self.offset = target;
             self.velocity = 0.0;
             self.last_tick = None;
@@ -293,7 +295,7 @@ impl PagerState {
             rem -= dt;
         }
 
-        if (self.offset - target).abs() < 0.25 && self.velocity.abs() < 4.0 {
+        if (self.offset - target).abs() < SETTLE_POS_EPS && self.velocity.abs() < SETTLE_VEL_EPS {
             self.offset = target;
             self.velocity = 0.0;
             self.last_tick = None;
@@ -302,11 +304,17 @@ impl PagerState {
 
     /// True while animation frames are needed (active swipe or settling spring).
     pub fn is_animating(&self, stride: f32) -> bool {
+        if stride <= 1.0 {
+            return false;
+        }
         if self.swiping {
             return true;
         }
         let target = self.page as f32 * stride;
-        (self.offset - target).abs() >= 0.25 || self.velocity.abs() >= 4.0
+        !self.offset.is_finite()
+            || !self.velocity.is_finite()
+            || (self.offset - target).abs() >= SETTLE_POS_EPS
+            || self.velocity.abs() >= SETTLE_VEL_EPS
     }
 
     /// Viewport culling: returns only the pages currently intersecting the
@@ -531,13 +539,16 @@ impl DragState {
         flip
     }
 
-    /// True when any dwell timer (merge or edge-flip or folder-eject) is active
-    /// and needs frames to fire promptly.
+    /// True when any dwell timer (merge or edge-flip or folder-eject) is still
+    /// counting down and needs frames to fire promptly.
     pub fn has_pending_timer(&self) -> bool {
-        self.active
-            && (self.merge_candidate.is_some()
-                || self.edge_dwell.is_some()
-                || self.eject_dwell.is_some())
+        if !self.active {
+            return false;
+        }
+        let merge_waiting = self.merge_candidate.is_some_and(|(p, i, _)| {
+            !matches!(self.intent, Some(DropIntent::MergeFolder { page, index }) if page == p && index == i)
+        });
+        merge_waiting || self.edge_dwell.is_some() || self.eject_dwell.is_some()
     }
 }
 
@@ -700,7 +711,15 @@ pub fn chevron_button<'a, M: Clone + 'a>(
     } else {
         Color::from_rgba(0.08, 0.10, 0.16, if hovered { 0.90 } else { 0.45 })
     };
-    let sh = Color::from_rgba(0.0, 0.0, 0.0, if hovered { 0.24 } else { 0.0 });
+    let shadow = if hovered {
+        Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.24),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        }
+    } else {
+        Shadow::default()
+    };
 
     let btn = container(
         svg(icon)
@@ -715,7 +734,7 @@ pub fn chevron_button<'a, M: Clone + 'a>(
     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
         background: Some(bg.into()),
         border: Border { radius: 20.0.into(), width: 1.0, color: edge },
-        shadow: Shadow { color: sh, offset: Vector::new(0.0, 4.0), blur_radius: 12.0 },
+        shadow,
         ..Default::default()
     })));
 
@@ -725,4 +744,57 @@ pub fn chevron_button<'a, M: Clone + 'a>(
         .on_exit(on_exit)
         .on_press(on_press)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pager_spring_settles_cleanly_to_zero_frames() {
+        let mut p = PagerState::default();
+        let stride = 1920.0;
+        p.go_to(1, 3, stride, true);
+        assert!(p.is_animating(stride));
+
+        let mut now = Instant::now();
+        for _ in 0..120 {
+            now += Duration::from_millis(16);
+            p.tick(3, stride, true, now);
+            if !p.is_animating(stride) {
+                break;
+            }
+        }
+        assert!(!p.is_animating(stride), "spring must stop animating once settled");
+        assert_eq!(p.offset, stride);
+        assert_eq!(p.velocity, 0.0);
+    }
+
+    #[test]
+    fn drag_merge_timer_stops_spinning_once_intent_triggered() {
+        let metrics = GridMetrics::compute(1920.0, 1080.0, 1.0, lume_shell_core::launchpad::LaunchpadDensity::Standard);
+        let (cx, cy) = metrics.cell_origin(1);
+        let center = Point::new(metrics.side_pad + cx + metrics.cell_w * 0.5, metrics.top_pad + cy + metrics.cell_h * 0.5);
+        let mut drag = DragState::begin(
+            DragPayload::GridItem {
+                page: 0,
+                index: 0,
+                is_folder: false,
+                label: "App".into(),
+                app_id: Some("a".into()),
+                icon_file: None,
+                wm_class: String::new(),
+            },
+            Point::new(metrics.side_pad + 10.0, metrics.top_pad + 10.0),
+        );
+        assert!(drag.move_to(center));
+        let t0 = Instant::now();
+        drag.evaluate_grid(&metrics, 1920.0, 0, 5, 1, |_, _| true, t0);
+        assert!(drag.has_pending_timer(), "waiting for 220ms merge dwell");
+
+        let t1 = t0 + Duration::from_millis(MERGE_DWELL_MS + 10);
+        drag.evaluate_grid(&metrics, 1920.0, 0, 5, 1, |_, _| true, t1);
+        assert_eq!(drag.intent, Some(DropIntent::MergeFolder { page: 0, index: 1 }));
+        assert!(!drag.has_pending_timer(), "must stop requesting frames after merge intent triggered");
+    }
 }

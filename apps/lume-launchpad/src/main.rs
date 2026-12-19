@@ -17,6 +17,7 @@
 //!   lume-launchpad reload     reload settings, layout store, and live apps
 //!   lume-launchpad quit       terminate daemon
 
+mod backdrop;
 mod backend;
 mod folder;
 mod icons;
@@ -51,15 +52,15 @@ use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
     IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
 };
-use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
 };
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{column, pin, row, stack};
 use cosmic::iced::{
-    self, Alignment, Border, Color, Event, Length, Limits, Padding, Point, Rectangle, Shadow, Size,
-    Subscription, Vector, event, keyboard, mouse, window,
+    self, Alignment, Background, Border, Color, ContentFit, Event, Gradient, Length, Limits,
+    Padding, Point, Radians, Rectangle, Shadow, Size, Subscription, Vector, event, keyboard, mouse,
+    window,
 };
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::{Application, Element, executor};
@@ -70,6 +71,7 @@ use lume_shell_core::launchpad::{
 };
 use lume_ui::shell::menu_plate::MenuPlate;
 
+use backdrop::{BackdropCache, BackdropResult};
 use backend::{AppRow, BackendTx, MonitorGeometry, Response};
 use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
@@ -110,7 +112,8 @@ fn main() -> cosmic::iced::Result {
         Settings::default()
             .no_main_window(true)
             .exit_on_close(false)
-            .transparent(true),
+            .transparent(true)
+            .antialiasing(false),
     );
     cosmic::app::run::<Launchpad>(settings, arg == "--open")
 }
@@ -124,7 +127,6 @@ pub struct Look {
     pub dark: bool,
     pub blur_active: bool,
     pub accent: Color,
-    pub scrim: Color,
     pub fg: Color,
     pub sub: Color,
     pub search_bg: Color,
@@ -150,6 +152,22 @@ pub struct Look {
 }
 
 impl Look {
+    /// Opaque rich Tahoe gradient used when wallpaper is absent/loading or
+    /// Reduce Transparency (`!blur_active`) is enabled. Opaque alpha = 1.0
+    /// lets the compositor skip rendering occluded windows underneath.
+    fn fallback_bg(&self) -> Background {
+        let (top, bottom) = if self.dark {
+            (Color::from_rgb8(0x10, 0x13, 0x1B), Color::from_rgb8(0x1A, 0x20, 0x2E))
+        } else {
+            (Color::from_rgb8(0xE6, 0xEC, 0xF5), Color::from_rgb8(0xF3, 0xF5, 0xFA))
+        };
+        Background::Gradient(Gradient::Linear(
+            cosmic::iced::gradient::Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, top)
+                .add_stop(1.0, bottom),
+        ))
+    }
+
     fn read(cfg: &LaunchpadConfig) -> Self {
         let inputs = lume_ui::theme::read();
         let dark = inputs.dark;
@@ -159,34 +177,27 @@ impl Look {
         let b = |a: f32| Color::from_rgba(0.0, 0.0, 0.0, a);
 
         if dark {
-            // Blurred desktop scrim vs reduce-transparency rich frosted dark backdrop.
-            let scrim = if blur_active {
-                Color::from_rgba(0.055, 0.067, 0.094, 0.44)
-            } else {
-                Color::from_rgba(0.067, 0.078, 0.106, 0.92)
-            };
             Self {
                 dark: true,
                 blur_active,
                 accent,
-                scrim,
                 fg: w(0.96),
                 sub: w(0.62),
-                search_bg: Color::from_rgba(0.14, 0.16, 0.21, if blur_active { 0.56 } else { 0.88 }),
+                search_bg: Color::from_rgba(0.14, 0.16, 0.21, if blur_active { 0.58 } else { 0.88 }),
                 search_edge: w(0.18),
-                pill_bg: w(0.08),
+                pill_bg: w(0.09),
                 pill_active_bg: w(0.22),
                 pill_edge: w(0.15),
-                tile_hover: w(0.10),
+                tile_hover: w(0.11),
                 tile_selected: w(0.16),
                 tile_selected_edge: w(0.32),
                 tile_fallback_bg: Color::from_rgba(0.20, 0.23, 0.30, 0.88),
                 icon_shadow: b(0.42),
-                folder_tile_bg: Color::from_rgba(0.17, 0.20, 0.27, if blur_active { 0.54 } else { 0.86 }),
+                folder_tile_bg: Color::from_rgba(0.17, 0.20, 0.27, if blur_active { 0.56 } else { 0.86 }),
                 folder_tile_edge: w(0.22),
-                folder_modal_bg: Color::from_rgba(0.11, 0.13, 0.18, if blur_active { 0.78 } else { 0.96 }),
+                folder_modal_bg: Color::from_rgba(0.11, 0.13, 0.18, if blur_active { 0.82 } else { 0.96 }),
                 folder_modal_edge: w(0.20),
-                menu_bg: Color::from_rgba(0.13, 0.15, 0.20, if blur_active { 0.90 } else { 0.98 }),
+                menu_bg: Color::from_rgba(0.13, 0.15, 0.20, if blur_active { 0.92 } else { 0.98 }),
                 menu_edge: w(0.18),
                 menu_plate: Color { a: 0.88, ..accent },
                 menu_divider: w(0.10),
@@ -194,34 +205,28 @@ impl Look {
                 danger: Color::from_rgb8(0xF8, 0x71, 0x71),
             }
         } else {
-            let scrim = if blur_active {
-                Color::from_rgba(0.88, 0.90, 0.94, 0.42)
-            } else {
-                Color::from_rgba(0.92, 0.93, 0.96, 0.93)
-            };
             let ink = Color::from_rgba(0.078, 0.094, 0.129, 0.94);
             Self {
                 dark: false,
                 blur_active,
                 accent,
-                scrim,
                 fg: ink,
                 sub: Color::from_rgba(0.078, 0.094, 0.129, 0.58),
-                search_bg: Color::from_rgba(1.0, 1.0, 1.0, if blur_active { 0.62 } else { 0.92 }),
+                search_bg: Color::from_rgba(1.0, 1.0, 1.0, if blur_active { 0.64 } else { 0.92 }),
                 search_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.14),
-                pill_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.36),
+                pill_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.38),
                 pill_active_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.86),
                 pill_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.12),
-                tile_hover: Color::from_rgba(1.0, 1.0, 1.0, 0.34),
-                tile_selected: Color::from_rgba(1.0, 1.0, 1.0, 0.54),
+                tile_hover: Color::from_rgba(1.0, 1.0, 1.0, 0.36),
+                tile_selected: Color::from_rgba(1.0, 1.0, 1.0, 0.56),
                 tile_selected_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.22),
                 tile_fallback_bg: Color::from_rgba(0.82, 0.85, 0.90, 0.92),
                 icon_shadow: Color::from_rgba(0.05, 0.08, 0.14, 0.24),
-                folder_tile_bg: Color::from_rgba(1.0, 1.0, 1.0, if blur_active { 0.46 } else { 0.82 }),
-                folder_tile_edge: Color::from_rgba(1.0, 1.0, 1.0, 0.70),
-                folder_modal_bg: Color::from_rgba(0.96, 0.97, 0.99, if blur_active { 0.82 } else { 0.97 }),
+                folder_tile_bg: Color::from_rgba(1.0, 1.0, 1.0, if blur_active { 0.48 } else { 0.82 }),
+                folder_tile_edge: Color::from_rgba(1.0, 1.0, 1.0, 0.72),
+                folder_modal_bg: Color::from_rgba(0.96, 0.97, 0.99, if blur_active { 0.84 } else { 0.97 }),
                 folder_modal_edge: Color::from_rgba(1.0, 1.0, 1.0, 0.82),
-                menu_bg: Color::from_rgba(0.98, 0.98, 0.99, if blur_active { 0.92 } else { 0.99 }),
+                menu_bg: Color::from_rgba(0.98, 0.98, 0.99, if blur_active { 0.94 } else { 0.99 }),
                 menu_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.14),
                 menu_plate: Color { a: 0.90, ..accent },
                 menu_divider: b(0.09),
@@ -324,6 +329,8 @@ impl LaunchpadAnim {
 struct LaunchpadMotion<'a, M> {
     content: Element<'a, M>,
     anim: Rc<LaunchpadAnim>,
+    translate: bool,
+    drive: bool,
 }
 
 impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for LaunchpadMotion<'_, M> {
@@ -373,7 +380,7 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Launc
         shell: &mut cosmic::iced::core::Shell<'_, M>,
         viewport: &Rectangle,
     ) {
-        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+        if self.drive && matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
             let now = Instant::now();
             if self.anim.started.get().is_none() && self.anim.phase.get() == MotionPhase::Opening {
                 self.anim.started.set(Some(now));
@@ -418,7 +425,7 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Launc
             return;
         }
         let draw_inner = |renderer: &mut cosmic::Renderer| {
-            if !active && y.abs() < 0.05 {
+            if !self.translate || (!active && y.abs() < 0.05) {
                 self.content
                     .as_widget()
                     .draw(tree, renderer, theme, style, layout, cursor, viewport);
@@ -456,7 +463,7 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Launc
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-enum ContextAction {
+pub enum ContextAction {
     OpenApp(String),
     ToggleDockPin { dock_key: String, pinned: bool },
     RemoveFromFolder { folder_id: String, app_id: String },
@@ -491,6 +498,7 @@ pub enum Message {
     BackendConnected,
     AppsLoaded(Arc<Response>),
     IconsDecoded(Vec<(String, image::Handle)>),
+    BackdropReady(BackdropResult),
     SearchInput(String),
     ClearSearch,
     SetSort(LaunchpadSortMode),
@@ -504,10 +512,13 @@ pub enum Message {
     WindowResized(Size),
     WindowRescaled(f32),
     TileHover(Option<(usize, usize)>),
+    TileHoverExit((usize, usize)),
     TilePress { page: usize, index: usize },
     SearchTileHover(Option<usize>),
+    SearchTileExit(usize),
     SearchTileActivate(usize),
     ChevronHover(Option<bool>),
+    ChevronExit(bool),
     OpenAppContextMenu { app_id: String, in_folder: Option<String> },
     OpenFolderContextMenu { folder_id: String },
     ContextHover(Option<usize>),
@@ -517,6 +528,7 @@ pub enum Message {
     FolderNameInput(String),
     CommitFolderRename,
     FolderHover(Option<usize>),
+    FolderHoverExit(usize),
     FolderTilePress { folder_id: String, app_id: String },
     FolderSetPage(usize),
     FolderScroll(mouse::ScrollDelta),
@@ -560,6 +572,8 @@ struct Launchpad {
     metrics: GridMetrics,
     look: Look,
     icons: IconCache,
+    backdrop: BackdropCache,
+    last_apps_sync: Option<Instant>,
     anim: Rc<LaunchpadAnim>,
 
     // Navigation & interaction
@@ -605,49 +619,50 @@ impl Application for Launchpad {
         let look = Look::read(&config);
         let animations_enabled = lume_ui::anim::shell_animations();
 
-        (
-            Self {
-                core,
-                window: None,
-                warm: None,
-                open_at_boot,
-                backend: None,
-                next_id: 1,
-                all_req_id: 0,
-                search_req_id: 0,
-                config,
-                store,
-                sort_mode,
-                cached_pages: vec![Vec::new()],
-                all_apps: Vec::new(),
-                by_id: HashMap::new(),
-                search_rows: Vec::new(),
-                query: String::new(),
-                dock_favorites: dock::favorites(),
-                monitor,
-                metrics,
-                look,
-                icons: IconCache::default(),
-                anim: LaunchpadAnim::open(animations_enabled),
-                pager: PagerState::default(),
-                selected: Some((0, 0)),
-                hovered: None,
-                search_selected: 0,
-                search_hovered: None,
-                chevron_hovered: None,
-                cursor: Point::ORIGIN,
-                drag: None,
-                open_folder: None,
-                context_menu: None,
-                menu_plate: MenuPlate::default(),
-                info_app_id: None,
-                show_hidden_sheet: false,
-                pinch_accum: 0.0,
-                hide_epoch: 0,
-                animations_enabled,
-            },
-            Task::none(),
-        )
+        let mut app = Self {
+            core,
+            window: None,
+            warm: None,
+            open_at_boot,
+            backend: None,
+            next_id: 1,
+            all_req_id: 0,
+            search_req_id: 0,
+            config,
+            store,
+            sort_mode,
+            cached_pages: vec![Vec::new()],
+            all_apps: Vec::new(),
+            by_id: HashMap::new(),
+            search_rows: Vec::new(),
+            query: String::new(),
+            dock_favorites: dock::favorites(),
+            monitor,
+            metrics,
+            look,
+            icons: IconCache::default(),
+            backdrop: BackdropCache::default(),
+            last_apps_sync: None,
+            anim: LaunchpadAnim::open(animations_enabled),
+            pager: PagerState::default(),
+            selected: Some((0, 0)),
+            hovered: None,
+            search_selected: 0,
+            search_hovered: None,
+            chevron_hovered: None,
+            cursor: Point::ORIGIN,
+            drag: None,
+            open_folder: None,
+            context_menu: None,
+            menu_plate: MenuPlate::default(),
+            info_app_id: None,
+            show_hidden_sheet: false,
+            pinch_accum: 0.0,
+            hide_epoch: 0,
+            animations_enabled,
+        };
+        let backdrop_task = app.refresh_backdrop();
+        (app, backdrop_task)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -705,7 +720,7 @@ impl Application for Launchpad {
         _new: &cosmic::cosmic_theme::Theme,
     ) -> Task<Message> {
         self.look = Look::read(&self.config);
-        Task::none()
+        self.refresh_backdrop()
     }
 
     fn system_theme_mode_update(
@@ -714,7 +729,7 @@ impl Application for Launchpad {
         _new: &cosmic::cosmic_theme::ThemeMode,
     ) -> Task<Message> {
         self.look = Look::read(&self.config);
-        Task::none()
+        self.refresh_backdrop()
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
@@ -764,6 +779,10 @@ impl Application for Launchpad {
                     .collect();
 
                 if resp.id == self.all_req_id {
+                    self.last_apps_sync = Some(Instant::now());
+                    if app_rows == self.all_apps && !self.by_id.is_empty() {
+                        return Task::none();
+                    }
                     self.all_apps = app_rows;
                     self.by_id.clear();
                     for a in &self.all_apps {
@@ -778,15 +797,18 @@ impl Application for Launchpad {
                     self.rebuild_pages();
                     self.sync_open_folder_from_store();
                     self.pager.clamp_to(self.cached_pages.len(), self.page_stride());
-                    return self.decode_missing_icons();
+                    return Self::decode_missing_icons(&mut self.icons, &self.all_apps);
                 } else if resp.id == self.search_req_id {
+                    if resp.q != self.query {
+                        return Task::none();
+                    }
                     self.search_rows = app_rows
                         .into_iter()
                         .filter(|a| !self.store.is_hidden(a.app_id()))
                         .collect();
                     self.search_selected = 0;
                     self.search_hovered = None;
-                    return self.decode_missing_icons();
+                    return Self::decode_missing_icons(&mut self.icons, &self.search_rows);
                 }
                 Task::none()
             }
@@ -796,16 +818,39 @@ impl Application for Launchpad {
                 Task::none()
             }
 
+            Message::BackdropReady(result) => {
+                self.backdrop.finish(result);
+                Task::none()
+            }
+
             Message::SearchInput(q) => {
                 self.context_menu = None;
                 self.open_folder = None;
                 self.info_app_id = None;
                 self.show_hidden_sheet = false;
                 self.query = q;
-                if self.query.trim().is_empty() {
+                let trimmed = self.query.trim();
+                if trimmed.is_empty() {
                     self.search_rows.clear();
                     self.search_selected = 0;
+                    self.search_hovered = None;
                 } else {
+                    // Instant local filter so there is zero blank flash while
+                    // `lume-launcherd` computes frecency/keyword ranking.
+                    let needle = trimmed.to_ascii_lowercase();
+                    self.search_rows = self
+                        .all_apps
+                        .iter()
+                        .filter(|a| {
+                            !self.store.is_hidden(a.app_id())
+                                && (a.name.to_ascii_lowercase().contains(&needle)
+                                    || a.sub.to_ascii_lowercase().contains(&needle)
+                                    || a.app_id().to_ascii_lowercase().contains(&needle))
+                        })
+                        .cloned()
+                        .collect();
+                    self.search_selected = 0;
+                    self.search_hovered = None;
                     self.request_search_apps();
                 }
                 Task::none()
@@ -883,9 +928,6 @@ impl Application for Launchpad {
                     self.monitor.width = size.width;
                     self.monitor.height = size.height;
                     self.recompute_grid();
-                    if let Some(id) = self.window {
-                        return self.apply_blur(id);
-                    }
                 }
                 Task::none()
             }
@@ -895,9 +937,6 @@ impl Application for Launchpad {
                     self.monitor.scale = scale;
                     lume_ui::scroll::set_display_scale(scale);
                     self.recompute_grid();
-                    if let Some(id) = self.window {
-                        return self.apply_blur(id);
-                    }
                 }
                 Task::none()
             }
@@ -1031,6 +1070,13 @@ impl Application for Launchpad {
                 Task::none()
             }
 
+            Message::TileHoverExit(pos) => {
+                if self.hovered == Some(pos) {
+                    self.hovered = None;
+                }
+                Task::none()
+            }
+
             Message::TilePress { page, index } => {
                 self.context_menu = None;
                 self.show_hidden_sheet = false;
@@ -1074,6 +1120,13 @@ impl Application for Launchpad {
                 Task::none()
             }
 
+            Message::SearchTileExit(i) => {
+                if self.search_hovered == Some(i) {
+                    self.search_hovered = None;
+                }
+                Task::none()
+            }
+
             Message::SearchTileActivate(i) => {
                 if let Some(row) = self.search_rows.get(i).cloned() {
                     return self.launch_app(row.app_id());
@@ -1083,6 +1136,13 @@ impl Application for Launchpad {
 
             Message::ChevronHover(h) => {
                 self.chevron_hovered = h;
+                Task::none()
+            }
+
+            Message::ChevronExit(dir) => {
+                if self.chevron_hovered == Some(dir) {
+                    self.chevron_hovered = None;
+                }
                 Task::none()
             }
 
@@ -1279,6 +1339,15 @@ impl Application for Launchpad {
                 Task::none()
             }
 
+            Message::FolderHoverExit(slot) => {
+                if let Some(f) = self.open_folder.as_mut()
+                    && f.hovered == Some(slot)
+                {
+                    f.hovered = None;
+                }
+                Task::none()
+            }
+
             Message::FolderTilePress { folder_id, app_id } => {
                 self.context_menu = None;
                 let read_only = self.open_folder.as_ref().is_none_or(|f| f.read_only);
@@ -1405,15 +1474,13 @@ impl Application for Launchpad {
                 self.animations_enabled = lume_ui::anim::shell_animations();
                 self.look = Look::read(&self.config);
                 self.recompute_grid();
-                if let Some(id) = self.window {
-                    return self.apply_blur(id);
-                }
-                Task::none()
+                self.refresh_backdrop()
             }
 
             Message::IdleExitCheck(epoch) => {
                 if self.window.is_none() && self.hide_epoch == epoch {
                     self.icons.clear();
+                    self.backdrop.clear();
                     return iced::exit();
                 }
                 Task::none()
@@ -1496,26 +1563,40 @@ impl Application for Launchpad {
         let w = self.monitor.width;
         let h = self.monitor.height;
 
-        // 1. Fullscreen backdrop (clicking empty space dismisses Launchpad).
-        let backdrop = mouse_area(
+        // 1. Fullscreen opaque backdrop (pre-blurred wallpaper with baked Tahoe
+        //    vibrancy/frosted veil, or opaque Tahoe gradient fallback). Clicking
+        //    empty space dismisses Launchpad. Zero live 4K compositor blur!
+        let backdrop_content: Element<'_, Message> = if look.blur_active
+            && let Some(handle) = self.backdrop.handle()
+        {
+            image(handle.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Cover)
+                .into()
+        } else {
+            let bg = look.fallback_bg();
             container(widget::Space::new())
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(look.scrim.into()),
+                    background: Some(bg),
                     ..Default::default()
-                }))),
-        )
-        .on_press(if self.context_menu.is_some() {
-            Message::CloseContextMenu
-        } else if self.info_app_id.is_some() {
-            Message::CloseAppInfo
-        } else if self.show_hidden_sheet {
-            Message::ToggleHiddenSheet
-        } else {
-            Message::Dismiss
-        })
-        .on_scroll(Message::Scroll);
+                })))
+                .into()
+        };
+
+        let backdrop = mouse_area(backdrop_content)
+            .on_press(if self.context_menu.is_some() {
+                Message::CloseContextMenu
+            } else if self.info_app_id.is_some() {
+                Message::CloseAppInfo
+            } else if self.show_hidden_sheet {
+                Message::ToggleHiddenSheet
+            } else {
+                Message::Dismiss
+            })
+            .on_scroll(Message::Scroll);
 
         // 2. Top bar: centered search pill + non-destructive sort pills (+ optional Hidden pill).
         let top_bar = self.top_bar_view(look);
@@ -1551,42 +1632,52 @@ impl Application for Launchpad {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let mut layers: Vec<Element<'_, Message>> = vec![backdrop.into(), main_col.into()];
+        let mut fg_layers: Vec<Element<'_, Message>> = vec![main_col.into()];
 
-        // 5. Left/Right hover chevrons when multiple pages exist and not searching.
+        // 5. Left/Right hover chevrons packed into ONE overlay layer when multiple pages exist.
         if !searching && self.open_folder.is_none() && self.info_app_id.is_none() {
             let page_count = self.cached_pages.len();
             if page_count > 1 {
-                let mid_y = self.metrics.top_pad + self.metrics.grid_h * 0.5 - 20.0;
+                let mid_y = (self.metrics.top_pad + self.metrics.grid_h * 0.5 - 20.0).max(0.0);
                 let inset = (self.metrics.side_pad * 0.5 - 20.0).clamp(14.0, 56.0);
-                if self.pager.page > 0 {
-                    let prev_btn = pager::chevron_button(
+                let left_slot: Element<'_, Message> = if self.pager.page > 0 {
+                    pager::chevron_button(
                         false,
                         self.chevron_hovered == Some(false),
                         look.dark,
                         Message::StepPage(-1),
                         Message::ChevronHover(Some(false)),
-                        Message::ChevronHover(None),
-                    );
-                    layers.push(pin(prev_btn).x(inset).y(mid_y).into());
-                }
-                if self.pager.page + 1 < page_count {
-                    let next_btn = pager::chevron_button(
+                        Message::ChevronExit(false),
+                    )
+                } else {
+                    widget::Space::new().width(40.0).height(40.0).into()
+                };
+                let right_slot: Element<'_, Message> = if self.pager.page + 1 < page_count {
+                    pager::chevron_button(
                         true,
                         self.chevron_hovered == Some(true),
                         look.dark,
                         Message::StepPage(1),
                         Message::ChevronHover(Some(true)),
-                        Message::ChevronHover(None),
-                    );
-                    layers.push(pin(next_btn).x((w - inset - 40.0).max(0.0)).y(mid_y).into());
-                }
+                        Message::ChevronExit(true),
+                    )
+                } else {
+                    widget::Space::new().width(40.0).height(40.0).into()
+                };
+                let chevron_bar = container(
+                    row![left_slot, widget::Space::new().width(Length::Fill), right_slot]
+                        .width(Length::Fill)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding { top: mid_y, right: inset, bottom: 0.0, left: inset });
+                fg_layers.push(chevron_bar.into());
             }
         }
 
         // 6. Open centered 4×3 frosted folder modal.
         if let Some(ref open_folder) = self.open_folder {
-            layers.push(folder::open_folder_modal(
+            fg_layers.push(folder::open_folder_modal(
                 open_folder,
                 w,
                 h,
@@ -1598,32 +1689,51 @@ impl Application for Launchpad {
 
         // 7. Hidden apps sheet (when toggled from top bar).
         if self.show_hidden_sheet {
-            layers.push(self.hidden_sheet_view(look));
+            fg_layers.push(self.hidden_sheet_view(look));
         }
 
         // 8. App Info frosted modal.
         if let Some(ref info_id) = self.info_app_id {
-            layers.push(self.app_info_modal(info_id, look));
+            fg_layers.push(self.app_info_modal(info_id, look));
         }
 
         // 9. Right-click context menu (`MenuPlate`).
         if let Some(ref menu) = self.context_menu {
-            layers.push(self.context_menu_view(menu, look));
+            fg_layers.push(self.context_menu_view(menu, look));
         }
 
         // 10. Floating dragged icon ghost tracking pointer.
         if let Some(ref drag) = self.drag
             && drag.active
         {
-            layers.push(self.drag_ghost_view(drag, look));
+            fg_layers.push(self.drag_ghost_view(drag, look));
         }
 
-        let scene: Element<'_, Message> = stack(layers).width(Length::Fill).height(Length::Fill).into();
-
-        Element::new(LaunchpadMotion {
-            content: scene,
+        // Backdrop fades in edge-to-edge (no vertical shift gap); foreground
+        // grid/UI glides smoothly into place. Both are zero-cost pass-throughs
+        // once `MotionPhase::Settled`.
+        let bg_layer: Element<'_, Message> = Element::new(LaunchpadMotion {
+            content: backdrop.into(),
             anim: Rc::clone(&self.anim),
-        })
+            translate: false,
+            drive: true,
+        });
+        let fg_content: Element<'_, Message> = if fg_layers.len() == 1 {
+            fg_layers.pop().unwrap()
+        } else {
+            stack(fg_layers).width(Length::Fill).height(Length::Fill).into()
+        };
+        let fg_layer: Element<'_, Message> = Element::new(LaunchpadMotion {
+            content: fg_content,
+            anim: Rc::clone(&self.anim),
+            translate: true,
+            drive: false,
+        });
+
+        stack![bg_layer, fg_layer]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 }
 
@@ -1666,12 +1776,16 @@ impl Launchpad {
     }
 
     fn recompute_grid(&mut self) {
-        self.metrics = GridMetrics::compute(
+        let next_metrics = GridMetrics::compute(
             self.monitor.width,
             self.monitor.height,
             self.monitor.scale,
             self.config.density,
         );
+        if next_metrics == self.metrics && !self.cached_pages.is_empty() {
+            return;
+        }
+        self.metrics = next_metrics;
         if !self.all_apps.is_empty() {
             let live_ids: Vec<String> =
                 self.all_apps.iter().map(|a| a.app_id().to_string()).collect();
@@ -1690,12 +1804,12 @@ impl Launchpad {
         self.animations_enabled = lume_ui::anim::shell_animations();
         self.look = Look::read(&self.config);
         self.dock_favorites = dock::favorites();
+        self.backdrop.clear();
+        self.last_apps_sync = None;
+        self.cached_pages.clear();
         self.recompute_grid();
         self.request_all_apps();
-        if let Some(id) = self.window {
-            return self.apply_blur(id);
-        }
-        Task::none()
+        self.refresh_backdrop()
     }
 
     fn request_all_apps(&mut self) {
@@ -1723,25 +1837,26 @@ impl Launchpad {
         }
     }
 
-    fn decode_missing_icons(&mut self) -> Task<Message> {
-        let paths = self.all_apps.iter().filter_map(|a| a.icon_file.clone());
-        let missing = self.icons.claim_missing(paths);
+    fn decode_missing_icons(icons: &mut IconCache, rows: &[AppRow]) -> Task<Message> {
+        // Skip raster PNG decode for apps rendered with bespoke LumeOS SVG icons.
+        let paths = rows.iter().filter_map(|a| {
+            if bespoke_svg(a.app_id(), &a.wm_class, &a.name).is_some() {
+                return None;
+            }
+            a.icon_file.as_deref()
+        });
+        let missing = icons.claim_missing(paths);
         if missing.is_empty() {
             return Task::none();
         }
         cosmic::task::future(async move { Message::IconsDecoded(icons::decode_batch(missing).await) })
     }
 
-    fn apply_blur(&self, id: window::Id) -> Task<Message> {
-        let region = if self.look.blur_active {
-            Some(vec![Rectangle::new(
-                Point::ORIGIN,
-                Size::new(self.monitor.width.max(1.0), self.monitor.height.max(1.0)),
-            )])
-        } else {
-            Some(Vec::new())
+    fn refresh_backdrop(&mut self) -> Task<Message> {
+        let Some(key) = self.backdrop.prepare(self.look.dark, self.look.blur_active) else {
+            return Task::none();
         };
-        set_blur_region(id, region).discard()
+        cosmic::task::future(async move { Message::BackdropReady(backdrop::load_blurred(key).await) })
     }
 
     fn show(&mut self) -> Task<Message> {
@@ -1763,7 +1878,16 @@ impl Launchpad {
         self.monitor = backend::focused_monitor();
         lume_ui::scroll::set_display_scale(self.monitor.scale);
         self.recompute_grid();
-        self.request_all_apps();
+
+        // Avoid redundant full-catalog IPC round-trips on warm reopen (sync at
+        // most once per 30 s unless catalog is empty or explicitly reloaded).
+        let stale_apps = self.all_apps.is_empty()
+            || self
+                .last_apps_sync
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+        if stale_apps {
+            self.request_all_apps();
+        }
 
         self.query.clear();
         self.search_rows.clear();
@@ -1794,6 +1918,8 @@ impl Launchpad {
             .max_width(16384.0)
             .max_height(16384.0);
 
+        // Intentionally omit `set_blur_region`: our pre-blurred wallpaper backdrop
+        // is opaque and requires zero 4K live compositor Kawase blur passes.
         let surface_task = get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Overlay,
@@ -1807,8 +1933,8 @@ impl Launchpad {
             size_limits: big,
             ..Default::default()
         });
-        let blur_task = self.apply_blur(id);
-        prev_cleanup.chain(surface_task).chain(blur_task)
+        let backdrop_task = self.refresh_backdrop();
+        Task::batch([prev_cleanup.chain(surface_task), backdrop_task])
     }
 
     fn warm_up(&mut self) -> Task<Message> {
@@ -2329,22 +2455,35 @@ impl Launchpad {
         let visible = self.pager.visible_pages(self.cached_pages.len(), stride);
         let m = self.metrics;
 
-        let mut page_layers: Vec<Element<'_, Message>> = Vec::with_capacity(visible.len());
-        for (page_idx, dx) in visible {
-            let items = self.cached_pages.get(page_idx).map(Vec::as_slice).unwrap_or(&[]);
-            let page_grid = self.page_view(page_idx, items, look);
-            let positioned = pin(page_grid).x(m.side_pad + dx).y(0.0);
-            page_layers.push(positioned.into());
-        }
-
-        let viewport = container(
+        // Fast settled path: when only 1 page is visible at dx == 0, skip
+        // `stack` + `pin` completely so the grid stays in a single render layer.
+        let inner: Element<'_, Message> = if let [(page_idx, dx)] = visible.as_slice()
+            && dx.abs() < 0.05
+        {
+            let items = self.cached_pages.get(*page_idx).map(Vec::as_slice).unwrap_or(&[]);
+            container(self.page_view(*page_idx, items, look))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding { top: 0.0, right: 0.0, bottom: 0.0, left: m.side_pad })
+                .into()
+        } else {
+            let mut page_layers: Vec<Element<'_, Message>> = Vec::with_capacity(visible.len());
+            for (page_idx, dx) in visible {
+                let items = self.cached_pages.get(page_idx).map(Vec::as_slice).unwrap_or(&[]);
+                let page_grid = self.page_view(page_idx, items, look);
+                let positioned = pin(page_grid).x(m.side_pad + dx).y(0.0);
+                page_layers.push(positioned.into());
+            }
             stack(page_layers)
                 .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true);
+                .height(Length::Fill)
+                .into()
+        };
+
+        let viewport = container(inner)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true);
 
         mouse_area(viewport)
             .on_scroll(Message::Scroll)
@@ -2358,7 +2497,6 @@ impl Launchpad {
         look: Look,
     ) -> Element<'a, Message> {
         let m = self.metrics;
-        let mut tiles: Vec<Element<'a, Message>> = Vec::with_capacity(items.len());
 
         let drag_source = self.drag.as_ref().filter(|d| d.active).and_then(|d| match d.payload {
             DragPayload::GridItem { page, index, .. } => Some((page, index)),
@@ -2373,20 +2511,44 @@ impl Launchpad {
             _ => None,
         });
 
-        for (idx, item) in items.iter().enumerate() {
-            if drag_source == Some((page_idx, idx)) {
-                // Keep slot visually vacated while dragging.
-                continue;
+        // Lay out tiles in a single `column` of `row`s matching `GridMetrics::cell_origin`
+        // (`col * cell_w, row * cell_h`) so all 35 tiles batch into ONE `iced_wgpu` layer
+        // instead of 35 unmergeable `stack` layers.
+        let mut rows_col = column![].spacing(0.0);
+        for r in 0..m.rows {
+            let row_start = r * m.cols;
+            if row_start >= items.len() {
+                break;
             }
-            let (cx, cy) = m.cell_origin(idx);
-            let is_merge = merge_target == Some((page_idx, idx));
-            let is_selected = self.selected == Some((page_idx, idx));
-            let is_hovered = self.hovered == Some((page_idx, idx));
-            let tile = self.grid_tile_view(page_idx, idx, item, is_selected, is_hovered, is_merge, look);
-            tiles.push(pin(tile).x(cx).y(cy).into());
+            let mut r_row = row![].spacing(0.0);
+            for c in 0..m.cols {
+                let idx = row_start + c;
+                if idx >= items.len() || drag_source == Some((page_idx, idx)) {
+                    r_row = r_row.push(widget::Space::new().width(m.cell_w).height(m.cell_h));
+                    continue;
+                }
+                let item = &items[idx];
+                let is_merge = merge_target == Some((page_idx, idx));
+                let is_selected = self.selected == Some((page_idx, idx));
+                let is_hovered = self.hovered == Some((page_idx, idx));
+                r_row = r_row.push(self.grid_tile_view(
+                    page_idx,
+                    idx,
+                    item,
+                    is_selected,
+                    is_hovered,
+                    is_merge,
+                    look,
+                ));
+            }
+            rows_col = rows_col.push(r_row);
         }
 
-        // Visual reorder insertion bar when hovering an outer reorder slot.
+        let grid = container(rows_col)
+            .width(m.grid_w)
+            .height(m.grid_h);
+
+        // Visual reorder insertion bar only allocates a stack layer while actively dragging.
         if let Some((rp, ri)) = reorder_target
             && rp == page_idx
         {
@@ -2401,13 +2563,13 @@ impl Launchpad {
                     border: Border { radius: 1.5.into(), ..Default::default() },
                     ..Default::default()
                 })));
-            tiles.push(pin(indicator).x((rx - 1.5).max(0.0)).y(ry + 12.0).into());
+            return stack![grid, pin(indicator).x((rx - 1.5).max(0.0)).y(ry + 12.0)]
+                .width(m.grid_w)
+                .height(m.grid_h)
+                .into();
         }
 
-        container(stack(tiles).width(m.grid_w).height(m.grid_h))
-            .width(m.grid_w)
-            .height(m.grid_h)
-            .into()
+        grid.into()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2428,7 +2590,7 @@ impl Launchpad {
             LaunchpadItem::App { id } => {
                 let app = self.by_id.get(id);
                 let label = app.map(|a| a.name.as_str()).unwrap_or(id.as_str());
-                let raw_icon = self.app_icon_view(app, id, icon_sz, look);
+                let raw_icon = self.app_icon_view(app, id, icon_sz, is_hovered || is_selected, look);
                 let wrapped: Element<'a, Message> = if is_merge_target {
                     let ring = Color { a: 0.42, ..look.accent };
                     let edge = Color::from_rgba(1.0, 1.0, 1.0, 0.85);
@@ -2516,7 +2678,7 @@ impl Launchpad {
         )
         .interaction(mouse::Interaction::Pointer)
         .on_enter(Message::TileHover(Some((page_idx, idx))))
-        .on_exit(Message::TileHover(None))
+        .on_exit(Message::TileHoverExit((page_idx, idx)))
         .on_press(Message::TilePress { page: page_idx, index: idx })
         .on_right_press(right_msg)
         .into()
@@ -2555,7 +2717,7 @@ impl Launchpad {
                     None
                 };
                 let edge = if selected { look.tile_selected_edge } else { Color::TRANSPARENT };
-                let icon_el = self.app_icon_view(Some(app), app.app_id(), m.icon_sz, look);
+                let icon_el = self.app_icon_view(Some(app), app.app_id(), m.icon_sz, hovered || selected, look);
                 let label = lume_ui::text::callout(app.name.as_str())
                     .class(cosmic::style::Text::Color(look.fg))
                     .align_x(Horizontal::Center)
@@ -2593,7 +2755,7 @@ impl Launchpad {
                 )
                 .interaction(mouse::Interaction::Pointer)
                 .on_enter(Message::SearchTileHover(Some(i)))
-                .on_exit(Message::SearchTileHover(None))
+                .on_exit(Message::SearchTileExit(i))
                 .on_press(Message::SearchTileActivate(i))
                 .on_right_press(Message::OpenAppContextMenu {
                     app_id: id_for_ctx,
@@ -2619,6 +2781,7 @@ impl Launchpad {
         app: Option<&'a AppRow>,
         app_id: &'a str,
         size: f32,
+        elevated: bool,
         look: Look,
     ) -> Element<'a, Message> {
         let (name, wm_class, icon_file) = match app {
@@ -2659,12 +2822,16 @@ impl Launchpad {
             .into()
         };
 
+        if !elevated {
+            return inner;
+        }
+
         container(inner)
             .width(size)
             .height(size)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 border: Border { radius: radius.into(), ..Default::default() },
-                shadow: Shadow { color: sh, offset: Vector::new(0.0, 5.0), blur_radius: 14.0 },
+                shadow: Shadow { color: sh, offset: Vector::new(0.0, 5.0), blur_radius: 12.0 },
                 ..Default::default()
             })))
             .into()
@@ -2773,7 +2940,7 @@ impl Launchpad {
             .filter(|s| !s.is_empty())
             .unwrap_or("—");
 
-        let icon = self.app_icon_view(app, app_id, 64.0, look);
+        let icon = self.app_icon_view(app, app_id, 64.0, true, look);
         let kv = |k: &'static str, v: String| -> Element<'a, Message> {
             row![
                 lume_ui::text::callout(k)

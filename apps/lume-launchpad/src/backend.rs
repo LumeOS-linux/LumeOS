@@ -32,7 +32,7 @@ pub struct Response {
     pub ms: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AppRow {
     #[serde(default)]
     pub kind: String,
