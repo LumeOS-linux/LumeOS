@@ -3,6 +3,7 @@ pub mod conversion;
 pub(crate) mod event_loop;
 pub(crate) mod handlers;
 pub mod keymap;
+pub(crate) mod motion;
 pub mod sctk_event;
 pub mod subsurface_widget;
 pub mod winit_window;
@@ -104,6 +105,7 @@ pub(crate) struct WaylandSpecific {
     subsurface_state: Option<SubsurfaceState>,
     surface_subsurfaces: HashMap<window::Id, Vec<SubsurfaceInstance>>,
     popup_toplevels: HashMap<ObjectId, window::Id>,
+    pub(super) motions: HashMap<window::Id, motion::Motions>,
 }
 
 impl PlatformSpecific {
@@ -208,6 +210,7 @@ impl WaylandSpecific {
             subsurface_state,
             surface_subsurfaces,
             popup_toplevels,
+            motions: _,
         } = self;
 
         if let SctkEvent::PopupEvent {

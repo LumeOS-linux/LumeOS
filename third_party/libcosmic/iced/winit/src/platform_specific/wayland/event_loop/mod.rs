@@ -116,6 +116,7 @@ impl SctkEventLoop {
 
                 let qh = event_queue.handle();
                 let registry_state = RegistryState::new(&globals);
+                crate::platform_specific::wayland::motion::bind(&globals, &qh);
 
                 _ = loop_handle
                 .insert_source(action_rx, |event, _, state| {

@@ -1883,6 +1883,8 @@ impl SctkState {
                 };
                 self.apply_blur(id, rectangles, &s)
             },
+            // Done by the thread that presents the windows (`run_action`).
+            Action::Motion(..) => {}
         };
         Ok(())
     }

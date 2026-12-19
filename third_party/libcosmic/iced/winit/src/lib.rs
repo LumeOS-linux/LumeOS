@@ -1261,6 +1261,12 @@ async fn run_instance<P>(
 
                 window.draw_preedit();
 
+                platform_specific_handler.before_frame(
+                    id,
+                    window.raw.rwh_06_window_handle(),
+                    window.state.logical_size(),
+                );
+
                 // lume: the frame on screen is this very one. The surface is
                 // committed all the same: the frame callback that paces the
                 // window only comes after a commit.
@@ -2685,6 +2691,28 @@ where
                 clipboard.set_action(a);
             }
         },
+        #[cfg(wayland_platform)]
+        Action::PlatformSpecific(
+            iced_runtime::platform_specific::Action::Wayland(
+                iced_runtime::platform_specific::wayland::Action::Motion(
+                    id,
+                    motion,
+                    arrived,
+                ),
+            ),
+        ) => {
+            let window = window_manager.get(id).map(|window| &window.raw);
+
+            if platform_specific.start_motion(
+                id,
+                window.map(|raw| raw.rwh_06_window_handle()),
+                motion,
+                arrived,
+            ) && let Some(raw) = window
+            {
+                raw.request_redraw();
+            }
+        }
         Action::PlatformSpecific(a) => {
             platform_specific.send_action(a);
         }

@@ -4,11 +4,15 @@ use std::fmt::Debug;
 
 use iced_core::{Rectangle, window::Id};
 
+use crate::futures::futures::channel::oneshot;
+
 /// activation Actions
 pub mod activation;
 
 /// layer surface actions
 pub mod layer_surface;
+/// motion of whole surfaces
+pub mod motion;
 /// popup actions
 pub mod popup;
 /// session locks
@@ -37,6 +41,9 @@ pub enum Action {
     RoundedCorners(iced_core::window::Id, Option<CornerRadius>),
     /// Blur effect for a surface
     BlurSurface(Id, Option<Vec<Rectangle>>),
+    /// lume: motion of a surface, run by the compositor. Told when it ends;
+    /// dropped when another one takes its place or the compositor cannot.
+    Motion(Id, motion::Motion, oneshot::Sender<()>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -77,6 +84,9 @@ impl Debug for Action {
                 .field(id)
                 .field(rectangles)
                 .finish(),
+            Action::Motion(id, motion, _) => {
+                f.debug_tuple("Motion").field(id).field(motion).finish()
+            }
         }
     }
 }

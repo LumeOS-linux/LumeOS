@@ -85,6 +85,9 @@ impl PlatformSpecific {
     ) {
         #[cfg(wayland_platform)]
         {
+            self.wayland
+                .motions
+                .retain(|id, motions| motions.is_early() || keep(*id));
             self.wayland.retain_subsurfaces(keep);
         }
     }
@@ -104,6 +107,56 @@ impl PlatformSpecific {
         #[cfg(wayland_platform)]
         if let Some(wl_surface) = self.wl_surface(id, window) {
             self.wayland.update_subsurfaces(id, &wl_surface);
+        }
+    }
+
+    /// lume: sends a surface on its way. Returns `true` if it goes with the
+    /// window's next frame, which is then wanted.
+    #[cfg(wayland_platform)]
+    pub(crate) fn start_motion(
+        &mut self,
+        id: window::Id,
+        window: Option<&dyn HasWindowHandle>,
+        motion: iced_runtime::platform_specific::wayland::motion::Motion,
+        arrived: iced_futures::futures::channel::oneshot::Sender<()>,
+    ) -> bool {
+        // Nobody to ask: dropping `arrived` says so.
+        if !wayland::motion::is_supported() {
+            return false;
+        }
+
+        let surface = window.and_then(|window| self.wl_surface(id, window));
+        let motions = self.wayland.motions.entry(id).or_default();
+
+        if !motions.push(motion, arrived) {
+            return true;
+        }
+
+        if let Some(surface) = surface {
+            motions.commit_now(&surface);
+
+            if let Some(conn) = self.wayland.conn() {
+                let _ = conn.flush();
+            }
+        }
+
+        false
+    }
+
+    /// lume: what is to reach the compositor together with the frame about to
+    /// be committed.
+    pub(crate) fn before_frame(
+        &mut self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+        size: crate::core::Size,
+    ) {
+        #[cfg(wayland_platform)]
+        if self.wayland.motions.contains_key(&id)
+            && let Some(surface) = self.wl_surface(id, window)
+            && let Some(motions) = self.wayland.motions.get_mut(&id)
+        {
+            motions.before_frame(&surface, size);
         }
     }
 
