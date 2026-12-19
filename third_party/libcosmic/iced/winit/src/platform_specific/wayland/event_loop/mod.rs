@@ -153,6 +153,7 @@ impl SctkEventLoop {
                                     old.destroy();
                                 }
                                 _ = state.pending_blur.remove(&id);
+                                _ = state.pending_corner_radius.remove(&id);
                                 // TODO clean up popups matching the window.
                                 if let Some(pos) = state
                                     .windows
@@ -160,6 +161,11 @@ impl SctkEventLoop {
                                     .position(|window| id == window.id)
                                 {
                                     let w = state.windows.remove(pos);
+                                    state.frame_status.retain(|surface, _| {
+                                        winit::window::WindowId::from_raw(
+                                            surface.as_ptr() as usize,
+                                        ) != w.window.id()
+                                    });
                                     for subsurface_id in state
                                         .subsurfaces
                                         .iter()
@@ -184,6 +190,9 @@ impl SctkEventLoop {
                                         );
                                     }
                                 }
+                                // After the window: a live one whose radius
+                                // goes is square in the next frame it sends.
+                                _ = state.corner_radii.remove(&id);
                             }
                             crate::platform_specific::Action::SetCursor(
                                 surface,

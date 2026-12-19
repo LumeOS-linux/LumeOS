@@ -1241,6 +1241,10 @@ impl<T: Application> Cosmic<T> {
                     self.surface_views.remove(&id);
                 }
                 self.surface_views.shrink_to(self.surface_views.len() * 2);
+                // lume: one closed and opened again with its id keeps its title.
+                if !self.opened_surfaces.contains_key(&id) {
+                    self.app.core_mut().title.remove(&id);
+                }
 
                 let mut ret = if let Some(msg) = self.app.on_close_requested(id) {
                     self.app.update(msg)
