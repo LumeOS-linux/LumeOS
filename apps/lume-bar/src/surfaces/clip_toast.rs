@@ -25,7 +25,7 @@ use cosmic::iced::{Alignment, Border, Color, Length, Padding, Rectangle, Shadow,
 use cosmic::widget::{self, container, image, text};
 use lume_shell_core::clip_events::{self, Event};
 use lume_shell_core::clipsync::size_text;
-use lume_shell_core::{media, shell};
+use lume_shell_core::media;
 use lume_ui::anim::{self, ease};
 use lume_ui::palette;
 
@@ -417,7 +417,7 @@ impl ClipToast {
 
 /// settings.json `clip_toast`, default on.
 fn clip_toast_on() -> bool {
-    shell::settings().and_then(|v| v.get("clip_toast")?.as_bool()).unwrap_or(true)
+    crate::settings::flag("clip_toast", true)
 }
 
 /// Decodes a picture to a small square off the UI thread: the clip may be a

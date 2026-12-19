@@ -37,7 +37,7 @@ use cosmic::iced::widget::{column, pin, row, stack};
 use cosmic::iced::{Alignment, Border, Color};
 use cosmic::widget::{self, container, image, svg, text};
 use lume_shell_core::capture::{Capturer, Frame};
-use lume_shell_core::{hypr, shell};
+use lume_shell_core::hypr;
 use lume_ui::anim::{self, ease};
 use lume_ui::palette;
 
@@ -2358,8 +2358,7 @@ fn pick_bar_output(monitors: &[hypr::Monitor]) -> Option<String> {
     let primary = std::env::var("LUME_BAR_OUTPUT")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| shell::settings().and_then(|v| v.get("primary_display")?.as_str().map(str::to_string)))
-        .filter(|s| !s.is_empty());
+        .or_else(|| crate::settings::text("primary_display"));
     let has = |n: &str| monitors.iter().find(|m| m.name == n).map(|m| m.name.clone());
     primary
         .as_deref()

@@ -20,6 +20,7 @@ mod preview_app;
 mod profile;
 mod right;
 mod services;
+mod settings;
 mod surfaces;
 mod symbols;
 mod topbar;
@@ -43,7 +44,7 @@ use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::widget::{self, container, svg, text};
 use cosmic::{Application, Element, executor};
 use lume_shell_core::monitors::lume_wm;
-use lume_shell_core::{media, shell};
+use lume_shell_core::media;
 
 type WlOutput = cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 
@@ -94,7 +95,7 @@ fn read_look() -> Look {
 
 /// settings.json `shell_animations` (Theme.animationsEnabled), default on.
 fn read_animations() -> bool {
-    shell::settings().and_then(|v| v.get("shell_animations")?.as_bool()).unwrap_or(true)
+    settings::flag("shell_animations", true)
 }
 
 /// The segments of the status pill (hover and clicks).
@@ -280,8 +281,7 @@ impl Bar {
         let primary = std::env::var("LUME_BAR_OUTPUT")
             .ok()
             .filter(|s| !s.is_empty())
-            .or_else(|| shell::settings().and_then(|v| v.get("primary_display")?.as_str().map(str::to_string)))
-            .filter(|s| !s.is_empty());
+            .or_else(|| settings::text("primary_display"));
         let by_name = |n: &str| self.outputs.iter().find(|(name, _)| name.as_deref() == Some(n));
         primary
             .as_deref()
@@ -328,6 +328,13 @@ impl Bar {
                 Some((screen, output.clone()))
             })
             .collect()
+    }
+
+    /// Takes settings.json as last read (settings.rs): no disk here.
+    fn take_settings(&mut self) {
+        self.config = topbar::TopbarConfig::read();
+        self.topbar.read_settings();
+        self.animations = read_animations();
     }
 
     fn surfaces(&mut self, event: surfaces::Event) -> Task<Message> {
@@ -491,6 +498,8 @@ fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
             let now = chrono::Local::now();
             let left = 60.0 - now.second() as f64 - now.nanosecond() as f64 / 1e9;
             tokio::time::sleep(Duration::from_secs_f64(left.max(0.05) + 0.02)).await;
+            // The safety net for a change the watcher missed, read off the UI thread.
+            let _ = tokio::task::spawn_blocking(settings::reload).await;
             if out.send(Message::Minute).await.is_err() {
                 return;
             }
@@ -545,6 +554,9 @@ fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
             .spawn(move || {
                 let path = lume_settings_core::store::default_path();
                 let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
+                    // Parsed here, on the watcher's thread: `SettingsChanged`
+                    // only picks it up.
+                    settings::reload();
                     let _ = tx.send(());
                 });
             })
@@ -826,17 +838,13 @@ impl Application for Bar {
             }
             Message::Minute => {
                 self.now = chrono::Local::now();
-                self.config = topbar::TopbarConfig::read();
-                self.topbar.read_settings();
-                self.animations = read_animations();
+                self.take_settings();
             }
             Message::ClockSecond => {
                 self.now = chrono::Local::now();
             }
             Message::SettingsChanged => {
-                self.config = topbar::TopbarConfig::read();
-                self.topbar.read_settings();
-                self.animations = read_animations();
+                self.take_settings();
                 self.sync_bar_glyphs();
                 let close_if_off = if !self.config.island_enabled && self.surfaces.is_open("island") {
                     self.surfaces.close("island")

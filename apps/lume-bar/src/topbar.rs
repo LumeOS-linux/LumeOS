@@ -20,7 +20,7 @@ use cosmic::iced::{Alignment, Border, Color, Event, Length, Padding, Point, Rect
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::Element;
 use lume_settings_core::store;
-use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, shell, tray};
+use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, tray};
 use lume_ui::anim;
 
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
@@ -435,9 +435,10 @@ impl Default for TopbarConfig {
 
 impl TopbarConfig {
     pub fn read() -> Self {
-        let Some(v) = shell::settings() else {
+        let v = crate::settings::current();
+        if v.is_null() {
             return Self::default();
-        };
+        }
         let flag = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
         let num = |k: &str, d: f32, lo: f32, hi: f32| {
             v.get(k)
@@ -794,7 +795,7 @@ impl Topbar {
 
     /// The pills' switches the QML settings keep.
     pub fn read_settings(&mut self) {
-        let v = shell::settings().unwrap_or_default();
+        let v = crate::settings::current();
         let flag = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
         self.group_saved = v
             .get("bar_group_order")
@@ -1887,6 +1888,7 @@ impl Topbar {
                     if let Some(next) = self.orb_drag_layout.take() && next != s.config.island_orbs {
                         return run(async move {
                             next.save();
+                            crate::settings::reload();
                         })
                         .chain(Task::done(cosmic::Action::App(Message::SettingsChanged)));
                     }
