@@ -328,6 +328,7 @@ pub enum Message {
     BackendConnected,
     AppsLoaded(Arc<Response>),
     IconsDecoded(icons::Decoded),
+    IconsChanged,
     SearchInput(String),
     ClearSearch,
     SetSort(LaunchpadSortMode),
@@ -551,10 +552,13 @@ impl Application for Launchpad {
 
     fn system_theme_update(
         &mut self,
-        _keys: &[&'static str],
-        _new: &cosmic::cosmic_theme::Theme,
+        keys: &[&'static str],
+        new: &cosmic::cosmic_theme::Theme,
     ) -> Task<Message> {
         self.look = Look::read(&self.config);
+        if keys.contains(&"icon_theme") && !new.icon_theme.is_empty() {
+            self.send_icon_theme(&new.icon_theme);
+        }
         self.refresh_glass()
     }
 
@@ -785,6 +789,15 @@ impl Launchpad {
 
             Message::IconsDecoded(batch) => {
                 self.icons.insert_batch(batch);
+                Task::none()
+            }
+
+            Message::IconsChanged => {
+                self.last_apps_sync = None;
+                self.request_all_apps();
+                if !self.query.trim().is_empty() {
+                    self.request_search_apps();
+                }
                 Task::none()
             }
 
@@ -1664,6 +1677,13 @@ impl Launchpad {
     fn record_open(&self, app_id: &str) {
         if let Some(tx) = &self.backend {
             let req = serde_json::json!({ "id": 0, "op": "opened", "kind": "apps", "key": app_id });
+            let _ = tx.0.send(req.to_string());
+        }
+    }
+
+    fn send_icon_theme(&self, name: &str) {
+        if let Some(tx) = &self.backend {
+            let req = serde_json::json!({ "id": 0, "op": "icon_theme", "name": name });
             let _ = tx.0.send(req.to_string());
         }
     }
@@ -3076,4 +3096,43 @@ fn copy_clipboard(text: &str) {
             let _ = child.wait();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_changed_and_system_theme_update_propagate_icon_theme() {
+        let (mut app, _) = Launchpad::init(Core::default(), false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = app.on_message(Message::BackendReady(BackendTx(tx)));
+
+        // Explicit icon_theme key change notifies lume-launcherd; mode flips do not.
+        let mut theme = cosmic::cosmic_theme::Theme::dark_default();
+        theme.icon_theme = "MacTahoe-light".into();
+        let _ = app.system_theme_update(&[], &theme);
+        assert!(rx.try_recv().is_err(), "empty keys must not override live icon theme");
+
+        let _ = app.system_theme_update(&["icon_theme"], &theme);
+        let msg: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("icon_theme op")).unwrap();
+        assert_eq!(msg["op"], "icon_theme");
+        assert_eq!(msg["name"], "MacTahoe-light");
+
+        // Push notification clears the 30 s sync cache and immediately re-queries apps.
+        app.last_apps_sync = Some(Instant::now());
+        app.query = "fire".into();
+        let _ = app.on_message(Message::IconsChanged);
+        assert!(app.last_apps_sync.is_none());
+
+        let q_all: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("all apps query")).unwrap();
+        assert_eq!(q_all["op"], "query");
+        assert_eq!(q_all["mode"], "apps");
+        assert_eq!(q_all["q"], "");
+
+        let q_search: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("search apps query")).unwrap();
+        assert_eq!(q_search["op"], "query");
+        assert_eq!(q_search["mode"], "apps");
+        assert_eq!(q_search["q"], "fire");
+    }
 }

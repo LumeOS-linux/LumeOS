@@ -18,6 +18,7 @@
 //!   {"id":4,"op":"shell_entries","entries":[{name,sub,icon,appIcon,section,keywords}]}
 //!   {"id":5,"op":"stats"}
 //!   {"id":6,"op":"icon_theme","name":".."}      the icon theme the shell paints with
+//!   {"id":7,"op":"subscribe"}                   receive push events (`{"event":"icons_changed","theme":".."}`)
 //!
 //! An app or shell row carries `iconFile` when its icon has a PNG on disk (icons.rs).
 //! App rows also emit additive metadata fields (`categories`, `wmClass`, `desktopFile`)
@@ -37,10 +38,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 const INDEX_SCRIPT: &str = include_str!("../assets/launcher-file-index.sh");
+const DCONF_ICON_THEME_PATH: &str = "/org/gnome/desktop/interface/icon-theme";
 
 /// How long an icon pass stays good while nothing else changed: an icon
 /// replaced on disk is picked up by the first apps query after this.
@@ -63,6 +65,12 @@ struct State {
     icons_again: AtomicBool,
     /// The last finished pass: when, for which scan of the apps, under which theme.
     icons_done: Mutex<Option<(Instant, u64, String)>>,
+    /// Subscribed client socket writers notified when resolved icons change.
+    subscribers: Mutex<Vec<Weak<Mutex<UnixStream>>>>,
+    #[cfg(test)]
+    icon_bases: Option<Vec<PathBuf>>,
+    #[cfg(test)]
+    icon_cache: Option<PathBuf>,
 }
 
 impl State {
@@ -80,6 +88,11 @@ impl State {
             icons_running: AtomicBool::new(false),
             icons_again: AtomicBool::new(false),
             icons_done: Mutex::new(None),
+            subscribers: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            icon_bases: None,
+            #[cfg(test)]
+            icon_cache: None,
         })
     }
 
@@ -91,10 +104,62 @@ impl State {
             let apps = self.apps.lock().unwrap();
             (apps.icon_names(), apps.generation())
         };
-        let pass = icons::pass(&theme, &names, icons::base_dirs(), &icons::cache_dir(), write);
-        self.apps.lock().unwrap().set_icon_files(pass.files.clone());
-        *self.icons_done.lock().unwrap() = Some((Instant::now(), generation, theme));
+        #[cfg(test)]
+        let (bases, cache) = (
+            self.icon_bases.clone().unwrap_or_else(icons::base_dirs),
+            self.icon_cache.clone().unwrap_or_else(icons::cache_dir),
+        );
+        #[cfg(not(test))]
+        let (bases, cache) = (icons::base_dirs(), icons::cache_dir());
+        let pass = icons::pass(&theme, &names, bases, &cache, write);
+        let changed = self.apps.lock().unwrap().set_icon_files(pass.files.clone());
+        *self.icons_done.lock().unwrap() = Some((Instant::now(), generation, theme.clone()));
+        if changed {
+            self.broadcast_icons_changed(&theme);
+        }
         pass
+    }
+
+    fn set_icon_theme(self: &Arc<Self>, name: String) -> bool {
+        let name = name.trim().to_string();
+        let changed = {
+            let mut theme = self.icon_theme.lock().unwrap();
+            let changed = !name.is_empty() && *theme != name;
+            if changed {
+                *theme = name;
+            }
+            changed
+        };
+        if changed {
+            self.refresh_icons(true);
+        }
+        changed
+    }
+
+    fn subscribe(&self, writer: &Arc<Mutex<UnixStream>>) {
+        let mut subs = self.subscribers.lock().unwrap();
+        subs.retain(|w| w.strong_count() > 0);
+        let weak = Arc::downgrade(writer);
+        if !subs.iter().any(|w| w.ptr_eq(&weak)) {
+            subs.push(weak);
+        }
+    }
+
+    fn broadcast_icons_changed(&self, theme: &str) {
+        let live: Vec<Arc<Mutex<UnixStream>>> = {
+            let mut subs = self.subscribers.lock().unwrap();
+            subs.retain(|w| w.strong_count() > 0);
+            subs.iter().filter_map(Weak::upgrade).collect()
+        };
+        if live.is_empty() {
+            return;
+        }
+        let line = format!("{}\n", json!({ "event": "icons_changed", "theme": theme }));
+        for writer in live {
+            if let Ok(mut stream) = writer.lock() {
+                let _ = stream.write_all(line.as_bytes());
+            }
+        }
     }
 
     /// Resolves the app icons again, off the request path, when the apps were
@@ -261,7 +326,7 @@ impl State {
         }
     }
 
-    fn handle(self: &Arc<Self>, req: &Value) -> Value {
+    fn handle(self: &Arc<Self>, req: &Value, writer: Option<&Arc<Mutex<UnixStream>>>) -> Value {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let t0 = Instant::now();
         let mut out = match req["op"].as_str().unwrap_or("") {
@@ -302,16 +367,12 @@ impl State {
             // outlived it may have been started under another one.
             "icon_theme" => {
                 let name = req["name"].as_str().unwrap_or("").to_string();
-                let changed = {
-                    let mut theme = self.icon_theme.lock().unwrap();
-                    let changed = !name.is_empty() && *theme != name;
-                    if changed {
-                        *theme = name;
-                    }
-                    changed
-                };
-                if changed {
-                    self.refresh_icons(true);
+                self.set_icon_theme(name);
+                json!({ "ok": true })
+            }
+            "subscribe" => {
+                if let Some(w) = writer {
+                    self.subscribe(w);
                 }
                 json!({ "ok": true })
             }
@@ -403,6 +464,100 @@ fn default_socket() -> PathBuf {
     PathBuf::from(run).join("lume-launcher.sock")
 }
 
+/// Spawns `cmd` tied to the calling thread via `PR_SET_PDEATHSIG(SIGTERM)` so
+/// the child exits immediately if this daemon exits or is killed with SIGKILL.
+/// Callers must keep the spawning thread alive for the child's lifetime.
+fn spawn_tied(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
+        const SIGTERM: std::ffi::c_int = 15;
+        unsafe extern "C" {
+            fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+            fn getppid() -> std::ffi::c_int;
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+        let parent_pid = std::process::id() as std::ffi::c_int;
+        // SAFETY: `prctl`, `getppid`, and `_exit` are async-signal-safe; this
+        // only arms parent-death signal delivery for the newly forked child.
+        unsafe {
+            cmd.pre_exec(move || {
+                prctl(PR_SET_PDEATHSIG, SIGTERM);
+                if getppid() != parent_pid {
+                    _exit(0);
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn()
+}
+
+/// Watches GSettings/dconf for live icon-theme changes with zero polling.
+/// Blocks on `dconf watch /org/gnome/desktop/interface/icon-theme`.
+fn watch_icon_theme_with<F>(state: Arc<State>, dconf_program: &str, read_theme: F)
+where
+    F: Fn() -> Option<String>,
+{
+    // Sync once from live GSettings unless explicitly overridden via LUME_ICON_THEME
+    // (QS_ICON_THEME is frozen at login and goes stale after an in-session switch).
+    if std::env::var_os("LUME_ICON_THEME").is_none_or(|v| v.is_empty()) {
+        if let Some(name) = read_theme() {
+            state.set_icon_theme(name);
+        }
+    }
+    let mut cmd = std::process::Command::new(dconf_program);
+    cmd.args(["watch", DCONF_ICON_THEME_PATH])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = spawn_tied(&mut cmd) else {
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        if line.trim() == DCONF_ICON_THEME_PATH {
+            if let Some(name) = read_theme() {
+                state.set_icon_theme(name);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn start_icon_theme_watcher(state: Arc<State>) {
+    let _ = std::thread::Builder::new()
+        .name("lume-icon-watch".into())
+        .spawn(move || watch_icon_theme_with(state, "dconf", icons::theme_from_gsettings));
+}
+
+fn handle_connection(conn: UnixStream, state: Arc<State>) {
+    let Ok(writer) = conn.try_clone() else { return };
+    let _ = writer.set_write_timeout(Some(Duration::from_millis(200)));
+    let writer = Arc::new(Mutex::new(writer));
+    for line in BufReader::new(conn).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let answer = match serde_json::from_str::<Value>(&line) {
+            Ok(req) => state.handle(&req, Some(&writer)),
+            Err(e) => json!({ "id": null, "error": format!("bad request: {e}") }),
+        };
+        let ok = writer.lock().is_ok_and(|mut w| writeln!(w, "{answer}").is_ok());
+        if !ok {
+            break;
+        }
+    }
+}
+
 fn serve(socket: PathBuf) -> std::io::Result<()> {
     if UnixStream::connect(&socket).is_ok() {
         eprintln!("lume-launcherd: already running on {}", socket.display());
@@ -416,26 +571,12 @@ fn serve(socket: PathBuf) -> std::io::Result<()> {
     // only reads); what is missing is rendered on a thread right after.
     state.icon_pass(false);
     state.refresh_icons(true);
+    start_icon_theme_watcher(state.clone());
     eprintln!("lume-launcherd: listening on {}", socket.display());
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         let state = state.clone();
-        std::thread::spawn(move || {
-            let Ok(mut writer) = conn.try_clone() else { return };
-            for line in BufReader::new(conn).lines() {
-                let Ok(line) = line else { break };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let answer = match serde_json::from_str::<Value>(&line) {
-                    Ok(req) => state.handle(&req),
-                    Err(e) => json!({ "id": null, "error": format!("bad request: {e}") }),
-                };
-                if writeln!(writer, "{answer}").is_err() {
-                    break;
-                }
-            }
-        });
+        std::thread::spawn(move || handle_connection(conn, state));
     }
     Ok(())
 }
@@ -553,7 +694,201 @@ mod tests {
             icons_running: AtomicBool::new(false),
             icons_again: AtomicBool::new(false),
             icons_done: Mutex::new(None),
+            subscribers: Mutex::new(Vec::new()),
+            icon_bases: None,
+            icon_cache: None,
         })
+    }
+
+    fn write_png(path: &std::path::Path) {
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 64, 0, 0, 0, 64, 8, 6, 0, 0, 0,
+        ];
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, PNG_1X1).unwrap();
+    }
+
+    fn make_icon_test_state(dir: &std::path::Path) -> (Arc<State>, PathBuf, PathBuf) {
+        let bases = dir.join("icons");
+        let cache = dir.join("cache");
+        for theme in ["theme_a", "theme_b"] {
+            let idx = bases.join(theme).join("index.theme");
+            std::fs::create_dir_all(idx.parent().unwrap()).unwrap();
+            std::fs::write(
+                &idx,
+                format!("[Icon Theme]\nName={theme}\nDirectories=apps/64\n\n[apps/64]\nSize=64\nType=Fixed\n"),
+            )
+            .unwrap();
+        }
+        let png_a = bases.join("theme_a/apps/64/lume-n3-demo.png");
+        let png_b = bases.join("theme_b/apps/64/lume-n3-demo.png");
+        write_png(&png_a);
+        write_png(&png_b);
+
+        let mut apps = apps::Apps::new();
+        apps.set_shell_entries(vec![apps::ShellEntry {
+            name: "LumeN3Demo".into(),
+            sub: String::new(),
+            icon: String::new(),
+            app_icon: "lume-n3-demo".into(),
+            section: String::new(),
+            keywords: Vec::new(),
+        }]);
+        let st = Arc::new(State {
+            apps: Mutex::new(apps),
+            usage: Mutex::new(usage::Usage::open(dir.join("usage.json"))),
+            files: RwLock::new(files::Files::new(dir.join("missing-index"))),
+            building: AtomicBool::new(false),
+            recents_running: AtomicBool::new(false),
+            trim_running: AtomicBool::new(false),
+            trim_again: AtomicBool::new(false),
+            queries: AtomicU64::new(0),
+            icon_theme: Mutex::new("theme_a".into()),
+            icons_running: AtomicBool::new(false),
+            icons_again: AtomicBool::new(false),
+            icons_done: Mutex::new(None),
+            subscribers: Mutex::new(Vec::new()),
+            icon_bases: Some(vec![bases]),
+            icon_cache: Some(cache),
+        });
+        st.icon_pass(true);
+        (st, png_a, png_b)
+    }
+
+    fn read_json_line(reader: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF on socket");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn icon_theme_change_broadcasts_only_to_subscribed_clients_and_updates_rows() {
+        let dir = std::env::temp_dir().join(format!("lume-n3-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (st, png_a, png_b) = make_icon_test_state(&dir);
+
+        let (mut sub_client, sub_server) = UnixStream::pair().unwrap();
+        sub_client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut sub_reader = BufReader::new(sub_client.try_clone().unwrap());
+        let st_a = st.clone();
+        let h_a = std::thread::spawn(move || handle_connection(sub_server, st_a));
+
+        let (mut plain_client, plain_server) = UnixStream::pair().unwrap();
+        plain_client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut plain_reader = BufReader::new(plain_client.try_clone().unwrap());
+        let st_b = st.clone();
+        let h_b = std::thread::spawn(move || handle_connection(plain_server, st_b));
+
+        // Client A subscribes to push events; Client B stays plain request/response.
+        writeln!(sub_client, "{{\"id\":0,\"op\":\"subscribe\"}}").unwrap();
+        assert_eq!(read_json_line(&mut sub_reader)["ok"], true);
+
+        // Initial query sees theme_a's PNG.
+        writeln!(sub_client, "{{\"id\":1,\"op\":\"query\",\"mode\":\"apps\",\"q\":\"LumeN3Demo\"}}").unwrap();
+        let q1 = read_json_line(&mut sub_reader);
+        assert_eq!(q1["rows"][0]["iconFile"], png_a.to_str().unwrap());
+
+        // Switching theme triggers background icon_pass and pushes icons_changed to Client A.
+        writeln!(sub_client, "{{\"id\":2,\"op\":\"icon_theme\",\"name\":\"theme_b\"}}").unwrap();
+        let mut saw_ok = false;
+        let mut saw_event = false;
+        for _ in 0..2 {
+            let msg = read_json_line(&mut sub_reader);
+            if msg["event"] == "icons_changed" {
+                assert_eq!(msg["theme"], "theme_b");
+                saw_event = true;
+            } else if msg["id"] == 2 {
+                assert_eq!(msg["ok"], true);
+                saw_ok = true;
+            }
+        }
+        assert!(saw_ok && saw_event, "expected both ack and icons_changed event");
+
+        // Unsubscribed Client B gets only its own response, never unsolicited events.
+        writeln!(plain_client, "{{\"id\":9,\"op\":\"stats\"}}").unwrap();
+        let stats = read_json_line(&mut plain_reader);
+        assert_eq!(stats["id"], 9);
+        assert_eq!(stats["iconTheme"], "theme_b");
+
+        // Subsequent query immediately returns theme_b's PNG.
+        writeln!(sub_client, "{{\"id\":3,\"op\":\"query\",\"mode\":\"apps\",\"q\":\"LumeN3Demo\"}}").unwrap();
+        let q2 = read_json_line(&mut sub_reader);
+        assert_eq!(q2["rows"][0]["iconFile"], png_b.to_str().unwrap());
+
+        drop(sub_reader);
+        drop(sub_client);
+        drop(plain_reader);
+        drop(plain_client);
+        h_a.join().unwrap();
+        h_b.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dconf_watcher_propagates_theme_changes_and_leaves_no_orphan() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("lume-n3-dconf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (st, _png_a, png_b) = make_icon_test_state(&dir);
+
+        let (mut sub_client, sub_server) = UnixStream::pair().unwrap();
+        sub_client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut sub_reader = BufReader::new(sub_client.try_clone().unwrap());
+        let st_c = st.clone();
+        let h_c = std::thread::spawn(move || handle_connection(sub_server, st_c));
+
+        writeln!(sub_client, "{{\"id\":0,\"op\":\"subscribe\"}}").unwrap();
+        assert_eq!(read_json_line(&mut sub_reader)["ok"], true);
+
+        let pid_file = dir.join("dconf.pid");
+        let marker = dir.join("switched");
+        let fake_dconf = dir.join("fake-dconf");
+        std::fs::write(
+            &fake_dconf,
+            format!(
+                "#!/bin/sh\necho $$ >'{}'\n: >'{}'\nprintf '{}\\n  \\n\\n'\n",
+                pid_file.display(),
+                marker.display(),
+                DCONF_ICON_THEME_PATH
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_dconf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dconf_str = fake_dconf.to_string_lossy().into_owned();
+        let marker_r = marker.clone();
+        let st_w = st.clone();
+        let h_w = std::thread::spawn(move || {
+            watch_icon_theme_with(st_w, &dconf_str, move || {
+                Some(if marker_r.exists() { "theme_b" } else { "theme_a" }.to_string())
+            });
+        });
+
+        let ev = read_json_line(&mut sub_reader);
+        assert_eq!(ev["event"], "icons_changed");
+        assert_eq!(ev["theme"], "theme_b");
+
+        h_w.join().unwrap();
+        // Verify child process was reaped and is not alive/zombie.
+        if let Ok(pid_txt) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_txt.trim().parse::<u32>() {
+                assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "dconf child {pid} leaked");
+            }
+        }
+
+        writeln!(sub_client, "{{\"id\":4,\"op\":\"query\",\"mode\":\"apps\",\"q\":\"LumeN3Demo\"}}").unwrap();
+        let q = read_json_line(&mut sub_reader);
+        assert_eq!(q["rows"][0]["iconFile"], png_b.to_str().unwrap());
+
+        drop(sub_reader);
+        drop(sub_client);
+        h_c.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn pss_anon_kb() -> u64 {

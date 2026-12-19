@@ -25,6 +25,8 @@ pub struct Response {
     #[serde(default)]
     pub id: u64,
     #[serde(default)]
+    pub event: Option<String>,
+    #[serde(default)]
     pub q: String,
     #[serde(default)]
     pub rows: Vec<AppRow>,
@@ -187,6 +189,9 @@ pub fn worker() -> impl Stream<Item = Message> {
             {
                 continue;
             }
+            if w.write_all(b"{\"id\":0,\"op\":\"subscribe\"}\n").await.is_err() {
+                continue;
+            }
             let _ = out.send(Message::BackendConnected).await;
             loop {
                 tokio::select! {
@@ -199,10 +204,12 @@ pub fn worker() -> impl Stream<Item = Message> {
                     line = lines.next_line() => {
                         match line {
                             Ok(Some(line)) => {
-                                if let Ok(resp) = serde_json::from_str::<Response>(&line)
-                                    && resp.id != 0
-                                {
-                                    let _ = out.send(Message::AppsLoaded(Arc::new(resp))).await;
+                                if let Ok(resp) = serde_json::from_str::<Response>(&line) {
+                                    if resp.event.as_deref() == Some("icons_changed") {
+                                        let _ = out.send(Message::IconsChanged).await;
+                                    } else if resp.id != 0 {
+                                        let _ = out.send(Message::AppsLoaded(Arc::new(resp))).await;
+                                    }
                                 }
                             }
                             _ => break,

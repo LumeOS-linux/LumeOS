@@ -929,6 +929,7 @@ enum Message {
     MonitorMetrics((f64, f32)),
     Results(Arc<Response>),
     Icons(Vec<(String, Option<image::Handle>)>),
+    IconsChanged,
     Input(String),
     ClearQuery,
     CopyCalc(String),
@@ -1054,8 +1055,11 @@ impl Application for Launcher {
         ])
     }
 
-    fn system_theme_update(&mut self, _keys: &[&'static str], _new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
+    fn system_theme_update(&mut self, keys: &[&'static str], new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
         self.look = Look::read();
+        if keys.contains(&"icon_theme") && !new.icon_theme.is_empty() {
+            self.send_icon_theme(&new.icon_theme);
+        }
         Task::none()
     }
 
@@ -1153,6 +1157,14 @@ impl Application for Launcher {
                             self.icons_failed.insert(path);
                         }
                     }
+                }
+                Task::none()
+            }
+            Message::IconsChanged => {
+                if self.mode == Mode::Apps {
+                    self.send_query();
+                } else {
+                    self.needs_default_refresh = true;
                 }
                 Task::none()
             }
@@ -2168,6 +2180,13 @@ impl Launcher {
         }
     }
 
+    fn send_icon_theme(&self, name: &str) {
+        if let Some(tx) = &self.backend {
+            let req = serde_json::json!({ "id": 0, "op": "icon_theme", "name": name });
+            let _ = tx.0.send(req.to_string());
+        }
+    }
+
     fn record_open(&self, kind: &str, key: &str) {
         if let Some(tx) = &self.backend {
             let req = serde_json::json!({ "id": 0, "op": "opened", "kind": kind, "key": key });
@@ -3133,7 +3152,12 @@ mod tests {
 
             let req_id = app.next_id;
             app.next_id += 1;
-            let _ = app.update(Message::Results(Arc::new(Response { id: req_id, rows, ms: 0.1 })));
+            let _ = app.update(Message::Results(Arc::new(Response {
+                id: req_id,
+                rows,
+                ms: 0.1,
+                ..Response::default()
+            })));
             let _ = app.update(Message::Icons(decoded));
 
             assert_eq!(app.icons.len(), 8, "round {round}: stale icon handles must be pruned");
@@ -3149,6 +3173,7 @@ mod tests {
             id: req_id,
             rows: vec![app_row("app.0", "/tmp/icon-0-gen-4.png")],
             ms: 0.1,
+            ..Response::default()
         })));
         assert_eq!(app.icons.len(), 8);
         assert_eq!(app.icons_failed.len(), 3);
@@ -3157,7 +3182,12 @@ mod tests {
         app.mode = Mode::Files;
         let req_id = app.next_id;
         app.next_id += 1;
-        let _ = app.update(Message::Results(Arc::new(Response { id: req_id, rows: Vec::new(), ms: 0.1 })));
+        let _ = app.update(Message::Results(Arc::new(Response {
+            id: req_id,
+            rows: Vec::new(),
+            ms: 0.1,
+            ..Response::default()
+        })));
         assert_eq!(app.icons.len(), 8);
         assert_eq!(app.icons_failed.len(), 3);
 
@@ -3169,9 +3199,42 @@ mod tests {
             id: req_id,
             rows: vec![app_row("app.0", "/tmp/icon-0-gen-4.png")],
             ms: 0.1,
+            ..Response::default()
         })));
         assert_eq!(app.icons.len(), 1);
         assert!(app.icons.contains_key("/tmp/icon-0-gen-4.png"));
         assert!(app.icons_failed.is_empty());
+    }
+
+    #[test]
+    fn icons_changed_and_system_theme_update_propagate_icon_theme() {
+        let (mut app, _) = Launcher::init(Core::default(), false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = app.update(Message::BackendReady(BackendTx(tx)));
+
+        // Explicit icon_theme key change notifies lume-launcherd; mode flips (empty keys) do not.
+        let mut theme = cosmic::cosmic_theme::Theme::dark_default();
+        theme.icon_theme = "MacTahoe-dark".into();
+        let _ = app.system_theme_update(&[], &theme);
+        assert!(rx.try_recv().is_err(), "empty keys must not override live icon theme");
+
+        let _ = app.system_theme_update(&["icon_theme"], &theme);
+        let msg: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("icon_theme op")).unwrap();
+        assert_eq!(msg["op"], "icon_theme");
+        assert_eq!(msg["name"], "MacTahoe-dark");
+
+        // Push notification in Apps mode immediately re-queries apps.
+        let _ = app.update(Message::IconsChanged);
+        let q: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("apps refresh query")).unwrap();
+        assert_eq!(q["op"], "query");
+        assert_eq!(q["mode"], "apps");
+        assert_eq!(q["q"], "");
+
+        // In Files mode, IconsChanged defers the Apps refresh instead of hijacking the file list.
+        app.mode = Mode::Files;
+        app.needs_default_refresh = false;
+        let _ = app.update(Message::IconsChanged);
+        assert!(rx.try_recv().is_err());
+        assert!(app.needs_default_refresh);
     }
 }
