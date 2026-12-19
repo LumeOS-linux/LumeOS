@@ -494,6 +494,7 @@ where
             let mut line_number_width = 0.0;
             {
                 let mut line_number_cache = LINE_NUMBER_CACHE.get().unwrap().lock().unwrap();
+                line_number_cache.clear_if_oversized();
                 if let Some(layout_line) = line_number_cache
                     .get(
                         font_system.raw(),

@@ -385,4 +385,73 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn line_number_cache_clears_past_4096_entries() {
+        use cosmic::iced::advanced::graphics::text::font_system;
+        use cosmic_edit::line_number::{LineNumberCache, LineNumberKey, MAX_ENTRIES};
+
+        let mut font_system = font_system().write().unwrap();
+        let mut cache = LineNumberCache::new();
+        for n in 1..=MAX_ENTRIES {
+            let _ = cache.get(font_system.raw(), LineNumberKey { number: n, width: 5 });
+        }
+        assert_eq!(cache.len(), MAX_ENTRIES);
+        cache.clear_if_oversized();
+        assert_eq!(cache.len(), MAX_ENTRIES, "must keep entries up to MAX_ENTRIES");
+
+        let _ = cache.get(font_system.raw(), LineNumberKey { number: MAX_ENTRIES + 1, width: 5 });
+        assert_eq!(cache.len(), MAX_ENTRIES + 1);
+        cache.clear_if_oversized();
+        assert!(cache.is_empty(), "must clear once cache exceeds MAX_ENTRIES");
+
+        let _ = cache.get(font_system.raw(), LineNumberKey { number: 42, width: 5 });
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn syntax_cache_truncates_when_buffer_shrinks() {
+        use cosmic::iced::advanced::graphics::text::font_system;
+
+        cosmic_edit::init();
+        let config = Config::default();
+        let dir = std::env::temp_dir().join(format!(
+            "lume-edit-syntax-{}-{}",
+            std::process::id(),
+            next_draft_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.rs");
+        let rust_code: String = (0..1_000).map(|i| format!("fn f_{i}() {{ let x = {i}; }}\n")).collect();
+        std::fs::write(&path, &rust_code).unwrap();
+
+        let doc = Doc::open(&config, path);
+        let mut editor = doc.tab.editor.lock().unwrap();
+        let mut font_system = font_system().write().unwrap();
+
+        // Highlight all 1,000 lines.
+        editor.with_buffer_mut(|buffer| {
+            buffer.set_size(Some(800.0), Some(100_000.0));
+        });
+        editor.shape_as_needed(font_system.raw(), false);
+        assert_eq!(editor.syntax_cache_len(), 1_000);
+
+        // Delete down to 1 line and re-shape: syntax_cache must truncate to 1.
+        let end = editor.with_buffer(|buffer| {
+            let last = buffer.lines.len() - 1;
+            Cursor::new(last, buffer.lines[last].text().len())
+        });
+        editor.delete_range(Cursor::new(0, 0), end);
+        editor.shape_as_needed(font_system.raw(), false);
+        assert_eq!(editor.syntax_cache_len(), 1);
+
+        // Inserting new lines afterwards must highlight and grow cleanly again.
+        editor.insert_at(Cursor::new(0, 0), "fn a() {}\nfn b() {}\nfn c() {}", None);
+        editor.shape_as_needed(font_system.raw(), false);
+        assert_eq!(editor.syntax_cache_len(), 3);
+
+        drop(font_system);
+        drop(editor);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

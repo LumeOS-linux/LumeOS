@@ -247,6 +247,11 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
         self.editor.theme()
     }
 
+    /// Number of per-line parse states currently held in the syntax cache.
+    pub fn syntax_cache_len(&self) -> usize {
+        self.editor.syntax_cache_len()
+    }
+
     /// Get changed flag
     pub fn changed(&self) -> bool {
         self.changed

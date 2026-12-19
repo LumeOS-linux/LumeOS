@@ -217,6 +217,11 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
         self.theme
     }
 
+    /// Number of per-line parse states currently held in the syntax cache.
+    pub fn syntax_cache_len(&self) -> usize {
+        self.syntax_cache.len()
+    }
+
     /// Draw the editor
     ///
     /// Automatically resolves any pending dirty state before drawing.
@@ -308,6 +313,13 @@ impl<'buffer> Edit<'buffer> for SyntaxEditor<'_, 'buffer> {
 
         let cursor = self.cursor();
         self.editor.with_buffer_mut(|buffer| {
+            if self.syntax_cache.len() > buffer.lines.len() {
+                self.syntax_cache.truncate(buffer.lines.len());
+                let target = buffer.lines.len().max(256);
+                if self.syntax_cache.capacity() > target.saturating_mul(2) {
+                    self.syntax_cache.shrink_to(target);
+                }
+            }
             let metrics = buffer.metrics();
             let scroll = buffer.scroll();
             let scroll_end = scroll.vertical + buffer.size().1.unwrap_or(f32::INFINITY);

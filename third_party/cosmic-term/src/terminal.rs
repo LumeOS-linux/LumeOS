@@ -1321,5 +1321,11 @@ impl Drop for Terminal {
         if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
             log::warn!("Failed to send shutdown message on dropped terminal: {err}");
         }
+        // Release scrollback memory even if the PTY reader thread stays blocked
+        // in `Pty::drop` waiting on a child process that ignores SIGHUP.
+        self.term.lock().set_options(Config {
+            scrolling_history: 0,
+            ..Default::default()
+        });
     }
 }
