@@ -170,8 +170,11 @@ struct Thumb {
 }
 
 /// The capture thread, made on the first capture and kept (asleep at rest).
-/// None where Hyprland's export protocol is missing.
+/// None on `lume-comp` or where Hyprland's export protocol is missing.
 async fn capturer() -> Option<Capturer> {
+    if hypr::is_lume_comp() {
+        return None;
+    }
     static CAPTURER: tokio::sync::OnceCell<Option<Capturer>> = tokio::sync::OnceCell::const_new();
     CAPTURER
         .get_or_init(|| async { tokio::task::spawn_blocking(Capturer::new).await.ok().flatten() })
@@ -647,8 +650,9 @@ pub struct Switcher {
     target_monitor_name: String,
     /// The screen the card opens on (for layout measures).
     screen: (f32, f32),
-    /// The window just activated, first in the order until focus events catch up.
-    activated: Option<(String, Instant)>,
+    /// The window just activated (activated address, previously focused address, timestamp),
+    /// kept first in the order until focus events catch up.
+    activated: Option<(String, String, Instant)>,
     icons: HashMap<String, Option<AppIcon>>,
     /// Hover selects only once the pointer really MOVED since the card opened.
     hover_origin: Option<Point>,
@@ -763,13 +767,15 @@ fn build_entries(
 
     let valid = |c: &&hypr::Client| !c.address.is_empty() && c.address != "0x0";
 
+    let same_monitor = |c: &hypr::Client| target_monitor < 0 || c.monitor < 0 || c.monitor == target_monitor;
+
     let mut ordered: Vec<&hypr::Client> = match mode {
         Mode::Minimized => {
             let mut list: Vec<&hypr::Client> = hypr_state
                 .clients
                 .iter()
                 .filter(valid)
-                .filter(|c| dock::home(c) == Some(target_ws))
+                .filter(|c| dock::home(c) == Some(target_ws) && same_monitor(c))
                 .collect();
             list.sort_by_key(|c| rank(c));
             list
@@ -785,7 +791,8 @@ fn build_entries(
                         && c.workspace.id >= 1
                         && match scope {
                             SwitcherScope::CurrentWorkspace => {
-                                c.workspace.id == target_ws || (c.pinned && c.monitor == target_monitor)
+                                (c.workspace.id == target_ws && same_monitor(c))
+                                    || (c.pinned && c.monitor == target_monitor)
                             }
                             SwitcherScope::AllWorkspaces => true,
                             SwitcherScope::FocusedMonitor => c.monitor == target_monitor,
@@ -802,7 +809,7 @@ fn build_entries(
                     .filter(|c| {
                         let Some(home_ws) = dock::home(c) else { return false };
                         match scope {
-                            SwitcherScope::CurrentWorkspace => home_ws == target_ws,
+                            SwitcherScope::CurrentWorkspace => home_ws == target_ws && same_monitor(c),
                             SwitcherScope::AllWorkspaces => true,
                             SwitcherScope::FocusedMonitor => {
                                 c.monitor == target_monitor
@@ -928,8 +935,34 @@ impl Switcher {
         hypr.monitors
             .iter()
             .find(|m| m.focused)
-            .filter(|m| m.active_workspace.id >= 1)
-            .map_or((hypr.active, -1, String::new()), |m| (m.active_workspace.id, m.id, m.name.clone()))
+            .or_else(|| hypr.monitors.first())
+            .map_or((hypr.active.max(1), -1, String::new()), |m| {
+                let ws = if m.active_workspace.id >= 1 { m.active_workspace.id } else { hypr.active.max(1) };
+                (ws, m.id, m.name.clone())
+            })
+    }
+
+    /// The currently focused window address, accounting for an in-flight
+    /// switcher activation and falling back to `hypr.clients` when `focus`
+    /// has not yet reported a focused window.
+    fn effective_focused(&self, shared: &Shared) -> String {
+        if let Some((addr, prev, at)) = &self.activated
+            && at.elapsed() <= CATCH_UP
+            && (shared.sv.focus.focused.is_empty() || shared.sv.focus.focused == *prev)
+        {
+            return addr.clone();
+        }
+        if !shared.sv.focus.focused.is_empty() {
+            return shared.sv.focus.focused.clone();
+        }
+        shared
+            .sv
+            .hypr
+            .clients
+            .iter()
+            .find(|c| dock::focused(c))
+            .map(|c| c.address.clone())
+            .unwrap_or_default()
     }
 
     /// The logical screen size of the target monitor (focused or primary).
@@ -951,9 +984,10 @@ impl Switcher {
     /// The windows to list now, ordered.
     fn compute(&self, shared: &Shared) -> Vec<Entry> {
         let mut mru: Vec<&str> = shared.sv.focus.mru.iter().map(String::as_str).collect();
-        if let Some((a, _)) = &self.activated {
-            mru.retain(|x| x != a);
-            mru.insert(0, a);
+        let focused = self.effective_focused(shared);
+        if !focused.is_empty() {
+            mru.retain(|x| *x != focused);
+            mru.insert(0, &focused);
         }
         build_entries(
             self.mode,
@@ -1016,7 +1050,12 @@ impl Switcher {
         self.hovered = None;
         self.hover_action = None;
         let first = shared.sv.focus.mru.first();
-        self.activated.take_if(|(a, at)| first == Some(a) || at.elapsed() > CATCH_UP);
+        let live_focused = &shared.sv.focus.focused;
+        self.activated.take_if(|(a, prev, at)| {
+            first == Some(a)
+                || (!live_focused.is_empty() && live_focused != prev)
+                || at.elapsed() > CATCH_UP
+        });
         self.rebuild(shared, false);
     }
 
@@ -1028,7 +1067,7 @@ impl Switcher {
         cx.open();
         let epoch = self.epoch;
         let fresh = cosmic::task::future(async move { Msg::Fresh(epoch, hypr::clients().await) });
-        if self.active_style() == SwitcherStyle::MacosIcons {
+        if self.active_style() == SwitcherStyle::MacosIcons || hypr::is_lume_comp() {
             fresh
         } else {
             let entrance_ms = if cx.shared.animations { self.profile.effective_entrance_ms() } else { 0 };
@@ -1041,7 +1080,7 @@ impl Switcher {
     }
 
     fn grab_after(&self, wait: Duration) -> Task<Msg> {
-        if self.active_style() == SwitcherStyle::MacosIcons {
+        if self.active_style() == SwitcherStyle::MacosIcons || hypr::is_lume_comp() {
             return Task::none();
         }
         let epoch = self.epoch;
@@ -1145,22 +1184,16 @@ impl Switcher {
             return Task::none();
         };
         let wait = self.shown;
+        let prev_focused = self.effective_focused(cx.shared);
         self.stop(cx, true);
-        self.activated = Some((entry.address.clone(), Instant::now()));
-        let sel = format!("'address:{}'", entry.address);
-        let back = entry
-            .origin
-            .map(|n| format!("hl.dispatch(hl.dsp.window.move({{window={sel}, workspace={n}, follow=false}})) "))
-            .unwrap_or_default();
-        let body = format!(
-            "{back}hl.dispatch(hl.dsp.focus({{window={sel}}})) hl.dispatch(hl.dsp.window.alter_zorder({{mode='top', window={sel}}})) "
-        );
-        let cmd = format!("function() if WithoutWorkspaceAnim then WithoutWorkspaceAnim(function() {body}end) else {body}end end");
+        self.activated = Some((entry.address.clone(), prev_focused, Instant::now()));
+        let address = entry.address;
+        let origin = entry.origin;
         cosmic::task::future(async move {
             if wait {
                 tokio::time::sleep(AFTER_CARD).await;
             }
-            hypr::dispatch(&cmd).await;
+            hypr::activate_window(&address, origin).await;
             Msg::Nop
         })
     }
@@ -1181,7 +1214,11 @@ impl Switcher {
         }
         let address = entry.address;
         cosmic::task::future(async move {
-            overview::close_window(&address).await;
+            if hypr::is_lume_comp() {
+                hypr::close_window(&address).await;
+            } else {
+                overview::close_window(&address).await;
+            }
             Msg::Nop
         })
     }
@@ -1214,7 +1251,11 @@ impl Switcher {
             }
         }
         cosmic::task::future(async move {
-            desks::minimize(&address, ws).await;
+            if hypr::is_lume_comp() {
+                hypr::minimize_window(&address, ws).await;
+            } else {
+                desks::minimize(&address, ws).await;
+            }
             Msg::Nop
         })
     }
@@ -1246,13 +1287,18 @@ impl Switcher {
                 self.slot = slot;
                 self.profile = cfg.profile(slot).clone();
                 self.begin(Mode::Window, cx.shared);
-                if self.entries.is_empty() || (self.entries.len() == 1 && !self.entries[0].is_minimized()) {
+                let focused = self.effective_focused(cx.shared);
+                if self.entries.is_empty()
+                    || (self.entries.len() == 1
+                        && !self.entries[0].is_minimized()
+                        && self.entries[0].address == focused)
+                {
                     // Nowhere to switch: keep screen clean.
                     self.stop(cx, false);
                     return Task::none();
                 }
                 self.holding = true;
-                self.selected = self.initial(d, &cx.shared.sv.focus.focused);
+                self.selected = self.initial(d, &focused);
                 if was_active && was_shown {
                     self.resolve_icons();
                     cx.remeasure();
@@ -1313,10 +1359,10 @@ impl Switcher {
                     return Task::none();
                 }
                 cosmic::task::future(async move {
-                    let frame = match capturer().await {
-                        Some(c) => c.grab(&address, max).await,
-                        None => None,
+                    let Some(c) = capturer().await else {
+                        return Msg::Nop;
                     };
+                    let frame = c.grab(&address, max).await;
                     Msg::Captured { epoch, address, frame }
                 })
             }
@@ -1356,7 +1402,18 @@ impl Switcher {
                 }
                 Task::none()
             }
-            Msg::Frame => Task::none(),
+            Msg::Frame => {
+                let ring_ms = self.profile.effective_ring_ms();
+                if self.slide.is_some_and(|(_, s)| !ring_sliding(s, ring_ms)) {
+                    self.slide = None;
+                }
+                for thumb in self.thumbs.values_mut() {
+                    if thumb.since.is_some_and(|s| !quick_running(s)) {
+                        thumb.since = None;
+                    }
+                }
+                Task::none()
+            }
             Msg::Move(step) => {
                 if !self.active {
                     return Task::none();
@@ -2571,7 +2628,8 @@ impl Surface for Switcher {
             self.slot = SwitcherSlot::AltTab;
             self.profile = cfg.alt_tab;
             self.begin(Mode::Window, shared);
-            self.selected = self.initial(1, &shared.sv.focus.focused);
+            let focused = self.effective_focused(shared);
+            self.selected = self.initial(1, &focused);
             self.shown = true;
             self.open_started = Some(Instant::now());
             self.resolve_icons();
@@ -2894,5 +2952,85 @@ mod tests {
         s.profile.anim_enabled = false;
         assert!(!s.moving());
         assert_eq!(s.ring(), to);
+    }
+
+    #[test]
+    fn lume_comp_per_output_workspaces_minimized_and_mru_initial_selection() {
+        // Two monitors on lume-comp both have Workspace 1 (per-output numbering).
+        let st = hypr::State {
+            monitors: vec![
+                hypr::Monitor {
+                    id: 1,
+                    name: "eDP-1".into(),
+                    focused: true,
+                    active_workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+                    ..Default::default()
+                },
+                hypr::Monitor {
+                    id: 2,
+                    name: "HDMI-A-1".into(),
+                    focused: false,
+                    active_workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+                    ..Default::default()
+                },
+            ],
+            clients: vec![
+                client("win-1", "org.lumeos.Files", 1, "1", 1, 0),
+                client("win-2", "org.lumeos.Term", 1, "1", 1, 1),
+                client("win-3", "firefox", 0, "special:min1", 1, 2),
+                client("win-4", "code", 1, "1", 2, 3),
+            ],
+            active: 1,
+            ..Default::default()
+        };
+
+        // Target picks focused monitor 1 on WS 1.
+        assert_eq!(Switcher::target(&st), (1, 1, "eDP-1".into()));
+
+        // CurrentWorkspace on monitor 1 excludes monitor 2's WS 1 window, includes minimized when enabled.
+        let cur = build_entries(
+            Mode::Window,
+            SwitcherScope::CurrentWorkspace,
+            true,
+            false,
+            1,
+            1,
+            "eDP-1",
+            &st,
+            &["win-1", "win-2", "win-3"],
+        );
+        assert_eq!(
+            cur.iter().map(|e| e.address.as_str()).collect::<Vec<_>>(),
+            ["win-1", "win-2", "win-3"]
+        );
+        assert_eq!(cur[0].ws_label(), "WS 1");
+        assert_eq!(cur[0].monitor_name, "eDP-1");
+        assert!(cur[2].is_minimized());
+        assert_eq!(cur[2].origin, Some(1));
+        assert_eq!(cur[2].ws_label(), "WS 1");
+
+        // AllWorkspaces includes both monitors' windows.
+        let all = build_entries(
+            Mode::Window,
+            SwitcherScope::AllWorkspaces,
+            true,
+            false,
+            1,
+            1,
+            "eDP-1",
+            &st,
+            &["win-1", "win-2", "win-4", "win-3"],
+        );
+        assert_eq!(
+            all.iter().map(|e| e.address.as_str()).collect::<Vec<_>>(),
+            ["win-1", "win-2", "win-4", "win-3"]
+        );
+        assert_eq!(all[2].monitor_name, "HDMI-A-1");
+
+        // Initial selection immediately highlights the 2nd MRU window (index 1) forward,
+        // and the last window backward (never the already-focused window at index 0).
+        let switcher = Switcher { entries: cur, ..Default::default() };
+        assert_eq!(switcher.initial(1, "win-1"), 1);
+        assert_eq!(switcher.initial(-1, "win-1"), 2);
     }
 }

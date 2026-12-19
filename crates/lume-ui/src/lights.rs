@@ -28,8 +28,10 @@
 //! it is this process's (its light was just pressed, but the focus may have
 //! moved since): one request over Hyprland's socket, on a thread of its own.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Subscription};
 use cosmic::{Element, widget};
@@ -161,9 +163,14 @@ pub fn view<'a, M: Clone + 'a>(state: State, dark: bool, on: impl Fn(Event) -> M
         .into()
 }
 
-/// Super+M's minimize: runs `MinimizeWindow` (Genie GPU animation via `lume-winanim`
-/// when available, else silent move to `special:min<its desktop>`).
+/// Super+M's minimize: on `lume-comp` sends `minimize_focused`; on Hyprland runs
+/// `MinimizeWindow` (Genie GPU animation via `lume-winanim` when available, else
+/// silent move to `special:min<its desktop>`).
 pub fn minimize() {
+    if let Some(sock) = lume_comp_socket() {
+        dispatch_lume_comp(sock, "minimize_focused");
+        return;
+    }
     on_own_window(|w| {
         w.desktop.map(|ws| {
             format!(
@@ -173,8 +180,13 @@ pub fn minimize() {
     });
 }
 
-/// The zoom light: Elastic maximize (`MaximizeToggle`) when defined, else Hyprland's maximized toggle.
+/// The zoom light: on `lume-comp` sends `toggle_maximize_focused`; on Hyprland
+/// runs Elastic maximize (`MaximizeToggle`) when defined, else Hyprland's maximized toggle.
 pub fn zoom() {
+    if let Some(sock) = lume_comp_socket() {
+        dispatch_lume_comp(sock, "toggle_maximize_focused");
+        return;
+    }
     on_own_window(|_| {
         Some(
             "function() if MaximizeToggle then MaximizeToggle() else hl.dispatch(hl.dsp.window.fullscreen({ mode = 1 })) end end".into(),
@@ -182,9 +194,13 @@ pub fn zoom() {
     });
 }
 
-/// The window-menu chevron (matching hyprbars' `⌄` button): opens `lume-bar`'s
-/// WindowMenu under the pointer for this window.
+/// The window-menu chevron (matching hyprbars' `⌄` button): on `lume-comp` sends
+/// `open_window_menu`; on Hyprland opens `lume-bar`'s WindowMenu under the pointer.
 pub fn window_menu() {
+    if let Some(sock) = lume_comp_socket() {
+        dispatch_lume_comp(sock, "open_window_menu");
+        return;
+    }
     on_own_window(|_| Some(r#"hl.dsp.global("lume:window-menu")"#.into()));
 }
 
@@ -284,6 +300,86 @@ fn on_own_window(what: impl FnOnce(&Active) -> Option<String> + Send + 'static) 
     });
 }
 
+const LUME_COMP_IO_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Locates the `lume-comp` IPC Unix socket when running under `lume-comp`:
+/// 1. `LUME_COMP_SOCK` or `LUME_COMP_SOCKET` if set and existing.
+/// 2. `None` if `HYPRLAND_INSTANCE_SIGNATURE` is set and non-empty.
+/// 3. `$XDG_RUNTIME_DIR/lume-comp.sock` if it exists.
+fn lume_comp_socket() -> Option<PathBuf> {
+    let sock = std::env::var("LUME_COMP_SOCK").ok();
+    let sock_alt = std::env::var("LUME_COMP_SOCKET").ok();
+    let hypr_sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    lume_comp_socket_with(
+        sock.as_deref(),
+        sock_alt.as_deref(),
+        hypr_sig.as_deref(),
+        runtime_dir.as_deref(),
+    )
+}
+
+fn lume_comp_socket_with(
+    lume_sock: Option<&str>,
+    lume_socket: Option<&str>,
+    hypr_sig: Option<&str>,
+    runtime_dir: Option<&str>,
+) -> Option<PathBuf> {
+    for explicit in [lume_sock, lume_socket].into_iter().flatten() {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    if hypr_sig.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    let rt = runtime_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/tmp");
+    let default_sock = PathBuf::from(rt).join("lume-comp.sock");
+    default_sock.exists().then_some(default_sock)
+}
+
+fn lume_comp_action_payload(action_type: &str) -> String {
+    format!("{{\"op\":\"action\",\"action\":{{\"type\":\"{action_type}\"}}}}\n")
+}
+
+fn send_lume_comp_action_at(path: &Path, action_type: &str) -> std::io::Result<()> {
+    let payload = lume_comp_action_payload(action_type);
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(LUME_COMP_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(LUME_COMP_IO_TIMEOUT))?;
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(());
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+        && v.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+    {
+        let msg = v.get("error").and_then(serde_json::Value::as_str).unwrap_or("unknown error");
+        return Err(std::io::Error::other(msg.to_string()));
+    }
+    Ok(())
+}
+
+fn dispatch_lume_comp(sock: PathBuf, action_type: &'static str) {
+    std::thread::spawn(move || {
+        if let Err(err) = send_lume_comp_action_at(&sock, action_type) {
+            log::warn!("lume-comp action `{action_type}` failed: {err}");
+        }
+    });
+}
+
 /// One request over Hyprland's socket, and its answer.
 fn hypr(req: &str) -> std::io::Result<String> {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
@@ -325,5 +421,90 @@ mod tests {
     fn the_lights_sit_where_hyprbars_put_them() {
         assert_eq!(LEFT, 19.0);
         assert_eq!(LEFT + 2.0 * PITCH + SIZE, crate::unified::LIGHTS_END);
+    }
+
+    #[test]
+    fn lume_comp_socket_detection_and_wire_actions() {
+        use std::os::unix::net::UnixListener;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lume-ui-lights-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("lume-comp.sock");
+        let custom = dir.join("custom.sock");
+        std::fs::write(&custom, b"").unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        // Precedence checks
+        assert_eq!(
+            lume_comp_socket_with(custom.to_str(), None, Some("hypr-sig"), dir.to_str()),
+            Some(custom.clone())
+        );
+        assert_eq!(
+            lume_comp_socket_with(None, custom.to_str(), Some("hypr-sig"), dir.to_str()),
+            Some(custom.clone())
+        );
+        assert_eq!(
+            lume_comp_socket_with(None, None, Some("hypr-sig"), dir.to_str()),
+            None
+        );
+        assert_eq!(
+            lume_comp_socket_with(None, None, None, dir.to_str()),
+            Some(sock.clone())
+        );
+
+        // Wire JSON payloads
+        assert_eq!(
+            lume_comp_action_payload("open_window_menu"),
+            "{\"op\":\"action\",\"action\":{\"type\":\"open_window_menu\"}}\n"
+        );
+        assert_eq!(
+            lume_comp_action_payload("minimize_focused"),
+            "{\"op\":\"action\",\"action\":{\"type\":\"minimize_focused\"}}\n"
+        );
+        assert_eq!(
+            lume_comp_action_payload("toggle_maximize_focused"),
+            "{\"op\":\"action\",\"action\":{\"type\":\"toggle_maximize_focused\"}}\n"
+        );
+
+        // Live Unix socket roundtrip for all three actions + error propagation
+        let srv = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            for i in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                received.push(line);
+                let resp = if i < 3 {
+                    "{\"ok\":true}\n"
+                } else {
+                    "{\"ok\":false,\"error\":\"no focused window\"}\n"
+                };
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            received
+        });
+
+        send_lume_comp_action_at(&sock, "open_window_menu").unwrap();
+        send_lume_comp_action_at(&sock, "minimize_focused").unwrap();
+        send_lume_comp_action_at(&sock, "toggle_maximize_focused").unwrap();
+        let err = send_lume_comp_action_at(&sock, "open_window_menu").unwrap_err();
+        assert!(err.to_string().contains("no focused window"), "got: {err}");
+
+        let got = srv.join().unwrap();
+        assert_eq!(
+            got,
+            vec![
+                "{\"op\":\"action\",\"action\":{\"type\":\"open_window_menu\"}}\n",
+                "{\"op\":\"action\",\"action\":{\"type\":\"minimize_focused\"}}\n",
+                "{\"op\":\"action\",\"action\":{\"type\":\"toggle_maximize_focused\"}}\n",
+                "{\"op\":\"action\",\"action\":{\"type\":\"open_window_menu\"}}\n",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

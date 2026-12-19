@@ -127,6 +127,21 @@ pub async fn dispatch(expr: &str) {
     }
 }
 
+/// Normalizes a window identifier for `lume-comp` IPC (`"win-2"`),
+/// trimming whitespace and stripping any accidental `"0x"` / `"0X"` prefix
+/// (matching `lume-comp`'s `LumeState::normalize_window_id`).
+pub fn normalize_lume_comp_id(address: &str) -> String {
+    let trimmed = address.trim();
+    if trimmed.is_empty() || trimmed == "0x0" || trimmed == "0X0" {
+        return String::new();
+    }
+    trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
 /// Focuses a workspace by number.
 pub async fn focus_workspace(id: i32) {
     if is_lume_comp() {
@@ -141,9 +156,11 @@ pub async fn focus_workspace(id: i32) {
 /// Focuses (and raises) a window by address ("0x..." or `lume-comp` window id).
 pub async fn focus_window(address: &str) {
     if is_lume_comp() {
-        if let Err(err) =
-            lume_wm::lume_comp::send_action(WmAction::FocusWindow { id: address.to_string() }).await
-        {
+        let id = normalize_lume_comp_id(address);
+        if id.is_empty() {
+            return;
+        }
+        if let Err(err) = lume_wm::lume_comp::send_action(WmAction::FocusWindow { id }).await {
             log::warn!("lume-comp focus_window({address}) failed: {err}");
         }
         return;
@@ -151,12 +168,96 @@ pub async fn focus_window(address: &str) {
     dispatch(&format!("hl.dsp.focus({{ window = \"address:{address}\" }})")).await;
 }
 
+/// Restores a minimized window on `lume-comp` (or moves it back on Hyprland).
+pub async fn restore_window(address: &str, workspace: i32) {
+    if is_lume_comp() {
+        let id = normalize_lume_comp_id(address);
+        if id.is_empty() {
+            return;
+        }
+        if let Err(err) = lume_wm::lume_comp::send_action(WmAction::RestoreWindow { id }).await {
+            log::warn!("lume-comp restore_window({address}) failed: {err}");
+        }
+        return;
+    }
+    let ws = workspace.max(1);
+    dispatch(&format!(
+        "hl.dsp.window.move({{ window = 'address:{address}', workspace = {ws}, follow = true }})"
+    ))
+    .await;
+}
+
+/// Activates a window from the window switcher: restores it first if minimized,
+/// then focuses and raises it (and switches workspace if needed).
+pub async fn activate_window(address: &str, minimized_origin: Option<i32>) {
+    if is_lume_comp() {
+        let id = normalize_lume_comp_id(address);
+        if id.is_empty() {
+            return;
+        }
+        if minimized_origin.is_some()
+            && let Err(err) = lume_wm::lume_comp::send_action(WmAction::RestoreWindow { id: id.clone() }).await
+        {
+            log::warn!("lume-comp restore_window({address}) failed: {err}");
+        }
+        if let Err(err) = lume_wm::lume_comp::send_action(WmAction::FocusWindow { id }).await {
+            log::warn!("lume-comp focus_window({address}) failed: {err}");
+        }
+        return;
+    }
+    let sel = format!("'address:{address}'");
+    let back = minimized_origin
+        .map(|n| format!("hl.dispatch(hl.dsp.window.move({{window={sel}, workspace={n}, follow=false}})) "))
+        .unwrap_or_default();
+    let body = format!(
+        "{back}hl.dispatch(hl.dsp.focus({{window={sel}}})) hl.dispatch(hl.dsp.window.alter_zorder({{mode='top', window={sel}}})) "
+    );
+    let cmd = format!("function() if WithoutWorkspaceAnim then WithoutWorkspaceAnim(function() {body}end) else {body}end end");
+    dispatch(&cmd).await;
+}
+
+/// Closes a window by address ("0x..." or `lume-comp` window id).
+pub async fn close_window(address: &str) {
+    if is_lume_comp() {
+        let id = normalize_lume_comp_id(address);
+        if id.is_empty() {
+            return;
+        }
+        if let Err(err) = lume_wm::lume_comp::send_action(WmAction::CloseWindow { id }).await {
+            log::warn!("lume-comp close_window({address}) failed: {err}");
+        }
+        return;
+    }
+    dispatch(&format!("hl.dsp.window.close({{ window = 'address:{address}' }})")).await;
+}
+
+/// Minimizes a window by address ("0x..." or `lume-comp` window id).
+pub async fn minimize_window(address: &str, workspace: i32) {
+    if is_lume_comp() {
+        let id = normalize_lume_comp_id(address);
+        if id.is_empty() {
+            return;
+        }
+        if let Err(err) = lume_wm::lume_comp::send_action(WmAction::MinimizeWindow { id }).await {
+            log::warn!("lume-comp minimize_window({address}) failed: {err}");
+        }
+        return;
+    }
+    let ws = workspace.max(1);
+    let sel = format!("'address:{address}'");
+    dispatch(&format!(
+        "function() if MinimizeWindow then MinimizeWindow({sel}) else hl.dispatch(hl.dsp.window.move({{window={sel}, workspace='special:min{ws}', follow=false}})) end end"
+    ))
+    .await;
+}
+
 /// Brings a window forward as the QML shell does: back from its minimized
 /// workspace (special:min<N>) when there, then focused and raised, in one
 /// dispatch (two would race on the socket).
 pub async fn raise_window(address: &str, workspace: &str) {
     if is_lume_comp() {
-        focus_window(address).await;
+        let origin = workspace.strip_prefix("special:min").and_then(|n| n.parse::<i32>().ok());
+        activate_window(address, origin).await;
         return;
     }
     dispatch(&format!("function() {} end", raise_lua(address, workspace))).await;
@@ -166,7 +267,8 @@ pub async fn raise_window(address: &str, workspace: &str) {
 /// says of warping: the dock's clicks.
 pub async fn raise_window_in_place(address: &str, workspace: &str) {
     if is_lume_comp() {
-        focus_window(address).await;
+        let origin = workspace.strip_prefix("special:min").and_then(|n| n.parse::<i32>().ok());
+        activate_window(address, origin).await;
         return;
     }
     dispatch(&in_place_lua(&raise_lua(address, workspace))).await;
@@ -526,7 +628,7 @@ pub fn state_from_wm(wm: &WmState) -> State {
                 id
             };
             let workspace = if w.minimized {
-                WorkspaceRef { id: 0, name: format!("special:min{}", w.workspace_id) }
+                WorkspaceRef { id: 0, name: format!("special:min{}", w.workspace_id.max(1)) }
             } else {
                 WorkspaceRef { id: w.workspace_id, name: ws_name(w.workspace_id) }
             };
@@ -618,6 +720,10 @@ pub fn parse_lua_dispatch(expr: &str) -> Option<WmAction> {
         && workspace > 0
     {
         let id = extract_window_address(trimmed).unwrap_or_default();
+        // Combined move-to-workspace + focus is the Hyprland restore-from-minimized pattern.
+        if trimmed.contains("hl.dsp.focus(") && !id.is_empty() {
+            return Some(WmAction::RestoreWindow { id });
+        }
         return Some(WmAction::MoveWindowToWorkspace { id, workspace });
     }
 
@@ -1003,5 +1109,14 @@ mod null_id_tests {
             parse_lua_dispatch(r#"function() if MinimizeWindow then MinimizeWindow("address:win-7") else hl.dispatch(hl.dsp.window.move({ workspace = "special:min3", follow = false, window = "address:win-7" })) end end"#),
             Some(WmAction::MinimizeWindow { id: "win-7".into() })
         );
+        assert_eq!(
+            parse_lua_dispatch(r#"function() hl.dispatch(hl.dsp.window.move({window='address:win-7', workspace=2, follow=false})) hl.dispatch(hl.dsp.focus({window='address:win-7'})) end"#),
+            Some(WmAction::RestoreWindow { id: "win-7".into() })
+        );
+        assert_eq!(normalize_lume_comp_id("win-7"), "win-7");
+        assert_eq!(normalize_lume_comp_id("0xwin-7"), "win-7");
+        assert_eq!(normalize_lume_comp_id("0X42"), "42");
+        assert_eq!(normalize_lume_comp_id("0x0"), "");
+        assert_eq!(normalize_lume_comp_id("  "), "");
     }
 }
