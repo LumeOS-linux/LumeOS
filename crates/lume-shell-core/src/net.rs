@@ -183,7 +183,12 @@ impl SignalFilter {
             Some(ProcLevel::Link(link)) => {
                 ((link as f64 * 100.0 / 70.0).round() as i32).clamp(0, 100) as u8
             }
-            None => nm_fallback,
+            None => {
+                // No live level any more: NM's `Strength` takes over, and its
+                // signals count again (`is_noise`).
+                self.dbm_avg = None;
+                nm_fallback
+            }
         }
     }
 }
@@ -198,16 +203,83 @@ struct Dev {
     gw: String,
 }
 
-async fn default_routes() -> (String, bool) {
-    let out = Command::new("ip").args(["-4", "route", "show", "default"]).stdin(Stdio::null()).output().await;
-    let Ok(out) = out else { return (String::new(), false) };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let lines: Vec<Vec<&str>> = text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split_whitespace().collect()).collect();
-    let after = |t: &Vec<&str>, k: &str| t.iter().position(|w| *w == k).and_then(|i| t.get(i + 1)).map(|s| s.to_string());
-    let Some(first) = lines.first() else { return (String::new(), false) };
-    let metric = |t: &Vec<&str>| after(t, "metric").and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
-    let tie = lines.len() > 1 && metric(&lines[0]) == metric(&lines[1]);
-    (after(first, "dev").unwrap_or_default(), tie)
+const PROC_ROUTE: &str = "/proc/net/route";
+/// Route flags from `linux/route.h`.
+const RTF_UP: u32 = 0x1;
+const RTF_REJECT: u32 = 0x200;
+
+/// Interface of the IPv4 default route and whether the best two tie on their
+/// metric, from the text of `/proc/net/route` (the kernel's main table: what
+/// `ip -4 route show default` prints, without a process for it).
+fn parse_proc_route(text: &str) -> (String, bool) {
+    let mut routes: Vec<(u32, &str)> = Vec::new();
+    for line in text.lines().skip(1) {
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let [iface, "00000000", _, flags, _, _, metric, "00000000", ..] = f[..] else { continue };
+        let flags = u32::from_str_radix(flags, 16).unwrap_or(0);
+        if flags & RTF_UP == 0 {
+            continue;
+        }
+        // An unreachable/blackhole default goes through no interface ("*").
+        let iface = if flags & RTF_REJECT != 0 { "" } else { iface };
+        routes.push((metric.parse().unwrap_or(0), iface));
+    }
+    // Stable: equal metrics keep the kernel's order, whose first one wins.
+    routes.sort_by_key(|(metric, _)| *metric);
+    let Some((metric, iface)) = routes.first() else { return (String::new(), false) };
+    let tie = routes.get(1).is_some_and(|(second, _)| second == metric);
+    ((*iface).to_string(), tie)
+}
+
+/// Reading procfs never waits on a device, so it stays on the async thread.
+pub(crate) fn default_routes() -> (String, bool) {
+    parse_proc_route(&std::fs::read_to_string(PROC_ROUTE).unwrap_or_default())
+}
+
+/// True for the NetworkManager signals that cannot change what [`read`]
+/// returns. While Wi-Fi is up these are nearly all of them: the neighbours'
+/// access points coming, going and changing strength, and the link's bitrate.
+/// Anything not recognised counts as a change.
+///
+/// `strength_matters`: the kernel gives no dBm for this link, so the shown
+/// signal comes from the access point's `Strength`.
+pub(crate) fn is_noise(msg: &zbus::Message, strength_matters: bool) -> bool {
+    const AP_PREFIX: &str = "/org/freedesktop/NetworkManager/AccessPoint/";
+    let header = msg.header();
+    let (Some(path), Some(iface), Some(member)) = (header.path(), header.interface(), header.member()) else {
+        return false;
+    };
+    match (iface.as_str(), member.as_str()) {
+        (NM_WIRELESS, "AccessPointAdded" | "AccessPointRemoved") => true,
+        ("org.freedesktop.DBus.ObjectManager", "InterfacesAdded") => msg
+            .body()
+            .deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>)>()
+            .is_ok_and(|(object, _)| object.as_str().starts_with(AP_PREFIX)),
+        ("org.freedesktop.DBus.ObjectManager", "InterfacesRemoved") => msg
+            .body()
+            .deserialize::<(OwnedObjectPath, Vec<String>)>()
+            .is_ok_and(|(object, _)| object.as_str().starts_with(AP_PREFIX)),
+        (DBUS_PROPS, "PropertiesChanged") => {
+            if path.as_str().starts_with(AP_PREFIX) {
+                return !strength_matters;
+            }
+            let body = msg.body();
+            let Ok((changed_iface, changed, invalidated)) =
+                body.deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+            else {
+                return false;
+            };
+            let quiet: &[&str] = match changed_iface.as_str() {
+                NM_WIRELESS => &["AccessPoints", "Bitrate", "LastScan"],
+                NM_DEVICE => &["AvailableConnections"],
+                "org.freedesktop.NetworkManager.Device.Statistics" => return true,
+                _ => return false,
+            };
+            changed.keys().chain(&invalidated).all(|k| quiet.contains(&k.as_str()))
+        }
+        _ => false,
+    }
 }
 
 /// Returns `(state, nm_cached_signal)` from NetworkManager.
@@ -264,7 +336,7 @@ async fn read(conn: &zbus::Connection) -> (State, u8) {
             state.vpns.push(dbus::s(&a, "Id"));
         }
     }
-    let (default, tie) = default_routes().await;
+    let (default, tie) = default_routes();
     state.tie = tie;
     let is = |d: &Option<Dev>| d.as_ref().is_some_and(|d| d.iface == default);
     state.path = if default.is_empty() {
@@ -338,20 +410,24 @@ pub fn spawn() -> watch::Receiver<State> {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             };
+            // Subscribe before the first read: no change slips in between.
+            let changes = Changes::new(&conn, NM, Duration::from_millis(150)).await;
             sync_from_nm(&conn, &mut current, &mut nm_signal, &mut filter, &tx).await;
-            let Some(mut changes) = Changes::new(&conn, NM, Duration::from_millis(150)).await else {
+            let Some(mut changes) = changes else {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             };
             let mut poll_at = (current.wifi_connected && !current.wifi_iface.is_empty())
                 .then(|| tokio::time::Instant::now() + WIRELESS_POLL);
-            // NetworkManager signals every change; the route table settles a
-            // moment after the device does: read again shortly after. While
+            // NetworkManager signals every change (and much that is none, see
+            // `is_noise`); the route table settles a moment after the device
+            // does: read again shortly after. While
             // connected to Wi-Fi, poll `/proc/net/wireless` every 2 s without
             // forking and publish only when the bar band changes.
             loop {
+                let strength_matters = filter.dbm_avg.is_none();
                 tokio::select! {
-                    ev = changes.next() => {
+                    ev = changes.next_where(|msg| !is_noise(msg, strength_matters)) => {
                         if ev.is_none() {
                             break;
                         }
@@ -783,6 +859,93 @@ Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
         let mut f = SignalFilter::default();
         assert_eq!(f.sample(Some(sentinel), "wlan0", 77), 77);
         assert_eq!(f.sample(Some(sample), "wlan0", 50), 100);
+    }
+
+    const ROUTE_HEADER: &str =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+
+    #[test]
+    fn proc_route_finds_winner_and_tie() {
+        let parse = |rows: &str| parse_proc_route(&format!("{ROUTE_HEADER}{rows}"));
+        assert_eq!(parse_proc_route(""), (String::new(), false));
+        // Routes to a network are not the default one.
+        let docker = "docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+        assert_eq!(parse(docker), (String::new(), false));
+        let wifi = "wlan0\t00000000\tB42FBD0A\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+        let cable = "enp4s0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        let phone = "enp4s0f3u2\t00000000\t016433C6\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        assert_eq!(parse(&format!("{wifi}{docker}")), ("wlan0".into(), false));
+        assert_eq!(parse(&format!("{wifi}{cable}")), ("enp4s0".into(), false));
+        assert_eq!(parse(&format!("{cable}{phone}{wifi}")), ("enp4s0".into(), true));
+        // An unreachable default has no interface; a route that is down is none.
+        let reject = "*\t00000000\t00000000\t0201\t0\t0\t50\t00000000\t0\t0\t0\n";
+        assert_eq!(parse(&format!("{reject}{wifi}")), (String::new(), false));
+        let down = "enp4s0\t00000000\t0100000A\t0002\t0\t0\t100\t00000000\t0\t0\t0\n";
+        assert_eq!(parse(&format!("{down}{wifi}")), ("wlan0".into(), false));
+    }
+
+    fn signal<B: serde::Serialize + zbus::zvariant::DynamicType>(
+        path: &str,
+        iface: &str,
+        member: &str,
+        body: &B,
+    ) -> zbus::Message {
+        zbus::Message::signal(path, iface, member).unwrap().build(body).unwrap()
+    }
+
+    fn changed(path: &str, iface: &str, keys: &[&str]) -> zbus::Message {
+        let props: HashMap<&str, Value<'_>> = keys.iter().map(|k| (*k, Value::from(1u32))).collect();
+        signal(path, DBUS_PROPS, "PropertiesChanged", &(iface, props, Vec::<String>::new()))
+    }
+
+    #[test]
+    fn neighbour_access_points_are_noise_but_link_changes_are_not() {
+        let device = "/org/freedesktop/NetworkManager/Devices/3";
+        let ap = "/org/freedesktop/NetworkManager/AccessPoint/17";
+        for noise in [
+            changed(device, NM_WIRELESS, &["Bitrate"]),
+            changed(device, NM_WIRELESS, &["AccessPoints", "LastScan"]),
+            changed(device, NM_DEVICE, &["AvailableConnections"]),
+            changed(device, "org.freedesktop.NetworkManager.Device.Statistics", &["TxBytes"]),
+            signal(device, NM_WIRELESS, "AccessPointRemoved", &OwnedObjectPath::try_from(ap).unwrap()),
+            signal(
+                "/org/freedesktop",
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesRemoved",
+                &(OwnedObjectPath::try_from(ap).unwrap(), vec![NM_AP]),
+            ),
+        ] {
+            assert!(is_noise(&noise, true), "{noise:?}");
+        }
+        for change in [
+            changed(device, NM_WIRELESS, &["Bitrate", "ActiveAccessPoint"]),
+            changed(device, NM_DEVICE, &["State", "StateReason"]),
+            changed(device, NM_DEVICE, &["Ip4Config", "AvailableConnections"]),
+            changed(NM_PATH, NM, &["ActiveConnections"]),
+            changed(NM_PATH, NM, &["WirelessEnabled"]),
+            signal(device, NM_DEVICE, "StateChanged", &(100u32, 90u32, 0u32)),
+            signal(
+                "/org/freedesktop",
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesRemoved",
+                &(OwnedObjectPath::try_from(device).unwrap(), vec![NM_DEVICE]),
+            ),
+        ] {
+            assert!(!is_noise(&change, false), "{change:?}");
+        }
+        // The strength of an access point only counts without a kernel level.
+        let strength = changed(ap, NM_AP, &["Strength"]);
+        assert!(is_noise(&strength, false));
+        assert!(!is_noise(&strength, true));
+    }
+
+    #[test]
+    fn losing_the_kernel_level_falls_back_to_strength() {
+        let mut f = SignalFilter::default();
+        f.sample(Some(" wlan0: 0000 70. -50. -256 0 0 0 0 0 0\n"), "wlan0", 0);
+        assert!(f.dbm_avg.is_some());
+        assert_eq!(f.sample(Some(" wlan0: 0000 70. -256 -256 0 0 0 0 0 0\n"), "wlan0", 42), 42);
+        assert!(f.dbm_avg.is_none());
     }
 
     #[test]
