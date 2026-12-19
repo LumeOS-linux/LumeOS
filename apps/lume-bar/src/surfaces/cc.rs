@@ -51,7 +51,6 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Length, Padding, Point, Subscription, Vector, event, keyboard, mouse,
-    window,
 };
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_settings_core::store::{self, Store};

@@ -270,6 +270,10 @@ impl Motion {
     fn running_at(&self, now: Instant) -> bool {
         self.progress_at(now) < 1.0
     }
+
+    fn running(&self) -> bool {
+        self.running_at(Instant::now())
+    }
 }
 
 /// A player as last announced (or first seen), and the change waiting.

@@ -24,7 +24,7 @@ use cosmic::iced::event::{self, Event as IcedEvent};
 use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
-use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, Padding, Subscription, window};
+use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, Padding, Subscription};
 use cosmic::widget::{self, container, mouse_area};
 use lume_ui::shell::edge_fade::edge_fade_strength;
 use lume_ui::shell::fast_wheel::{Viewport, fast_wheel};
@@ -688,7 +688,7 @@ impl Clipboard {
             let mat = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.05) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
             let line = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
             let inner: Element<'a, Msg> = match self.image_handle(it) {
-                Some(h) => widget::image(h.clone())
+                Some(handle) => widget::image(handle.clone())
                     .width(w)
                     .height(h)
                     .content_fit(if info.w > 0 { ContentFit::Fill } else { ContentFit::Contain })

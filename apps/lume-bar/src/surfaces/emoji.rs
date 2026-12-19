@@ -17,7 +17,7 @@ use cosmic::iced::event::{self, Event as IcedEvent};
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
 use cosmic::iced::widget::text::LineHeight;
-use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Padding, Subscription, font::Weight, window};
+use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Padding, Subscription, font::Weight};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_ui::shell::fast_wheel::{Viewport, fast_wheel};
 use serde::{Deserialize, Serialize};
