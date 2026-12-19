@@ -42,6 +42,7 @@ static void buf_release(void *d, struct wl_buffer *b) {
 static const struct wl_buffer_listener bl = {buf_release};
 
 static void paint(void) {
+  if (getenv("CHANGE_CONTENT") || getenv("MUDA")) color_rgb ^= 0x00ff00u;
   size_t sz = (size_t)W * H * 4;
   int fd = memfd_create("win", 0);
   if (fd < 0 || ftruncate(fd, (off_t)sz) != 0) exit(1);

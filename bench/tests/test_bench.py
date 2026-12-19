@@ -15,6 +15,7 @@ BENCH_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BENCH_DIR))
 sys.path.insert(0, str(BENCH_DIR / "vm"))
 
+from lib.leak import compute_vram_budget_bytes, evaluate_leak  # noqa: E402
 from lib.stats import compare_runs, format_compare_table  # noqa: E402
 from vm_harness import parse_frame_log  # noqa: E402
 
@@ -375,6 +376,75 @@ class FreezeRecorderTests(unittest.TestCase):
             finally:
                 conflict.terminate()
                 conflict.wait(timeout=3)
+
+
+class LeakGateTests(unittest.TestCase):
+    def test_vram_budget_matches_plano_formula(self):
+        # Gabriel's screens: 1920x1200 + 3840x2160 -> 4 * (9.216M + 33.1776M) + 40 MiB ~= 201.7 MiB
+        outs = [
+            {"name": "Virtual-2", "width": 1920, "height": 1200},
+            {"name": "Virtual-1", "width": 3840, "height": 2160},
+        ]
+        budget = compute_vram_budget_bytes(outs)
+        expected = 4 * (1920 * 1200 * 4 + 3840 * 2160 * 4) + 40 * 1024 * 1024
+        self.assertEqual(budget, expected)
+
+    def test_virtio_texture_leak_fails_comp_junto3_and_passes_comp_vaza1(self):
+        outs = [{"name": "Virtual-1", "width": 3840, "height": 2160}]
+        bad_raw = {
+            "drm_vram_available": False,
+            "virtio_textures_available": True,
+            "before": {"comp_rss_mb": 120.0, "bar_rss_mb": 80.0, "live_textures_delta": 0},
+            "at_50_resizes": {"comp_rss_mb": 125.0, "bar_rss_mb": 80.0, "live_textures_delta": 102},
+            "at_100_resizes": {"comp_rss_mb": 130.0, "bar_rss_mb": 80.0, "live_textures_delta": 201},
+            "blocks": [
+                {"live_textures_delta": 67},
+                {"live_textures_delta": 134},
+                {"live_textures_delta": 201},
+            ],
+            "after_idle_2s": {"comp_rss_mb": 128.0, "bar_rss_mb": 81.0, "live_textures_delta": 201},
+        }
+        ev_bad = evaluate_leak(bad_raw, outs)
+        self.assertFalse(ev_bad["passed"])
+        self.assertEqual(ev_bad["verdict"], "fail")
+        self.assertEqual(ev_bad["gpu_memory_method"], "virtio_gpu_live_textures")
+
+        good_raw = {
+            "drm_vram_available": False,
+            "virtio_textures_available": True,
+            "before": {"comp_rss_mb": 120.0, "bar_rss_mb": 80.0, "live_textures_delta": 0},
+            "at_50_resizes": {"comp_rss_mb": 123.0, "bar_rss_mb": 81.0, "live_textures_delta": 14},
+            "at_100_resizes": {"comp_rss_mb": 124.0, "bar_rss_mb": 81.0, "live_textures_delta": 14},
+            "blocks": [
+                {"live_textures_delta": 14},
+                {"live_textures_delta": 15},
+                {"live_textures_delta": 14},
+            ],
+            "after_idle_2s": {"comp_rss_mb": 123.0, "bar_rss_mb": 81.0, "live_textures_delta": 12},
+        }
+        ev_good = evaluate_leak(good_raw, outs)
+        self.assertTrue(ev_good["passed"], ev_good["reasons"])
+        self.assertEqual(ev_good["verdict"], "pass")
+
+    def test_drm_vram_budget_exceeded_fails(self):
+        outs = [{"name": "Virtual-1", "width": 1280, "height": 800}]  # budget ~ 55.6 MiB
+        mib = 1024 * 1024
+        over_raw = {
+            "drm_vram_available": True,
+            "virtio_textures_available": False,
+            "before": {"comp_rss_mb": 100.0, "bar_rss_mb": 60.0, "comp_only_vram_bytes": 40 * mib},
+            "at_50_resizes": {"comp_rss_mb": 102.0, "bar_rss_mb": 60.0, "comp_only_vram_bytes": 60 * mib},
+            "at_100_resizes": {"comp_rss_mb": 104.0, "bar_rss_mb": 60.0, "comp_only_vram_bytes": 90 * mib},
+            "blocks": [
+                {"comp_only_vram_bytes": 50 * mib},
+                {"comp_only_vram_bytes": 70 * mib},
+                {"comp_only_vram_bytes": 90 * mib},
+            ],
+            "after_idle_2s": {"comp_rss_mb": 102.0, "bar_rss_mb": 60.0, "comp_only_vram_bytes": 80 * mib},
+        }
+        ev = evaluate_leak(over_raw, outs)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["gpu_memory_method"], "drm_fdinfo_vram")
 
 
 if __name__ == "__main__":

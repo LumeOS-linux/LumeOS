@@ -12,10 +12,18 @@ bench/run <lume-bar-bin> <lume-comp-bin> [--launcher <bin>] [--out run.json] [--
 
 Acquires the shared VM lock (`/tmp/lume-vm.lock`, compatible with `vm.sh`), configures the VM with Gabriel's dual screens (**1920x1200 @ scale 1.0** + **3840x2160 @ scale 1.5**), runs 9 scenes, and always restores the VM on exit:
 
-- `dock` · `island` · `popover` · `launcher` (open + fast scroll) · `tiling` · `drag` · `resize_fast` · `resize_chromium` · `workspace_switch`
+- `dock` · `island` · `popover` · `launcher` (open + fast scroll) · `tiling` · `drag` · `resize_fast` · `resize_chromium` · `workspace_switch` · `leak`
 
-Each scene emits a JSON object (and `<out-dir>/<scene>.json` with `--out-dir`) containing:
+Each result records the local timestamp and VM CPU count/affinity (`vm_meta`) so runs across VM configuration changes are never mixed. Each fluidity scene emits a JSON object (and `<out-dir>/<scene>.json` with `--out-dir`) containing:
 `frames`, `late_frames`, `worst_frame_ms`, `cpu_ms_per_frame` (per process + `total`), `jitter` (`mean_px`, `p95_px`, `max_px`, `reversals`), `input_to_first_frame_ms`, and `fill_color_pixels` (`max_frame_px`, `total_px`, `frames_with_fill`).
+
+### Memory & GPU-texture leak gate (`bench/leak`)
+
+```bash
+bench/leak <lume-bar-bin> <lume-comp-bin> [--out leak.json]
+```
+
+Runs 100 tiling resizes with changing window content (checkpoints at 33/50/66/100), 30 minimize/restore cycles, 30 window open/close cycles, and 30 popover cycles, then waits 2.5 s idle with all test windows closed. Checks compositor-only VRAM (`drm-total-vram - drm-shared-vram <= 4 * screens_bytes + 40 MiB`) via `/proc/<pid>/fdinfo`, falling back to kernel `virtio_gpu_cmd_queue` live textures when the VM does not expose DRM VRAM counters (explicitly noted in the result), plus `VmRSS` for `lume-comp` and `lume-bar`. Exits `0` on pass, `1` on leak/growth.
 
 ## 2. Compare two versions (`bench/compare`)
 

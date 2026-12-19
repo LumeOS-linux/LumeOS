@@ -12,6 +12,8 @@ import math
 import statistics
 from dataclasses import dataclass
 
+from .leak import evaluate_leak
+
 
 @dataclass(frozen=True)
 class MetricRule:
@@ -227,6 +229,52 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
             }
             continue
 
+        if scene == "leak":
+            # Leak scene is an absolute pass/fail memory gate evaluated per run.
+            base_evals = [
+                evaluate_leak(s["leak_raw"], rb.get("outputs", []), panics=rb.get("panics"))
+                for s, rb in zip(base_present, paired_base)
+                if isinstance(s.get("leak_raw"), dict)
+            ]
+            new_evals = [
+                evaluate_leak(s["leak_raw"], rn.get("outputs", []), panics=rn.get("panics"))
+                for s, rn in zip(new_present, paired_new)
+                if isinstance(s.get("leak_raw"), dict)
+            ]
+            if len(base_evals) != repeats or len(new_evals) != repeats:
+                verdict = "no_data"
+                no_data_scenes.append(scene)
+                reason = "missing_leak_raw"
+            elif any(e["verdict"] == "no_data" for e in base_evals + new_evals):
+                verdict = "no_data"
+                no_data_scenes.append(scene)
+                reason = "gpu_memory_counter_unavailable"
+            else:
+                base_ok = all(e["passed"] for e in base_evals)
+                new_ok = all(e["passed"] for e in new_evals)
+                if not new_ok:
+                    verdict = "worse"
+                    worse_scenes.append(scene)
+                    reason = "; ".join(new_evals[-1]["reasons"])
+                elif not base_ok and new_ok:
+                    verdict = "better"
+                    better_scenes.append(scene)
+                    reason = "leak fixed"
+                else:
+                    verdict = "same"
+                    reason = "both pass leak gate"
+            scenes_out[scene] = {
+                "verdict": verdict,
+                "reason": reason,
+                "worse_metrics": [reason] if verdict == "worse" else [],
+                "no_data_metrics": [reason] if verdict == "no_data" else [],
+                "better_metrics": [reason] if verdict == "better" else [],
+                "metrics": [],
+                "base_leak": base_evals[-1] if base_evals else None,
+                "new_leak": new_evals[-1] if new_evals else None,
+            }
+            continue
+
         sources_ok, source_reason = _check_frame_stats_sources(base_present, new_present)
 
         metric_reports = []
@@ -291,9 +339,16 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
     # Only `same` and `better` pass the gate; `worse` and `no_data` both fail.
     passed = overall in ("same", "better")
 
+    vm_meta = None
+    for r in paired_new + paired_base:
+        if r.get("vm_meta"):
+            vm_meta = r["vm_meta"]
+            break
+
     return {
         "schema_version": 2,
         "repeats": repeats,
+        "vm_meta": vm_meta,
         "overall": overall,
         "passed": passed,
         "panics": {"base": base_panics, "new": new_panics, "regression": panic_regression},

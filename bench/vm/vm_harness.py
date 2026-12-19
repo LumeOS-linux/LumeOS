@@ -16,6 +16,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -25,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-ALL_SCENES = [
+PERF_SCENES = [
     "dock",
     "island",
     "popover",
@@ -36,6 +37,8 @@ ALL_SCENES = [
     "resize_chromium",
     "workspace_switch",
 ]
+
+ALL_SCENES = PERF_SCENES + ["leak"]
 
 GABRIEL_OUTPUTS_RON = """(
     config: {
@@ -114,6 +117,77 @@ def find_pids_canonical(aliases: dict[str, str], extra: set[str]) -> dict[str, s
         if canon and canon in out:
             out[canon].add(pid)
     return out
+
+
+def read_vm_rss_mb(pid: int) -> float:
+    """Read process VmRSS in MiB from /proc/<pid>/status."""
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                kb = int(line.split()[1])
+                return kb / 1024.0
+    except (OSError, IndexError, ValueError):
+        pass
+    return 0.0
+
+
+def _parse_drm_size_bytes(val: str) -> int:
+    parts = val.strip().split()
+    if not parts:
+        return 0
+    num = float(parts[0])
+    unit = parts[1].lower() if len(parts) > 1 else "b"
+    if unit.startswith("k"):
+        return int(num * 1024)
+    if unit.startswith("m"):
+        return int(num * 1024 * 1024)
+    if unit.startswith("g"):
+        return int(num * 1024 * 1024 * 1024)
+    return int(num)
+
+
+def read_drm_fdinfo_vram(pid: int) -> dict:
+    """Read deduplicated DRM VRAM counters from /proc/<pid>/fdinfo/*."""
+    clients: dict[str, dict[str, int]] = {}
+    fdinfo_dir = f"/proc/{pid}/fdinfo"
+    try:
+        entries = os.listdir(fdinfo_dir)
+    except OSError:
+        return {"available": False, "total_vram_bytes": 0, "shared_vram_bytes": 0, "comp_only_vram_bytes": 0}
+    for name in entries:
+        try:
+            txt = Path(f"{fdinfo_dir}/{name}").read_text(errors="replace")
+        except OSError:
+            continue
+        if "drm-total-vram" not in txt and "drm-memory-vram" not in txt:
+            continue
+        cid = name
+        tot = 0
+        shared = 0
+        has_vram = False
+        for line in txt.splitlines():
+            if line.startswith("drm-client-id:"):
+                cid = line.split(":", 1)[1].strip()
+            elif line.startswith("drm-total-vram:"):
+                tot = _parse_drm_size_bytes(line.split(":", 1)[1])
+                has_vram = True
+            elif line.startswith("drm-memory-vram:") and not has_vram:
+                tot = _parse_drm_size_bytes(line.split(":", 1)[1])
+                has_vram = True
+            elif line.startswith("drm-shared-vram:"):
+                shared = _parse_drm_size_bytes(line.split(":", 1)[1])
+        if has_vram:
+            clients[cid] = {"total": tot, "shared": shared}
+    if not clients:
+        return {"available": False, "total_vram_bytes": 0, "shared_vram_bytes": 0, "comp_only_vram_bytes": 0}
+    total_b = sum(c["total"] for c in clients.values())
+    shared_b = sum(c["shared"] for c in clients.values())
+    return {
+        "available": True,
+        "total_vram_bytes": total_b,
+        "shared_vram_bytes": shared_b,
+        "comp_only_vram_bytes": max(0, total_b - shared_b),
+    }
 
 
 def read_proc_cpu_ms(pid: int) -> float:
@@ -339,7 +413,7 @@ class VmHarness:
         self.bar_bin = args.bar
         self.comp_bin = args.comp
         self.launcher_bin = args.launcher or str(Path.home() / ".local/bin/lume-launcher-ui")
-        self.scenes = args.scenes.split(",") if args.scenes else list(ALL_SCENES)
+        self.scenes = args.scenes.split(",") if args.scenes else list(PERF_SCENES)
         self.backup_dir = self.work_dir / "backup"
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         self.env: dict[str, str] = {}
@@ -701,10 +775,22 @@ class VmHarness:
         subprocess.run(["sudo", "systemctl", "restart", "getty@tty1.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1.8)
 
-    def spawn_window(self, color_hex: str, delay_ms: int, title: str, w: int = 520, h: int = 380) -> subprocess.Popen:
+    def spawn_window(
+        self,
+        color_hex: str,
+        delay_ms: int,
+        title: str,
+        w: int = 520,
+        h: int = 380,
+        change_content: bool = False,
+    ) -> subprocess.Popen:
+        env = self.wayland_env()
+        if change_content:
+            env["CHANGE_CONTENT"] = "1"
+            env["MUDA"] = "1"
         return subprocess.Popen(
             [str(self.work_dir / "window"), color_hex, str(delay_ms), title, str(w), str(h)],
-            env=self.wayland_env(),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1179,6 +1265,210 @@ class VmHarness:
         self.kill_test_apps()
         return res
 
+    def scene_leak(self) -> dict:
+        """Memory & GPU-texture leak gate scene (modeled on F2's vaza.sh + PLANO.md budget)."""
+        self.ensure_focus_virtual1()
+        self.kill_test_apps()
+        time.sleep(0.6)
+
+        pids_map = find_pids_canonical(self.comm_aliases, set())
+        comp_pids = sorted(pids_map.get("lume-comp", set()))
+        bar_pids = sorted(pids_map.get("lume-bar", set()))
+        comp_pid = comp_pids[0] if comp_pids else 0
+        bar_pid = bar_pids[0] if bar_pids else 0
+
+        tr_dir = "/sys/kernel/tracing/events/virtio_gpu/virtio_gpu_cmd_queue"
+        hist_expr = "hist:key=type,common_pid:size=4096"
+
+        def sudo_sh(cmd: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["sudo", "-n", "sh", "-c", cmd], capture_output=True, text=True)
+
+        # Reset and arm virtio_gpu kernel histogram (same counters as F2 vaza.py).
+        sudo_sh(f"echo '!{hist_expr}' > {tr_dir}/trigger 2>/dev/null || true")
+        arm_res = sudo_sh(f"echo '{hist_expr}' > {tr_dir}/trigger")
+        virtio_available = arm_res.returncode == 0
+        time.sleep(0.2)
+
+        def read_virtio_textures() -> dict:
+            if not virtio_available:
+                return {"available": False}
+            out = sudo_sh(f"cat {tr_dir}/hist").stdout
+            created = 0
+            destroyed = 0
+            comp_created = 0
+            by_type: dict[str, int] = {}
+            for ty_s, pid_s, cnt_s in re.findall(r"type:\s*(\d+),\s*common_pid:\s*(\d+)\s*\}\s*hitcount:\s*(\d+)", out):
+                ty, cnt = int(ty_s), int(cnt_s)
+                if ty in (0x101, 0x102, 0x204, 0x10C):
+                    by_type[hex(ty)] = by_type.get(hex(ty), 0) + cnt
+                if ty == 0x102:
+                    destroyed += cnt
+                elif ty in (0x101, 0x204, 0x10C):
+                    created += cnt
+                    if comp_pid:
+                        try:
+                            for line in Path(f"/proc/{pid_s}/status").read_text().splitlines():
+                                if line.startswith("Tgid:") and int(line.split()[1]) == comp_pid:
+                                    comp_created += cnt
+                                    break
+                        except OSError:
+                            pass
+            return {
+                "available": True,
+                "created": created,
+                "destroyed": destroyed,
+                "comp_created": comp_created,
+                "live_textures_delta": created - destroyed,
+                "by_type": by_type,
+            }
+
+        def take_mem_snapshot() -> dict:
+            comp_rss = sum(read_vm_rss_mb(p) for p in comp_pids)
+            bar_rss = sum(read_vm_rss_mb(p) for p in bar_pids)
+            comp_vram = read_drm_fdinfo_vram(comp_pid) if comp_pid else {"available": False, "comp_only_vram_bytes": 0}
+            bar_vram = read_drm_fdinfo_vram(bar_pid) if bar_pid else {"available": False, "comp_only_vram_bytes": 0}
+            vtex = read_virtio_textures()
+            return {
+                "comp_rss_mb": round(comp_rss, 2),
+                "bar_rss_mb": round(bar_rss, 2),
+                "comp_only_vram_bytes": comp_vram.get("comp_only_vram_bytes", 0),
+                "comp_total_vram_bytes": comp_vram.get("total_vram_bytes", 0),
+                "comp_shared_vram_bytes": comp_vram.get("shared_vram_bytes", 0),
+                "bar_vram_bytes": bar_vram.get("comp_only_vram_bytes", 0),
+                "drm_vram_available": comp_vram.get("available", False),
+                "live_textures_delta": vtex.get("live_textures_delta") if vtex.get("available") else None,
+                "virtio_created": vtex.get("created"),
+                "virtio_destroyed": vtex.get("destroyed"),
+                "virtio_comp_created": vtex.get("comp_created"),
+            }
+
+        t_start = time.monotonic()
+        before = take_mem_snapshot()
+        cp33 = cp50 = cp66 = cp100 = {}
+        after_min = after_open = after_pop = after_idle = {}
+        seen_sizes: set[tuple[int, int]] = set()
+        qa = qb = qm = None
+
+        try:
+            # --- 1. 100 tiling resizes with changing content (window A changes color every size) ---
+            qa = self.spawn_window("ff0000", 0, "la", 520, 380, change_content=True)
+            wa = self.wait_window("bench.la", timeout=5.0)
+            if not wa:
+                raise RuntimeError("leak window A failed to appear")
+            time.sleep(0.35)
+            if wa.get("floating", True):
+                self.ipc({"op": "action", "action": {"type": "toggle_float", "id": wa["id"]}})
+                time.sleep(0.45)
+
+            qb = self.spawn_window("0000ff", 0, "lb", 520, 380, change_content=True)
+            wb = self.wait_window("bench.lb", timeout=5.0)
+            if not wb:
+                raise RuntimeError("leak window B failed to appear")
+            time.sleep(0.45)
+
+            for i in range(1, 101):
+                self.ipc({"op": "action", "action": {"type": "toggle_float", "id": wb["id"]}})
+                time.sleep(0.25)
+                if i in (1, 2, 49, 50, 99, 100):
+                    cur_a = self.wait_window("bench.la", timeout=1.5)
+                    if cur_a:
+                        seen_sizes.add((int(cur_a["width"]), int(cur_a["height"])))
+                if i == 33:
+                    cp33 = take_mem_snapshot()
+                elif i == 50:
+                    cp50 = take_mem_snapshot()
+                elif i == 66:
+                    cp66 = take_mem_snapshot()
+                elif i == 100:
+                    cp100 = take_mem_snapshot()
+
+            # Close A and B cleanly.
+            self.ipc({"op": "action", "action": {"type": "close_window", "id": wb["id"]}})
+            self.ipc({"op": "action", "action": {"type": "close_window", "id": wa["id"]}})
+            time.sleep(0.4)
+            for p in (qa, qb):
+                if p and p.poll() is None:
+                    p.kill()
+            qa = qb = None
+            time.sleep(0.3)
+
+            # --- 2. 30 minimize and restore cycles ---
+            qm = self.spawn_window("00ff00", 0, "lm", 520, 380, change_content=True)
+            wm = self.wait_window("bench.lm", timeout=5.0)
+            if not wm:
+                raise RuntimeError("leak minimize window failed to appear")
+            time.sleep(0.3)
+            for _ in range(30):
+                self.ipc({"op": "action", "action": {"type": "minimize_window", "id": wm["id"]}})
+                time.sleep(0.10)
+                self.ipc({"op": "action", "action": {"type": "restore_window", "id": wm["id"]}})
+                time.sleep(0.12)
+            self.ipc({"op": "action", "action": {"type": "close_window", "id": wm["id"]}})
+            time.sleep(0.3)
+            if qm.poll() is None:
+                qm.kill()
+            qm = None
+            after_min = take_mem_snapshot()
+
+            # --- 3. 30 window open and close cycles ---
+            for i in range(30):
+                qtmp = self.spawn_window("ff0000", 0, f"oc{i}", 500, 340, change_content=True)
+                wtmp = self.wait_window(f"bench.oc{i}", timeout=3.0)
+                if wtmp:
+                    self.ipc({"op": "action", "action": {"type": "close_window", "id": wtmp["id"]}})
+                time.sleep(0.12)
+                if qtmp.poll() is None:
+                    qtmp.kill()
+            time.sleep(0.35)
+            after_open = take_mem_snapshot()
+
+            # --- 4. 30 bar popover open and close cycles ---
+            env = self.wayland_env()
+            for _ in range(30):
+                subprocess.run([self.bar_bin, "msg", "toggle", "sound"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.14)
+                subprocess.run([self.bar_bin, "msg", "toggle", "sound"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.14)
+            after_pop = take_mem_snapshot()
+
+            # --- 5. All closed + 2.5s idle settle ---
+            self.kill_test_apps()
+            self.ipc({"op": "action", "action": {"type": "focus_workspace", "id": 1}})
+            time.sleep(2.5)
+            after_idle = take_mem_snapshot()
+        finally:
+            for p in (qa, qb, qm):
+                if p and p.poll() is None:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+            self.kill_test_apps()
+            if virtio_available:
+                sudo_sh(f"echo '!{hist_expr}' > {tr_dir}/trigger 2>/dev/null || true")
+
+        elapsed_s = round(time.monotonic() - t_start, 3)
+        leak_raw = {
+            "drm_vram_available": bool(before.get("drm_vram_available") or after_idle.get("drm_vram_available")),
+            "virtio_textures_available": virtio_available,
+            "window_a_sizes_seen": sorted([list(sz) for sz in seen_sizes]),
+            "before": before,
+            "at_33_resizes": cp33,
+            "at_50_resizes": cp50,
+            "at_66_resizes": cp66,
+            "at_100_resizes": cp100,
+            "blocks": [cp33, cp66, cp100],
+            "after_minimize_restore": after_min,
+            "after_open_close": after_open,
+            "after_popover": after_pop,
+            "after_idle_2s": after_idle,
+        }
+        return {
+            "scene": "leak",
+            "duration_s": elapsed_s,
+            "leak_raw": leak_raw,
+        }
+
     def count_panics(self) -> dict[str, int]:
         bar_p = 0
         if self.bar_log.exists():
@@ -1203,6 +1493,7 @@ class VmHarness:
             "resize_fast": self.scene_resize_fast,
             "resize_chromium": self.scene_resize_chromium,
             "workspace_switch": self.scene_workspace_switch,
+            "leak": self.scene_leak,
         }
         results = {}
         try:
@@ -1227,9 +1518,18 @@ class VmHarness:
         finally:
             self.teardown()
 
+        try:
+            aff = sorted(os.sched_getaffinity(0))
+        except Exception:
+            aff = []
+
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "vm_meta": {
+                "vm_cpus": os.cpu_count(),
+                "vm_affinity": aff,
+            },
             "outputs": outputs_meta,
             "panics": panics,
             "scenes": results,

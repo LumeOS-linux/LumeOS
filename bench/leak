@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""bench/leak <bar_bin> <comp_bin> [options]
+
+Runs the `leak` memory & GPU-texture gate scene on the lumeos-dev VM:
+  - 100 tiling resizes with changing window content (checks 50 vs 100 and 33/66/100 growth)
+  - 30 window minimize/restore cycles
+  - 30 window open/close cycles
+  - 30 bar popover open/close cycles
+  - 2+ seconds idle with all test windows closed
+
+Checks compositor-only VRAM (`drm-total-vram - drm-shared-vram` against
+`4 * sum(screens_bytes) + 40 MiB`), falling back to kernel virtio_gpu live
+textures when the VM does not expose DRM VRAM counters, plus VmRSS for
+`lume-comp` and `lume-bar`. Exits 0 on pass, 1 on leak/failure.
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.common import run_benchmark_once
+from lib.leak import evaluate_leak, format_leak_report
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="bench/leak",
+        description="Run the LumeOS compositor & bar memory/texture leak gate on lumeos-dev.",
+    )
+    ap.add_argument("bar", help="Path to lume-bar binary")
+    ap.add_argument("comp", help="Path to lume-comp binary")
+    ap.add_argument("--out", default="", help="Write full JSON result to this file")
+    ap.add_argument("--json", action="store_true", help="Print JSON only on stdout")
+    args = ap.parse_args()
+
+    data = run_benchmark_once(Path(args.bar), Path(args.comp), scenes=["leak"])
+    leak_scene = data["scenes"]["leak"]
+    ev = evaluate_leak(leak_scene["leak_raw"], data.get("outputs", []), panics=data.get("panics"))
+    data["leak"] = ev
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(data, indent=2) + "\n")
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        vm_info = data.get("vm_meta", {})
+        print(
+            f"Run: {data.get('local_time', data.get('timestamp'))} | "
+            f"VM CPUs: {vm_info.get('vm_cpus', '?')} (host affinity: {vm_info.get('host_cpu_affinity', '?')}) | "
+            f"Panics: {data.get('panics', {})}"
+        )
+        print(format_leak_report(ev))
+        if args.out:
+            print(f"\nSaved JSON: {args.out}")
+
+    return 0 if ev["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
