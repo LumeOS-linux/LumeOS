@@ -6,14 +6,14 @@ use lru::LruCache;
 use std::{
     collections::HashSet,
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 #[derive(Clone)]
 pub struct CachedImage {
     pub frames: Vec<Handle>,
-    pub image: DynamicImage,
+    pub image: Arc<DynamicImage>,
     pub frame_delays: Vec<u32>,
     pub width: u32,
     pub height: u32,
@@ -63,6 +63,13 @@ impl ImageCache {
         if let Ok(mut cache) = self.full_images.lock() {
             cache.resize(capacity);
         }
+    }
+
+    #[must_use]
+    pub fn contains_full(&self, path: &Path) -> bool {
+        self.full_images
+            .lock()
+            .is_ok_and(|cache| cache.contains(path))
     }
 
     #[must_use]

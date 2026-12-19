@@ -78,7 +78,7 @@ pub struct Flags {
 pub struct Rotated {
     path: PathBuf,
     image: CanvasImage,
-    base: DynamicImage,
+    base: Arc<DynamicImage>,
 }
 
 #[derive(Clone, Debug)]
@@ -193,7 +193,7 @@ impl App {
         let images = self.nav.images().to_vec();
         for (i, other) in images.iter().enumerate() {
             let dist = i.abs_diff(idx);
-            if dist == 1 && self.cache.get_full(other).is_none() {
+            if dist == 1 && !self.cache.contains_full(other) {
                 tasks.push(self.load(other.clone()));
             } else if dist > 2 {
                 self.cache.remove_full(other);
@@ -230,7 +230,7 @@ impl App {
                         loaded.path.clone(),
                         CachedImage {
                             frames: loaded.frames,
-                            image: loaded.image,
+                            image: Arc::new(loaded.image),
                             frame_delays: loaded.frame_delays,
                             width: loaded.width,
                             height: loaded.height,
@@ -332,7 +332,7 @@ impl App {
         self.turns = (self.turns + if clockwise { 1 } else { 3 }) % 4;
         cosmic::task::future(async move {
             let rotated = tokio::task::spawn_blocking(move || {
-                let base = if clockwise { base.rotate90() } else { base.rotate270() };
+                let base = Arc::new(if clockwise { base.rotate90() } else { base.rotate270() });
                 let image = CanvasImage {
                     frames: vec![display_handle(&base)],
                     frame_delays: Vec::new(),
@@ -571,7 +571,7 @@ impl Application for App {
                 // Still the same image: show the turned copy, fitted.
                 if self.current() == Some(&rotated.path) {
                     let image = rotated.image.clone();
-                    self.viewport.set_image(Some(image), Some(rotated.base.clone()), false);
+                    self.viewport.set_image(Some(image), Some(Arc::clone(&rotated.base)), false);
                     self.canvas_cache.clear();
                 }
             }
@@ -686,5 +686,79 @@ impl Application for App {
             subs.push(iced::time::every(std::time::Duration::from_millis(delay)).map(|_| Message::NextFrame));
         }
         Subscription::batch(subs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::widget::image::Handle;
+
+    fn make_cached(w: u32, h: u32) -> (CachedImage, Arc<DynamicImage>) {
+        let img = Arc::new(DynamicImage::new_rgba8(w, h));
+        let handle = Handle::from_rgba(w, h, vec![0u8; (w * h * 4) as usize]);
+        let cached = CachedImage {
+            frames: vec![handle],
+            image: Arc::clone(&img),
+            frame_delays: Vec::new(),
+            width: w,
+            height: h,
+        };
+        (cached, img)
+    }
+
+    #[test]
+    fn contains_full_checks_presence_without_cloning_or_promoting_lru() {
+        let cache = ImageCache::new(2, 1);
+        let a = PathBuf::from("/tmp/viewer-test/a.png");
+        let b = PathBuf::from("/tmp/viewer-test/b.png");
+        let c = PathBuf::from("/tmp/viewer-test/c.png");
+
+        let (cached_a, arc_a) = make_cached(64, 64);
+        cache.insert_full(a.clone(), cached_a);
+        let (cached_b, _arc_b) = make_cached(64, 64);
+        cache.insert_full(b.clone(), cached_b);
+
+        // `arc_a` + the entry inside `cache`.
+        assert_eq!(Arc::strong_count(&arc_a), 2);
+        assert!(cache.contains_full(&a));
+        assert!(!cache.contains_full(&c));
+        assert_eq!(Arc::strong_count(&arc_a), 2);
+
+        // `contains_full(&a)` must not promote `a` in LRU order, so inserting `c` evicts `a`.
+        let (cached_c, _arc_c) = make_cached(64, 64);
+        cache.insert_full(c.clone(), cached_c);
+        assert!(!cache.contains_full(&a));
+        assert!(cache.contains_full(&b));
+        assert!(cache.contains_full(&c));
+        assert_eq!(Arc::strong_count(&arc_a), 1);
+    }
+
+    #[test]
+    fn viewport_shares_cached_arc_without_copying_pixels() {
+        let cache = ImageCache::new(2, 1);
+        let path = PathBuf::from("/tmp/viewer-test/photo.jpg");
+        let (cached, original_arc) = make_cached(128, 96);
+        cache.insert_full(path.clone(), cached);
+
+        let mut viewport = ViewportManager::new();
+        let fetched = cache.get_full(&path).expect("cached image");
+        let canvas_img = CanvasImage {
+            frames: fetched.frames,
+            frame_delays: fetched.frame_delays,
+            width: fetched.width,
+            height: fetched.height,
+        };
+        viewport.set_image(Some(canvas_img), Some(fetched.image), false);
+
+        let working = viewport.working_image().expect("working image set");
+        assert!(Arc::ptr_eq(working, &original_arc));
+        // Held by `original_arc`, the cache entry, and `viewport.working_image`.
+        assert_eq!(Arc::strong_count(&original_arc), 3);
+
+        cache.remove_full(&path);
+        assert_eq!(Arc::strong_count(&original_arc), 2);
+        drop(original_arc);
+        assert_eq!(Arc::strong_count(viewport.working_image().unwrap()), 1);
     }
 }
