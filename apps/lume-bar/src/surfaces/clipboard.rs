@@ -59,11 +59,14 @@ const TEXT_SHOWN: usize = 20_000;
 pub struct Item {
     id: String,
     preview: String,
+    preview_lower: String,
     raw: String,
     binary: bool,
+    info: Info,
 }
 
 /// What a row and the detail show, from the preview alone (no decode).
+#[derive(Debug, Clone)]
 struct Info {
     kind: Kind,
     icon: &'static str,
@@ -76,11 +79,39 @@ struct Info {
     host: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Image,
     Link,
     Text,
+}
+
+/// Decoded text body and pre-formatted stats, computed once on arrival.
+struct CachedText {
+    shown: String,
+    chars: String,
+    words: String,
+    lines: String,
+}
+
+impl CachedText {
+    fn from_raw(text: String, bytes: usize) -> Self {
+        let more = if bytes > TEXT_CAP { "+" } else { "" };
+        let chars_n = text.chars().count();
+        let words_n = text.split_whitespace().count();
+        let lines_n = text.strip_suffix('\n').unwrap_or(&text).split('\n').count();
+        let shown = if chars_n > TEXT_SHOWN {
+            format!("{} …", text.chars().take(TEXT_SHOWN).collect::<String>())
+        } else {
+            text
+        };
+        Self {
+            shown,
+            chars: format!("{}{more}", group(chars_n)),
+            words: format!("{}{more}", group(words_n)),
+            lines: format!("{}{more}", group(lines_n)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -109,15 +140,19 @@ pub enum Msg {
 pub struct Clipboard {
     query: String,
     items: Vec<Item>,
+    /// Indices into `items` matching `query`, rebuilt only when `query` or `items` changes.
+    filtered: Vec<usize>,
     selected: usize,
     /// id -> decoded file name in the cache folder.
     ready: HashMap<String, String>,
+    /// id -> cached image handle for decoded entries (avoids rebuilding per view).
+    ready_handles: HashMap<String, widget::image::Handle>,
     /// ids asked for this session (queued, in flight or failed): never twice.
     queued: HashSet<String>,
     queue: VecDeque<String>,
     decoding: bool,
-    /// id -> (text, its full size in bytes), for the session.
-    texts: HashMap<String, (String, usize)>,
+    /// id -> pre-formatted text and counts, for the session.
+    texts: HashMap<String, CachedText>,
     reading: Option<String>,
     mods: Modifiers,
     viewport: Option<Viewport>,
@@ -135,8 +170,10 @@ impl Default for Clipboard {
         Clipboard {
             query: String::new(),
             items: Vec::new(),
+            filtered: Vec::new(),
             selected: 0,
             ready: HashMap::new(),
+            ready_handles: HashMap::new(),
             queued: HashSet::new(),
             queue: VecDeque::new(),
             decoding: false,
@@ -169,6 +206,7 @@ impl Surface for Clipboard {
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
         // Reset on OPEN only (a reset on close re-filtered during the fade).
         self.query.clear();
+        self.rebuild_filtered();
         self.selected = 0;
         self.hover_del = None;
         self.hover_clear = false;
@@ -190,10 +228,10 @@ impl Surface for Clipboard {
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
         // A new list: the plate snaps, no slide.
         let snap = matches!(msg, Msg::Query(_) | Msg::Listed(..));
-        let before = self.results().get(self.selected).map(|i| i.id.clone());
+        let before = self.selected_item().map(|i| i.id.clone());
         let task = self.handle(msg, cx);
         self.slide.go((0.0, self.selected as f32 * ROW_H + 1.0), cx.shared.animations && !snap);
-        if before == self.results().get(self.selected).map(|i| i.id.clone()) {
+        if before == self.selected_item().map(|i| i.id.clone()) {
             return task;
         }
         // Another entry: its text starts at the top.
@@ -203,13 +241,12 @@ impl Surface for Clipboard {
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
-        let results = self.results();
         // The hairlines lie over the header's and the footer's neighbours in
         // the QML: each takes its pixel from the part under it here.
         let body = widget::row::with_children(vec![
-            container(self.list(look, &results)).width(LIST_W).height(BODY_H - 1.0).into(),
+            container(self.list(look)).width(LIST_W).height(BODY_H - 1.0).into(),
             vrule(look),
-            container(self.detail(look, results.get(self.selected).copied()))
+            container(self.detail(look, self.selected_item()))
                 .width(Length::Fill)
                 .height(BODY_H - 1.0)
                 .into(),
@@ -231,12 +268,14 @@ impl Clipboard {
         match msg {
             Msg::Query(q) => {
                 self.query = q;
+                self.rebuild_filtered();
                 self.selected = 0;
                 return Task::batch([self.after_select(), self.snap_top()]);
             }
             Msg::Listed(items, cached) => {
                 self.items = items;
-                self.selected = self.selected.min(self.results().len().saturating_sub(1));
+                self.rebuild_filtered();
+                self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
                 let stale = self.sync_cache(&cached);
                 // The first screenful, before anyone asks.
                 let first: Vec<Item> = self.items.iter().filter(|i| i.binary).take(12).cloned().collect();
@@ -256,9 +295,12 @@ impl Clipboard {
             }
             Msg::Decoded(names) => {
                 self.decoding = false;
+                let dir = cache_dir();
                 for n in names {
                     if let Some(id) = n.split('.').next() {
-                        self.ready.insert(id.to_string(), n.clone());
+                        let id_s = id.to_string();
+                        self.ready_handles.insert(id_s.clone(), widget::image::Handle::from_path(dir.join(&n)));
+                        self.ready.insert(id_s, n);
                     }
                 }
                 return self.decode_next();
@@ -268,7 +310,9 @@ impl Clipboard {
                 if self.texts.len() >= 60 {
                     self.texts.clear();
                 }
-                self.texts.insert(id, (text, bytes));
+                if !text.is_empty() {
+                    self.texts.insert(id, CachedText::from_raw(text, bytes));
+                }
                 return self.read_text();
             }
             Msg::Move(d) => {
@@ -276,25 +320,25 @@ impl Clipboard {
                 return Task::batch([self.after_select(), self.reveal_selected()]);
             }
             Msg::Select(i) => {
-                if i < self.results().len() && i != self.selected {
+                if i < self.filtered.len() && i != self.selected {
                     self.selected = i;
                     return self.after_select();
                 }
             }
             Msg::Activate(i) => {
                 let row = i.unwrap_or(self.selected);
-                if let Some(it) = self.results().get(row) {
+                if let Some(it) = self.filtered_item(row) {
                     spawn_detached("printf %s \"$1\" | cliphist decode | wl-copy", &it.raw);
                     cx.close();
                 }
             }
             Msg::Delete(i) => {
-                if let Some(it) = self.results().get(i) {
+                if let Some(it) = self.filtered_item(i) {
                     return delete_task(it.raw.clone());
                 }
             }
             Msg::DeleteSelected => {
-                if let Some(it) = self.results().get(self.selected) {
+                if let Some(it) = self.selected_item() {
                     return delete_task(it.raw.clone());
                 }
             }
@@ -320,16 +364,32 @@ impl Clipboard {
         Task::none()
     }
 
-    fn results(&self) -> Vec<&Item> {
+    fn rebuild_filtered(&mut self) {
         let q = self.query.trim().to_lowercase();
+        self.filtered.clear();
         if q.is_empty() {
-            return self.items.iter().collect();
+            self.filtered.extend(0..self.items.len());
+        } else {
+            self.filtered.extend(
+                self.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| i.preview_lower.contains(&q))
+                    .map(|(idx, _)| idx),
+            );
         }
-        self.items.iter().filter(|i| i.preview.to_lowercase().contains(&q)).collect()
+    }
+
+    fn filtered_item(&self, row: usize) -> Option<&Item> {
+        self.filtered.get(row).and_then(|&idx| self.items.get(idx))
+    }
+
+    fn selected_item(&self) -> Option<&Item> {
+        self.filtered_item(self.selected)
     }
 
     fn step(&mut self, d: i32) {
-        let n = self.results().len();
+        let n = self.filtered.len();
         if n == 0 {
             return;
         }
@@ -338,7 +398,7 @@ impl Clipboard {
 
     /// The selected entry's image first in line, or its text read.
     fn after_select(&mut self) -> Task<Msg> {
-        let Some(it) = self.results().get(self.selected).map(|i| (*i).clone()) else { return Task::none() };
+        let Some(it) = self.selected_item().cloned() else { return Task::none() };
         if it.binary {
             self.want(&it, true);
             return self.decode_next();
@@ -396,7 +456,7 @@ impl Clipboard {
         self.decoding = true;
         cosmic::task::future(async move {
             let dir = cache_dir();
-            let _ = tokio::fs::create_dir_all(&dir).await;
+            let _ = tokio::fs::create_dir_all(dir).await;
             let mut done = Vec::new();
             for name in batch {
                 let id = name.split('.').next().unwrap_or_default().to_string();
@@ -424,7 +484,7 @@ impl Clipboard {
 
     /// Reads the selected text once (its size, then at most TEXT_CAP of it).
     fn read_text(&mut self) -> Task<Msg> {
-        let Some(it) = self.results().get(self.selected).map(|i| (*i).clone()) else { return Task::none() };
+        let Some(it) = self.selected_item().cloned() else { return Task::none() };
         if it.binary || self.reading.is_some() || self.texts.contains_key(&it.id) || !it.id.bytes().all(|b| b.is_ascii_digit()) {
             return Task::none();
         }
@@ -462,9 +522,13 @@ impl Clipboard {
         }
         keep.sort_by_key(|n| std::cmp::Reverse(n.split('.').next().and_then(|i| i.parse::<u64>().ok()).unwrap_or(0)));
         self.ready.clear();
+        self.ready_handles.clear();
+        let dir = cache_dir();
         for (i, n) in keep.into_iter().enumerate() {
             if i < CACHE_CAP {
-                self.ready.insert(n.split('.').next().unwrap_or_default().to_string(), n);
+                let id = n.split('.').next().unwrap_or_default().to_string();
+                self.ready_handles.insert(id.clone(), widget::image::Handle::from_path(dir.join(&n)));
+                self.ready.insert(id, n);
             } else {
                 stale.push(n);
             }
@@ -473,8 +537,8 @@ impl Clipboard {
         stale
     }
 
-    fn image_path(&self, it: &Item) -> Option<PathBuf> {
-        it.binary.then(|| self.ready.get(&it.id)).flatten().map(|n| cache_dir().join(n))
+    fn image_handle(&self, it: &Item) -> Option<&widget::image::Handle> {
+        it.binary.then(|| self.ready_handles.get(&it.id)).flatten()
     }
 
     // ===== view =====
@@ -506,14 +570,19 @@ impl Clipboard {
         .into()
     }
 
-    fn list<'a>(&'a self, look: &Look, results: &[&'a Item]) -> Element<'a, Msg> {
-        if results.is_empty() {
+    fn list<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        if self.filtered.is_empty() {
             let msg = if self.query.trim().is_empty() { "Clipboard history is empty" } else { "Nothing found in the clipboard" };
             return container(label(msg, 14.0, look.fg_subtle))
                 .center(Length::Fill)
                 .into();
         }
-        let rows: Vec<Element<'a, Msg>> = results.iter().enumerate().map(|(i, it)| self.row(look, i, it)).collect();
+        let rows: Vec<Element<'a, Msg>> = self
+            .filtered
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &idx)| self.items.get(idx).map(|it| self.row(look, i, it)))
+            .collect();
         let col = widget::column::with_children(rows).width(Length::Fill);
         // The selection plate slides under the rows (Spotlight veil + the CC
         // tiles' edge).
@@ -539,12 +608,12 @@ impl Clipboard {
     }
 
     fn row<'a>(&'a self, look: &Look, i: usize, it: &'a Item) -> Element<'a, Msg> {
-        let info = describe(it);
+        let info = &it.info;
         let selected = i == self.selected;
 
         // The type tile: the CC card, an accent glyph, or the image itself.
-        let tile_inner: Element<'a, Msg> = match self.image_path(it) {
-            Some(p) => widget::image(widget::image::Handle::from_path(p))
+        let tile_inner: Element<'a, Msg> = match self.image_handle(it) {
+            Some(h) => widget::image(h.clone())
                 .width(26)
                 .height(26)
                 .content_fit(ContentFit::Cover)
@@ -563,10 +632,10 @@ impl Clipboard {
         })));
 
         let one_line = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
-        let title = label(info.title.replace('\n', " ⏎ "), 13.0, look.fg).ellipsize(one_line).width(Length::Fill);
+        let title = label(info.title.as_str(), 13.0, look.fg).ellipsize(one_line).width(Length::Fill);
         let mut lines: Vec<Element<'a, Msg>> = vec![title.into()];
         if !info.sub.is_empty() {
-            lines.push(label(info.sub, 11.0, look.fg_subtle).ellipsize(one_line).width(Length::Fill).into());
+            lines.push(label(info.sub.as_str(), 11.0, look.fg_subtle).ellipsize(one_line).width(Length::Fill).into());
         }
         let texts = widget::column::with_children(lines).spacing(1).width(Length::Fill);
 
@@ -603,7 +672,7 @@ impl Clipboard {
 
     fn detail<'a>(&'a self, look: &Look, current: Option<&'a Item>) -> Element<'a, Msg> {
         let Some(it) = current else { return widget::Space::new().into() };
-        let info = describe(it);
+        let info = &it.info;
         let dark = look.dark;
         let preview: Element<'a, Msg> = if it.binary {
             // Fitted, never enlarged; the size is known from the preview, so
@@ -618,8 +687,8 @@ impl Clipboard {
             };
             let mat = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.05) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
             let line = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
-            let inner: Element<'a, Msg> = match self.image_path(it) {
-                Some(p) => widget::image(widget::image::Handle::from_path(p))
+            let inner: Element<'a, Msg> = match self.image_handle(it) {
+                Some(h) => widget::image(h.clone())
                     .width(w)
                     .height(h)
                     .content_fit(if info.w > 0 { ContentFit::Fill } else { ContentFit::Contain })
@@ -636,11 +705,9 @@ impl Clipboard {
             })));
             container(framed).center(Length::Fill).into()
         } else {
-            let full = self.texts.get(&it.id).filter(|(t, _)| !t.is_empty());
-            let body = match full {
-                Some((t, _)) if t.chars().count() > TEXT_SHOWN => format!("{} …", t.chars().take(TEXT_SHOWN).collect::<String>()),
-                Some((t, _)) => t.clone(),
-                None => it.preview.clone(),
+            let body: &'a str = match self.texts.get(&it.id) {
+                Some(cached) => cached.shown.as_str(),
+                None => it.preview.as_str(),
             };
             let color = if info.kind == Kind::Link { look.accent } else { look.fg };
             // Text.lineHeight 1.15 over Qt's line.
@@ -695,20 +762,15 @@ impl Clipboard {
                 pair("Size", if info.size.is_empty() { "—".into() } else { info.size.clone() }),
             ];
         }
-        let full = self.texts.get(&it.id).filter(|(t, _)| !t.is_empty());
-        let more = if full.is_some_and(|(_, b)| *b > TEXT_CAP) { "+" } else { "" };
-        let count = |f: &dyn Fn(&str) -> usize| match full {
-            Some((t, _)) => format!("{}{more}", group(f(t))),
-            None => "…".into(),
-        };
-        let chars = count(&|t| t.chars().count());
+        let full = self.texts.get(&it.id);
+        let chars = full.map_or_else(|| "…".into(), |c| c.chars.clone());
         if info.kind == Kind::Link {
             return vec![pair("Type", "Link".into()), pair("Host", info.host.clone()), pair("Characters", chars)];
         }
         vec![
             pair("Characters", chars),
-            pair("Words", count(&|t| t.split_whitespace().count())),
-            pair("Lines", count(&|t| t.strip_suffix('\n').unwrap_or(t).split('\n').count())),
+            pair("Words", full.map_or_else(|| "…".into(), |c| c.words.clone())),
+            pair("Lines", full.map_or_else(|| "…".into(), |c| c.lines.clone())),
         ]
     }
 
@@ -751,11 +813,10 @@ impl Clipboard {
 
 // ===== model helpers =====
 
-fn describe(it: &Item) -> Info {
-    let p = it.preview.as_str();
-    if it.binary {
+fn describe_preview(preview: &str, binary: bool) -> Info {
+    if binary {
         // "[[ binary data 37 KiB png 1920x1080 ]]"
-        let rest = p.split("binary data").nth(1).unwrap_or("").trim().trim_end_matches("]]").trim();
+        let rest = preview.split("binary data").nth(1).unwrap_or("").trim().trim_end_matches("]]").trim();
         let mut parts = rest.split_whitespace();
         let (num, unit) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         let size = if num.is_empty() { String::new() } else { format!("{num} {unit}") };
@@ -772,16 +833,26 @@ fn describe(it: &Item) -> Info {
         if w > 0 {
             sub.push(format!("{w}×{h}"));
         }
-        return Info { kind: Kind::Image, icon: "image", title: "Image".into(), sub: sub.join(" · "), fmt, w, h, size, host: String::new() };
+        return Info {
+            kind: Kind::Image,
+            icon: "image",
+            title: "Image".into(),
+            sub: sub.join(" · "),
+            fmt,
+            w,
+            h,
+            size,
+            host: String::new(),
+        };
     }
-    let t = p.trim();
+    let t = preview.trim();
     let is_link = ["http://", "https://", "ftp://"].iter().any(|s| t.starts_with(s)) && !t.contains(char::is_whitespace);
     if is_link {
         let host = t.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").to_string();
         return Info {
             kind: Kind::Link,
             icon: "link",
-            title: t.to_string(),
+            title: t.replace('\n', " ⏎ "),
             sub: format!("Link · {host}"),
             fmt: String::new(),
             w: 0,
@@ -790,7 +861,22 @@ fn describe(it: &Item) -> Info {
             host,
         };
     }
-    Info { kind: Kind::Text, icon: "notes", title: t.to_string(), sub: "Text".into(), fmt: String::new(), w: 0, h: 0, size: String::new(), host: String::new() }
+    Info {
+        kind: Kind::Text,
+        icon: "notes",
+        title: t.replace('\n', " ⏎ "),
+        sub: "Text".into(),
+        fmt: String::new(),
+        w: 0,
+        h: 0,
+        size: String::new(),
+        host: String::new(),
+    }
+}
+
+#[cfg(test)]
+fn describe(it: &Item) -> Info {
+    it.info.clone()
 }
 
 fn file_name(it: &Item) -> String {
@@ -818,11 +904,14 @@ fn group(n: usize) -> String {
     out
 }
 
-fn cache_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
-    base.join("lumeos/clip")
+fn cache_dir() -> &'static PathBuf {
+    static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
+        base.join("lumeos/clip")
+    });
+    &DIR
 }
 
 fn parse_list(out: &str) -> Vec<Item> {
@@ -830,7 +919,16 @@ fn parse_list(out: &str) -> Vec<Item> {
         .filter(|l| !l.is_empty())
         .map(|line| {
             let (id, preview) = line.split_once('\t').unwrap_or((line, ""));
-            Item { id: id.to_string(), preview: preview.to_string(), raw: line.to_string(), binary: preview.contains("[[ binary data") }
+            let binary = preview.contains("[[ binary data");
+            let info = describe_preview(preview, binary);
+            Item {
+                id: id.to_string(),
+                preview: preview.to_string(),
+                preview_lower: preview.to_lowercase(),
+                raw: line.to_string(),
+                binary,
+                info,
+            }
         })
         .collect()
 }

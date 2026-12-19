@@ -15,7 +15,7 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Length, Padding};
 use cosmic::widget::{self, container, mouse_area, svg, text};
 use lume_settings_core::audio::{self as notif_audio, NotificationAudio, SinkIconKind};
-use lume_shell_core::{audio, buds, icons, observer, shell};
+use lume_shell_core::{audio, buds, observer, shell};
 
 use super::devices::{self, buds::buds_view};
 use super::kit::{self, KNOB, PAD};
@@ -476,7 +476,7 @@ fn app_icon<M: 'static>(look: &Look, g: &Group) -> Element<'static, M> {
     g.icon
         .as_deref()
         .and_then(crate::icon_cache::lookup)
-        .or_else(|| g.binary.as_deref().and_then(icons::for_class))
+        .or_else(|| g.binary.as_deref().and_then(crate::icon_cache::for_class))
         .map(|p| -> Element<'static, M> {
             if p.extension().is_some_and(|e| e == "svg") {
                 svg(svg::Handle::from_path(p)).width(18).height(18).opacity(fade).into()

@@ -24,6 +24,32 @@ pub const MOUSELESS_SEG: usize = usize::MAX;
 /// exported icon file on disk (SysTray.qml `mouselessEntry`).
 const MOUSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 1.07V9h7c0-4.08-3.05-7.44-7-7.93zM4 15c0 4.42 3.58 8 8 8s8-3.58 8-8v-4H4v4zm7-13.93C7.05 1.56 4 4.92 4 9h7V1.07z"/></svg>"#;
 
+static MOUSE_HANDLE: std::sync::LazyLock<svg::Handle> =
+    std::sync::LazyLock::new(|| svg::Handle::from_memory(MOUSE_SVG));
+
+static IS_PT_LOCALE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var("LC_ALL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LC_TIME").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("LANG").ok())
+        .is_some_and(|l| l.starts_with("pt"))
+});
+
+static TRAY_OVERRIDE_SVGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<&'static str, svg::Handle>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn tray_override_svg(d: &'static str) -> svg::Handle {
+    let mut cache = TRAY_OVERRIDE_SVGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache
+        .entry(d)
+        .or_insert_with(|| {
+            let doc = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="{d}"/></svg>"#);
+            svg::Handle::from_memory(doc.into_bytes())
+        })
+        .clone()
+}
+
 thread_local! {
     /// The Buds glyph (assets/icons/airpods.svg) cut to the 16 px band of its
     /// 22 px box the status pill shows: 24 units wide, 16 x 24/22 tall.
@@ -119,7 +145,7 @@ fn segment<'a>(
 fn resolve_mouseless_icon(icon_path: &std::path::Path) -> crate::surfaces::trayflyout::TrayIcon {
     use crate::surfaces::trayflyout::TrayIcon;
     if icon_path.as_os_str().is_empty() {
-        TrayIcon::Svg { handle: svg::Handle::from_memory(MOUSE_SVG), size: 15.0, monochrome: true }
+        TrayIcon::Svg { handle: MOUSE_HANDLE.clone(), size: 15.0, monochrome: true }
     } else if is_svg(icon_path) {
         TrayIcon::Svg { handle: svg::Handle::from_path(icon_path), size: 18.0, monochrome: false }
     } else {
@@ -539,14 +565,8 @@ pub fn monitor_icon(name: &str, color: Color) -> Element<'static, Msg> {
 /// The weekday the QML calendar pill shows ("ddd" in the time locale).
 pub fn weekday(now: &chrono::DateTime<chrono::Local>) -> String {
     use chrono::Datelike;
-    let locale = std::env::var("LC_ALL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("LC_TIME").ok().filter(|s| !s.is_empty()))
-        .or_else(|| std::env::var("LANG").ok())
-        .unwrap_or_default();
     let i = now.weekday().num_days_from_sunday() as usize;
-    if locale.starts_with("pt") {
+    if *IS_PT_LOCALE {
         ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."][i].to_string()
     } else {
         ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][i].to_string()
@@ -725,14 +745,8 @@ fn buds_out(s: &Ctx<'_>) -> bool {
 /// Short month name matching docs/topbar-tahoe.html (`sex, 11 dez · 22:11`).
 fn month_short(now: &chrono::DateTime<chrono::Local>) -> &'static str {
     use chrono::Datelike;
-    let locale = std::env::var("LC_ALL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("LC_TIME").ok().filter(|s| !s.is_empty()))
-        .or_else(|| std::env::var("LANG").ok())
-        .unwrap_or_default();
     let m = now.month0() as usize;
-    if locale.starts_with("pt") {
+    if *IS_PT_LOCALE {
         ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"][m]
     } else {
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m]
@@ -971,16 +985,11 @@ impl Topbar {
         let ov_path = ov.as_ref().and_then(|o| o.path.map(|p| (p, o.scale)));
         let ov_icon = ov.as_ref().and_then(|o| o.icon).and_then(crate::icon_cache::lookup);
         match (ov_path, ov_icon) {
-            (Some((d, scale)), _) => {
-                let doc = format!(
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="{d}"/></svg>"#
-                );
-                TrayIcon::Svg {
-                    handle: svg::Handle::from_memory(doc.into_bytes()),
-                    size: 16.0 * scale,
-                    monochrome: true,
-                }
-            }
+            (Some((d, scale)), _) => TrayIcon::Svg {
+                handle: tray_override_svg(d),
+                size: 16.0 * scale,
+                monochrome: true,
+            },
             (None, Some(p)) if is_svg(&p) => {
                 TrayIcon::Svg { handle: svg::Handle::from_path(p), size: 18.0, monochrome: item.monochrome }
             }

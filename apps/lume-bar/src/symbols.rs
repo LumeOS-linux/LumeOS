@@ -4,17 +4,29 @@
 //! tools/glyph2svg.py. Symbolic: recolored by the svg style. The table is
 //! generated from assets/icons by build.rs.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use cosmic::widget::svg;
 
-fn bytes(name: &str) -> Option<&'static [u8]> {
-    include!(concat!(env!("OUT_DIR"), "/symbols_table.rs"))
-}
+const TABLE: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/symbols_table.rs"));
 
-/// The icon `name` (its file name in assets/icons).
+static HANDLES: LazyLock<HashMap<&'static str, svg::Handle>> = LazyLock::new(|| {
+    TABLE.iter().map(|&(name, bytes)| (name, svg::Handle::from_memory(bytes))).collect()
+});
+
+static FALLBACK: LazyLock<svg::Handle> = LazyLock::new(|| {
+    HANDLES
+        .get("xmark")
+        .cloned()
+        .unwrap_or_else(|| svg::Handle::from_memory(&[][..]))
+});
+
+/// The icon `name` (its file name in assets/icons), cached as one `svg::Handle`
+/// per symbol so views never re-hash SVG bytes or allocate a new `Arc`.
 pub fn get(name: &str) -> svg::Handle {
-    let b = bytes(name).unwrap_or_else(|| {
+    HANDLES.get(name).cloned().unwrap_or_else(|| {
         log::warn!("lume-bar: no symbol {name:?}");
-        bytes("xmark").unwrap_or_default()
-    });
-    svg::Handle::from_memory(b)
+        FALLBACK.clone()
+    })
 }
