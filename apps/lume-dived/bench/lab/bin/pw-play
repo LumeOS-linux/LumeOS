@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake speaker: the lab must stay silent.
+cat >/dev/null

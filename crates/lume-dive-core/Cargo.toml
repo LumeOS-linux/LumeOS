@@ -1,0 +1,11 @@
+[package]
+name = "lume-dive-core"
+description = "Shared protocol, configuration, overlay primitives, and safety rules for Lume Dive"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+lume-wm = { path = "../lume-wm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

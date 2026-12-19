@@ -1208,7 +1208,7 @@ impl SctkState {
                                 let wl_surface = layer_surface.surface.wl_surface();
                                 receive_frame(&mut self.frame_status, &wl_surface);
                                 if let Some(mut prev_configure) = layer_surface.last_configure.clone() {
-                                    prev_configure.new_size = (width.unwrap_or(prev_configure.new_size.0), width.unwrap_or(prev_configure.new_size.1));
+                                    prev_configure.new_size = (width.unwrap_or(prev_configure.new_size.0), height.unwrap_or(prev_configure.new_size.1));
                                     _ = send_event(&self.events_sender, &self.proxy,
                                         SctkEvent::LayerSurfaceEvent { variant: LayerSurfaceEventVariant::Configure(prev_configure, wl_surface.clone(), false), id: wl_surface.clone()});
                                 }

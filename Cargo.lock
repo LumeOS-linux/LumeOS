@@ -5595,6 +5595,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-dive"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "libcosmic",
+ "log",
+ "lume-dive-core",
+ "lume-ui",
+ "lume-wm",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "lume-dive-core"
+version = "0.1.0"
+dependencies = [
+ "lume-wm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lume-dived"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "env_logger",
+ "futures-util",
+ "image",
+ "log",
+ "lume-dive-core",
+ "lume-wm",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "lume-edit"
 version = "0.1.0"
 dependencies = [
