@@ -668,6 +668,9 @@ enum PreviewTarget {
 
 pub struct Topbar {
     pub hover: Option<Seg>,
+    /// What main must do within the same update (`Bar::update`).
+    pub forward: Option<Message>,
+    /// The windows' icons by class; None inside: the class has none.
     pub icons: HashMap<String, Option<AppIcon>>,
     /// The tray's raster icons by item, with the hash of their picture
     /// (`tray_raster`).
@@ -745,6 +748,7 @@ impl Topbar {
     pub fn new(look: Look) -> Topbar {
         let mut t = Topbar {
             hover: None,
+            forward: None,
             icons: HashMap::new(),
             tray_cache: RefCell::new(HashMap::new()),
             speaker: glyphs::speaker(0.5, look.fg),
@@ -1829,7 +1833,7 @@ impl Topbar {
                     return match d.what {
                         Dragged::Orb(kind) => {
                             if kind == OrbKind::Buds {
-                                Task::done(cosmic::Action::App(Message::Press(Seg::Devices)))
+                                self.update(Msg::Press(Seg::Devices), s)
                             } else {
                                 surface_ipc("island", &format!("tab\t{}", kind.tab()))
                             }
@@ -1837,7 +1841,7 @@ impl Topbar {
                         Dragged::Group(seg) => self.update(Msg::Press(seg), s),
                         Dragged::Desk(id) => {
                             if id == s.sv.hypr.active {
-                                Task::done(cosmic::Action::App(Message::Press(Seg::WsActive)))
+                                self.update(Msg::Press(Seg::WsActive), s)
                             } else {
                                 self.update(Msg::FocusWorkspace(id), s)
                             }
@@ -2002,7 +2006,8 @@ impl Topbar {
             Msg::Press(seg) => {
                 // The popovers are main's.
                 if seg.popup().is_some() {
-                    return Task::done(cosmic::Action::App(Message::Press(seg)));
+                    self.forward = Some(Message::Press(seg));
+                    return Task::none();
                 }
                 // Overflowing tray: the chevron toggles the flyout (SysTray.qml); a
                 // tray folded by the user unfolds instead (Collapse).
@@ -2010,8 +2015,15 @@ impl Topbar {
                     return surfaces::trayflyout::toggle_task(self.tray_entries(s), seg.id());
                 }
                 let then = match seg {
-                    Seg::Bell => return request(surfaces::Request::Toggle("notifications", Some(seg.id()))),
-                    Seg::Search => return Task::done(cosmic::Action::App(Message::Press(Seg::Search))),
+                    Seg::Bell => {
+                        let open = surfaces::Request::Toggle("notifications", Some(seg.id()));
+                        self.forward = Some(Message::Surfaces(surfaces::Event::Request(open)));
+                        return Task::none();
+                    }
+                    Seg::Search => {
+                        self.forward = Some(Message::Press(Seg::Search));
+                        return Task::none();
+                    }
                     Seg::Ram => {
                         self.ram_hover_gen = self.ram_hover_gen.wrapping_add(1);
                         run(monitor_send("toggle", "toggle"))

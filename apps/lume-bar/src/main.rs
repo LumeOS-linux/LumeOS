@@ -878,7 +878,16 @@ impl Application for Bar {
                     let _ = tx.send(c);
                 }
             }
-            Message::Topbar(m) => return self.topbar.update(m, &ctx!(self)),
+            Message::Topbar(m) => {
+                let task = self.topbar.update(m, &ctx!(self));
+                // What it leaves to main is done in this same update: sent
+                // back as a message, a click waited for every window's view
+                // to be built once more before its popover was even asked for.
+                return match self.topbar.forward.take() {
+                    Some(next) => Task::batch([self.update(next), task]),
+                    None => task,
+                };
+            }
             Message::Output(name, output, added) => {
                 self.outputs.retain(|(_, o)| *o != output);
                 if added {
@@ -1126,14 +1135,14 @@ impl Application for Bar {
             }
         };
         // Clicking empty space on the topbar while any modal popup or Dynamic Island is
-        // open dismisses it immediately (buttons/pills capture clicks first).
+        // open dismisses it immediately (buttons/pills capture clicks first). The area is
+        // always there: wrapped only while open, the whole bar's widget tree was thrown
+        // away (every text shaped again, every hover lost) on each open and each close.
+        let bar = cosmic::widget::mouse_area(bar);
         if self.surfaces.any_open() {
-            cosmic::widget::mouse_area(bar)
-                .on_press(Message::ClosePopup)
-                .on_right_press(Message::ClosePopup)
-                .into()
+            bar.on_press(Message::ClosePopup).on_right_press(Message::ClosePopup).into()
         } else {
-            bar
+            bar.into()
         }
     }
 }
