@@ -2761,6 +2761,13 @@ where
                     );
                 }
             }
+            image::Action::Evict(ids) => {
+                use core::Renderer as _;
+
+                if let Some((_id, window)) = window_manager.iter_mut().next() {
+                    window.renderer.evict_images(&ids);
+                }
+            }
         },
         Action::LoadFont { bytes, channel } => {
             if let Some(compositor) = compositor {

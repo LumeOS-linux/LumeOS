@@ -887,6 +887,15 @@ impl core::Renderer for Renderer {
             .expect("Lock image cache")
             .allocate_image(_handle, _callback);
     }
+
+    fn evict_images(&mut self, _ids: &[core::image::Id]) {
+        #[cfg(feature = "image")]
+        self.engine
+            .image_cache
+            .lock()
+            .expect("Lock image cache")
+            .evict(_ids);
+    }
 }
 
 impl core::text::Renderer for Renderer {

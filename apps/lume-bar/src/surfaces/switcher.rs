@@ -38,6 +38,7 @@ use cosmic::iced::{
     Alignment, Background, Border, Color, ContentFit, Event, Length, Limits, Padding, Point, Rectangle, Shadow, Size,
     Subscription, Transformation, Vector, event, window,
 };
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::widget::{self, container, image, svg, text};
 use lume_shell_core::capture::{Capturer, Frame};
 use lume_shell_core::switcher::{
@@ -1042,7 +1043,7 @@ impl Switcher {
     }
 
     /// Starts running (not yet showing) in `mode`.
-    fn begin(&mut self, mode: Mode, shared: &Shared) {
+    fn begin(&mut self, mode: Mode, shared: &Shared) -> Task<Msg> {
         self.mode = mode;
         self.active = true;
         self.epoch = self.epoch.wrapping_add(1);
@@ -1050,7 +1051,15 @@ impl Switcher {
         (self.screen, self.scale) = self.target_screen(&shared.sv.hypr);
         self.grabbed.clear();
         // The closed windows' captures go.
-        self.thumbs.retain(|a, _| shared.sv.hypr.clients.iter().any(|c| c.address == *a));
+        let mut evicted = Vec::new();
+        self.thumbs.retain(|a, t| {
+            if shared.sv.hypr.clients.iter().any(|c| c.address == *a) {
+                true
+            } else {
+                evicted.push(t.handle.id());
+                false
+            }
+        });
         self.hover_armed = false;
         self.hover_origin = None;
         self.hovered = None;
@@ -1063,6 +1072,7 @@ impl Switcher {
                 || at.elapsed() > CATCH_UP
         });
         self.rebuild(shared, false);
+        image_cache::evict(evicted)
     }
 
     /// The card shows: icons, fresh titles, captures.
@@ -1170,14 +1180,14 @@ impl Switcher {
         self.profile = cfg.alt_tab;
         self.slot = SwitcherSlot::AltTab;
         let was_shown = self.shown;
-        self.begin(Mode::Minimized, cx.shared);
+        let evict = self.begin(Mode::Minimized, cx.shared);
         self.holding = false;
         if was_shown {
             self.resolve_icons();
             cx.remeasure();
-            return self.grab_after(Duration::ZERO);
+            return Task::batch([evict, self.grab_after(Duration::ZERO)]);
         }
-        self.show(cx)
+        Task::batch([evict, self.show(cx)])
     }
 
     fn step(&mut self, d: i64) {
@@ -1304,7 +1314,7 @@ impl Switcher {
                 let was_shown = self.shown;
                 self.slot = slot;
                 self.profile = cfg.profile(slot).clone();
-                self.begin(Mode::Window, cx.shared);
+                let evict = self.begin(Mode::Window, cx.shared);
                 let focused = self.effective_focused(cx.shared);
                 if self.entries.is_empty()
                     || (self.entries.len() == 1
@@ -1313,25 +1323,26 @@ impl Switcher {
                 {
                     // Nowhere to switch: keep screen clean.
                     self.stop(cx, false);
-                    return Task::none();
+                    return evict;
                 }
                 self.holding = true;
                 self.selected = self.initial(d, &focused);
                 if was_active && was_shown {
                     self.resolve_icons();
                     cx.remeasure();
-                    return self.grab_after(Duration::ZERO);
+                    return Task::batch([evict, self.grab_after(Duration::ZERO)]);
                 }
                 self.shown = false;
                 let delay = Duration::from_millis(u64::from(self.profile.tap_delay_ms));
                 if delay.is_zero() {
-                    return self.show(cx);
+                    return Task::batch([evict, self.show(cx)]);
                 }
                 let epoch = self.epoch;
-                cosmic::task::future(async move {
+                let show = cosmic::task::future(async move {
                     tokio::time::sleep(delay).await;
                     Msg::Show(epoch)
-                })
+                });
+                Task::batch([evict, show])
             }
             Msg::Show(epoch) if epoch == self.epoch && self.active && !self.shown => self.show(cx),
             Msg::Show(_) => Task::none(),
@@ -1394,7 +1405,7 @@ impl Switcher {
                 if epoch != self.epoch || !self.shown {
                     return Task::none();
                 }
-                match frame {
+                let evict = match frame {
                     Some(f) => {
                         let bytes = Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone());
                         let now = Instant::now();
@@ -1409,8 +1420,9 @@ impl Switcher {
                             since,
                             captured_at: now,
                         };
-                        self.thumbs.insert(address.clone(), thumb);
+                        let evict = self.thumbs.insert(address.clone(), thumb).map(|old| old.handle.id());
                         self.grabbed.insert(address, Grab::Done);
+                        image_cache::evict(evict)
                     }
                     None => {
                         let n = match self.grabbed.get(&address) {
@@ -1418,14 +1430,16 @@ impl Switcher {
                             _ => 1,
                         };
                         self.grabbed.insert(address, Grab::Failed(n));
+                        Task::none()
                     }
-                }
+                };
                 let step = if hypr::is_lume_comp() { Duration::ZERO } else { THUMB_STEP_HYPR };
-                self.grab_after(step)
+                Task::batch([evict, self.grab_after(step)])
             }
             Msg::Release => {
                 if !self.active {
-                    self.thumbs.clear();
+                    let ids: Vec<image_cache::Id> = self.thumbs.drain().map(|(_, t)| t.handle.id()).collect();
+                    return image_cache::evict(ids);
                 }
                 Task::none()
             }
@@ -2655,7 +2669,7 @@ impl Surface for Switcher {
             let cfg = SwitcherConfig::read();
             self.slot = SwitcherSlot::AltTab;
             self.profile = cfg.alt_tab;
-            self.begin(Mode::Window, shared);
+            let evict = self.begin(Mode::Window, shared);
             let focused = self.effective_focused(shared);
             self.selected = self.initial(1, &focused);
             self.shown = true;
@@ -2663,10 +2677,11 @@ impl Surface for Switcher {
             self.resolve_icons();
             self.screen = (screen.width, screen.height);
             let epoch = self.epoch;
-            return cosmic::task::future(async move {
+            let refresh = cosmic::task::future(async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 Msg::Refresh(epoch, 5)
             });
+            return Task::batch([evict, refresh]);
         }
         self.open_started = Some(Instant::now());
         self.screen = (screen.width, screen.height);

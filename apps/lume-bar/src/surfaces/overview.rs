@@ -25,6 +25,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::core::border::Radius;
 use cosmic::iced::keyboard::{self, Key, key::Named};
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::widget::{column, image, pin, stack, svg};
 use cosmic::iced::{Alignment, Border, Color, ContentFit, Event, Length, Subscription, event, window};
 use cosmic::widget::{self, container, mouse_area, text};
@@ -54,6 +55,9 @@ const CAPTURE_MAX_PX: u32 = 512;
 /// After a go with the pointer left where it is, the keyboard follows once
 /// the card has gone (Hypr.qml `stillTimer`).
 const STILL_AFTER: Duration = Duration::from_millis(300);
+/// Wait past the popover close dissolve (`BAR_POPUP_OUT` + `EXIT_GRACE`) before
+/// evicting cached thumbnails so the closing card never flickers while fading.
+const EVICT_AFTER_CLOSE: Duration = Duration::from_millis(650);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cmd {
@@ -82,6 +86,8 @@ pub enum Msg {
     WinClick(String),
     WinClose(String),
     Link(usize, usize),
+    /// Fires after the close dissolve finishes to evict dropped thumbnail textures.
+    EvictClosed,
 }
 
 /// One window's capture.
@@ -120,6 +126,10 @@ pub struct Overview {
     pending: Vec<String>,
     /// Cut thumbnails, by window: the cut they were made for.
     cuts: RefCell<HashMap<String, ([u32; 4], image::Handle)>>,
+    /// Thumbnail image ids replaced during `cut()` while open, pending eviction.
+    stale_cuts: RefCell<Vec<image_cache::Id>>,
+    /// Thumbnail image ids collected on close, evicted once the close dissolve ends.
+    evict_ids: Vec<image_cache::Id>,
     icons: RefCell<HashMap<String, Option<AppIcon>>>,
 }
 
@@ -321,7 +331,9 @@ impl Surface for Overview {
         self.hover_win = None;
         self.epoch = self.epoch.wrapping_add(1);
         self.pending.clear();
-        self.capture(&shared.hypr)
+        let mut stale = std::mem::take(&mut self.evict_ids);
+        stale.extend(self.stale_cuts.borrow_mut().drain(..));
+        Task::batch([image_cache::evict(stale), self.capture(&shared.hypr)])
     }
 
     fn on_close(&mut self) {
@@ -330,7 +342,8 @@ impl Surface for Overview {
         self.epoch = self.epoch.wrapping_add(1);
         self.thumbs.clear();
         self.pending.clear();
-        self.cuts.borrow_mut().clear();
+        self.evict_ids.extend(self.cuts.borrow_mut().drain().map(|(_, (_, h))| h.id()));
+        self.evict_ids.extend(self.stale_cuts.borrow_mut().drain(..));
         self.inner_w.set(0.0);
         // Read again on the next open: a link may change from a key bind.
         self.desk_read.set(false);
@@ -371,11 +384,17 @@ impl Surface for Overview {
             }
             Msg::Captured(epoch, address, size, frame) => {
                 self.pending.retain(|a| *a != address);
+                let mut evicted: Vec<image_cache::Id> = self.stale_cuts.borrow_mut().drain(..).collect();
                 if epoch == self.epoch
                     && let Some(frame) = frame
                 {
-                    self.cuts.borrow_mut().remove(&address);
+                    if let Some((_, old)) = self.cuts.borrow_mut().remove(&address) {
+                        evicted.push(old.id());
+                    }
                     self.thumbs.insert(address, Thumb { frame, size });
+                }
+                if !evicted.is_empty() {
+                    return image_cache::evict(evicted);
                 }
             }
             Msg::Desk(desk) => {
@@ -420,6 +439,10 @@ impl Surface for Overview {
                     ov::toggle_link(col, edge).await;
                     Msg::Desk(ov::desk().await)
                 });
+            }
+            Msg::EvictClosed => {
+                let ids = std::mem::take(&mut self.evict_ids);
+                return image_cache::evict(ids);
             }
         }
         Task::none()
@@ -639,7 +662,11 @@ impl Surface for Overview {
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         if !open {
-            return Subscription::none();
+            return if self.evict_ids.is_empty() {
+                Subscription::none()
+            } else {
+                cosmic::iced::time::every(EVICT_AFTER_CLOSE).map(|_| Msg::EvictClosed)
+            };
         }
         let keys = event::listen_with(decode_key).map(Msg::Key);
         if self.capturer.as_ref().is_some_and(Option::is_some) {
@@ -767,7 +794,9 @@ impl Overview {
             }
             image::Handle::from_rgba(w, h, out)
         };
-        self.cuts.borrow_mut().insert(address.to_string(), (key, handle.clone()));
+        if let Some((_, old)) = self.cuts.borrow_mut().insert(address.to_string(), (key, handle.clone())) {
+            self.stale_cuts.borrow_mut().push(old.id());
+        }
         Some(handle)
     }
 }

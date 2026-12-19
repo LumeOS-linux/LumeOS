@@ -131,7 +131,9 @@ impl Atlas {
 
     /// Drops multi-layer GPU storage when all layers have been emptied, so
     /// temporary bursts do not stay pinned in VRAM forever.
-    pub fn shrink_if_empty(&mut self) {
+    ///
+    /// Returns whether GPU storage was released.
+    pub fn shrink_if_empty(&mut self) -> bool {
         let min_layers = match self.backend {
             wgpu::Backend::Gl => 2,
             _ => 1,
@@ -142,6 +144,9 @@ impl Atlas {
         {
             self.layers.truncate(min_layers);
             self.storage = None;
+            true
+        } else {
+            false
         }
     }
 

@@ -96,6 +96,10 @@ where
     ) {
         delegate!(self, renderer, renderer.allocate_image(handle, callback));
     }
+
+    fn evict_images(&mut self, ids: &[image::Id]) {
+        delegate!(self, renderer, renderer.evict_images(ids));
+    }
 }
 
 impl<A, B> core::text::Renderer for Renderer<A, B>

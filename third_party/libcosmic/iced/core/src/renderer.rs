@@ -108,6 +108,9 @@ pub trait Renderer {
         + Send
         + 'static,
     );
+
+    /// Evicts the given [`image::Id`]s from the renderer cache.
+    fn evict_images(&mut self, _ids: &[image::Id]) {}
 }
 
 /// A polygon with four sides.

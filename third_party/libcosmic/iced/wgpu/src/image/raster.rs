@@ -92,6 +92,31 @@ impl Cache {
         self.map.contains_key(&handle.id())
     }
 
+    pub fn evict(
+        &mut self,
+        id: image::Id,
+        atlas: &mut Atlas,
+    ) -> Option<Arc<wgpu::BindGroup>> {
+        let entry = self.map.remove(&id)?;
+
+        log::debug!("Evicting image allocation: {id:?}");
+
+        if let Memory::Device {
+            entry,
+            mut bind_group,
+            ..
+        } = entry.memory
+        {
+            if let Some(bind_group) = bind_group.take() {
+                return Some(bind_group);
+            }
+
+            atlas.remove(&entry);
+        }
+
+        None
+    }
+
     pub fn trim(
         &mut self,
         atlas: &mut Atlas,
