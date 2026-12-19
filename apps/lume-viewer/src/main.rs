@@ -32,7 +32,10 @@ use cosmic::{Application, ApplicationExt, Element, executor};
 use image::DynamicImage;
 use viewer_canvas::{CanvasImage, ViewportManager};
 use viewer_config::{SortMode, SortOrder};
-use viewer_core::{CachedImage, ImageCache, NavState, load_image, scan_dir};
+use viewer_core::{
+    CachedImage, DEFAULT_MAX_FULL_BYTES, ImageCache, NavState, load_image, load_static_image,
+    scan_dir,
+};
 
 use crate::stage::StageEvent;
 
@@ -40,6 +43,8 @@ use crate::stage::StageEvent;
 const MAX_PERCENT: f32 = 2000.0;
 /// Decoded images kept: the current one and its neighbors.
 const CACHE_IMAGES: usize = 4;
+/// Byte budget for cached full images (always keeps at least the current one).
+const CACHE_MAX_BYTES: usize = DEFAULT_MAX_FULL_BYTES;
 /// Texture size cap, as the COSMIC loader does (the full image is kept).
 const MAX_TEX: u32 = 2048;
 
@@ -86,6 +91,7 @@ pub enum Message {
     Open(PathBuf),
     Scanned(PathBuf, Vec<PathBuf>, Option<PathBuf>),
     Loaded(PathBuf, Result<(), String>),
+    PrefetchSkipped(PathBuf),
     Prev,
     Next,
     First,
@@ -194,7 +200,7 @@ impl App {
         for (i, other) in images.iter().enumerate() {
             let dist = i.abs_diff(idx);
             if dist == 1 && !self.cache.contains_full(other) {
-                tasks.push(self.load(other.clone()));
+                tasks.push(self.prefetch(other.clone()));
             } else if dist > 2 {
                 self.cache.remove_full(other);
             }
@@ -244,6 +250,44 @@ impl App {
                 }
             };
             Message::Loaded(path, result)
+        })
+    }
+
+    /// Speculatively decodes a neighbor image unless its header reports an
+    /// animation (GIF/WebP), avoiding huge multi-frame allocations off-screen.
+    fn prefetch(&self, path: PathBuf) -> Task<Message> {
+        if self.cache.is_pending(&path) {
+            return Task::none();
+        }
+        self.cache.set_pending(path.clone());
+        let cache = self.cache.clone();
+        let mtimes = self.mtimes.clone();
+        cosmic::task::future(async move {
+            match load_static_image(path.clone()).await {
+                Ok(Some(loaded)) => {
+                    let mtime_path = path.clone();
+                    let _ = tokio::task::spawn_blocking(move || mtimes.record(&mtime_path)).await;
+                    cache.insert_full(
+                        loaded.path.clone(),
+                        CachedImage {
+                            frames: loaded.frames,
+                            image: Arc::new(loaded.image),
+                            frame_delays: loaded.frame_delays,
+                            width: loaded.width,
+                            height: loaded.height,
+                        },
+                    );
+                    Message::Loaded(path, Ok(()))
+                }
+                Ok(None) => {
+                    cache.clear_pending(&path);
+                    Message::PrefetchSkipped(path)
+                }
+                Err(e) => {
+                    cache.clear_pending(&path);
+                    Message::Loaded(path, Err(e.to_string()))
+                }
+            }
         })
     }
 
@@ -471,7 +515,7 @@ impl Application for App {
         let mut app = App {
             core,
             nav: NavState::new(),
-            cache: ImageCache::new(CACHE_IMAGES, 1),
+            cache: ImageCache::new(CACHE_IMAGES, 1).with_max_bytes(CACHE_MAX_BYTES),
             viewport: ViewportManager::new(),
             canvas_cache: Cache::new(),
             error: None,
@@ -516,6 +560,13 @@ impl Application for App {
                         self.viewport.set_image(None, None, false);
                         self.error = Some(e);
                     }
+                }
+            }
+            Message::PrefetchSkipped(path) => {
+                // If the user already navigated onto this animated neighbor while
+                // the header check was in flight, load it on demand now.
+                if self.current() == Some(&path) && !self.cache.contains_full(&path) {
+                    return self.load(path);
                 }
             }
             // The ends do not wrap around, as in GNOME's Image Viewer.
@@ -760,5 +811,125 @@ mod tests {
         assert_eq!(Arc::strong_count(&original_arc), 2);
         drop(original_arc);
         assert_eq!(Arc::strong_count(viewport.working_image().unwrap()), 1);
+    }
+
+    fn make_animated_cached(w: u32, h: u32, frames: usize) -> CachedImage {
+        let img = Arc::new(DynamicImage::new_rgba8(w, h));
+        let handles = (0..frames)
+            .map(|_| Handle::from_rgba(w, h, vec![0u8; (w * h * 4) as usize]))
+            .collect();
+        CachedImage {
+            frames: handles,
+            image: img,
+            frame_delays: vec![100; frames],
+            width: w,
+            height: h,
+        }
+    }
+
+    #[test]
+    fn image_cache_evicts_by_byte_budget_while_keeping_oversized_entry() {
+        // Each 100x100 RGBA image + 1 frame = 40_000 + 40_000 = 80_000 bytes.
+        // Budget 180_000 allows 2 entries (160_000), evicting before count cap 4.
+        let cache = ImageCache::new(4, 1).with_max_bytes(180_000);
+        let p0 = PathBuf::from("/tmp/viewer-bytes/0.png");
+        let p1 = PathBuf::from("/tmp/viewer-bytes/1.png");
+        let p2 = PathBuf::from("/tmp/viewer-bytes/2.png");
+        let big = PathBuf::from("/tmp/viewer-bytes/big.gif");
+        let p3 = PathBuf::from("/tmp/viewer-bytes/3.png");
+
+        cache.insert_full(p0.clone(), make_cached(100, 100).0);
+        cache.insert_full(p1.clone(), make_cached(100, 100).0);
+        assert_eq!(cache.full_bytes(), 160_000);
+        assert!(cache.contains_full(&p0));
+        assert!(cache.contains_full(&p1));
+
+        cache.insert_full(p2.clone(), make_cached(100, 100).0);
+        assert!(!cache.contains_full(&p0), "byte cap must evict oldest before count cap");
+        assert!(cache.contains_full(&p1));
+        assert!(cache.contains_full(&p2));
+        assert_eq!(cache.full_bytes(), 160_000);
+
+        // An oversized 10-frame animation (100x100: 11 * 40_000 = 440_000 bytes > 180_000)
+        // must evict all older entries yet remain retrievable as the sole active entry.
+        cache.insert_full(big.clone(), make_animated_cached(100, 100, 10));
+        assert!(!cache.contains_full(&p1));
+        assert!(!cache.contains_full(&p2));
+        assert!(cache.contains_full(&big));
+        assert_eq!(cache.full_bytes(), 440_000);
+
+        // Inserting the next small image immediately evicts the oversized animation.
+        cache.insert_full(p3.clone(), make_cached(100, 100).0);
+        assert!(!cache.contains_full(&big));
+        assert!(cache.contains_full(&p3));
+        assert_eq!(cache.full_bytes(), 80_000);
+
+        cache.remove_full(&p3);
+        assert_eq!(cache.full_bytes(), 0);
+    }
+
+    #[test]
+    fn animated_gif_and_webp_are_skipped_by_prefetch_while_static_images_load() {
+        // Minimal valid 2x2 images generated with Pillow.
+        const STATIC_GIF: &[u8] = &[
+            71, 73, 70, 56, 55, 97, 2, 0, 2, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            44, 0, 0, 0, 0, 2, 0, 2, 0, 0, 8, 6, 0, 1, 8, 4, 16, 16, 0, 59,
+        ];
+        const ANIM_GIF: &[u8] = &[
+            71, 73, 70, 56, 57, 97, 2, 0, 2, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            33, 255, 11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, 249, 4, 0,
+            10, 0, 0, 0, 44, 0, 0, 0, 0, 2, 0, 2, 0, 0, 8, 6, 0, 1, 8, 4, 16, 16, 0, 33, 249, 4, 1,
+            10, 0, 1, 0, 44, 0, 0, 0, 0, 2, 0, 2, 0, 129, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8,
+            6, 0, 1, 8, 4, 16, 16, 0, 59,
+        ];
+        const STATIC_WEBP: &[u8] = &[
+            82, 73, 70, 70, 28, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 15, 0, 0, 0, 47, 1, 64, 0,
+            0, 7, 16, 253, 143, 254, 7, 34, 162, 255, 1, 0,
+        ];
+        const ANIM_WEBP: &[u8] = &[
+            82, 73, 70, 70, 132, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 2, 0, 0, 0,
+            1, 0, 0, 1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 78, 77, 70, 40, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 100, 0, 0, 2, 86, 80, 56, 76, 15, 0, 0, 0,
+            47, 1, 64, 0, 0, 7, 16, 253, 143, 254, 7, 34, 162, 255, 1, 0, 65, 78, 77, 70, 40, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 100, 0, 0, 0, 86, 80, 56, 76, 15, 0, 0, 0, 47,
+            1, 64, 0, 0, 7, 208, 255, 136, 254, 7, 34, 162, 255, 1, 0,
+        ];
+
+        let dir = std::env::temp_dir().join(format!("lume-viewer-anim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let static_gif = dir.join("still.gif");
+        let anim_gif = dir.join("anim.gif");
+        let static_webp = dir.join("still.webp");
+        let anim_webp = dir.join("anim.webp");
+        let static_png = dir.join("still.png");
+
+        std::fs::write(&static_gif, STATIC_GIF).unwrap();
+        std::fs::write(&anim_gif, ANIM_GIF).unwrap();
+        std::fs::write(&static_webp, STATIC_WEBP).unwrap();
+        std::fs::write(&anim_webp, ANIM_WEBP).unwrap();
+        DynamicImage::new_rgba8(2, 2).save(&static_png).unwrap();
+
+        assert!(!viewer_core::is_animated_image(&static_gif));
+        assert!(viewer_core::is_animated_image(&anim_gif));
+        assert!(!viewer_core::is_animated_image(&static_webp));
+        assert!(viewer_core::is_animated_image(&anim_webp));
+        assert!(!viewer_core::is_animated_image(&static_png));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            assert!(load_static_image(anim_gif.clone()).await.unwrap().is_none());
+            assert!(load_static_image(anim_webp.clone()).await.unwrap().is_none());
+            assert!(load_static_image(static_gif.clone()).await.unwrap().is_some());
+            assert!(load_static_image(static_webp.clone()).await.unwrap().is_some());
+            assert!(load_static_image(static_png.clone()).await.unwrap().is_some());
+
+            // Direct on-demand load still decodes all frames of animated files.
+            let loaded_gif = load_image(anim_gif).await.unwrap();
+            assert_eq!(loaded_gif.frames.len(), 2);
+            let loaded_webp = load_image(anim_webp).await.unwrap();
+            assert_eq!(loaded_webp.frames.len(), 2);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

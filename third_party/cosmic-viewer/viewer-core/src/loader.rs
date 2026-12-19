@@ -85,6 +85,124 @@ pub async fn load_image(path: PathBuf) -> Result<LoadedImage, LoadError> {
     rx.await.map_err(|_| LoadError::Cancelled)?
 }
 
+/// Decode `path` on a background thread only if it is not an animated image.
+/// Returns `Ok(None)` without decoding frames when the file header indicates
+/// an animated GIF or WebP, avoiding multi-hundred-MB speculative prefetches.
+///
+/// # Errors
+///
+/// Returns [`LoadError`] if decoding a static image fails or the task is cancelled.
+pub async fn load_static_image(path: PathBuf) -> Result<Option<LoadedImage>, LoadError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    rayon::spawn(move || {
+        let result = if is_animated_image(&path) {
+            Ok(None)
+        } else {
+            load_image_sync(&path).map(Some)
+        };
+        let _ = tx.send(result);
+    });
+
+    rx.await.map_err(|_| LoadError::Cancelled)?
+}
+
+/// Inspect file headers (without decoding pixel frames) to check whether `path`
+/// is an animated GIF or animated WebP.
+#[must_use]
+pub fn is_animated_image(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if ext.eq_ignore_ascii_case("gif") {
+        is_animated_gif(path)
+    } else if ext.eq_ignore_ascii_case("webp") {
+        is_animated_webp(path)
+    } else {
+        false
+    }
+}
+
+fn is_animated_webp(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return true;
+    };
+    WebPDecoder::new(BufReader::new(file)).map_or(true, |decoder| decoder.has_animation())
+}
+
+fn skip_gif_sub_blocks<R: Read + Seek>(r: &mut R) -> std::io::Result<()> {
+    let mut len = [0u8; 1];
+    loop {
+        r.read_exact(&mut len)?;
+        if len[0] == 0 {
+            return Ok(());
+        }
+        r.seek(SeekFrom::Current(i64::from(len[0])))?;
+    }
+}
+
+fn is_animated_gif(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return true;
+    };
+    let mut r = BufReader::new(file);
+    let mut header = [0u8; 13];
+    if r.read_exact(&mut header).is_err() {
+        return true;
+    }
+    if &header[0..6] != b"GIF87a" && &header[0..6] != b"GIF89a" {
+        return true;
+    }
+    let packed = header[10];
+    if packed & 0x80 != 0 {
+        let gct_len = 3i64 << ((packed & 0x07) + 1);
+        if r.seek(SeekFrom::Current(gct_len)).is_err() {
+            return true;
+        }
+    }
+    let mut frames = 0u32;
+    let mut byte = [0u8; 1];
+    loop {
+        if r.read_exact(&mut byte).is_err() {
+            return frames > 1;
+        }
+        match byte[0] {
+            // Trailer
+            0x3B => return false,
+            // Extension Introducer: 1-byte label + data sub-blocks
+            0x21 => {
+                if r.read_exact(&mut byte).is_err() || skip_gif_sub_blocks(&mut r).is_err() {
+                    return true;
+                }
+            }
+            // Image Descriptor
+            0x2C => {
+                frames += 1;
+                if frames > 1 {
+                    return true;
+                }
+                let mut desc = [0u8; 9];
+                if r.read_exact(&mut desc).is_err() {
+                    return true;
+                }
+                let lct_packed = desc[8];
+                if lct_packed & 0x80 != 0 {
+                    let lct_len = 3i64 << ((lct_packed & 0x07) + 1);
+                    if r.seek(SeekFrom::Current(lct_len)).is_err() {
+                        return true;
+                    }
+                }
+                // LZW minimum code size + image data sub-blocks
+                if r.read_exact(&mut byte).is_err() || skip_gif_sub_blocks(&mut r).is_err() {
+                    return true;
+                }
+            }
+            // Malformed block: avoid speculative prefetching
+            _ => return true,
+        }
+    }
+}
+
 fn load_image_sync(path: &Path) -> Result<LoadedImage, LoadError> {
     let extension = path
         .extension()
