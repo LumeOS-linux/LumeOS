@@ -22,10 +22,12 @@
 //! // update: Message::Look(p) => self.look = p,
 //! ```
 
-use std::ffi::OsString;
+use std::ffi::{OsString, c_int, c_short, c_ulong};
 use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use cosmic::iced::futures::{SinkExt, StreamExt, channel::mpsc};
@@ -139,8 +141,27 @@ fn portal_changed(event: cosmic::theme::portal::Desktop) -> Option<Palette> {
     Some(current())
 }
 
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
+const POLLIN: c_short = 0x0001;
+const POLLERR: c_short = 0x0008;
+const POLLNVAL: c_short = 0x0020;
+
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+}
+
 fn stream() -> impl cosmic::iced::futures::Stream<Item = Palette> {
-    cosmic::iced::stream::channel(4, async |mut out| {
+    stream_watching(mode_dir(), settings_path())
+}
+
+fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futures::Stream<Item = Palette> {
+    cosmic::iced::stream::channel(4, async move |mut out| {
         let mut last = current();
         let mut last_scale = crate::saved_text_scale();
         if let Some(s) = last_scale {
@@ -150,9 +171,16 @@ fn stream() -> impl cosmic::iced::futures::Stream<Item = Palette> {
         if out.send(last).await.is_err() {
             return;
         }
+        let (wake_tx, wake_rx) = match UnixStream::pair() {
+            Ok(pair) => pair,
+            Err(e) => {
+                log::warn!("lume-ui theme: wake socket failed ({e}); the palette stays as read");
+                return;
+            }
+        };
         let (tx, mut rx) = mpsc::unbounded::<()>();
         let spawned = std::thread::Builder::new().name("lume-theme-watch".into()).spawn(move || {
-            if let Err(e) = watch(&tx) {
+            if let Err(e) = watch(&mode, &settings, &tx, wake_rx) {
                 log::warn!("lume-ui theme: not watched ({e}); the palette stays as read");
             }
         });
@@ -178,21 +206,23 @@ fn stream() -> impl cosmic::iced::futures::Stream<Item = Palette> {
                 }
             }
         }
+        // Keep wake_tx alive across the loop so dropping the stream closes the
+        // peer and wakes poll() immediately.
+        drop(wake_tx);
     })
 }
 
 /// Blocks on inotify over the mode folder and the settings folder; sends a
-/// tick when one of the two files changes. Returns when the receiver is gone.
-fn watch(tx: &mpsc::UnboundedSender<()>) -> std::io::Result<()> {
+/// tick when one of the two files changes. Returns as soon as the stream drops
+/// (`wake` closes) or the receiver is gone.
+fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: UnixStream) -> std::io::Result<()> {
     use rustix::fs::inotify;
-    let mode = mode_dir();
-    let settings = settings_path();
     let settings_dir = settings.parent().map(PathBuf::from).unwrap_or_default();
     let wanted: [(PathBuf, OsString); 2] = [
-        (mode.clone(), OsString::from("is_dark")),
-        (settings_dir.clone(), settings.file_name().map(|n| n.to_os_string()).unwrap_or_default()),
+        (mode.to_path_buf(), OsString::from("is_dark")),
+        (settings_dir, settings.file_name().map(|n| n.to_os_string()).unwrap_or_default()),
     ];
-    let fd = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+    let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
     let mut wds = Vec::new();
     for (dir, name) in &wanted {
         std::fs::create_dir_all(dir)?;
@@ -208,22 +238,49 @@ fn watch(tx: &mpsc::UnboundedSender<()>) -> std::io::Result<()> {
     }
     let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
     loop {
+        if tx.is_closed() {
+            return Ok(());
+        }
+        let mut fds = [
+            PollFd { fd: fd.as_raw_fd(), events: POLLIN, revents: 0 },
+            PollFd { fd: wake.as_raw_fd(), events: POLLIN, revents: 0 },
+        ];
+        // SAFETY: both descriptors are owned by this function for the duration of poll().
+        let ready = unsafe { poll(fds.as_mut_ptr(), fds.len() as c_ulong, -1) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if fds[1].revents != 0 || tx.is_closed() {
+            return Ok(());
+        }
+        if fds[0].revents & (POLLERR | POLLNVAL) != 0 {
+            return Ok(());
+        }
+        if fds[0].revents & POLLIN == 0 {
+            continue;
+        }
         let mut reader = inotify::Reader::new(&fd, &mut buf);
         let mut hit = false;
         loop {
             match reader.next() {
                 Ok(event) => {
+                    if event.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW) {
+                        hit = true;
+                        continue;
+                    }
                     let wd = event.wd();
                     if let Some(name) = event.file_name()
                         && wds.iter().any(|(w, n)| *w == wd && name.to_bytes() == n.as_bytes())
                     {
                         hit = true;
                     }
-                    if reader.is_buffer_empty() {
-                        break;
-                    }
                 }
                 Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::AGAIN) => break,
                 Err(e) => return Err(e.into()),
             }
         }
@@ -248,5 +305,123 @@ mod tests {
         assert_eq!(parse_hex("#😀ab"), None);
         assert_eq!(parse_hex("#éa"), None);
         assert_eq!(parse_hex("#🚀"), None);
+    }
+
+    fn block_on<F: std::future::Future>(fut: F, limit: std::time::Duration) -> Option<F::Output> {
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+        struct ThreadWake(std::thread::Thread);
+        impl Wake for ThreadWake {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        let start = std::time::Instant::now();
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return Some(out),
+                Poll::Pending => {
+                    let rem = limit.checked_sub(start.elapsed())?;
+                    std::thread::park_timeout(rem);
+                }
+            }
+        }
+    }
+
+    fn count_theme_watch_threads() -> usize {
+        let Ok(dir) = std::fs::read_dir("/proc/self/task") else { return 0 };
+        dir.flatten()
+            .filter(|e| {
+                std::fs::read_to_string(e.path().join("comm"))
+                    .is_ok_and(|c| c.trim() == "lume-theme-watc")
+            })
+            .count()
+    }
+
+    fn count_inotify_fds() -> usize {
+        let Ok(dir) = std::fs::read_dir("/proc/self/fd") else { return 0 };
+        dir.flatten()
+            .filter(|e| {
+                std::fs::read_link(e.path())
+                    .is_ok_and(|t| t.to_string_lossy() == "anon_inode:inotify")
+            })
+            .count()
+    }
+
+    static WATCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn dropping_theme_stream_stops_watcher_thread_and_closes_inotify() {
+        use std::time::{Duration, Instant};
+
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("lume-theme-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mode = dir.join("mode");
+        let settings = dir.join("lumeos/settings.json");
+
+        let base_threads = count_theme_watch_threads();
+        let base_inotify = count_inotify_fds();
+
+        let mut s = Box::pin(stream_watching(mode, settings));
+        assert!(matches!(block_on(s.next(), Duration::from_secs(2)), Some(Some(_))));
+
+        let start = Instant::now();
+        while (count_theme_watch_threads() <= base_threads || count_inotify_fds() <= base_inotify)
+            && start.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(count_theme_watch_threads(), base_threads + 1, "watcher thread should be running");
+        assert_eq!(count_inotify_fds(), base_inotify + 1, "inotify fd should be open");
+
+        std::thread::sleep(Duration::from_millis(50));
+        drop(s);
+
+        let start = Instant::now();
+        while (count_theme_watch_threads() > base_threads || count_inotify_fds() > base_inotify)
+            && start.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(count_theme_watch_threads(), base_threads, "watcher thread must exit on stream drop");
+        assert_eq!(count_inotify_fds(), base_inotify, "inotify fd must close on stream drop");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_reports_file_writes_and_exits_on_wake_drop() {
+        use std::time::Duration;
+
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("lume-theme-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mode = dir.join("mode");
+        let settings = dir.join("lumeos/settings.json");
+
+        let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        let (tx, mut rx) = mpsc::unbounded::<()>();
+        let (m, s) = (mode.clone(), settings.clone());
+        let handle = std::thread::spawn(move || watch(&m, &s, &tx, wake_rx));
+
+        let start = std::time::Instant::now();
+        while !settings.parent().unwrap().exists() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(&settings, "{}").unwrap();
+        assert_eq!(block_on(rx.next(), Duration::from_secs(2)), Some(Some(())));
+
+        drop(wake_tx);
+        drop(rx);
+        handle.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
