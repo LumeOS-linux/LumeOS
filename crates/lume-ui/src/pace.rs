@@ -16,7 +16,7 @@ use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer;
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay};
-use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, touch, window};
+use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, keyboard, touch, window};
 
 /// A late frame resumes the travel instead of jumping over it.
 pub const MAX_DT: f32 = 1.0 / 30.0;
@@ -184,9 +184,28 @@ impl Pending {
                 self.pointer = None;
                 Told::Nothing
             }
-            _ => self.pointer.take().map_or(Told::Nothing, Told::Move),
+            _ if acts_at_pointer(event) => self.pointer.take().map_or(Told::Nothing, Told::Move),
+            // Most of what comes is nothing the pointer waits for. One of those
+            // follows every motion on Wayland (`RequestResize`): the pointer
+            // would never get to wait for its frame.
+            _ => Told::Nothing,
         }
     }
+}
+
+/// Whether what `event` does may depend on where the pointer is.
+fn acts_at_pointer(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(
+            mouse::Event::ButtonPressed(_)
+                | mouse::Event::ButtonReleased(_)
+                | mouse::Event::WheelScrolled { .. }
+                | mouse::Event::Pinched { .. }
+        ) | Event::Touch(touch::Event::FingerPressed { .. } | touch::Event::FingerLifted { .. })
+            | Event::Keyboard(keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. })
+            | Event::Dnd(_)
+    )
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Paced<'_, M> {
@@ -356,6 +375,29 @@ mod tests {
         assert_eq!(pending.tell(&moved, Some(a), false), Told::Wait);
         assert_eq!(pending.tell(&moved, None, false), Told::Nothing);
         assert_eq!(pending.tell(&redraw(at(3)), None, false), Told::Nothing);
+    }
+
+    #[test]
+    fn the_pointer_waits_for_its_frame_whatever_else_comes() {
+        use cosmic::iced::core::event::{PlatformSpecific, wayland};
+        let t0 = Instant::now();
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: Point::ORIGIN });
+        // What the runtime hands a Wayland window after its own events, each time.
+        let resize = Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::RequestResize));
+        let modifiers = Event::Keyboard(keyboard::Event::ModifiersChanged(Default::default()));
+        let (a, b) = (Point::new(1.0, 2.0), Point::new(3.0, 4.0));
+        let mut pending = Pending::default();
+        for p in [a, b] {
+            assert_eq!(pending.tell(&moved, Some(p), false), Told::Wait);
+            assert_eq!(pending.tell(&resize, Some(p), false), Told::Nothing);
+            assert_eq!(pending.tell(&modifiers, Some(p), false), Told::Nothing);
+        }
+        assert_eq!(pending.tell(&redraw(t0), Some(b), false), Told::Step(t0, Some(b)));
+        assert_eq!(pending.tell(&resize, Some(b), false), Told::Nothing);
+        // The wheel turns over what is under the pointer.
+        assert_eq!(pending.tell(&moved, Some(a), false), Told::Wait);
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 } });
+        assert_eq!(pending.tell(&wheel, Some(a), false), Told::Move(a));
     }
 
     #[test]
