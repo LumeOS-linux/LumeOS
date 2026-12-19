@@ -110,7 +110,7 @@ impl Cache {
             handle.id(),
             pixels(size.width, scale),
             pixels(size.height, scale),
-            color.map(Color::into_rgba8),
+            color.map(tint),
         )) {
             entry.last_used = now;
         }
@@ -136,7 +136,7 @@ impl Cache {
         let (width, height) =
             (pixels(size.width, scale), pixels(size.height, scale));
 
-        let color = color.map(Color::into_rgba8);
+        let color = color.map(tint);
         let mut key = (id, width, height, color);
         let mut exact = true;
 
@@ -249,6 +249,14 @@ impl Cache {
 
         sizes.sweep();
     }
+}
+
+/// lume: the color an svg is rasterized in. Its alpha never reaches the pixels
+/// (the opacity fades them, when drawn), so it must not name another raster: a
+/// fading icon was rasterized and uploaded anew on every frame of its fade.
+fn tint(color: Color) -> [u8; 4] {
+    let [r, g, b, _] = color.into_rgba8();
+    [r, g, b, u8::MAX]
 }
 
 impl std::fmt::Debug for Svg {
