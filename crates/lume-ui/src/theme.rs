@@ -22,9 +22,8 @@
 //! // update: Message::Look(p) => self.look = p,
 //! ```
 
-use std::ffi::{OsString, c_int, c_short, c_ulong};
+use std::ffi::OsString;
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -141,21 +140,6 @@ fn portal_changed(event: cosmic::theme::portal::Desktop) -> Option<Palette> {
     Some(current())
 }
 
-#[repr(C)]
-struct PollFd {
-    fd: c_int,
-    events: c_short,
-    revents: c_short,
-}
-
-const POLLIN: c_short = 0x0001;
-const POLLERR: c_short = 0x0008;
-const POLLNVAL: c_short = 0x0020;
-
-unsafe extern "C" {
-    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
-}
-
 fn stream() -> impl cosmic::iced::futures::Stream<Item = Palette> {
     stream_watching(mode_dir(), settings_path())
 }
@@ -216,6 +200,7 @@ fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futur
 /// tick when one of the two files changes. Returns as soon as the stream drops
 /// (`wake` closes) or the receiver is gone.
 fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: UnixStream) -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
     use rustix::fs::inotify;
     let settings_dir = settings.parent().map(PathBuf::from).unwrap_or_default();
     let wanted: [(PathBuf, OsString); 2] = [
@@ -241,26 +226,24 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
         if tx.is_closed() {
             return Ok(());
         }
-        let mut fds = [
-            PollFd { fd: fd.as_raw_fd(), events: POLLIN, revents: 0 },
-            PollFd { fd: wake.as_raw_fd(), events: POLLIN, revents: 0 },
-        ];
-        // SAFETY: both descriptors are owned by this function for the duration of poll().
-        let ready = unsafe { poll(fds.as_mut_ptr(), fds.len() as c_ulong, -1) };
-        if ready < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+        let (ino_revents, wake_revents) = {
+            let mut fds = [
+                PollFd::new(&fd, PollFlags::IN),
+                PollFd::new(&wake, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Ok(_) => (fds[0].revents(), fds[1].revents()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
             }
-            return Err(err);
-        }
-        if fds[1].revents != 0 || tx.is_closed() {
+        };
+        if !wake_revents.is_empty() || tx.is_closed() {
             return Ok(());
         }
-        if fds[0].revents & (POLLERR | POLLNVAL) != 0 {
+        if ino_revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
             return Ok(());
         }
-        if fds[0].revents & POLLIN == 0 {
+        if !ino_revents.contains(PollFlags::IN) {
             continue;
         }
         let mut reader = inotify::Reader::new(&fd, &mut buf);
