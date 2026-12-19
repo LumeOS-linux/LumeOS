@@ -499,6 +499,19 @@ impl graphics::Compositor for Compositor {
         }
     }
 
+    fn is_damaged(
+        &mut self,
+        renderer: &mut Self::Renderer,
+        viewport: &Viewport,
+        background_color: Color,
+    ) -> bool {
+        renderer.is_damaged(background_color, viewport)
+    }
+
+    fn is_provisional(&self, renderer: &Self::Renderer) -> bool {
+        renderer.is_provisional()
+    }
+
     fn present(
         &mut self,
         renderer: &mut Self::Renderer,
@@ -507,13 +520,17 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        present(
+        let result = present(
             renderer,
             surface,
             viewport,
             background_color,
             on_pre_present,
-        )
+        );
+
+        renderer.set_shown(result.is_ok());
+
+        result
     }
 
     fn screenshot(

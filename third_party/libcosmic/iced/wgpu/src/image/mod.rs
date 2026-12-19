@@ -265,6 +265,42 @@ fn pixel_aligned(
     }
 }
 
+/// The bounds and the clip an image is drawn with.
+///
+/// Aligned as a vector is, for the copy resampled to its size to land texel
+/// for pixel.
+#[cfg(feature = "image")]
+fn raster_bounds(
+    image: &crate::core::Image,
+    bounds: Rectangle,
+    clip_bounds: Rectangle,
+    scale: f32,
+) -> (Rectangle, Rectangle) {
+    if image.snap && f32::from(image.rotation) == 0.0 {
+        pixel_aligned(bounds, clip_bounds, scale)
+    } else {
+        (bounds, clip_bounds)
+    }
+}
+
+/// The bounds and the clip a vector is drawn with.
+///
+/// Not rotated, it is rasterized at the very size in pixels of the quad it is
+/// drawn on, texel for pixel.
+#[cfg(feature = "svg")]
+fn vector_bounds(
+    svg: &crate::core::Svg,
+    bounds: Rectangle,
+    clip_bounds: Rectangle,
+    scale: f32,
+) -> (Rectangle, Rectangle) {
+    if f32::from(svg.rotation) == 0.0 {
+        pixel_aligned(bounds, clip_bounds, scale)
+    } else {
+        (bounds, clip_bounds)
+    }
+}
+
 #[cfg(all(test, feature = "svg"))]
 mod tests {
     use super::*;
@@ -304,10 +340,7 @@ mod tests {
             width: 20.0,
             height: 20.0,
         };
-        let clip = Rectangle {
-            x: 15.0,
-            ..bounds
-        };
+        let clip = Rectangle { x: 15.0, ..bounds };
 
         assert_eq!(pixel_aligned(bounds, clip, 1.5).1, clip);
     }
@@ -319,11 +352,87 @@ pub struct State {
     prepare_layer: usize,
     nearest_instances: Vec<Instance>,
     linear_instances: Vec<Instance>,
+    /// An image is still loading, and drawn as nothing until then.
+    loading: bool,
+    /// An image is drawn from another size for now.
+    provisional: bool,
+    /// The epoch of the cache [`State::keep`] last ran in.
+    kept: Option<cache::Stamp>,
 }
 
 impl State {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// To be called before the layers of a frame are prepared.
+    pub fn begin(&mut self) {
+        self.loading = false;
+        self.provisional = false;
+        self.kept = None;
+    }
+
+    /// Whether the last frame prepared is how it is meant to look.
+    pub fn is_complete(&self) -> bool {
+        !self.loading && !self.provisional
+    }
+
+    /// Whether one more frame would draw some image at its very size.
+    pub fn is_provisional(&self) -> bool {
+        self.provisional
+    }
+
+    /// Keeps the images of a frame that stays on screen, and is not prepared
+    /// again for it, in the cache.
+    pub fn keep<'a>(
+        &mut self,
+        cache: &mut Cache,
+        images: impl Iterator<Item = &'a Image>,
+        scale: f32,
+    ) {
+        let stamp = cache.stamp();
+
+        if self.kept == Some(stamp) {
+            return;
+        }
+
+        self.kept = Some(stamp);
+
+        for image in images {
+            match image {
+                #[cfg(feature = "image")]
+                Image::Raster {
+                    image,
+                    bounds,
+                    clip_bounds,
+                } => {
+                    let bounds =
+                        raster_bounds(image, *bounds, *clip_bounds, scale).0;
+
+                    cache.keep_raster(&image.handle, bounds.size() * scale);
+                }
+                #[cfg(not(feature = "image"))]
+                Image::Raster { .. } => {}
+                #[cfg(feature = "svg")]
+                Image::Vector {
+                    svg,
+                    bounds,
+                    clip_bounds,
+                } => {
+                    let bounds =
+                        vector_bounds(svg, *bounds, *clip_bounds, scale).0;
+
+                    cache.keep_vector(
+                        &svg.handle,
+                        svg.color,
+                        bounds.size(),
+                        scale,
+                    );
+                }
+                #[cfg(not(feature = "svg"))]
+                Image::Vector { .. } => {}
+            }
+        }
     }
 
     pub fn prepare(
@@ -358,15 +467,8 @@ impl State {
                     bounds,
                     clip_bounds,
                 } => {
-                    // Aligned as a vector is, for the copy resampled to its
-                    // size to land texel for pixel.
-                    let (bounds, clip_bounds) = if image.snap
-                        && f32::from(image.rotation) == 0.0
-                    {
-                        pixel_aligned(*bounds, *clip_bounds, scale)
-                    } else {
-                        (*bounds, *clip_bounds)
-                    };
+                    let (bounds, clip_bounds) =
+                        raster_bounds(image, *bounds, *clip_bounds, scale);
 
                     if let Some((atlas_entry, bind_group)) = cache
                         .upload_raster(
@@ -410,6 +512,8 @@ impl State {
                                 }
                             },
                         );
+                    } else {
+                        self.loading |= cache.is_pending(&image.handle);
                     }
                 }
                 #[cfg(not(feature = "image"))]
@@ -421,16 +525,10 @@ impl State {
                     bounds,
                     clip_bounds,
                 } => {
-                    // Not rotated, it is rasterized at the very size in
-                    // pixels of the quad it is drawn on, texel for pixel.
                     let (bounds, clip_bounds) =
-                        if f32::from(svg.rotation) == 0.0 {
-                            pixel_aligned(*bounds, *clip_bounds, scale)
-                        } else {
-                            (*bounds, *clip_bounds)
-                        };
+                        vector_bounds(svg, *bounds, *clip_bounds, scale);
 
-                    if let Some((atlas_entry, bind_group)) = cache
+                    if let Some((atlas_entry, bind_group, exact)) = cache
                         .upload_vector(
                             device,
                             encoder,
@@ -465,7 +563,11 @@ impl State {
                             svg.opacity,
                             true,
                             atlas_entry,
-                            &mut self.nearest_instances,
+                            if exact {
+                                &mut self.nearest_instances
+                            } else {
+                                &mut self.linear_instances
+                            },
                         );
                     }
                 }
@@ -473,6 +575,8 @@ impl State {
                 Image::Vector { .. } => continue,
             }
         }
+
+        self.provisional |= cache.take_provisional();
 
         if let Some(atlas) = &atlas {
             layer.push(atlas, &self.nearest_instances, &self.linear_instances);

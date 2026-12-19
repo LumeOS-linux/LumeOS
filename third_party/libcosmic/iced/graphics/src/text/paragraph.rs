@@ -137,7 +137,10 @@ impl core::text::Paragraph for Paragraph {
         buffer.set_rich_text(
             text.content.iter().enumerate().map(|(i, span)| {
                 let span_size: f32 = span.size.unwrap_or(text.size).into();
-                let attrs = text::to_attributes_for_size(span.font.unwrap_or(text.font), span_size);
+                let attrs = text::to_attributes_for_size(
+                    span.font.unwrap_or(text.font),
+                    span_size,
+                );
 
                 let attrs = match (span.size, span.line_height) {
                     (None, None) => attrs,
@@ -537,6 +540,13 @@ pub struct Weak {
 }
 
 impl Weak {
+    /// Identifies the text this points to. The allocation cannot be reused
+    /// while the [`Weak`] lives, and any change to a [`Paragraph`] moves it
+    /// to a new one: equal keys of two live references are the same text.
+    pub fn key(&self) -> usize {
+        self.raw.as_ptr() as usize
+    }
+
     /// Tries to update the reference into a [`Paragraph`].
     pub fn upgrade(&self) -> Option<Paragraph> {
         self.raw.upgrade().map(Paragraph)

@@ -102,51 +102,75 @@ impl PlatformSpecific {
         window: &dyn HasWindowHandle,
     ) {
         #[cfg(wayland_platform)]
-        {
-            use cctk::sctk::reexports::client::{
-                Proxy, protocol::wl_surface::WlSurface,
-            };
-            use wayland_backend::client::ObjectId;
-
-            let Some(conn) = self.wayland.conn() else {
-                log::info!("No Wayland conn");
-                return;
-            };
-
-            let Ok(raw) = window.window_handle() else {
-                log::error!("Invalid window handle {id:?}");
-                return;
-            };
-            let wl_surface = match raw.as_raw() {
-                raw_window_handle::RawWindowHandle::Wayland(
-                    wayland_window_handle,
-                ) => {
-                    let res = unsafe {
-                        ObjectId::from_ptr(
-                            WlSurface::interface(),
-                            wayland_window_handle.surface.as_ptr().cast(),
-                        )
-                    };
-                    let Ok(id) = res else {
-                        log::error!(
-                            "Could not create WlSurface Id from window"
-                        );
-                        return;
-                    };
-                    let Ok(surface) = WlSurface::from_id(&conn, id) else {
-                        log::error!("Could not create WlSurface from Id");
-                        return;
-                    };
-                    surface
-                }
-
-                _ => {
-                    log::error!("Unexpected window handle type");
-                    return;
-                }
-            };
+        if let Some(wl_surface) = self.wl_surface(id, window) {
             self.wayland.update_subsurfaces(id, &wl_surface);
         }
+    }
+
+    /// lume: commits the surface of the window as it is, with the buffer it
+    /// has: what is pending on it (a frame callback, a blur region) applies.
+    /// Returns `false` if it could not.
+    pub(crate) fn commit_unchanged(
+        &mut self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+    ) -> bool {
+        #[cfg(wayland_platform)]
+        if let Some(wl_surface) = self.wl_surface(id, window) {
+            wl_surface.commit();
+
+            return self
+                .wayland
+                .conn()
+                .is_some_and(|conn| conn.flush().is_ok());
+        }
+
+        false
+    }
+
+    #[cfg(wayland_platform)]
+    fn wl_surface(
+        &self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+    ) -> Option<cctk::sctk::reexports::client::protocol::wl_surface::WlSurface>
+    {
+        use cctk::sctk::reexports::client::{
+            Proxy, protocol::wl_surface::WlSurface,
+        };
+        use wayland_backend::client::ObjectId;
+
+        let Some(conn) = self.wayland.conn() else {
+            log::info!("No Wayland conn");
+            return None;
+        };
+
+        let Ok(raw) = window.window_handle() else {
+            log::error!("Invalid window handle {id:?}");
+            return None;
+        };
+
+        let raw_window_handle::RawWindowHandle::Wayland(handle) = raw.as_raw()
+        else {
+            log::error!("Unexpected window handle type");
+            return None;
+        };
+
+        let Ok(object) = (unsafe {
+            ObjectId::from_ptr(
+                WlSurface::interface(),
+                handle.surface.as_ptr().cast(),
+            )
+        }) else {
+            log::error!("Could not create WlSurface Id from window");
+            return None;
+        };
+
+        WlSurface::from_id(conn, object)
+            .inspect_err(|_| {
+                log::error!("Could not create WlSurface from Id");
+            })
+            .ok()
     }
 
     pub(crate) fn create_surface(

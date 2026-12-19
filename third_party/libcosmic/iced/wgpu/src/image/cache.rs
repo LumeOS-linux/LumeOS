@@ -1,3 +1,4 @@
+use crate::core::time::{Duration, Instant};
 use crate::core::{self, Size};
 use crate::graphics::Shell;
 use crate::image::atlas::{self, Atlas};
@@ -5,102 +6,145 @@ use crate::image::atlas::{self, Atlas};
 #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
 use worker::Worker;
 
-#[cfg(feature = "image")]
 use rustc_hash::FxHashMap;
 #[cfg(feature = "image")]
 use std::collections::HashMap;
 
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
-const EVICT_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
-#[cfg(not(target_arch = "wasm32"))]
-const MIN_SWEEP_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(2);
+/// How long an epoch of the cache lasts, at the least.
+const EPOCH: Duration = Duration::from_secs(10);
+/// Epochs an entry may go without being drawn before it is let go.
+const KEEP_EPOCHS: u64 = 6;
 
-#[cfg(target_arch = "wasm32")]
-const EVICT_AFTER_TRIMS: u64 = 60;
-#[cfg(target_arch = "wasm32")]
-const MIN_SWEEP_TRIMS: u64 = 10;
-
-/// Monotonic timestamp (or trim-epoch tick on Wasm) used to age out unused
-/// entries from the shared `image::Cache` without cross-window thrashing.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Stamp {
-    #[cfg(not(target_arch = "wasm32"))]
-    at: std::time::Instant,
-    #[cfg(target_arch = "wasm32")]
-    tick: u64,
-}
+/// When an entry was last drawn, in epochs.
+///
+/// An epoch ends only with a frame: the cache is shared by every window, and
+/// one drawn after a long rest must not throw out what the others still show
+/// just because time went by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Stamp(u64);
 
 impl Stamp {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn now() -> Self {
-        Self {
-            at: std::time::Instant::now(),
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn from_tick(tick: u64) -> Self {
-        Self { tick }
-    }
-
     pub(super) fn is_expired(self, now: Stamp) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            now.at.saturating_duration_since(self.at) >= EVICT_AFTER
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            now.tick.saturating_sub(self.tick) >= EVICT_AFTER_TRIMS
+        now.0.saturating_sub(self.0) >= KEEP_EPOCHS
+    }
+}
+
+#[derive(Debug)]
+struct Clock {
+    epoch: u64,
+    since: Instant,
+    /// Frames drawn, of any window.
+    frame: u64,
+}
+
+impl Clock {
+    fn new(now: Instant) -> Self {
+        Self {
+            epoch: 0,
+            since: now,
+            frame: 0,
         }
     }
 
-    fn sweep_interval_elapsed(self, now: Stamp) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            now.at.saturating_duration_since(self.at) >= MIN_SWEEP_INTERVAL
+    fn stamp(&self) -> Stamp {
+        Stamp(self.epoch)
+    }
+
+    /// A frame was drawn. Returns whether an epoch ended with it.
+    fn tick(&mut self, now: Instant) -> bool {
+        self.frame += 1;
+
+        let ended = now.saturating_duration_since(self.since) >= EPOCH;
+
+        if ended {
+            self.epoch += 1;
+            self.since = now;
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            now.tick.saturating_sub(self.tick) >= MIN_SWEEP_TRIMS
+
+        ended
+    }
+}
+
+/// The sizes, in pixels, a picture is held in.
+///
+/// Every size is made on the CPU. While a picture grows or shrinks each frame
+/// asks for another one, seen for that frame only: the nearest one held
+/// stands in for it, and a size is made once a later frame asks for it again.
+#[derive(Debug)]
+pub(super) struct Sizes<K> {
+    held: FxHashMap<K, Vec<(u32, u32)>>,
+    wanted: FxHashMap<(K, u32, u32), u64>,
+}
+
+impl<K> Default for Sizes<K> {
+    fn default() -> Self {
+        Self {
+            held: FxHashMap::default(),
+            wanted: FxHashMap::default(),
         }
     }
 }
 
-/// Throttles cache sweeps and keeps sweeping after insertions until the grace
-/// window has elapsed, so transient entries are reclaimed while concurrent
-/// windows/surfaces never evict each other's active icons.
-#[derive(Debug, Default)]
-pub(super) struct TrimGate {
-    last_insert: Option<Stamp>,
-    last_sweep: Option<Stamp>,
-}
+impl<K: Copy + Eq + std::hash::Hash> Sizes<K> {
+    /// Frames (of any window) within which the same size, asked for again,
+    /// is there to stay.
+    const SETTLED_WITHIN: u64 = 16;
 
-impl TrimGate {
-    pub(super) fn mark_inserted(&mut self, now: Stamp) {
-        self.last_insert = Some(now);
+    /// The size to draw `key` from at `frame` in place of `size`, which is
+    /// not held. `None` when it is to be made.
+    pub(super) fn stand_in(
+        &mut self,
+        key: K,
+        size: (u32, u32),
+        frame: u64,
+    ) -> Option<(u32, u32)> {
+        let near = |a: u32, b: u32| a <= b * 2 && b <= a * 2;
+
+        let held = self
+            .held
+            .get(&key)?
+            .iter()
+            .copied()
+            .filter(|held| near(held.0, size.0) && near(held.1, size.1))
+            // Shrunk rather than stretched, of two as close.
+            .min_by_key(|held| {
+                (held.0.abs_diff(size.0), std::cmp::Reverse(held.0))
+            })?;
+
+        let wanted = (key, size.0, size.1);
+
+        match self.wanted.get(&wanted) {
+            Some(at) if *at < frame && frame - *at <= Self::SETTLED_WITHIN => {
+                let _ = self.wanted.remove(&wanted);
+                None
+            }
+            Some(at) if *at == frame => Some(held),
+            _ => {
+                let _ = self.wanted.insert(wanted, frame);
+                Some(held)
+            }
+        }
     }
 
-    pub(super) fn should_sweep(&mut self, now: Stamp) -> bool {
-        let Some(last_insert) = self.last_insert else {
-            return false;
-        };
+    pub(super) fn add(&mut self, key: K, size: (u32, u32)) {
+        self.held.entry(key).or_default().push(size);
+    }
 
-        if let Some(last_sweep) = self.last_sweep
-            && !last_sweep.sweep_interval_elapsed(now)
-        {
-            return false;
+    pub(super) fn remove(&mut self, key: K, size: (u32, u32)) {
+        if let Some(held) = self.held.get_mut(&key) {
+            held.retain(|s| *s != size);
+
+            if held.is_empty() {
+                let _ = self.held.remove(&key);
+            }
         }
+    }
 
-        self.last_sweep = Some(now);
-
-        if last_insert.is_expired(now) {
-            self.last_insert = None;
-        }
-
-        true
+    /// Forgets the sizes that were asked for and never came back.
+    pub(super) fn sweep(&mut self) {
+        self.wanted.clear();
     }
 }
 
@@ -112,8 +156,10 @@ pub struct Cache {
     vector: crate::image::vector::Cache,
     #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
     worker: Worker,
-    #[cfg(target_arch = "wasm32")]
-    trim_tick: u64,
+    clock: Clock,
+    /// Something was drawn from another size, or not at all, since the last
+    /// [`Cache::take_provisional`].
+    provisional: bool,
 }
 
 impl Cache {
@@ -135,7 +181,7 @@ impl Cache {
                 cache: crate::image::raster::Cache::default(),
                 pending: HashMap::new(),
                 resampled: FxHashMap::default(),
-                resampled_trim: TrimGate::default(),
+                sizes: Sizes::default(),
                 belt: wgpu::util::StagingBelt::new(
                     device.clone(),
                     2 * 1024 * 1024,
@@ -145,20 +191,69 @@ impl Cache {
             vector: crate::image::vector::Cache::default(),
             #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
             worker,
-            #[cfg(target_arch = "wasm32")]
-            trim_tick: 0,
+            clock: Clock::new(Instant::now()),
+            provisional: false,
         }
     }
 
     fn now(&self) -> Stamp {
-        #[cfg(not(target_arch = "wasm32"))]
+        self.clock.stamp()
+    }
+
+    /// The stamp entries drawn now get.
+    pub(super) fn stamp(&self) -> Stamp {
+        self.now()
+    }
+
+    /// Whether what was drawn since the last call is yet to get its final
+    /// looks, and one more frame is wanted for it.
+    pub(super) fn take_provisional(&mut self) -> bool {
+        std::mem::take(&mut self.provisional)
+    }
+
+    /// Whether the image is being loaded, and drawn as nothing until then.
+    #[cfg(feature = "image")]
+    pub(super) fn is_pending(&self, handle: &core::image::Handle) -> bool {
+        self.raster.pending.contains_key(&handle.id())
+    }
+
+    /// Counts an image as drawn, without drawing it.
+    #[cfg(feature = "image")]
+    pub(super) fn keep_raster(
+        &mut self,
+        handle: &core::image::Handle,
+        bounds: Size<f32>,
+    ) {
+        use crate::graphics::image::downsample_target;
+
+        let now = self.now();
+
+        let Some(memory) = self.raster.cache.get_mut(handle, now) else {
+            return;
+        };
+
+        if let Some(target) = downsample_target(memory.dimensions(), bounds)
+            && let Some(resampled) = self.raster.resampled.get_mut(&(
+                handle.id(),
+                target.width,
+                target.height,
+            ))
         {
-            Stamp::now()
+            resampled.last_used = now;
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Stamp::from_tick(self.trim_tick)
-        }
+    }
+
+    /// Counts a vector image as drawn, without drawing it.
+    #[cfg(feature = "svg")]
+    pub(super) fn keep_vector(
+        &mut self,
+        handle: &core::svg::Handle,
+        color: Option<core::Color>,
+        size: Size,
+        scale: f32,
+    ) {
+        let now = self.now();
+        self.vector.keep(handle, color, size, scale, now);
     }
 
     #[cfg(feature = "image")]
@@ -346,7 +441,18 @@ impl Cache {
         )?;
 
         if let Some(target) = downsample_target(memory.dimensions(), bounds) {
-            let key = (handle.id(), target.width, target.height);
+            let mut key = (handle.id(), target.width, target.height);
+
+            if !self.raster.resampled.contains_key(&key)
+                && let Some((width, height)) = self.raster.sizes.stand_in(
+                    handle.id(),
+                    (target.width, target.height),
+                    self.clock.frame,
+                )
+            {
+                key = (handle.id(), width, height);
+                self.provisional = true;
+            }
 
             if !self.raster.resampled.contains_key(&key) {
                 let image = memory.host().or_else(|| load(handle).ok())?;
@@ -368,8 +474,11 @@ impl Cache {
                         last_used: now,
                     },
                 );
-                self.raster.resampled_trim.mark_inserted(now);
-            } else if let Some(resampled) = self.raster.resampled.get_mut(&key) {
+                self.raster
+                    .sizes
+                    .add(handle.id(), (target.width, target.height));
+            } else if let Some(resampled) = self.raster.resampled.get_mut(&key)
+            {
                 resampled.last_used = now;
             }
 
@@ -437,53 +546,62 @@ impl Cache {
         color: Option<core::Color>,
         size: Size,
         scale: f32,
-    ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
+    ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>, bool)> {
         // TODO: Concurrency
         let now = self.now();
-        self.vector
-            .upload(
-                device,
-                encoder,
-                belt,
-                handle,
-                color,
-                size,
-                scale,
-                &mut self.atlas,
-                now,
-            )
-            .map(|entry| (entry, self.atlas.bind_group()))
+        let (entry, exact) = self.vector.upload(
+            device,
+            encoder,
+            belt,
+            handle,
+            color,
+            size,
+            scale,
+            &mut self.atlas,
+            now,
+            self.clock.frame,
+        )?;
+
+        self.provisional |= !exact;
+
+        Some((entry, self.atlas.bind_group(), exact))
     }
 
     pub fn trim(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.trim_tick = self.trim_tick.wrapping_add(1);
-        }
-
+        let ended = self.clock.tick(Instant::now());
         let now = self.now();
 
         #[cfg(feature = "image")]
+        self.receive(now);
+
+        if !ended {
+            return;
+        }
+
+        #[cfg(feature = "image")]
         {
-            self.receive(now);
             self.raster.cache.trim(&mut self.atlas, now, |_bind_group| {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.worker.drop(_bind_group);
             });
 
-            if self.raster.resampled_trim.should_sweep(now) {
-                let atlas = &mut self.atlas;
+            let atlas = &mut self.atlas;
+            let sizes = &mut self.raster.sizes;
 
-                self.raster.resampled.retain(|_, resampled| {
+            self.raster
+                .resampled
+                .retain(|(id, width, height), resampled| {
                     let retain = !resampled.last_used.is_expired(now);
 
                     if !retain {
                         atlas.remove(&resampled.entry);
+                        sizes.remove(*id, (*width, *height));
                     }
 
                     retain
                 });
-            }
+
+            sizes.sweep();
         }
 
         #[cfg(feature = "svg")]
@@ -542,7 +660,11 @@ impl Cache {
                         }
                     }
 
-                    self.raster.cache.insert(&handle, Memory::Error(error), now);
+                    self.raster.cache.insert(
+                        &handle,
+                        Memory::Error(error),
+                        now,
+                    );
                 }
             }
         }
@@ -567,7 +689,7 @@ struct Raster {
     cache: crate::image::raster::Cache,
     pending: HashMap<core::image::Id, Vec<Callback>>,
     resampled: FxHashMap<(core::image::Id, u32, u32), ResampledEntry>,
-    resampled_trim: TrimGate,
+    sizes: Sizes<core::image::Id>,
     belt: wgpu::util::StagingBelt,
 }
 
@@ -880,50 +1002,75 @@ mod worker {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     #[test]
-    fn trim_gate_prevents_cross_window_thrashing_and_reclaims_after_grace() {
-        let t0 = Instant::now();
-        let stamp = |secs: u64| Stamp {
-            at: t0 + Duration::from_secs(secs),
-        };
+    fn rest_expires_nothing() {
+        let start = Instant::now();
+        let mut clock = Clock::new(start);
+        let dock_icon = clock.stamp();
 
-        let mut gate = TrimGate::default();
-        assert!(!gate.should_sweep(stamp(0)));
+        // An hour without a frame, then the bar is drawn before the dock.
+        assert!(clock.tick(start + Duration::from_secs(3600)));
+        assert!(!dock_icon.is_expired(clock.stamp()));
+    }
 
-        // Window A inserts icon A at t=0, Window B inserts icon B at t=1.
-        let icon_a = stamp(0);
-        gate.mark_inserted(icon_a);
-        // First sweep at t=0 runs, but icon A is not expired.
-        assert!(gate.should_sweep(stamp(0)));
-        assert!(!icon_a.is_expired(stamp(0)));
+    #[test]
+    fn what_is_drawn_no_more_is_let_go() {
+        let start = Instant::now();
+        let mut clock = Clock::new(start);
+        let toast_icon = clock.stamp();
 
-        // Window B inserts at t=1: throttled (< MIN_SWEEP_INTERVAL) and icon A is still fresh.
-        let icon_b = stamp(1);
-        gate.mark_inserted(icon_b);
-        assert!(!gate.should_sweep(stamp(1)));
-        assert!(!icon_a.is_expired(stamp(1)));
+        for second in 1..=(EPOCH.as_secs() * KEEP_EPOCHS) {
+            assert!(!toast_icon.is_expired(clock.stamp()));
+            let _ = clock.tick(start + Duration::from_secs(second));
+        }
 
-        // At t=3: sweep runs again, neither icon is expired yet.
-        assert!(gate.should_sweep(stamp(3)));
-        assert!(!icon_a.is_expired(stamp(3)));
-        assert!(!icon_b.is_expired(stamp(3)));
+        assert!(toast_icon.is_expired(clock.stamp()));
+    }
 
-        // At t=10: icon A (unused since t=0) is expired; icon B (t=1) is not yet.
-        assert!(gate.should_sweep(stamp(10)));
-        assert!(icon_a.is_expired(stamp(10)));
-        assert!(!icon_b.is_expired(stamp(10)));
+    #[test]
+    fn a_growing_picture_is_made_once_it_settles() {
+        let mut sizes = Sizes::default();
 
-        // At t=12: both expired; since last_insert (t=1) is now >= EVICT_AFTER old,
-        // gate clears back to idle.
-        assert!(gate.should_sweep(stamp(12)));
-        assert!(icon_b.is_expired(stamp(12)));
+        // Nothing to stand in for the first one.
+        assert_eq!(sizes.stand_in(1, (38, 38), 0), None);
+        sizes.add(1, (38, 38));
 
-        // Steady state: no further sweeps until a new insert arrives.
-        assert!(!gate.should_sweep(stamp(20)));
+        for (frame, size) in (1..).zip([41, 44, 46, 47]) {
+            assert_eq!(sizes.stand_in(1, (size, size), frame), Some((38, 38)));
+        }
+
+        // Twice in one frame is not twice in a row.
+        assert_eq!(sizes.stand_in(1, (48, 48), 5), Some((38, 38)));
+        assert_eq!(sizes.stand_in(1, (48, 48), 5), Some((38, 38)));
+        assert_eq!(sizes.stand_in(1, (48, 48), 6), None);
+        sizes.add(1, (48, 48));
+
+        // The nearest one, and none that is too far off.
+        assert_eq!(sizes.stand_in(1, (45, 45), 7), Some((48, 48)));
+        assert_eq!(sizes.stand_in(1, (200, 200), 7), None);
+        assert_eq!(sizes.stand_in(2, (48, 48), 7), None);
+    }
+
+    #[test]
+    fn two_new_sizes_at_once_both_settle() {
+        let mut sizes = Sizes::default();
+        sizes.add(1, (20, 20));
+
+        assert!(sizes.stand_in(1, (18, 18), 0).is_some());
+        assert!(sizes.stand_in(1, (24, 24), 0).is_some());
+        assert_eq!(sizes.stand_in(1, (18, 18), 1), None);
+        assert_eq!(sizes.stand_in(1, (24, 24), 1), None);
+    }
+
+    #[test]
+    fn a_size_let_go_stands_in_no_more() {
+        let mut sizes = Sizes::default();
+        sizes.add(1, (20, 20));
+        sizes.remove(1, (20, 20));
+        assert_eq!(sizes.stand_in(1, (22, 22), 0), None);
     }
 }

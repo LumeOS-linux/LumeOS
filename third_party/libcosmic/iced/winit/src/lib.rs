@@ -386,7 +386,8 @@ where
                                     (
                                         ControlFlow::WaitUntil(current),
                                         ControlFlow::WaitUntil(new),
-                                    ) if current < new && current > Instant::now() => {}
+                                    ) if current < new
+                                        && current > Instant::now() => {}
                                     (
                                         ControlFlow::WaitUntil(target),
                                         ControlFlow::Wait,
@@ -1088,8 +1089,12 @@ async fn run_instance<P>(
                     continue;
                 }
 
+                let mut reconfigured = false;
+
                 // Window was resized between redraws
                 if window.surface_version != window.state.surface_version() {
+                    reconfigured = true;
+
                     let ui = user_interfaces
                         .remove(&id)
                         .expect("Remove user interface");
@@ -1256,6 +1261,26 @@ async fn run_instance<P>(
 
                 window.draw_preedit();
 
+                // lume: the frame on screen is this very one. The surface is
+                // committed all the same: the frame callback that paces the
+                // window only comes after a commit.
+                if window.keeps_frames
+                    && !reconfigured
+                    && !current_compositor.is_damaged(
+                        &mut window.renderer,
+                        window.state.viewport(),
+                        window.state.background_color(),
+                    )
+                {
+                    window.raw.pre_present_notify();
+
+                    if platform_specific_handler
+                        .commit_unchanged(id, window.raw.rwh_06_window_handle())
+                    {
+                        continue;
+                    }
+                }
+
                 let present_span = debug::present(id);
                 match current_compositor.present(
                     &mut window.renderer,
@@ -1266,6 +1291,12 @@ async fn run_instance<P>(
                 ) {
                     Ok(()) => {
                         present_span.finish();
+
+                        if current_compositor.is_provisional(&window.renderer) {
+                            window.request_redraw(
+                                core::window::RedrawRequest::NextFrame,
+                            );
+                        }
                     }
                     Err(error) => match error {
                         compositor::SurfaceError::OutOfMemory => {

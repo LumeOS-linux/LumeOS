@@ -33,6 +33,7 @@ pub mod geometry;
 mod buffer;
 mod color;
 mod engine;
+mod frame;
 mod quad;
 mod text;
 mod triangle;
@@ -93,6 +94,11 @@ pub struct Renderer {
     image: image::State,
 
     staging_belt: wgpu::util::StagingBelt,
+
+    /// lume: the frame on screen, unless it is not known for sure.
+    shown: Option<frame::Fingerprint>,
+    /// The frame [`Renderer::is_damaged`] last looked at.
+    next: Option<frame::Fingerprint>,
 }
 
 impl Renderer {
@@ -125,6 +131,9 @@ impl Renderer {
                 engine.device.clone(),
                 buffer::MAX_WRITE_SIZE as u64,
             ),
+
+            shown: None,
+            next: None,
 
             engine,
         }
@@ -173,6 +182,61 @@ impl Renderer {
         let submission = self.engine.queue.submit([encoder.finish()]);
         self.staging_belt.recall();
         submission
+    }
+
+    /// Whether the layers look any different from the frame on screen.
+    ///
+    /// If not, that frame may stay: its images are kept in the cache.
+    pub fn is_damaged(
+        &mut self,
+        clear_color: Color,
+        viewport: &Viewport,
+    ) -> bool {
+        self.layers.flush();
+
+        self.next = frame::Fingerprint::new(
+            &self.layers,
+            viewport.physical_size(),
+            viewport.scale_factor(),
+            clear_color,
+        );
+
+        if self.next.is_none() || self.next != self.shown {
+            return true;
+        }
+
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image.keep(
+            &mut self.engine.image_cache.lock().expect("Lock image cache"),
+            self.layers.iter().flat_map(|layer| &layer.images),
+            viewport.scale_factor() as f32,
+        );
+
+        false
+    }
+
+    /// The frame last looked at by [`Renderer::is_damaged`] is on screen, or
+    /// nothing certain is.
+    fn set_shown(&mut self, presented: bool) {
+        let next = self.next.take();
+
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let presented = presented && self.image.is_complete();
+
+        self.shown = next.filter(|_| presented);
+    }
+
+    /// Whether one more frame is wanted for some image to be drawn at its
+    /// very size: the last one was drawn from a copy of another.
+    pub fn is_provisional(&self) -> bool {
+        #[cfg(any(feature = "svg", feature = "image"))]
+        {
+            self.image.is_provisional()
+        }
+        #[cfg(not(any(feature = "svg", feature = "image")))]
+        {
+            false
+        }
     }
 
     /// Renders the current surface to an offscreen buffer.
@@ -309,6 +373,9 @@ impl Renderer {
 
         self.layers.merge();
 
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image.begin();
+
         for layer in self.layers.iter() {
             let clip_bounds = layer.bounds * scale_factor as f32;
 
@@ -379,11 +446,8 @@ impl Renderer {
             if !layer.images.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Image);
 
-                let mut image_cache = self
-                    .engine
-                    .image_cache
-                    .lock()
-                    .expect("Lock image cache");
+                let mut image_cache =
+                    self.engine.image_cache.lock().expect("Lock image cache");
 
                 self.image.prepare(
                     &self.engine.image_pipeline,
@@ -885,11 +949,7 @@ impl core::image::Renderer for Renderer {
             .image_cache
             .lock()
             .expect("Lock image cache")
-            .load_image(
-                &self.engine.device,
-                &self.engine.queue,
-                handle,
-            )
+            .load_image(&self.engine.device, &self.engine.queue, handle)
     }
 
     fn measure_image(&self, handle: &Self::Handle) -> Option<core::Size<u32>> {

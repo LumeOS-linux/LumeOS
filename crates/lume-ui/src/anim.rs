@@ -14,6 +14,10 @@
 
 use std::time::{Duration, Instant};
 
+use cosmic::iced::advanced::subscription::{self, EventStream, Hasher, Recipe};
+use cosmic::iced::futures::stream::BoxStream;
+use cosmic::iced::{Event, Subscription, window};
+
 /// Theme.motionScale.
 pub const MOTION_SCALE: f32 = 0.75;
 /// Theme._attentionScale: flashes and pulses keep a slower pace.
@@ -155,6 +159,55 @@ pub mod ease {
     }
 }
 
+/// The display's frames while something moves: one tick a frame, however many
+/// windows the program has.
+///
+/// `window::frames()` ticks once per window, and every tick is a message: with
+/// the bar, the dock and the overlays up, one animation rebuilt all of their
+/// views many times over for each frame shown.
+pub fn frames() -> Subscription<Instant> {
+    subscription::from_recipe(Frames)
+}
+
+/// Redraws this close belong to the same frame: under the 6.9 ms of 144 Hz,
+/// over the spread of the windows' frame callbacks.
+const SAME_FRAME: Duration = Duration::from_millis(5);
+
+/// Whether a window redrawn at `at` starts a new frame after the one at `last`.
+fn starts_frame(last: &mut Option<Instant>, at: Instant) -> bool {
+    if last.is_some_and(|last| at.saturating_duration_since(last) < SAME_FRAME) {
+        return false;
+    }
+    *last = Some(at);
+    true
+}
+
+struct Frames;
+
+impl Recipe for Frames {
+    type Output = Instant;
+
+    fn hash(&self, state: &mut Hasher) {
+        use std::hash::Hash;
+        std::any::TypeId::of::<Self>().hash(state);
+    }
+
+    fn stream(self: Box<Self>, input: EventStream) -> BoxStream<'static, Instant> {
+        use cosmic::iced::futures::StreamExt;
+
+        let mut last = None;
+        Box::pin(input.filter_map(move |event| {
+            let tick = match event {
+                subscription::Event::Interaction {
+                    event: Event::Window(window::Event::RedrawRequested(at)), ..
+                } => starts_frame(&mut last, at).then_some(at),
+                _ => None,
+            };
+            std::future::ready(tick)
+        }))
+    }
+}
+
 /// A topbar popup's open/close: in, a short OutQuad fade and a longer
 /// OutQuint travel (a slide or a growth, as the caller draws it); out, an
 /// InOutQuad fade.
@@ -255,6 +308,19 @@ fn inverse_in_out_quad(y: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_windows_of_one_frame_tick_once() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut last = None;
+        // Seven windows redrawn in a burst, then the next frames at 60 Hz.
+        let ticks = [0, 0, 1, 1, 2, 3, 4, 16, 17, 18, 33].map(|ms| starts_frame(&mut last, at(ms)));
+        assert_eq!(ticks.iter().filter(|t| **t).count(), 3);
+        // No frame of a 144 Hz display is missed.
+        let mut last = None;
+        assert!((0..10).all(|n| starts_frame(&mut last, t0 + Duration::from_micros(6944 * n))));
+    }
 
     #[test]
     fn a_menu_shows_at_once_and_fades_out() {

@@ -1,7 +1,7 @@
 use crate::core::svg;
 use crate::core::{Color, Size};
 use crate::image::atlas::{self, Atlas};
-use crate::image::cache::{Stamp, TrimGate};
+use crate::image::cache::{Sizes, Stamp};
 
 use resvg::tiny_skia;
 use resvg::usvg;
@@ -49,7 +49,7 @@ struct RasterizedEntry {
 pub struct Cache {
     svgs: FxHashMap<u64, SvgEntry>,
     rasterized: FxHashMap<(u64, u32, u32, ColorFilter), RasterizedEntry>,
-    trim_gate: TrimGate,
+    sizes: Sizes<(u64, ColorFilter)>,
 }
 
 type ColorFilter = Option<[u8; 4]>;
@@ -83,8 +83,6 @@ impl Cache {
             }
         };
 
-        self.trim_gate.mark_inserted(now);
-
         let _ = self.svgs.insert(
             handle.id(),
             SvgEntry {
@@ -95,7 +93,31 @@ impl Cache {
         &self.svgs.get(&handle.id()).unwrap().svg
     }
 
-    /// Load svg and upload raster data
+    /// Counts an svg as drawn, without drawing it.
+    pub fn keep(
+        &mut self,
+        handle: &svg::Handle,
+        color: Option<Color>,
+        size: Size,
+        scale: f32,
+        now: Stamp,
+    ) {
+        if let Some(entry) = self.svgs.get_mut(&handle.id()) {
+            entry.last_used = now;
+        }
+
+        if let Some(entry) = self.rasterized.get_mut(&(
+            handle.id(),
+            pixels(size.width, scale),
+            pixels(size.height, scale),
+            color.map(Color::into_rgba8),
+        )) {
+            entry.last_used = now;
+        }
+    }
+
+    /// Load svg and upload raster data. Returns whether it is of the very
+    /// size asked for, too.
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -107,16 +129,24 @@ impl Cache {
         scale: f32,
         atlas: &mut Atlas,
         now: Stamp,
-    ) -> Option<&atlas::Entry> {
+        frame: u64,
+    ) -> Option<(&atlas::Entry, bool)> {
         let id = handle.id();
 
-        let (width, height) = (
-            pixels(size.width, scale),
-            pixels(size.height, scale),
-        );
+        let (width, height) =
+            (pixels(size.width, scale), pixels(size.height, scale));
 
         let color = color.map(Color::into_rgba8);
-        let key = (id, width, height, color);
+        let mut key = (id, width, height, color);
+        let mut exact = true;
+
+        if !self.rasterized.contains_key(&key)
+            && let Some((width, height)) =
+                self.sizes.stand_in((id, color), (width, height), frame)
+        {
+            key = (id, width, height, color);
+            exact = false;
+        }
 
         // TODO: Optimize!
         // We currently rerasterize the SVG when its size changes. This is slow
@@ -130,7 +160,7 @@ impl Cache {
             let entry = self.rasterized.get_mut(&key).unwrap();
             entry.last_used = now;
 
-            return Some(&entry.entry);
+            return Some((&entry.entry, exact));
         }
 
         match self.load(handle, now) {
@@ -192,9 +222,9 @@ impl Cache {
                         last_used: now,
                     },
                 );
-                self.trim_gate.mark_inserted(now);
+                self.sizes.add((id, color), (width, height));
 
-                self.rasterized.get(&key).map(|entry| &entry.entry)
+                self.rasterized.get(&key).map(|entry| (&entry.entry, true))
             }
             Svg::NotFound => None,
         }
@@ -202,20 +232,22 @@ impl Cache {
 
     /// Evict expired SVG and rasterized atlas entries
     pub fn trim(&mut self, atlas: &mut Atlas, now: Stamp) {
-        if !self.trim_gate.should_sweep(now) {
-            return;
-        }
+        let sizes = &mut self.sizes;
 
-        self.svgs.retain(|_, entry| !entry.last_used.is_expired(now));
-        self.rasterized.retain(|_, entry| {
+        self.svgs
+            .retain(|_, entry| !entry.last_used.is_expired(now));
+        self.rasterized.retain(|(id, width, height, color), entry| {
             let retain = !entry.last_used.is_expired(now);
 
             if !retain {
                 atlas.remove(&entry.entry);
+                sizes.remove((*id, *color), (*width, *height));
             }
 
             retain
         });
+
+        sizes.sweep();
     }
 }
 
@@ -303,17 +335,26 @@ mod tests {
     #[test]
     fn edge_of_a_white_svg_stays_white() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6.3" fill="#fff"/></svg>"##;
-        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        let tree =
+            usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
         let mut img = tiny_skia::Pixmap::new(16, 16).unwrap();
-        resvg::render(&tree, tiny_skia::Transform::default(), &mut img.as_mut());
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::default(),
+            &mut img.as_mut(),
+        );
         let mut rgba = img.take();
 
         let edge = rgba
             .chunks_exact(4)
             .position(|px| px[3] > 40 && px[3] < 215)
             .expect("an antialiased edge pixel");
-        let before = <[u8; 4]>::try_from(&rgba[edge * 4..edge * 4 + 4]).unwrap();
-        assert!(before[0] < 230, "resvg's pixel is premultiplied: {before:?}");
+        let before =
+            <[u8; 4]>::try_from(&rgba[edge * 4..edge * 4 + 4]).unwrap();
+        assert!(
+            before[0] < 230,
+            "resvg's pixel is premultiplied: {before:?}"
+        );
 
         unpremultiply(&mut rgba);
         let after = &rgba[edge * 4..edge * 4 + 4];

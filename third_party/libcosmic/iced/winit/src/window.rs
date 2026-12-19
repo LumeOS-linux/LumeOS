@@ -99,6 +99,7 @@ where
                 viewport_version: 0,
                 redraw_requested: false,
                 resize_enabled: false,
+                keeps_frames: false,
                 max_size,
             },
         );
@@ -208,8 +209,22 @@ where
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
     pub resize_enabled: bool,
+    /// lume: a frame that looks like the one on screen is not presented; the
+    /// surface is only committed, for its frame callback.
+    pub keeps_frames: bool,
     /// Max size requested by the application, in logical pixels.
     pub max_size: Option<Size>,
+}
+
+/// lume: whether the shell's surfaces leave a frame that did not change on
+/// screen. `LUME_KEEP_FRAMES=0` presents them all, to compare.
+#[cfg(wayland_platform)]
+pub(crate) fn keeps_frames() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LUME_KEEP_FRAMES").map_or(true, |v| v != "0")
+    });
+
+    *ON
 }
 
 impl<P, C> Window<P, C>

@@ -79,6 +79,28 @@ pub trait Compositor: Sized {
             .load_font(font);
     }
 
+    /// lume: whether presenting the [`Renderer`] now would change what its
+    /// surface shows. `false` only when the last presented frame is known to
+    /// be the very same one, so that the caller may keep it on screen.
+    ///
+    /// [`Renderer`]: Self::Renderer
+    fn is_damaged(
+        &mut self,
+        _renderer: &mut Self::Renderer,
+        _viewport: &Viewport,
+        _background_color: Color,
+    ) -> bool {
+        true
+    }
+
+    /// lume: whether the frame last presented by the [`Renderer`] was drawn
+    /// with something standing in, and one more is wanted to replace it.
+    ///
+    /// [`Renderer`]: Self::Renderer
+    fn is_provisional(&self, _renderer: &Self::Renderer) -> bool {
+        false
+    }
+
     /// Presents the [`Renderer`] primitives to the next frame of the given [`Surface`].
     ///
     /// [`Renderer`]: Self::Renderer

@@ -404,7 +404,9 @@ impl SctkEvent {
                     }
                     events.push((
                         id,
-                        iced_runtime::core::Event::Mouse(mouse::Event::CursorLeft),
+                        iced_runtime::core::Event::Mouse(
+                            mouse::Event::CursorLeft,
+                        ),
                     ));
                 }
                 PointerEventKind::Motion { .. } => {
@@ -825,6 +827,7 @@ impl SctkEvent {
                         0,
                         None,
                     );
+                    window.keeps_frames = crate::window::keeps_frames();
                     _ = surface_ids.insert(object_id, wrapper.clone());
                     let logical_size = window.logical_size();
 
@@ -1045,6 +1048,7 @@ impl SctkEvent {
                             0,
                             None,
                         );
+                        window.keeps_frames = crate::window::keeps_frames();
                         window.state.set_ready(false);
                         let logical_size = window.logical_size();
 
@@ -1302,6 +1306,7 @@ impl SctkEvent {
                     0,
                     None,
                 );
+                window.keeps_frames = crate::window::keeps_frames();
                 _ = surface_ids.insert(object_id, wrapper.clone());
                 let logical_size = window.logical_size();
                 let mut ui = crate::build_user_interface(

@@ -303,6 +303,17 @@ impl Batch {
         self.order.clear();
     }
 
+    /// Feeds everything that decides how the [`Batch`] looks to `hasher`.
+    pub fn hash(&self, hasher: &mut impl std::hash::Hasher) {
+        hasher.write(bytemuck::cast_slice(&self.solids));
+        hasher.write(bytemuck::cast_slice(&self.gradients));
+
+        for (kind, count) in &self.order {
+            hasher.write_u8(matches!(kind, Kind::Gradient) as u8);
+            hasher.write_usize(*count);
+        }
+    }
+
     pub fn append(&mut self, batch: &mut Batch) {
         self.solids.append(&mut batch.solids);
         self.gradients.append(&mut batch.gradients);

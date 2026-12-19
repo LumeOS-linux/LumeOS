@@ -2,7 +2,7 @@ use crate::core::Size;
 use crate::core::image;
 use crate::graphics;
 use crate::image::atlas::{self, Atlas};
-use crate::image::cache::{Stamp, TrimGate};
+use crate::image::cache::Stamp;
 
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, Weak};
@@ -60,7 +60,6 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct Cache {
     map: FxHashMap<image::Id, Entry>,
-    trim_gate: TrimGate,
 }
 
 impl Cache {
@@ -74,7 +73,12 @@ impl Cache {
         Some(&mut entry.memory)
     }
 
-    pub fn insert(&mut self, handle: &image::Handle, memory: Memory, now: Stamp) {
+    pub fn insert(
+        &mut self,
+        handle: &image::Handle,
+        memory: Memory,
+        now: Stamp,
+    ) {
         let _ = self.map.insert(
             handle.id(),
             Entry {
@@ -82,7 +86,6 @@ impl Cache {
                 last_used: now,
             },
         );
-        self.trim_gate.mark_inserted(now);
     }
 
     pub fn contains(&self, handle: &image::Handle) -> bool {
@@ -95,10 +98,6 @@ impl Cache {
         now: Stamp,
         on_drop: impl Fn(Arc<wgpu::BindGroup>),
     ) {
-        if !self.trim_gate.should_sweep(now) {
-            return;
-        }
-
         self.map.retain(|id, entry| {
             // Retain active allocations
             if let Memory::Device { allocation, .. } = &entry.memory
