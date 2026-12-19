@@ -2562,17 +2562,19 @@ mod popover_tests {
         assert!(reg.scrims.is_empty());
         assert_eq!(reg.press.scrims, None);
 
-        // If a new modal bumped scrim_epoch before release, the stale saved epoch does not destroy it.
+        // If a new modal opened and bumped scrim_epoch before release, the stale saved epoch does not destroy it.
         reg.scrim_epoch = 6;
         reg.scrims.push(Scrim { id: window::Id::unique(), output: "DP-1".into(), active: false });
         reg.press.down = true;
         let _ = reg.scrim_park(6);
         assert_eq!(reg.press.scrims, Some(6));
+        reg.sound.host.reveal_open(false, false, true);
         reg.scrim_epoch = 7;
         reg.scrims[0].active = true;
         reg.press.down = false;
         let _ = reg.settle();
         assert_eq!(reg.scrims.len(), 1);
+        assert!(reg.scrims[0].active);
         assert_eq!(reg.press.scrims, None);
     }
 
