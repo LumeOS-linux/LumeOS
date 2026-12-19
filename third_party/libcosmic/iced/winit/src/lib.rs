@@ -1256,7 +1256,9 @@ async fn run_instance<P>(
                         for (window_id, window) in window_manager.iter_mut() {
                             // We are already redrawing this window
                             if window_id == id
-                                || !(operated || is_changed(window_id))
+                                || !(operated
+                                    || window.autosizes
+                                    || is_changed(window_id))
                             {
                                 continue;
                             }
@@ -1720,7 +1722,7 @@ async fn run_instance<P>(
 
                     let operated = std::mem::take(&mut operated);
                     for (id, window) in window_manager.iter_mut() {
-                        if operated || is_changed(id) {
+                        if operated || window.autosizes || is_changed(id) {
                             window.raw.request_redraw();
                         }
                     }
