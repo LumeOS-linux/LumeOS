@@ -538,7 +538,7 @@ async fn run_elevenlabs_realtime(
 }
 
 const MAX_BATCH_IN_FLIGHT: usize = 2;
-const MAX_BATCH_PENDING: usize = 16;
+const MAX_BATCH_PENDING: usize = 64;
 
 async fn run_batch_vad_loop(
     client: reqwest::Client,
@@ -568,6 +568,11 @@ async fn run_batch_vad_loop(
                    utterance: Vec<i16>| {
         if pending.len() >= MAX_BATCH_PENDING {
             pending.pop_front();
+            log::warn!(
+                "stt batch ({:?}, {:?}): pending queue full ({MAX_BATCH_PENDING}); dropped oldest utterance",
+                cfg.channel,
+                cfg.provider
+            );
         }
         pending.push_back(utterance);
         while in_flight.len() < MAX_BATCH_IN_FLIGHT
@@ -1149,9 +1154,14 @@ mod tests {
             }
         });
 
+        let overflow = 4usize;
+        let expected_count = MAX_BATCH_IN_FLIGHT + MAX_BATCH_PENDING;
+        let total = expected_count + overflow;
+        let amp_for = |k: usize| -> i16 { 3000 + (k as i16) * 100 };
+
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let (pcm_tx, pcm_rx) = mpsc::channel(2);
-        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let (ev_tx, mut ev_rx) = mpsc::channel(expected_count + 16);
 
         let handle = tokio::spawn(run_batch_vad_loop(
             client,
@@ -1160,11 +1170,12 @@ mod tests {
             ev_tx,
         ));
 
-        // Send 22 distinct 8-second utterances (sample values 3000, 3100, ..., 5100).
-        let total = 22usize;
+        // Send `expected_count + overflow` distinct 8-second utterances.
         for k in 0..total {
-            let amp = 3000 + (k as i16) * 100;
-            pcm_tx.send(vec![amp; SAMPLE_RATE as usize * 8]).await.unwrap();
+            pcm_tx
+                .send(vec![amp_for(k); SAMPLE_RATE as usize * 8])
+                .await
+                .unwrap();
         }
         drop(pcm_tx);
 
@@ -1173,35 +1184,45 @@ mod tests {
             seen_rx.wait_for(|&n| n >= MAX_BATCH_IN_FLIGHT),
         )
         .await
-        .expect("expected initial 2 requests to reach mock server")
+        .expect("expected initial in-flight requests to reach mock server")
         .unwrap();
 
-        // Let the loop drain pcm_rx and cap the pending queue while the first 2 are held.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Let the loop drain pcm_rx and cap the pending queue while the first requests are held.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = release_tx.send(true);
 
-        tokio::time::timeout(Duration::from_secs(5), handle)
+        tokio::time::timeout(Duration::from_secs(15), handle)
             .await
             .expect("batch loop should finish once server responds")
             .unwrap();
 
         let mut got = received_ids.lock().unwrap().clone();
         got.sort_unstable();
-        let expected_count = MAX_BATCH_IN_FLIGHT + MAX_BATCH_PENDING;
         assert_eq!(
             got.len(),
             expected_count,
-            "expected at most {expected_count} requests (2 in flight + 16 pending), got {}",
+            "expected at most {expected_count} requests ({MAX_BATCH_IN_FLIGHT} in flight + {MAX_BATCH_PENDING} pending), got {}",
             got.len()
         );
-        // The first 2 ran immediately (3000, 3100); of the next 20, the 4 oldest (3200..=3500)
-        // must be dropped and the 16 newest (3600..=5100) preserved.
-        assert!(got.contains(&3000) && got.contains(&3100));
-        for dropped in [3200, 3300, 3400, 3500] {
-            assert!(!got.contains(&dropped), "oldest queued utterance {dropped} should have been dropped");
+        // The first MAX_BATCH_IN_FLIGHT ran immediately; of the remaining queued utterances,
+        // the `overflow` oldest must be dropped and the newest MAX_BATCH_PENDING preserved.
+        for k in 0..MAX_BATCH_IN_FLIGHT {
+            assert!(
+                got.contains(&amp_for(k)),
+                "initial in-flight utterance {k} should have completed"
+            );
         }
-        for kept in (3600..=5100).step_by(100) {
-            assert!(got.contains(&kept), "recent utterance {kept} should have been kept");
+        for k in MAX_BATCH_IN_FLIGHT..(MAX_BATCH_IN_FLIGHT + overflow) {
+            assert!(
+                !got.contains(&amp_for(k)),
+                "oldest queued utterance {k} should have been dropped"
+            );
+        }
+        for k in (MAX_BATCH_IN_FLIGHT + overflow)..total {
+            assert!(
+                got.contains(&amp_for(k)),
+                "recent utterance {k} should have been kept"
+            );
         }
 
         let mut finals = 0usize;
