@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""bench/freeze-recorder: in-memory 20s flight recorder for the real LumeOS session.
+
+Read-only with respect to the session. Keeps a rolling in-memory ring buffer
+of the last N seconds (default 20 s, sampled every 100 ms) with zero disk I/O
+until triggered.
+
+Usage:
+  bench/freeze-recorder daemon [--window 20] [--interval-ms 100] [--out-dir DIR]
+  bench/freeze-recorder dump [note...]     # Trigger dump (bind this to a shortcut)
+  bench/freeze-recorder status             # Show daemon status and buffer occupancy
+  bench/freeze-recorder stop               # Stop the running daemon cleanly
+
+Control socket: $XDG_RUNTIME_DIR/lume-freeze-recorder.sock (fallback /tmp/...)
+SIGUSR1 to the daemon PID also triggers an immediate dump.
+"""
+
+import argparse
+import collections
+import glob
+import json
+import os
+import select
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+TRACKED_PROCS = (
+    "lume-comp",
+    "lume-bar",
+    "lume-dive",
+    "lume-launchpad",
+    "lume-launcher-u",
+    "lume-launcher-ui",
+)
+
+
+def default_sock_path() -> str:
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/lume-bench-{os.getuid()}"
+    return os.path.join(runtime, "lume-freeze-recorder.sock")
+
+
+def default_out_dir() -> str:
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return os.path.join(state, "lume-bench", "freezes")
+
+
+def discover_procs() -> dict[str, list[int]]:
+    found: dict[str, list[int]] = {n: [] for n in TRACKED_PROCS}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            comm = Path(f"/proc/{entry}/comm").read_text().strip()
+        except OSError:
+            continue
+        if comm in found:
+            found[comm].append(int(entry))
+    return found
+
+
+def discover_comp_sock(procs: dict[str, list[int]]) -> str | None:
+    if os.environ.get("LUME_COMP_SOCK") and os.path.exists(os.environ["LUME_COMP_SOCK"]):
+        return os.environ["LUME_COMP_SOCK"]
+    for name in ("lume-bar", "lume-comp"):
+        for pid in procs.get(name, []):
+            try:
+                raw = Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            for item in raw.split("\0"):
+                if item.startswith("LUME_COMP_SOCK="):
+                    val = item.split("=", 1)[1]
+                    if val and os.path.exists(val):
+                        return val
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    cand = os.path.join(runtime, "lume-comp.sock")
+    return cand if os.path.exists(cand) else None
+
+
+def read_sched_ms(pid: int) -> tuple[float, float]:
+    """Return (run_ms, wait_queue_ms) across all threads of pid."""
+    run_ns = 0
+    wait_ns = 0
+    used = False
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return 0.0, 0.0
+    for tid in tids:
+        try:
+            parts = Path(f"/proc/{pid}/task/{tid}/schedstat").read_text().split()
+            run_ns += int(parts[0])
+            wait_ns += int(parts[1])
+            used = True
+        except (OSError, IndexError, ValueError):
+            pass
+    if used:
+        return run_ns / 1e6, wait_ns / 1e6
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        hz = os.sysconf("SC_CLK_TCK")
+        return (int(fields[11]) + int(fields[12])) * 1000.0 / hz, 0.0
+    except (OSError, IndexError, ValueError):
+        return 0.0, 0.0
+
+
+def ipc_query(sock_path: str | None, payload: dict, timeout: float = 0.5) -> dict | None:
+    if not sock_path:
+        return None
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    try:
+        s.connect(sock_path)
+        s.sendall((json.dumps(payload) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        if not buf:
+            return None
+        return json.loads(buf.split(b"\n")[0])
+    except (OSError, ValueError):
+        return None
+    finally:
+        s.close()
+
+
+def read_gpu_metrics() -> dict:
+    out = {}
+    busy = glob.glob("/sys/class/drm/card*/device/gpu_busy_percent")
+    if busy:
+        try:
+            out["busy_pct"] = int(Path(busy[0]).read_text().strip())
+        except (OSError, ValueError):
+            pass
+    clk = glob.glob("/sys/class/drm/card*/device/pp_dpm_sclk")
+    if clk:
+        try:
+            for line in Path(clk[0]).read_text().splitlines():
+                if "*" in line:
+                    out["sclk"] = line.split()[1]
+                    break
+        except OSError:
+            pass
+    return out
+
+
+class FreezeRecorderDaemon:
+    def __init__(self, window_s: float, interval_ms: int, out_dir: str, sock_path: str):
+        self.window_s = window_s
+        self.interval_s = max(0.02, interval_ms / 1000.0)
+        self.maxlen = max(10, int(round(window_s / self.interval_s)))
+        self.out_dir = Path(out_dir)
+        self.sock_path = sock_path
+        self.ring: collections.deque[dict] = collections.deque(maxlen=self.maxlen)
+        self.running = True
+        self.pending_signal_dump = False
+        self.procs: dict[str, list[int]] = {}
+        self.comp_sock: str | None = None
+        self.last_sched: dict[str, tuple[float, float]] = {}
+        self.last_mono = time.monotonic()
+        self.last_discover = 0.0
+        self.last_dump_path: str | None = None
+
+    def _refresh_procs(self, now: float) -> None:
+        if now - self.last_discover < 2.0 and self.procs:
+            return
+        self.procs = discover_procs()
+        self.comp_sock = discover_comp_sock(self.procs)
+        self.last_discover = now
+
+    def _sample_sched(self) -> dict[str, tuple[float, float]]:
+        out: dict[str, tuple[float, float]] = {}
+        for name, pids in self.procs.items():
+            if not pids:
+                continue
+            r_tot = 0.0
+            w_tot = 0.0
+            for pid in pids:
+                r, w = read_sched_ms(pid)
+                r_tot += r
+                w_tot += w
+            out[name] = (r_tot, w_tot)
+        return out
+
+    def sample_once(self) -> None:
+        now = time.monotonic()
+        self._refresh_procs(now)
+        cur = self._sample_sched()
+        dt_ms = (now - self.last_mono) * 1000.0
+        proc_deltas = {}
+        for name, (r1, w1) in cur.items():
+            if name in self.last_sched:
+                r0, w0 = self.last_sched[name]
+                dr = max(0.0, r1 - r0)
+                dw = max(0.0, w1 - w0)
+                proc_deltas[name] = {"cpu_ms": round(dr, 2), "wait_ms": round(dw, 2)}
+
+        fstats = ipc_query(self.comp_sock, {"op": "frame_stats"})
+        outputs = {}
+        pointer = None
+        if fstats and fstats.get("ok"):
+            for k, v in fstats.get("outputs", {}).items():
+                outputs[k] = {
+                    "frames": v.get("frames", 0),
+                    "late": v.get("late", 0),
+                    "avg_ms": round(float(v.get("average_ms", 0.0)), 2),
+                    "worst_ms": round(float(v.get("longest_ms", 0.0)), 2),
+                    "elements_ms": round(float(v.get("elements_ms", 0.0)), 2),
+                    "draw_ms": round(float(v.get("draw_ms", 0.0)), 2),
+                }
+            pointer = fstats.get("pointer")
+
+        sample = {
+            "t_epoch": round(time.time(), 3),
+            "t_mono": round(now, 3),
+            "dt_ms": round(dt_ms, 1),
+            "procs": proc_deltas,
+            "outputs": outputs,
+            "gpu": read_gpu_metrics(),
+        }
+        if pointer:
+            sample["pointer"] = pointer
+        self.ring.append(sample)
+        self.last_sched = cur
+        self.last_mono = now
+
+    def dump_now(self, note: str = "") -> str:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out_path = self.out_dir / f"freeze-{stamp}.json"
+        snap = ipc_query(self.comp_sock, {"op": "snapshot"}, timeout=1.0)
+        focused = None
+        if snap and isinstance(snap.get("state"), dict):
+            st = snap["state"]
+            fid = st.get("focused_window")
+            focused_win = next((w for w in st.get("windows", []) if w.get("id") == fid), None)
+            focused = {
+                "output": st.get("focused_output"),
+                "window": focused_win,
+                "outputs": [
+                    {k: o.get(k) for k in ("name", "width", "height", "scale", "x", "y", "active_workspace")}
+                    for o in st.get("outputs", [])
+                ],
+            }
+
+        samples = list(self.ring)
+        worst_frame = 0.0
+        total_late = 0
+        peak_cpu = {}
+        for s in samples:
+            for o in s.get("outputs", {}).values():
+                worst_frame = max(worst_frame, float(o.get("worst_ms", 0.0)))
+                total_late += int(o.get("late", 0))
+            for pname, pval in s.get("procs", {}).items():
+                peak_cpu[pname] = max(peak_cpu.get(pname, 0.0), float(pval.get("cpu_ms", 0.0)))
+
+        payload = {
+            "schema_version": 1,
+            "dumped_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "note": note,
+            "window_s": self.window_s,
+            "interval_ms": int(round(self.interval_s * 1000)),
+            "sample_count": len(samples),
+            "summary": {
+                "worst_frame_ms": round(worst_frame, 2),
+                "total_late_frames": total_late,
+                "peak_cpu_ms_per_interval": {k: round(v, 2) for k, v in peak_cpu.items()},
+            },
+            "focused_at_dump": focused,
+            "samples": samples,
+        }
+        tmp = out_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n")
+        os.replace(tmp, out_path)
+        self.last_dump_path = str(out_path)
+        return str(out_path)
+
+    def serve(self) -> int:
+        Path(self.sock_path).parent.mkdir(parents=True, exist_ok=True)
+        if os.path.exists(self.sock_path):
+            # Refuse to clobber a live daemon.
+            if self._ping_existing():
+                print(f"freeze-recorder: already running on {self.sock_path}", file=sys.stderr)
+                return 1
+            os.unlink(self.sock_path)
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        os.chmod(self.sock_path, 0o600)
+        srv.listen(8)
+        srv.setblocking(False)
+
+        def on_term(signum, frame):
+            self.running = False
+
+        def on_usr1(signum, frame):
+            self.pending_signal_dump = True
+
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGINT, on_term)
+        signal.signal(signal.SIGUSR1, on_usr1)
+
+        # Prime baseline counters without polluting ring buffer with huge initial deltas.
+        self._refresh_procs(time.monotonic())
+        self.last_sched = self._sample_sched()
+        self.last_mono = time.monotonic()
+        ipc_query(self.comp_sock, {"op": "frame_stats"})
+
+        next_tick = time.monotonic() + self.interval_s
+        try:
+            while self.running:
+                if self.pending_signal_dump:
+                    self.pending_signal_dump = False
+                    self.dump_now(note="SIGUSR1")
+
+                timeout = max(0.0, next_tick - time.monotonic())
+                rlist, _, _ = select.select([srv], [], [], timeout)
+                if rlist:
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        conn = None
+                    if conn:
+                        self._handle_client(conn)
+
+                now = time.monotonic()
+                if now >= next_tick:
+                    self.sample_once()
+                    next_tick = now + self.interval_s
+        finally:
+            srv.close()
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+        return 0
+
+    def _ping_existing(self) -> bool:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(0.3)
+        try:
+            s.connect(self.sock_path)
+            s.sendall(b'{"op":"status"}\n')
+            data = s.recv(4096)
+            return bool(data)
+        except OSError:
+            return False
+        finally:
+            s.close()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(1.0)
+            raw = b""
+            while b"\n" not in raw:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                raw += chunk
+            req = json.loads(raw.decode("utf-8", errors="replace").strip() or "{}")
+            op = req.get("op")
+            if op == "dump":
+                path = self.dump_now(note=str(req.get("note", "")))
+                reply = {"ok": True, "path": path, "samples": len(self.ring)}
+            elif op == "status":
+                reply = {
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "samples": len(self.ring),
+                    "capacity": self.maxlen,
+                    "window_s": self.window_s,
+                    "comp_sock": self.comp_sock,
+                    "last_dump": self.last_dump_path,
+                }
+            elif op == "stop":
+                self.running = False
+                reply = {"ok": True, "stopping": True}
+            else:
+                reply = {"ok": False, "error": f"unknown op: {op}"}
+            conn.sendall((json.dumps(reply) + "\n").encode())
+        except Exception as exc:
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode())
+            except OSError:
+                pass
+        finally:
+            conn.close()
+
+
+def send_control(sock_path: str, payload: dict) -> dict:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(5.0)
+    try:
+        s.connect(sock_path)
+        s.sendall((json.dumps(payload) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return json.loads(buf.decode("utf-8", errors="replace").strip())
+    finally:
+        s.close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="bench/freeze-recorder")
+    ap.add_argument("--sock", default=default_sock_path(), help="Control Unix socket path")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_d = sub.add_parser("daemon", help="Run background in-memory ring-buffer collector")
+    p_d.add_argument("--window", type=float, default=20.0, help="Ring buffer length in seconds (default: 20)")
+    p_d.add_argument("--interval-ms", type=int, default=100, help="Sampling interval in ms (default: 100)")
+    p_d.add_argument("--out-dir", default=default_out_dir(), help="Directory where freeze dumps are saved")
+
+    p_dump = sub.add_parser("dump", aliases=["trigger"], help="Flush the last 20s from memory to a JSON file")
+    p_dump.add_argument("note", nargs="*", help="Optional short note recorded in the dump")
+
+    sub.add_parser("status", help="Show daemon status")
+    sub.add_parser("stop", help="Stop the daemon")
+
+    args = ap.parse_args()
+    if args.cmd == "daemon":
+        daemon = FreezeRecorderDaemon(args.window, args.interval_ms, args.out_dir, args.sock)
+        return daemon.serve()
+
+    if args.cmd in ("dump", "trigger"):
+        note = " ".join(args.note).strip()
+        try:
+            res = send_control(args.sock, {"op": "dump", "note": note})
+        except OSError as exc:
+            print(f"freeze-recorder: daemon not reachable at {args.sock}: {exc}", file=sys.stderr)
+            return 1
+        if res.get("ok"):
+            print(res["path"])
+            return 0
+        print(f"freeze-recorder: dump failed: {res}", file=sys.stderr)
+        return 1
+
+    if args.cmd == "status":
+        try:
+            res = send_control(args.sock, {"op": "status"})
+        except OSError as exc:
+            print(f"freeze-recorder: not running ({exc})", file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "stop":
+        try:
+            res = send_control(args.sock, {"op": "stop"})
+        except OSError as exc:
+            print(f"freeze-recorder: not running ({exc})", file=sys.stderr)
+            return 1
+        print(json.dumps(res))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
