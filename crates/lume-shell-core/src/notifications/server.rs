@@ -593,6 +593,130 @@ fn parse_pixels(v: &Value<'_>) -> Option<Image> {
     pixels_to_rgba(*w, *h, *stride, *has_alpha, *bits, *channels, &bytes)
 }
 
+/// Notification avatars render at 34 px (51 px at 1.5x); capping the longest
+/// side at 128 px keeps crisp HiDPI detail while bounding history memory to
+/// <= 64 KiB per notification.
+const MAX_PIXEL_SIDE: u32 = 128;
+
+fn scaled_pixel_size(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+    let long = w.max(h);
+    if long <= max_side {
+        return (w, h);
+    }
+    let dst_w = ((w as u64 * max_side as u64 + long as u64 / 2) / long as u64).clamp(1, max_side as u64) as u32;
+    let dst_h = ((h as u64 * max_side as u64 + long as u64 / 2) / long as u64).clamp(1, max_side as u64) as u32;
+    (dst_w, dst_h)
+}
+
+fn reduce_pixel_row(row: &[u8], ch: usize, has_alpha: bool, src_w: u64, dst_w: u64, out: &mut [[u64; 4]]) {
+    for (dx, slot) in out.iter_mut().enumerate() {
+        let x0 = (dx as u64) * src_w;
+        let x1 = x0 + src_w;
+        let sx0 = (x0 / dst_w) as usize;
+        let sx1 = ((x1 - 1) / dst_w) as usize;
+        let mut acc = [0u64; 4];
+        for sx in sx0..=sx1 {
+            let wx = if sx0 == sx1 {
+                src_w
+            } else if sx == sx0 {
+                (sx0 as u64 + 1) * dst_w - x0
+            } else if sx == sx1 {
+                x1 - (sx1 as u64) * dst_w
+            } else {
+                dst_w
+            };
+            let off = sx * ch;
+            let r = row[off] as u64;
+            let g = row[off + 1] as u64;
+            let b = row[off + 2] as u64;
+            if has_alpha {
+                let a = row[off + 3] as u64;
+                let wa = a * wx;
+                acc[0] += r * wa;
+                acc[1] += g * wa;
+                acc[2] += b * wa;
+                acc[3] += wa;
+            } else {
+                acc[0] += r * wx;
+                acc[1] += g * wx;
+                acc[2] += b * wx;
+            }
+        }
+        *slot = acc;
+    }
+}
+
+fn downscale_pixels_to_rgba(
+    data: &[u8],
+    w: usize,
+    h: usize,
+    stride: usize,
+    row_bytes: usize,
+    ch: usize,
+    has_alpha: bool,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let src_w = w as u64;
+    let src_h = h as u64;
+    let dw = dst_w as u64;
+    let dh = dst_h as u64;
+    let total = src_w * src_h;
+    let half = total / 2;
+
+    let mut hrow = vec![[0u64; 4]; dst_w as usize];
+    let mut vrow = vec![[0u64; 4]; dst_w as usize];
+    let mut rgba = Vec::with_capacity(dst_w as usize * dst_h as usize * 4);
+
+    for dy in 0..dst_h as usize {
+        let y0 = (dy as u64) * src_h;
+        let y1 = y0 + src_h;
+        let sy0 = (y0 / dh) as usize;
+        let sy1 = ((y1 - 1) / dh) as usize;
+        vrow.fill([0u64; 4]);
+        for sy in sy0..=sy1 {
+            let wy = if sy0 == sy1 {
+                src_h
+            } else if sy == sy0 {
+                (sy0 as u64 + 1) * dh - y0
+            } else if sy == sy1 {
+                y1 - (sy1 as u64) * dh
+            } else {
+                dh
+            };
+            let start = sy * stride;
+            let row = &data[start..start + row_bytes];
+            reduce_pixel_row(row, ch, has_alpha, src_w, dw, &mut hrow);
+            for (v, h_px) in vrow.iter_mut().zip(hrow.iter()) {
+                v[0] += h_px[0] * wy;
+                v[1] += h_px[1] * wy;
+                v[2] += h_px[2] * wy;
+                v[3] += h_px[3] * wy;
+            }
+        }
+        for v in &vrow {
+            if has_alpha {
+                let sum_a = v[3];
+                let a = ((sum_a + half) / total).min(255) as u8;
+                if sum_a == 0 || a == 0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let r = ((v[0] + sum_a / 2) / sum_a).min(255) as u8;
+                    let g = ((v[1] + sum_a / 2) / sum_a).min(255) as u8;
+                    let b = ((v[2] + sum_a / 2) / sum_a).min(255) as u8;
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+            } else {
+                let r = ((v[0] + half) / total).min(255) as u8;
+                let g = ((v[1] + half) / total).min(255) as u8;
+                let b = ((v[2] + half) / total).min(255) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    rgba
+}
+
 fn pixels_to_rgba(
     width: i32,
     height: i32,
@@ -624,6 +748,11 @@ fn pixels_to_rgba(
     let min_len = (h - 1).checked_mul(stride)?.checked_add(row_bytes)?;
     if data.len() < min_len {
         return None;
+    }
+    let (dst_w, dst_h) = scaled_pixel_size(width as u32, height as u32, MAX_PIXEL_SIDE);
+    if dst_w != width as u32 || dst_h != height as u32 {
+        let rgba = downscale_pixels_to_rgba(data, w, h, stride, row_bytes, ch, has_alpha, dst_w, dst_h);
+        return Some(Image::Pixels { width: dst_w, height: dst_h, rgba: Arc::new(rgba) });
     }
     let out_len = w.checked_mul(h)?.checked_mul(4)?;
     let mut rgba = Vec::with_capacity(out_len);
@@ -797,6 +926,66 @@ mod tests {
         assert_eq!(pixels_to_rgba(1, 1, 4, true, 16, 4, &[0; 8]), None); // bits != 8
         assert_eq!(pixels_to_rgba(1, 1, 3, true, 8, 3, &[0; 3]), None); // alpha with 3 ch
         assert_eq!(pixels_to_rgba(1, 2, 4, true, 8, 4, &[0; 7]), None); // truncated
+    }
+
+    #[test]
+    fn pixels_downscale_large_images_preserving_aspect_and_alpha() {
+        // 1920x1080 RGB with 4 bytes of rowstride padding (last row unpadded).
+        let (w, h, stride) = (1920usize, 1080usize, 1920 * 3 + 4);
+        let mut rgb = vec![0u8; (h - 1) * stride + w * 3];
+        for y in 0..h {
+            let row = &mut rgb[y * stride..y * stride + w * 3];
+            for px in row.chunks_exact_mut(3) {
+                px[0] = 20;
+                px[1] = 140;
+                px[2] = 220;
+            }
+        }
+        let Some(Image::Pixels { width, height, rgba }) =
+            pixels_to_rgba(w as i32, h as i32, stride as i32, false, 8, 3, &rgb)
+        else {
+            panic!("expected downscaled pixels");
+        };
+        assert_eq!((width, height), (128, 72));
+        assert_eq!(rgba.len(), 128 * 72 * 4);
+        assert_eq!(&rgba[0..4], &[20, 140, 220, 255]);
+        assert_eq!(&rgba[rgba.len() - 4..], &[20, 140, 220, 255]);
+
+        // 256x512 RGBA with 1/4 opaque red and 3/4 transparent -> 64x128 without dark fringe.
+        let (aw, ah) = (256usize, 512usize);
+        let mut alpha = vec![0u8; aw * ah * 4];
+        for y in (0..ah).step_by(2) {
+            for x in (0..aw).step_by(2) {
+                let o = (y * aw + x) * 4;
+                alpha[o..o + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        let Some(Image::Pixels { width, height, rgba }) =
+            pixels_to_rgba(aw as i32, ah as i32, (aw * 4) as i32, true, 8, 4, &alpha)
+        else {
+            panic!("expected downscaled alpha pixels");
+        };
+        assert_eq!((width, height), (64, 128));
+        assert_eq!(rgba.len(), 64 * 128 * 4);
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 64]);
+
+        // Extreme aspect ratio never collapses to zero height.
+        let strip = vec![255u8; 512 * 4];
+        let Some(Image::Pixels { width, height, .. }) =
+            pixels_to_rgba(512, 1, 512 * 4, true, 8, 4, &strip)
+        else {
+            panic!("expected downscaled strip");
+        };
+        assert_eq!((width, height), (128, 1));
+
+        // Images already within 128 px keep their exact dimensions.
+        let small = vec![12u8; 128 * 96 * 4];
+        let Some(Image::Pixels { width, height, .. }) =
+            pixels_to_rgba(128, 96, 128 * 4, true, 8, 4, &small)
+        else {
+            panic!("expected unchanged small image");
+        };
+        assert_eq!((width, height), (128, 96));
     }
 
     #[test]
