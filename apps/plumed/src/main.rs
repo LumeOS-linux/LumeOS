@@ -47,7 +47,6 @@ const MIN_DICTATION_SAMPLES: usize = (SAMPLE_RATE as usize * 400) / 1000; // 400
 const MAX_PLAYBOOKS: usize = 5;
 const MAX_PLAYBOOK_BYTES: usize = 24_000;
 const MAX_PLAYBOOK_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MEETING_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MEETING_APP_PATTERNS: &[&str] = &[
     "chrome", "chromium", "helium", "brave", "firefox", "zoom", "teams", "slack", "discord",
     "meet", "webex", "obs",
@@ -263,24 +262,21 @@ impl DaemonState {
         let watcher_listening = is_listening.clone();
         let watcher_tx = daemon_tx.clone();
         let meeting_watcher = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval_at(
-                tokio::time::Instant::now() + MEETING_POLL_INTERVAL,
-                MEETING_POLL_INTERVAL,
-            );
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut streams = audio::StreamEvents::default();
+            // A call may be under way already.
+            tokio::time::sleep(Duration::from_secs(5)).await;
             loop {
-                ticker.tick().await;
-                if watcher_listening.load(Ordering::Acquire) {
-                    continue;
+                if !watcher_listening.load(Ordering::Acquire) {
+                    let (apps, _mics) = audio::list_audio_targets().await;
+                    if watcher_tx
+                        .send(DaemonMsg::MeetingPollApps(apps))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-                let (apps, _mics) = audio::list_audio_targets().await;
-                if watcher_tx
-                    .send(DaemonMsg::MeetingPollApps(apps))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                streams.changed().await;
             }
         });
 
@@ -2010,6 +2006,20 @@ async fn main() {
     {
         log::error!("failed to create socket parent dir {}: {err}", parent.display());
         std::process::exit(1);
+    }
+    // One daemon: a second one took the socket over and both stayed, each
+    // watching and recording on its own.
+    let lock_path = sock_path.with_extension("lock");
+    let lock = match std::fs::File::create(&lock_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            log::error!("failed to create {}: {err}", lock_path.display());
+            std::process::exit(1);
+        }
+    };
+    if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
+        log::info!("plumed is already running");
+        return;
     }
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);

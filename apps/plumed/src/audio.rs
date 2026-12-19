@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use plume_core::types::{AudioDevice, AudioTarget, SpeakerChannel};
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 /// Audio sample rate used across all capture, VAD, WAV, and STT pipelines.
@@ -69,6 +69,58 @@ async fn run_cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Programs starting and stopping to play or record, told by the sound server
+/// (one sleeping `pactl subscribe`) instead of asked for.
+#[derive(Default)]
+pub struct StreamEvents(Option<(Child, Lines<BufReader<ChildStdout>>)>);
+
+/// A burst (a call sets up several streams) is told once, when it is over.
+const STREAMS_SETTLE: Duration = Duration::from_millis(400);
+/// Without the sound server's word, how long until the next look.
+const STREAMS_RETRY: Duration = Duration::from_secs(30);
+
+impl StreamEvents {
+    /// Waits until some program's stream came or went.
+    pub async fn changed(&mut self) {
+        loop {
+            match self.line().await {
+                Some(line) if is_stream_event(&line) => break,
+                Some(_) => {}
+                None => {
+                    self.0 = None;
+                    tokio::time::sleep(STREAMS_RETRY).await;
+                    return;
+                }
+            }
+        }
+        while let Ok(Some(_)) = tokio::time::timeout(STREAMS_SETTLE, self.line()).await {}
+    }
+
+    async fn line(&mut self) -> Option<String> {
+        if self.0.is_none() {
+            let mut child = Command::new("pactl")
+                .arg("subscribe")
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()?;
+            let lines = BufReader::new(child.stdout.take()?).lines();
+            self.0 = Some((child, lines));
+        }
+        self.0.as_mut()?.1.next_line().await.ok()?
+    }
+}
+
+/// `Event 'new' on sink-input #42`: not the volume and title changes of one
+/// that is there already.
+fn is_stream_event(line: &str) -> bool {
+    (line.contains("sink-input") || line.contains("source-output"))
+        && (line.contains("'new'") || line.contains("'remove'"))
 }
 
 /// Resolves the PipeWire default sink monitor name (`<default_sink>.monitor`).
@@ -578,6 +630,14 @@ impl DictationRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_streams_coming_and_going_count() {
+        assert!(is_stream_event("Event 'new' on sink-input #412"));
+        assert!(is_stream_event("Event 'remove' on source-output #9"));
+        assert!(!is_stream_event("Event 'change' on sink-input #412"), "a volume step");
+        assert!(!is_stream_event("Event 'new' on client #77"), "pactl itself");
+    }
 
     #[test]
     fn rms_of_silence_and_full_scale() {
