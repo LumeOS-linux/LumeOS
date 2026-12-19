@@ -726,6 +726,7 @@ class VmHarness:
         scene: str,
         clean_fn,
         visual_fn=None,
+        prepare_visual_fn=None,
         visual_sec: float = 1.6,
         prefer_rgb: bool = False,
         extra_procs: set[str] | None = None,
@@ -755,6 +756,9 @@ class VmHarness:
                 active_output = best_name
 
         # --- Phase 2: Visual capture (jitter, input->first-frame latency, fill color pixels) ---
+        if prepare_visual_fn is not None:
+            prepare_visual_fn()
+            time.sleep(0.15)
         log_file = str(self.work_dir / f"frames-{scene}.log")
         vis_runner = visual_fn or clean_fn
         cap_proc = subprocess.Popen(
@@ -765,7 +769,9 @@ class VmHarness:
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(0.14)  # Ensure frame 0 baseline is captured before input.
+        # Wait for frame-0 SHM copy to complete so capture sits armed with zero backlog
+        # when the first input event fires.
+        time.sleep(0.28)
         marks = vis_runner()
         cap_proc.wait(timeout=visual_sec + 8.0)
 
@@ -851,22 +857,22 @@ class VmHarness:
             subprocess.run([self.bar_bin, "msg", "toggle", "island"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(0.55)
 
-        def toggle_cycles(n_cycles: int):
+        def toggle_cycles(n_cycles: int, pause_s: float):
             marks = []
             for _ in range(n_cycles):
                 marks.append(now_ms())
                 subprocess.run([self.bar_bin, "msg", "toggle", "island"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                time.sleep(0.60)
+                time.sleep(pause_s)
                 marks.append(now_ms())
                 subprocess.run([self.bar_bin, "msg", "toggle", "island"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                time.sleep(0.60)
+                time.sleep(pause_s)
             return marks
 
         return self.measure_scene(
             "island",
-            clean_fn=lambda: toggle_cycles(2),
-            visual_fn=lambda: toggle_cycles(1),
-            visual_sec=1.5,
+            clean_fn=lambda: toggle_cycles(2, 0.60),
+            visual_fn=lambda: toggle_cycles(2, 0.68),
+            visual_sec=3.1,
             prefer_rgb=False,
         )
 
@@ -877,22 +883,22 @@ class VmHarness:
             subprocess.run([self.bar_bin, "msg", "toggle", "sound"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(0.45)
 
-        def toggle_cycles(n_cycles: int):
+        def toggle_cycles(n_cycles: int, pause_s: float):
             marks = []
             for _ in range(n_cycles):
                 marks.append(now_ms())
                 subprocess.run([self.bar_bin, "msg", "toggle", "sound"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                time.sleep(0.38)
+                time.sleep(pause_s)
                 marks.append(now_ms())
                 subprocess.run([self.bar_bin, "msg", "toggle", "sound"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                time.sleep(0.38)
+                time.sleep(pause_s)
             return marks
 
         return self.measure_scene(
             "popover",
-            clean_fn=lambda: toggle_cycles(3),
-            visual_fn=lambda: toggle_cycles(2),
-            visual_sec=1.8,
+            clean_fn=lambda: toggle_cycles(3, 0.38),
+            visual_fn=lambda: toggle_cycles(2, 0.55),
+            visual_sec=2.6,
             prefer_rgb=False,
         )
 
@@ -991,21 +997,28 @@ class VmHarness:
             w = self.wait_window("bench.drag")
         assert w
 
-        def drag_once(dur: float):
+        def prepare_drag():
             cur = self.wait_window("bench.drag") or w
             gx, gy = self.logical_to_out4k_abs(cur["x"] + cur["width"] * 0.5, cur["y"] + 14.0)
             self.mouse.send({"op": "abs", "x": gx, "y": gy, "steps": 5, "step_ms": 8})
             time.sleep(0.08)
+
+        def sweep_drag(dur: float):
             r = self.mouse.send(
                 {"op": "sweep", "dx": 1.0, "dy": 0.25, "speed": 650.0, "duration": dur, "hold_left": True, "flip_period": 0.55}
             )
             return [r["t_first_ms"]] if r.get("t_first_ms") else []
 
+        def clean_drag():
+            prepare_drag()
+            return sweep_drag(1.4)
+
         res = self.measure_scene(
             "drag",
-            clean_fn=lambda: drag_once(1.4),
-            visual_fn=lambda: drag_once(1.2),
-            visual_sec=1.5,
+            clean_fn=clean_drag,
+            prepare_visual_fn=prepare_drag,
+            visual_fn=lambda: sweep_drag(1.2),
+            visual_sec=1.6,
             prefer_rgb=True,
             extra_procs={"window"},
             capture_output="Virtual-1",
@@ -1030,21 +1043,28 @@ class VmHarness:
             w = self.wait_window("bench.fast")
         assert w
 
-        def resize_once(dur: float):
+        def prepare_resize():
             cur = self.wait_window("bench.fast") or w
             rx, ry = self.logical_to_out4k_abs(cur["x"] + cur["width"] + 3.0, cur["y"] + cur["height"] + 3.0)
             self.mouse.send({"op": "abs", "x": rx, "y": ry, "steps": 5, "step_ms": 8})
             time.sleep(0.08)
+
+        def sweep_resize(dur: float):
             r = self.mouse.send(
                 {"op": "sweep", "dx": 1.0, "dy": 0.6, "speed": 450.0, "duration": dur, "hold_left": True, "flip_period": 0.55}
             )
             return [r["t_first_ms"]] if r.get("t_first_ms") else []
 
+        def clean_resize():
+            prepare_resize()
+            return sweep_resize(1.4)
+
         res = self.measure_scene(
             "resize_fast",
-            clean_fn=lambda: resize_once(1.4),
-            visual_fn=lambda: resize_once(1.2),
-            visual_sec=1.5,
+            clean_fn=clean_resize,
+            prepare_visual_fn=prepare_resize,
+            visual_fn=lambda: sweep_resize(1.2),
+            visual_sec=1.6,
             prefer_rgb=True,
             extra_procs={"window"},
             capture_output="Virtual-1",
@@ -1139,19 +1159,19 @@ class VmHarness:
         self.ipc({"op": "action", "action": {"type": "focus_workspace", "id": 1}})
         time.sleep(0.35)
 
-        def switch_seq(seq):
+        def switch_seq(seq, pause_s: float):
             marks = []
             for ws_id in seq:
                 marks.append(now_ms())
                 self.ipc({"op": "action", "action": {"type": "focus_workspace", "id": ws_id}})
-                time.sleep(0.40)
+                time.sleep(pause_s)
             return marks
 
         res = self.measure_scene(
             "workspace_switch",
-            clean_fn=lambda: switch_seq((2, 1, 2, 1)),
-            visual_fn=lambda: switch_seq((2, 1)),
-            visual_sec=1.1,
+            clean_fn=lambda: switch_seq((2, 1, 2, 1), 0.40),
+            visual_fn=lambda: switch_seq((2, 1, 2, 1), 0.50),
+            visual_sec=2.4,
             prefer_rgb=True,
             extra_procs={"window"},
             capture_output="Virtual-1",

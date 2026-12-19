@@ -49,8 +49,8 @@ def main() -> int:
         base_runs = load_runs(args.base)
         new_runs = load_runs(args.new)
     else:
-        if args.repeats < 1:
-            print("compare: --repeats must be >= 1", file=sys.stderr)
+        if args.repeats < 2:
+            print("compare: --repeats must be >= 2 (fewer than 2 pairs cannot estimate noise)", file=sys.stderr)
             return 2
         base_bar, base_comp, base_lch = resolve_version_spec(args.base)
         new_bar, new_comp, new_lch = resolve_version_spec(args.new)
