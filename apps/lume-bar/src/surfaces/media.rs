@@ -163,6 +163,7 @@ impl Surface for Media {
     const WIDTH: f32 = 380.0;
     const MAX_HEIGHT: f32 = 170.0;
     const PLACEMENT: Placement = Placement::UnderPill;
+    const SERVICES: &'static [&'static str] = &["media"];
     /// Theme.qml `radiusIsland`: rounder than the popovers.
     const RADIUS: f32 = 22.0;
 

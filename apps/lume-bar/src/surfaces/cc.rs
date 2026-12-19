@@ -847,6 +847,10 @@ impl Surface for ControlCenter {
     const WIDTH: f32 = CC_W;
     const MAX_HEIGHT: f32 = MAIN_MAX_H;
     const PLACEMENT: Placement = Placement::TopRight;
+    const SERVICES: &'static [&'static str] = &[
+        "airplane", "audio", "backlight", "bluelight", "bt", "caffeine", "cast", "media", "net", "notifications",
+        "pieces", "power",
+    ];
 
     fn max_height(&self, screen: &Screen) -> f32 {
         Self::MAX_HEIGHT.min((screen.height - super::TOP - super::BLEED).max(AUDIO_VIEW_H))

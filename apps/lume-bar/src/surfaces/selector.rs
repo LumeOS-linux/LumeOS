@@ -704,6 +704,11 @@ impl Overlay for Selector {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_screenshot";
     const LAYER: Layer = Layer::Overlay;
+    const SERVICES: &'static [&'static str] = &["hypr", "notifications"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        self.session.is_some() && Self::SERVICES.contains(&changed)
+    }
 
     fn outputs(&self) -> Vec<String> {
         match &self.session {

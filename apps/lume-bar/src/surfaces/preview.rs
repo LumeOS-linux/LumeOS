@@ -1457,6 +1457,11 @@ impl Overlay for Preview {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_ws_preview";
     const HIDE_UNDER: &'static [&'static str] = &["sound", "battery", "display"];
+    const SERVICES: &'static [&'static str] = &["hypr"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "hypr" && !self.parked
+    }
 
     fn outputs(&self) -> Vec<String> {
         if self.alive

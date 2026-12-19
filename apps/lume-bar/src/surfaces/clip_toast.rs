@@ -505,6 +505,11 @@ fn event_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
 impl Overlay for ClipToast {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_clip_toast";
+    const SERVICES: &'static [&'static str] = &["media", "buds"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        Self::SERVICES.contains(&changed) && self.motion.is_some()
+    }
 
     fn outputs(&self) -> Vec<String> {
         self.warm.clone()

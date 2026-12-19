@@ -2603,6 +2603,7 @@ impl Surface for Switcher {
     const WIDTH: f32 = EMPTY_W;
     const PLACEMENT: Placement = Placement::Center;
     const KEYBOARD: bool = true;
+    const SERVICES: &'static [&'static str] = &["focus", "hypr"];
     /// Default backdrop dim (overridden dynamically by `profile.scrim_alpha()`).
     const DIM: f32 = 0.28;
     /// Switcher paints `kit::card_frame` itself inside `SwitcherMotion` so the

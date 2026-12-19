@@ -78,6 +78,7 @@ impl Surface for WsList {
     const WIDTH: f32 = WIDTH;
     const MAX_HEIGHT: f32 = MAX_HEIGHT;
     const PLACEMENT: Placement = Placement::UnderPill;
+    const SERVICES: &'static [&'static str] = &["hypr"];
     const RADIUS: f32 = RADIUS;
 
     fn on_open(&mut self, shared: &Shared, _screen: &Screen) -> Task<Msg> {

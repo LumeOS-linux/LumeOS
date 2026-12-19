@@ -100,6 +100,7 @@ impl Surface for NotificationCenter {
     const WIDTH: f32 = WIDTH;
     const FRAMELESS: bool = true;
     const PIECE: Option<&'static str> = Some("notifications");
+    const SERVICES: &'static [&'static str] = &["audio", "net", "notifications", "power", "sys"];
     const SHORTCUT: Option<(&'static str, &'static str)> = Some(("notifcenter-toggle", "Notification center: show / hide"));
     const PLACEMENT: Placement = Placement::TopRight;
 

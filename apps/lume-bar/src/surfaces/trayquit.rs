@@ -141,6 +141,7 @@ impl Surface for TrayQuit {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_tray_quit";
     const WIDTH: f32 = 240.0;
+    const SERVICES: &'static [&'static str] = &["tray"];
 
     fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
         self.screen = Some(screen.clone());

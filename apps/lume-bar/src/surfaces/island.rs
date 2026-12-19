@@ -2571,6 +2571,7 @@ impl Surface for Island {
     const WIDTH: f32 = WIDTH;
     const MAX_HEIGHT: f32 = MAX_HEIGHT;
     const PLACEMENT: Placement = Placement::TopEdge;
+    const SERVICES: &'static [&'static str] = &["audio", "caffeine", "hypr", "media", "net", "notifications", "sys"];
     const RADIUS: f32 = RADIUS;
     const FRAMELESS: bool = true;
 

@@ -295,6 +295,7 @@ impl Surface for Overview {
     /// Before the first open (the preview's fallback).
     const WIDTH: f32 = 1200.0;
     const PLACEMENT: Placement = Placement::TopCenter;
+    const SERVICES: &'static [&'static str] = &["hypr"];
     const KEYBOARD: bool = true;
     const PIECE: Option<&'static str> = Some("overview");
     const SHORTCUT: Option<(&'static str, &'static str)> =

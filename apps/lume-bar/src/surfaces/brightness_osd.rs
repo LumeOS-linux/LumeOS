@@ -36,6 +36,11 @@ impl Overlay for BrightnessOsd {
     const NAMESPACE: &'static str = "lume_brightness_osd";
     const PIECE: Option<&'static str> = Some("osd-brightness");
     const HIDE_UNDER: &'static [&'static str] = SUPPRESS;
+    const SERVICES: &'static [&'static str] = &["backlight"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "backlight" && self.osd.is_shown()
+    }
 
     fn outputs(&self) -> Vec<String> {
         self.osd.outputs()

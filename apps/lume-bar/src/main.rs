@@ -380,12 +380,15 @@ impl Bar {
     }
 
     /// Rebuilds the topbar's speaker/battery/CC SVG glyphs whenever the effective foreground ink changes.
-    fn sync_bar_glyphs(&mut self) {
+    fn sync_bar_glyphs(&mut self) -> bool {
         let fg = self.effective_bar_look().fg;
         if fg != self.last_bar_fg {
             self.last_bar_fg = fg;
             let c = ctx!(self);
             self.topbar.rebuild_glyphs(&c);
+            true
+        } else {
+            false
         }
     }
 
@@ -839,15 +842,23 @@ impl Application for Bar {
                     self.topbar.rebuild_glyphs(&ctx!(self));
                     return Task::batch([self.surfaces.remeasure(), overlays]);
                 }
-                self.sync_bar_glyphs();
+                if self.sync_bar_glyphs() {
+                    window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
+                }
                 return Task::batch([overlays, icons]);
             }
             Message::Minute => {
                 self.now = chrono::Local::now();
+                let prev_cfg = self.config;
+                let prev_anim = self.animations;
                 self.take_settings();
+                if self.config == prev_cfg && self.animations == prev_anim {
+                    window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
+                }
             }
             Message::ClockSecond => {
                 self.now = chrono::Local::now();
+                window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
             }
             Message::SettingsChanged => {
                 self.take_settings();
@@ -867,12 +878,19 @@ impl Application for Bar {
                 ]);
             }
             Message::WallpaperChanged => {
+                window::changed(None);
                 return self.sample_wallpaper();
             }
             Message::WallpaperSampled(key, dark_top) => {
+                let changed = self.wallpaper_dark_top != dark_top;
                 self.wallpaper_key = key;
                 self.wallpaper_dark_top = dark_top;
-                self.sync_bar_glyphs();
+                let glyphs_changed = self.sync_bar_glyphs();
+                if changed || glyphs_changed {
+                    window::changed(self.surface.iter().chain(self.scrim_surface.iter()).map(|(id, _)| *id));
+                } else {
+                    window::changed(None);
+                }
             }
             Message::Media(s) => {
                 self.media = s;
@@ -880,6 +898,7 @@ impl Application for Bar {
                 return self.surfaces(surfaces::Event::Services("media"));
             }
             Message::MediaCmd(c) => {
+                window::changed(None);
                 if let Some(tx) = MEDIA_TX.get() {
                     let _ = tx.send(c);
                 }
@@ -984,7 +1003,9 @@ impl Application for Bar {
                 }
                 return remeasure;
             }
-            Message::Noop | Message::Demo(_) | Message::Shot => {}
+            Message::Noop | Message::Demo(_) | Message::Shot => {
+                window::changed(None);
+            }
         }
         Task::none()
     }

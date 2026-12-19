@@ -152,8 +152,12 @@ impl Osd {
         self.warm.clone()
     }
 
+    pub(super) fn is_shown(&self) -> bool {
+        self.reveal.is_some_and(|r| !r.done_closing())
+    }
+
     fn shown_on(&self, output: &str) -> bool {
-        self.output.as_deref() == Some(output) && self.reveal.is_some_and(|r| !r.done_closing())
+        self.output.as_deref() == Some(output) && self.is_shown()
     }
 
     pub(super) fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
@@ -407,6 +411,11 @@ impl Overlay for VolumeOsd {
     const NAMESPACE: &'static str = "lume_volume_osd";
     const PIECE: Option<&'static str> = Some("osd-volume");
     const HIDE_UNDER: &'static [&'static str] = SUPPRESS;
+    const SERVICES: &'static [&'static str] = &["audio"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "audio" && self.osd.is_shown()
+    }
 
     fn outputs(&self) -> Vec<String> {
         self.osd.outputs()

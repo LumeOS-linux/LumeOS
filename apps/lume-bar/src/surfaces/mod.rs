@@ -164,6 +164,9 @@ pub trait Surface: Default + 'static {
     /// Names among SHORTCUT_IPC and SHORTCUTS whose RELEASE is sent too, as
     /// `ipc(verb, "<arg>:up")` (the window switcher's Alt release bind).
     const SHORTCUT_RELEASES: &'static [&'static str] = &[];
+    /// Services whose updates change this surface's view (its field name in
+    /// `services.rs`, or `"media"`). Empty if none.
+    const SERVICES: &'static [&'static str] = &[];
 
     /// The card's width on `screen`, read as it opens (the window switcher
     /// grows with its windows) and while it draws; `shared` for a card whose
@@ -828,6 +831,7 @@ trait AnySlot {
     fn modal(&self) -> bool;
     fn menu(&self) -> bool;
     fn piece(&self) -> Option<&'static str>;
+    fn services(&self) -> &'static [&'static str];
     fn layer(&self, id: window::Id, output: WlOutput, open_at: Option<(f32, f32, f32, (u32, u32))>) -> SctkLayerSurfaceSettings;
     fn mirror_layer(&self, id: window::Id, output: WlOutput, open_at: (f32, f32, f32, (u32, u32))) -> SctkLayerSurfaceSettings;
     fn warmed(&mut self, shared: &Shared) -> Task<Message>;
@@ -887,6 +891,9 @@ impl<S: Surface> AnySlot for Slot<S> {
     }
     fn piece(&self) -> Option<&'static str> {
         S::PIECE
+    }
+    fn services(&self) -> &'static [&'static str] {
+        S::SERVICES
     }
     /// The layer: parked (1 × 1 in the top-left corner, no input), or open
     /// at once at `open_at` (its left margin and the card's inset), so a new
@@ -973,6 +980,17 @@ struct Scrim {
 
 const SCRIM_GRACE: Duration = Duration::from_millis(2000);
 
+/// Sentinel target name in [`Reach::Only`] representing the topbar window.
+const BAR_TARGET: &str = "bar";
+
+/// Services whose updates change what the topbar window draws.
+fn bar_reads_service(changed: &str) -> bool {
+    matches!(
+        changed,
+        "audio" | "bt" | "buds" | "cast" | "hypr" | "media" | "net" | "notifications" | "phones" | "power" | "sys" | "tray"
+    )
+}
+
 /// How far an event reaches: the windows that may show something else after it.
 #[derive(Default)]
 enum Reach {
@@ -1044,8 +1062,9 @@ impl Registry {
         for (_, o) in OVERLAY_NAMES.iter().zip(self.overlays.slots()).filter(|(n, _)| names.contains(n)) {
             ids.extend(o.windows().iter().map(|w| w.id));
         }
-        // The bar's pill shows what the island knows.
-        if names.contains(&"island") {
+        // The bar's pill shows what the island knows, and the topbar itself
+        // shows services marked with `BAR_TARGET`.
+        if names.contains(&BAR_TARGET) || names.contains(&"island") {
             ids.extend(bar);
         }
         ids
@@ -1139,21 +1158,37 @@ impl Registry {
             }
             Event::Sync => Task::none(),
             Event::Services(changed) => {
-                // The pieces Rust runs changed: a surface the QML shell takes
-                // back closes (the overlays' layers go in the sync after).
-                let mut handback = Task::none();
-                if changed == "pieces" && self.pieces != shared.sv.pieces {
-                    self.pieces = shared.sv.pieces.clone();
-                    let gone: Vec<_> = self
-                        .slots()
-                        .iter()
-                        .filter(|s| s.host().is_open() && !self.live(s.piece()))
-                        .map(|s| s.name())
-                        .collect();
-                    handback = chain(gone.into_iter().map(|n| self.close(n)).collect());
+                if changed == "pieces" || changed == "settings" {
+                    // The pieces Rust runs or global settings changed: a surface
+                    // the QML shell takes back closes, and every window may repaint.
+                    let mut handback = Task::none();
+                    if changed == "pieces" && self.pieces != shared.sv.pieces {
+                        self.pieces = shared.sv.pieces.clone();
+                        let gone: Vec<_> = self
+                            .slots()
+                            .iter()
+                            .filter(|s| s.host().is_open() && !self.live(s.piece()))
+                            .map(|s| s.name())
+                            .collect();
+                        handback = chain(gone.into_iter().map(|n| self.close(n)).collect());
+                    }
+                    let open = self.open_names();
+                    return handback.chain(self.overlays.services(changed, shared, open));
                 }
                 let open = self.open_names();
-                handback.chain(self.overlays.services(changed, shared, open))
+                let (task, affected_overlays) = self.overlays.services_scoped(changed, shared, open);
+                let mut names: Vec<&'static str> = self
+                    .slots()
+                    .into_iter()
+                    .filter(|s| s.services().contains(&changed))
+                    .map(|s| s.name())
+                    .collect();
+                names.extend(affected_overlays);
+                if bar_reads_service(changed) {
+                    names.push(BAR_TARGET);
+                }
+                self.reach = if names.is_empty() { Reach::Nothing } else { Reach::Only(names) };
+                task
             }
             Event::Msg(msg) => {
                 let (name, task, fx) = self.dispatch(msg, shared);
@@ -1225,8 +1260,14 @@ impl Registry {
                         .map(move |()| cosmic::Action::App(Message::Surfaces(Event::PressTimeout(epoch)))),
                 )
             }
-            Event::ScrimIdle(epoch) => self.scrim_park(epoch),
-            Event::Warm => self.warm(shared, env),
+            Event::ScrimIdle(epoch) => {
+                self.reach = Reach::Nothing;
+                self.scrim_park(epoch)
+            }
+            Event::Warm => {
+                self.reach = Reach::Nothing;
+                self.warm(shared, env)
+            }
             Event::Button(true) => {
                 self.reach = Reach::Nothing;
                 self.press.down = true;
@@ -1258,11 +1299,13 @@ impl Registry {
                     .and_then(|s| s.host().popover_anim.as_ref())
                     .is_some_and(|a| a.close_gen == gen_id && a.is_closing());
                 if finish {
+                    self.reach = Reach::Only(vec![name]);
                     if let Some(s) = self.slot_mut(name) {
                         s.host_mut().popover_anim = None;
                     }
                     self.unmap_when_up(name)
                 } else {
+                    self.reach = Reach::Nothing;
                     Task::none()
                 }
             }
@@ -2173,6 +2216,30 @@ macro_rules! overlays {
                 ])
             }
 
+            /// A service changed: runs `on_services` and returns the names of
+            /// overlays whose visible view is affected before or after the update.
+            #[allow(unused_variables)]
+            fn services_scoped(
+                &mut self,
+                changed: &'static str,
+                shared: &Shared,
+                open: Vec<&'static str>,
+            ) -> (Task<Message>, Vec<&'static str>) {
+                #[allow(unused_mut)]
+                let mut cx = OverlayCx { shared, open };
+                let mut affected = Vec::new();
+                let tasks = [$( {
+                    let before = self.$name.overlay.view_affected_by(changed);
+                    let task = overlay::lift(self.$name.overlay.on_services(changed, &mut cx), OverlayMsg::$name);
+                    let after = self.$name.overlay.view_affected_by(changed);
+                    if before || after {
+                        affected.push(stringify!($name));
+                    }
+                    task
+                }, )*];
+                (Task::batch(tasks), affected)
+            }
+
             #[allow(unused_variables)]
             fn ipc(&self, verb: &str, arg: &str, pieces: &lume_shell_core::pieces::State) -> Option<Event> {
                 $(if <$name::$ty as Overlay>::PIECE.is_none_or(|p| pieces.owns(p))
@@ -2299,5 +2366,25 @@ mod popover_tests {
         assert_eq!(dissolve_ms("island", Placement::TopEdge, true, false), None);
         let menu = PopoverAnim::open(false, 0, anim::MENU_OUT, 1);
         assert_eq!(menu.eval(Instant::now()).0, 1.0);
+    }
+
+    #[test]
+    fn service_reach_targets_only_readers() {
+        let reg = Registry::default();
+        // Focus updates only affect switcher, never the topbar or dock.
+        assert!(!bar_reads_service("focus"));
+        let focus_surfaces: Vec<_> =
+            reg.slots().into_iter().filter(|s| s.services().contains(&"focus")).map(|s| s.name()).collect();
+        assert_eq!(focus_surfaces, vec!["switcher"]);
+        // Sys updates affect topbar + notifications/procs/island, never dock.
+        assert!(bar_reads_service("sys"));
+        let sys_surfaces: Vec<_> =
+            reg.slots().into_iter().filter(|s| s.services().contains(&"sys")).map(|s| s.name()).collect();
+        assert_eq!(sys_surfaces, vec!["island", "notifications", "procs"]);
+        // Backlight does not rebuild the topbar.
+        assert!(!bar_reads_service("backlight"));
+        // Idle services rebuild nothing.
+        assert!(!bar_reads_service("lidswitch"));
+        assert!(!bar_reads_service("decorations"));
     }
 }

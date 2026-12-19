@@ -101,6 +101,14 @@ pub trait Overlay: Default + 'static {
     fn take_absorbed(&mut self) -> bool {
         false
     }
+    /// Services whose updates change this overlay's view (empty if none).
+    const SERVICES: &'static [&'static str] = &[];
+    /// Whether this overlay has visible content that needs redrawing for `changed`.
+    /// Parked 1×1 overlays (auto-hidden dock, hidden OSDs, idle clip toast) can
+    /// override this to skip redraws when nothing on screen changed.
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        Self::SERVICES.contains(&changed)
+    }
     /// A service's new state was applied: `changed` is its field in
     /// services.rs (`audio`, `backlight`), its state `cx.shared.sv.<field>`;
     /// or "media", which has a channel of its own: `cx.shared.media`.

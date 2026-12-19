@@ -399,6 +399,7 @@ impl Surface for Bluetooth {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_bluetooth_island";
     const WIDTH: f32 = 300.0;
+    const SERVICES: &'static [&'static str] = &["bt"];
 
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         // One-shot initial snapshot of paired/known BlueZ devices; stream drops immediately (0% idle CPU).

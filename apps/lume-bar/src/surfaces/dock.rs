@@ -1167,6 +1167,11 @@ impl Overlay for Dock {
     const NAMESPACE: &'static str = "lume_dock";
     const LAYER: Layer = Layer::Top;
     const PIECE: Option<&'static str> = Some("dock");
+    const SERVICES: &'static [&'static str] = &["hypr"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "hypr" && self.up.is_some()
+    }
 
     fn outputs(&self) -> Vec<String> {
         if !self.cfg.enabled {
