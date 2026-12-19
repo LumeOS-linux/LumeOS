@@ -13,8 +13,10 @@ use cctk::sctk::reexports::client::{
 };
 use iced_futures::futures::channel::oneshot;
 use iced_runtime::core::{Size, window};
-use iced_runtime::platform_specific::wayland::motion::{
-    Curve, Look, Motion, Start,
+use iced_runtime::platform_specific::wayland::{
+    Action, layer_surface,
+    motion::{Curve, Look, Motion, Start},
+    popup,
 };
 
 use crate::event_loop::state::SctkState;
@@ -96,6 +98,8 @@ struct Object {
     proxy: LumeSurfaceMotionV1,
     waiting: Waiting,
     serial: u32,
+    /// The program closed the window of `surface`, which may still be there.
+    closed: bool,
 }
 
 impl Object {
@@ -112,6 +116,7 @@ impl Object {
             ),
             waiting,
             serial: 0,
+            closed: false,
         })
     }
 
@@ -188,13 +193,26 @@ impl Motions {
         self.queued.push(motion, arrived)
     }
 
-    /// Something is still to be sent to a window that is not there yet.
-    pub(crate) fn is_early(&self) -> bool {
-        self.object.is_none() && !self.queued.is_empty()
+    /// The window is not there. Returns `true` if what is still to be sent is
+    /// for one to come.
+    pub(crate) fn outlive_window(&mut self) -> bool {
+        self.object.take().is_none_or(|object| object.closed)
+            && !self.queued.is_empty()
+    }
+
+    /// What is asked for now is for the window that comes after this one.
+    fn is_closed(&self, surface: &WlSurface) -> bool {
+        self.object
+            .as_ref()
+            .is_some_and(|object| object.closed && object.surface == *surface)
     }
 
     /// Commits what does not wait for a frame, with what is on screen.
     pub(crate) fn commit_now(&mut self, surface: &WlSurface) {
+        if self.is_closed(surface) {
+            return;
+        }
+
         for (motion, arrived) in self.queued.take_now() {
             if let Some(object) = self.object(surface) {
                 object.send(&motion, arrived);
@@ -206,7 +224,7 @@ impl Motions {
     /// Makes the requests that go with a frame of this logical size. The
     /// caller commits it.
     pub(crate) fn before_frame(&mut self, surface: &WlSurface, size: Size) {
-        if self.queued.is_empty() {
+        if self.queued.is_empty() || self.is_closed(surface) {
             return;
         }
 
@@ -227,16 +245,33 @@ impl Motions {
     }
 }
 
-/// Lets go of the motion of a window that closed before it was shown. The
-/// compositor never heard of it, and who waits for its end is told so.
+/// The popup or the layer surface that `action` closes.
+pub(crate) fn closes(action: &Action) -> Option<window::Id> {
+    match action {
+        Action::LayerSurface(layer_surface::Action::Destroy(id))
+        | Action::Popup(popup::Action::Destroy { id }) => Some(*id),
+        _ => None,
+    }
+}
+
+/// Lets go of what a window that the program closes did not send yet, and
+/// tells who waits for its end. What is asked for from here on is for the next
+/// window with the same id.
 ///
-/// One the compositor knows is left for after the window is gone: without it
-/// the surface would be back as it was, at once.
+/// A motion the compositor knows is left for after the window is gone: without
+/// it the surface would be back as it was, at once.
 pub(crate) fn window_closed(
     motions: &mut HashMap<window::Id, Motions>,
     id: window::Id,
 ) {
-    if motions.get(&id).is_some_and(Motions::is_early) {
+    let Some(Motions { object, queued }) = motions.get_mut(&id) else {
+        return;
+    };
+
+    if let Some(object) = object {
+        object.closed = true;
+        *queued = Queue::default();
+    } else {
         _ = motions.remove(&id);
     }
 }
@@ -323,6 +358,13 @@ impl Dispatch<LumeSurfaceMotionV1, Waiting> for SctkState {
 mod tests {
     use super::*;
 
+    use crate::platform_specific::PlatformSpecific;
+    use cctk::sctk::reexports::client::{
+        delegate_noop,
+        protocol::{wl_compositor::WlCompositor, wl_registry::WlRegistry},
+    };
+    use std::os::unix::net::UnixStream;
+
     const OPEN: Size = Size::new(300.0, 200.0);
     const PARKED: Size = Size::new(1.0, 1.0);
 
@@ -348,25 +390,127 @@ mod tests {
         assert!(queue.is_empty());
     }
 
+    struct Program;
+
+    delegate_noop!(Program: ignore WlRegistry);
+    delegate_noop!(Program: ignore WlCompositor);
+    delegate_noop!(Program: ignore WlSurface);
+    delegate_noop!(Program: ignore LumeSurfaceMotionManagerV1);
+
+    impl Dispatch<LumeSurfaceMotionV1, Waiting> for Program {
+        fn event(
+            _: &mut Self,
+            _: &LumeSurfaceMotionV1,
+            _: lume_surface_motion_v1::Event,
+            _: &Waiting,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    /// The motion of a window that was shown, with nobody at the other end of
+    /// the socket.
+    fn shown() -> (Motions, WlSurface, (Connection, UnixStream)) {
+        let (program, compositor) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(program).unwrap();
+        let queue = connection.new_event_queue::<Program>().handle();
+        let registry = connection.display().get_registry(&queue, ());
+        let surface = registry
+            .bind::<WlCompositor, _, _>(1, 4, &queue, ())
+            .create_surface(&queue, ());
+        let manager: LumeSurfaceMotionManagerV1 =
+            registry.bind(2, 1, &queue, ());
+        let waiting = Waiting::default();
+
+        let motions = Motions {
+            object: Some(Object {
+                surface: surface.clone(),
+                proxy: manager.get_surface_motion(
+                    &surface,
+                    &queue,
+                    waiting.clone(),
+                ),
+                waiting,
+                serial: 0,
+                closed: false,
+            }),
+            queued: Queue::default(),
+        };
+        (motions, surface, (connection, compositor))
+    }
+
+    fn enter(motions: &mut Motions) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        assert!(
+            !motions.push(Motion::to(SHOWN).from(GONE).with_frame(), sender)
+        );
+        receiver
+    }
+
+    fn close(platform: &mut PlatformSpecific, id: window::Id) {
+        platform.send_action(iced_runtime::platform_specific::Action::Wayland(
+            Action::LayerSurface(layer_surface::Action::Destroy(id)),
+        ));
+    }
+
     #[test]
     fn a_window_closed_before_it_is_shown_leaves_no_motion() {
         let (closed, coming) = (window::Id::unique(), window::Id::unique());
-        let mut motions = HashMap::new();
-        let mut enter = |id| {
-            let (sender, receiver) = oneshot::channel();
-            let motions: &mut Motions = motions.entry(id).or_default();
-            assert!(!motions.push(Motion::to(SHOWN).with_frame(), sender));
-            receiver
-        };
-        let mut never = enter(closed);
-        let mut later = enter(coming);
+        let mut platform = PlatformSpecific::default();
+        let motions = &mut platform.wayland.motions;
+        let mut never = enter(motions.entry(closed).or_default());
+        let mut later = enter(motions.entry(coming).or_default());
 
-        window_closed(&mut motions, closed);
+        close(&mut platform, closed);
 
-        assert!(!motions.contains_key(&closed));
+        assert!(!platform.wayland.motions.contains_key(&closed));
         assert!(never.try_recv().is_err(), "who waits is told");
-        assert!(motions[&coming].is_early(), "its window is still to come");
-        assert_eq!(later.try_recv(), Ok(None));
+
+        platform.retain_subsurfaces(|_| false);
+        assert_eq!(later.try_recv(), Ok(None), "its window is to come");
+    }
+
+    #[test]
+    fn the_next_window_with_the_same_id_keeps_its_entrance() {
+        let id = window::Id::unique();
+        let mut platform = PlatformSpecific::default();
+        let (motions, surface, _wire) = shown();
+        _ = platform.wayland.motions.insert(id, motions);
+        let of = |platform: &mut PlatformSpecific| {
+            enter(platform.wayland.motions.get_mut(&id).unwrap())
+        };
+
+        let mut late = of(&mut platform);
+        close(&mut platform, id);
+        assert!(late.try_recv().is_err(), "it will never be sent");
+
+        let mut entrance = of(&mut platform);
+        let motions = platform.wayland.motions.get_mut(&id).unwrap();
+        assert!(motions.object.is_some(), "still on its way out");
+
+        // A frame of the closed one, already under way.
+        motions.before_frame(&surface, OPEN);
+        assert_eq!(entrance.try_recv(), Ok(None));
+
+        platform.retain_subsurfaces(|_| false);
+        assert!(platform.wayland.motions[&id].object.is_none());
+        assert_eq!(entrance.try_recv(), Ok(None));
+        assert!(platform.wayland.motions[&id].queued.with_frame.is_some());
+    }
+
+    #[test]
+    fn a_window_the_compositor_closes_takes_its_motion_along() {
+        let id = window::Id::unique();
+        let mut platform = PlatformSpecific::default();
+        let (mut motions, _surface, _wire) = shown();
+        let mut never = enter(&mut motions);
+        _ = platform.wayland.motions.insert(id, motions);
+
+        platform.retain_subsurfaces(|_| false);
+
+        assert!(platform.wayland.motions.is_empty());
+        assert!(never.try_recv().is_err(), "who waits is told");
     }
 
     #[test]

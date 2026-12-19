@@ -21,7 +21,7 @@ use iced_graphics::{Compositor, compositor};
 use iced_runtime::core::{Vector, window};
 use raw_window_handle::{DisplayHandle, HasDisplayHandle, HasWindowHandle};
 use raw_window_handle::{HasRawDisplayHandle, RawWindowHandle};
-use sctk_event::{LayerSurfaceEventVariant, PopupEventVariant, SctkEvent};
+use sctk_event::{PopupEventVariant, SctkEvent};
 use std::sync::OnceLock;
 use std::{collections::HashMap, sync::Arc};
 use subsurface_widget::{SubsurfaceInstance, SubsurfaceState};
@@ -39,7 +39,7 @@ pub(crate) enum Action {
     TrackWindow(Arc<dyn winit::window::Window>, window::Id),
     ResizeWindow(window::Id),
     RemoveWindow(window::Id),
-    Dropped(SurfaceIdWrapper, ObjectId),
+    Dropped(ObjectId),
     SubsurfaceResize(window::Id, Size),
     SetImeAllowed(bool),
     SetImeCursorArea(i32, i32, i32, i32),
@@ -210,22 +210,8 @@ impl WaylandSpecific {
             subsurface_state,
             surface_subsurfaces,
             popup_toplevels,
-            motions,
+            motions: _,
         } = self;
-
-        if let SctkEvent::PopupEvent {
-            variant: PopupEventVariant::Done,
-            id: surface,
-            ..
-        }
-        | SctkEvent::LayerSurfaceEvent {
-            variant: LayerSurfaceEventVariant::Done,
-            id: surface,
-        } = &e
-            && let Some(id) = surface_ids.get(&surface.id())
-        {
-            motion::window_closed(motions, id.inner());
-        }
 
         if let SctkEvent::PopupEvent {
             variant,

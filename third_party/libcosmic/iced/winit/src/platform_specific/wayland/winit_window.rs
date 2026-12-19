@@ -31,7 +31,7 @@ pub struct SctkWinitWindow {
 impl Drop for SctkWinitWindow {
     fn drop(&mut self) {
         self.tx
-            .send(Action::Dropped(self.id, self.surface.wl_surface().id()))
+            .send(Action::Dropped(self.surface.wl_surface().id()))
             .unwrap();
     }
 }

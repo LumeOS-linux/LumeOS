@@ -241,8 +241,8 @@ impl SctkEventLoop {
                                     *e = FrameStatus::Ready;
                                 }
                             }
-                            crate::platform_specific::Action::Dropped(id, surface) => {
-                                state.surface_dropped(id.inner(), &surface);
+                            crate::platform_specific::Action::Dropped(surface) => {
+                                state.surface_dropped(&surface);
                             }
                             crate::platform_specific::Action::SetImeAllowed(allowed) => {
                                 if let Some(text_input) = state.text_input.as_ref() {

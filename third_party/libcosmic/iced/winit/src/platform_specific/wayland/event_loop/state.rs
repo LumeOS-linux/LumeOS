@@ -482,7 +482,8 @@ pub struct SctkState {
     pub(crate) session_lock: Option<SessionLock>,
     pub(crate) id_map: HashMap<ObjectId, core::window::Id>,
     pub(crate) cursor_requests: HashMap<ObjectId, CursorRequest>,
-    pub(crate) destroyed: HashSet<core::window::Id>,
+    /// Surfaces that closed and whose window is still to be dropped.
+    pub(crate) destroyed: HashSet<ObjectId>,
     pub(crate) pending_popup: Option<(SctkPopupSettings, usize)>,
     pub(crate) overlap_notify: Option<OverlapNotifyV1>,
     pub(crate) toplevel_info: Option<ToplevelInfoState>,
@@ -1638,8 +1639,9 @@ impl SctkState {
                                 SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
                             );
                         }
-                        if let Some(id) = self.id_map.remove(&surface.session_lock_surface.wl_surface().id()) {
-                            _ = self.destroyed.insert(id);
+                        let surface_id = surface.session_lock_surface.wl_surface().id();
+                        if self.id_map.remove(&surface_id).is_some() {
+                            _ = self.destroyed.insert(surface_id);
                         }
 
                         send_event(&self.events_sender, &self.proxy, SctkEvent::SessionLockSurfaceDone { surface: surface.session_lock_surface.wl_surface().clone() });
@@ -1883,31 +1885,21 @@ impl SctkState {
             blurred.destroy();
         }
         _ = self.corner_radii.remove(&id);
-        _ = self.frame_status.remove(&surface.id());
-        if self.id_map.remove(&surface.id()).is_some() {
-            _ = self.destroyed.insert(id);
+        let surface = surface.id();
+        _ = self.frame_status.remove(&surface);
+        if self.id_map.remove(&surface).is_some() {
+            _ = self.destroyed.insert(surface);
         }
     }
 
-    /// lume: the window of a surface is gone, the last to speak of it. What it
-    /// asked for after the surface was closed would wait for ever.
-    pub(crate) fn surface_dropped(
-        &mut self,
-        id: core::window::Id,
-        surface: &ObjectId,
-    ) {
-        _ = self.destroyed.remove(&id);
+    /// lume: the window of a surface is gone, the last to speak of it.
+    ///
+    /// Only what is kept by surface goes. Another one may be on its way with
+    /// the same window id, and the blur and the corner radius that wait under
+    /// that id are then its own.
+    pub(crate) fn surface_dropped(&mut self, surface: &ObjectId) {
+        _ = self.destroyed.remove(surface);
         _ = self.frame_status.remove(surface);
-
-        // A popup about to be created with the same id keeps its own.
-        if self
-            .pending_popup
-            .as_ref()
-            .is_none_or(|(popup, _)| popup.id != id)
-        {
-            _ = self.pending_blur.remove(&id);
-            _ = self.pending_corner_radius.remove(&id);
-        }
     }
 
     fn destroy_popup(
