@@ -61,6 +61,9 @@ pub struct Sound {
     notif_preview: bool,
     /// Moved or toggled since the opening: the read coming late loses.
     notif_touched: bool,
+    /// True between `on_open` and `on_close`; stops `view()` during close
+    /// fade-out (`popover_anim`) from re-enabling Buds watching.
+    open: bool,
     /// What Buds watching was last asked for while open (SoundPopover.qml
     /// `Buds.watching: open && budsOut`, followed as the output changes).
     watching: Cell<Option<bool>>,
@@ -162,6 +165,7 @@ impl Surface for Sound {
         self.group_drag = None;
         self.notif_preview = false;
         self.notif_touched = false;
+        self.open = true;
         self.watching.set(None);
         self.watch_buds(buds_out(shared));
         // The level lives in WirePlumber's metadata: refresh silently on each opening.
@@ -172,8 +176,9 @@ impl Surface for Sound {
     }
 
     fn on_close(&mut self) {
+        self.open = false;
         buds::set_watching(false);
-        self.watching.set(None);
+        self.watching.set(Some(false));
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
@@ -390,9 +395,10 @@ impl Sound {
 
     /// The Buds' battery and noise mode are read while they show here.
     fn watch_buds(&self, on: bool) {
-        if self.watching.get() != Some(on) {
-            self.watching.set(Some(on));
-            buds::set_watching(on);
+        let want = self.open && on;
+        if self.watching.get() != Some(want) {
+            self.watching.set(Some(want));
+            buds::set_watching(want);
         }
     }
 }
@@ -558,5 +564,27 @@ mod tests {
         assert_eq!(firefox.volume, 0.8, "the loudest stands for the app");
         assert!(!firefox.muted, "muted only when every stream is");
         assert!(g[0].muted && g[0].key == "mpv");
+    }
+
+    #[test]
+    fn watch_buds_stays_off_after_close_during_fade() {
+        let mut sound = Sound::default();
+        // Closed initially: even if view runs while parked, watching stays off.
+        sound.watch_buds(true);
+        assert_eq!(sound.watching.get(), Some(false));
+
+        // Open with Buds as default output: watching turns on.
+        sound.open = true;
+        sound.watching.set(None);
+        sound.watch_buds(true);
+        assert_eq!(sound.watching.get(), Some(true));
+
+        // Close starts: on_close turns watching off; a view rendered during the
+        // close fade-out must not re-enable it.
+        sound.on_close();
+        assert!(!sound.open);
+        assert_eq!(sound.watching.get(), Some(false));
+        sound.watch_buds(true);
+        assert_eq!(sound.watching.get(), Some(false));
     }
 }

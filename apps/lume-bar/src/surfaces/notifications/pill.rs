@@ -1103,6 +1103,15 @@ pub fn app_icon<M: 'static>(name: &str, size: f32, tint: Color) -> Element<'stat
     widget::image(widget::image::Handle::from_path(path)).width(size).height(size).into()
 }
 
+const LOOKUP_CACHE_CAP: usize = 256;
+
+fn insert_capped<K: Eq + std::hash::Hash, V>(cache: &mut HashMap<K, V>, cap: usize, key: K, val: V) {
+    if cache.len() >= cap && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, val);
+}
+
 fn icon_file(name: &str) -> Option<PathBuf> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -1115,7 +1124,7 @@ fn icon_file(name: &str) -> Option<PathBuf> {
         icons::lookup(name)
     };
     if let Ok(mut c) = cache.lock() {
-        c.insert(name.to_string(), found.clone());
+        insert_capped(&mut c, LOOKUP_CACHE_CAP, name.to_string(), found.clone());
     }
     found
 }
@@ -1163,7 +1172,7 @@ fn image_size(p: &Path) -> Option<(u32, u32)> {
     }
     let found = read_size(p);
     if let Ok(mut c) = cache.lock() {
-        c.insert(p.to_path_buf(), found);
+        insert_capped(&mut c, LOOKUP_CACHE_CAP, p.to_path_buf(), found);
     }
     found
 }
@@ -1306,5 +1315,24 @@ mod tests {
         assert!(is_destructive_action("remove", "Delete Message"));
         assert!(!is_destructive_action("open", "Abrir"));
         assert!(!is_destructive_action("join", "Join Call"));
+    }
+
+    #[test]
+    fn lookup_cache_caps_at_limit_and_keeps_latest() {
+        let mut cache = HashMap::new();
+        for i in 0..(LOOKUP_CACHE_CAP + 10) {
+            insert_capped(&mut cache, LOOKUP_CACHE_CAP, format!("k{i}"), i);
+            assert!(cache.len() <= LOOKUP_CACHE_CAP);
+        }
+        assert_eq!(cache.get(&format!("k{}", LOOKUP_CACHE_CAP + 9)), Some(&(LOOKUP_CACHE_CAP + 9)));
+        // Updating an existing key at the cap must not clear the map.
+        let mut full = HashMap::new();
+        for i in 0..LOOKUP_CACHE_CAP {
+            insert_capped(&mut full, LOOKUP_CACHE_CAP, i, i);
+        }
+        assert_eq!(full.len(), LOOKUP_CACHE_CAP);
+        insert_capped(&mut full, LOOKUP_CACHE_CAP, 0, 999);
+        assert_eq!(full.len(), LOOKUP_CACHE_CAP);
+        assert_eq!(full.get(&0), Some(&999));
     }
 }

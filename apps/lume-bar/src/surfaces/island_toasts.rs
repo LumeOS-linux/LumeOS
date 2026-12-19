@@ -604,12 +604,16 @@ impl IslandToasts {
 
     fn sync(&mut self, now: Instant) {
         if self.disabled {
-            self.banners.clear();
+            for (key, screen) in drop_unlisted(&mut self.banners, &HashSet::new()) {
+                notifications::send(Command::HoldPopup { key, screen, held: false });
+            }
             return;
         }
         let actionable = |p: &&notifications::Popup| p.members.first().is_some_and(|n| n.is_island_actionable());
         let keys: HashSet<&str> = self.state.popups.iter().filter(actionable).map(|p| p.key.as_str()).collect();
-        self.banners.retain(|k, _| keys.contains(k.as_str()));
+        for (key, screen) in drop_unlisted(&mut self.banners, &keys) {
+            notifications::send(Command::HoldPopup { key, screen, held: false });
+        }
 
         for p in self.state.popups.iter().filter(actionable) {
             let life = p
@@ -743,6 +747,23 @@ fn state_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     })
 }
 
+/// Removes banners absent from `keep` and returns every `(key, screen)` hold
+/// they still had outstanding so the caller can release them.
+fn drop_unlisted(banners: &mut HashMap<String, Banner>, keep: &HashSet<&str>) -> Vec<(String, String)> {
+    let mut released = Vec::new();
+    banners.retain(|k, b| {
+        if keep.contains(k.as_str()) {
+            true
+        } else {
+            for output in &b.held_sent {
+                released.push((k.clone(), output.clone()));
+            }
+            false
+        }
+    });
+    released
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -815,5 +836,47 @@ mod tests {
         t.sync(now + Duration::from_secs(1));
         assert!(t.banners["whatsapp"].deadline.is_none());
         assert_eq!(t.next_due(), None);
+    }
+
+    #[test]
+    fn drop_unlisted_releases_holds_on_retain_and_disabled() {
+        let now = Instant::now();
+        let mut t = IslandToasts { animations: true, monitors: vec!["DP-1".into()], ..Default::default() };
+        let chat = |key: &str| Popup {
+            key: key.into(),
+            screen: "DP-1".into(),
+            members: vec![Arc::new(notif(key, vec![("inline-reply", "Reply")]))],
+            count: 1,
+            touched: 1,
+        };
+        t.state.popups = vec![chat("whatsapp"), chat("signal")];
+        t.sync(now);
+        t.banners.get_mut("whatsapp").unwrap().held_sent =
+            HashSet::from(["DP-1".to_string(), "HDMI-1".to_string()]);
+        t.banners.get_mut("signal").unwrap().held_sent = HashSet::from(["DP-1".to_string()]);
+
+        // Dropping one banner releases only its holds.
+        let keep = HashSet::from(["signal"]);
+        let mut released = drop_unlisted(&mut t.banners, &keep);
+        released.sort();
+        assert_eq!(
+            released,
+            vec![("whatsapp".to_string(), "DP-1".to_string()), ("whatsapp".to_string(), "HDMI-1".to_string())]
+        );
+        assert!(!t.banners.contains_key("whatsapp"));
+        assert!(t.banners.contains_key("signal"));
+
+        // Disabling releases all remaining holds and empties banners.
+        let released_all = drop_unlisted(&mut t.banners, &HashSet::new());
+        assert_eq!(released_all, vec![("signal".to_string(), "DP-1".to_string())]);
+        assert!(t.banners.is_empty());
+
+        // Exercise disabled sync path as well.
+        t.sync(now);
+        assert_eq!(t.banners.len(), 2);
+        t.banners.get_mut("whatsapp").unwrap().held_sent.insert("DP-1".into());
+        t.disabled = true;
+        t.sync(now);
+        assert!(t.banners.is_empty());
     }
 }

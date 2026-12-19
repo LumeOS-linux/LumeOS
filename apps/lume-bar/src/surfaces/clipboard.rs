@@ -14,7 +14,7 @@
 pub(super) mod picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use cosmic::Element;
@@ -49,6 +49,13 @@ const LIST_PAD_Y: f32 = 8.0;
 const DETAIL_PAD: f32 = 16.0;
 /// Decoded images kept on disk at most (the newest ids win).
 const CACHE_CAP: usize = 200;
+/// Square row thumbnail side in physical pixels (26 px row tile at 2×).
+const THUMB_SIDE: u32 = 52;
+/// Maximum detail preview dimensions in physical pixels (~2× the detail box).
+const PREVIEW_MAX_W: u32 = 750;
+const PREVIEW_MAX_H: u32 = 560;
+/// Bounded in-memory detail preview handles kept across selection moves.
+const PREVIEW_CAP: usize = 8;
 /// A text is read up to this much; the facts say "+" past it.
 const TEXT_CAP: usize = 60_000;
 /// A Text lays out every line it holds: past this the detail cuts.
@@ -117,8 +124,9 @@ impl CachedText {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Query(String),
-    Listed(Vec<Item>, Vec<String>),
-    Decoded(Vec<String>),
+    Listed(Vec<Item>, Vec<String>, Vec<(String, widget::image::Handle)>),
+    Decoded(Vec<(String, Option<widget::image::Handle>)>),
+    PreviewLoaded(String, Option<widget::image::Handle>),
     Text { id: String, text: String, bytes: usize },
     Move(i32),
     Select(usize),
@@ -145,8 +153,16 @@ pub struct Clipboard {
     selected: usize,
     /// id -> decoded file name in the cache folder.
     ready: HashMap<String, String>,
-    /// id -> cached image handle for decoded entries (avoids rebuilding per view).
-    ready_handles: HashMap<String, widget::image::Handle>,
+    /// id -> 52×52 RGBA row thumbnail (decoded off-thread; never full-res `from_path`).
+    thumbs: HashMap<String, widget::image::Handle>,
+    /// Binary ids whose thumbnail decode failed (pruned when entry leaves `ready` or changes file).
+    thumb_failed: HashSet<String>,
+    /// id -> downscaled RGBA detail preview (decoded off-thread, capped at `PREVIEW_CAP`).
+    previews: HashMap<String, widget::image::Handle>,
+    preview_order: VecDeque<String>,
+    preview_loading: Option<String>,
+    /// Binary ids whose detail preview decode failed (stops infinite retry loops).
+    preview_failed: HashSet<String>,
     /// ids asked for this session (queued, in flight or failed): never twice.
     queued: HashSet<String>,
     queue: VecDeque<String>,
@@ -173,7 +189,12 @@ impl Default for Clipboard {
             filtered: Vec::new(),
             selected: 0,
             ready: HashMap::new(),
-            ready_handles: HashMap::new(),
+            thumbs: HashMap::new(),
+            thumb_failed: HashSet::new(),
+            previews: HashMap::new(),
+            preview_order: VecDeque::new(),
+            preview_loading: None,
+            preview_failed: HashSet::new(),
             queued: HashSet::new(),
             queue: VecDeque::new(),
             decoding: false,
@@ -273,38 +294,57 @@ impl Clipboard {
                 self.selected = 0;
                 return Task::batch([self.after_select(), self.snap_top()]);
             }
-            Msg::Listed(items, cached) => {
+            Msg::Listed(items, cached, preloaded_thumbs) => {
                 self.items = items;
                 self.rebuild_filtered();
                 self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
                 let stale = self.sync_cache(&cached);
+                for (id, handle) in preloaded_thumbs {
+                    if self.ready.contains_key(&id) {
+                        self.thumbs.entry(id).or_insert(handle);
+                    }
+                }
                 // The first screenful, before anyone asks.
                 let first: Vec<Item> = self.items.iter().filter(|i| i.binary).take(12).cloned().collect();
                 for it in &first {
                     self.want(it, false);
                 }
+                let live_ids: HashSet<String> = self.ready.keys().cloned().collect();
                 let mut tasks = vec![self.after_select(), self.decode_next()];
-                if !stale.is_empty() {
-                    tasks.push(super::run(async move {
-                        let dir = cache_dir();
-                        for n in stale {
-                            let _ = tokio::fs::remove_file(dir.join(n)).await;
-                        }
-                    }));
-                }
+                tasks.push(super::run(async move {
+                    let dir = cache_dir();
+                    for n in stale {
+                        let _ = tokio::fs::remove_file(dir.join(n)).await;
+                    }
+                    let tdir = thumb_dir();
+                    let _ = tokio::task::spawn_blocking(move || prune_thumb_dir(&tdir, &live_ids)).await;
+                }));
                 return Task::batch(tasks);
             }
-            Msg::Decoded(names) => {
+            Msg::Decoded(entries) => {
                 self.decoding = false;
-                let dir = cache_dir();
-                for n in names {
+                for (n, thumb) in entries {
                     if let Some(id) = n.split('.').next() {
                         let id_s = id.to_string();
-                        self.ready_handles.insert(id_s.clone(), widget::image::Handle::from_path(dir.join(&n)));
+                        if let Some(h) = thumb {
+                            self.thumb_failed.remove(&id_s);
+                            self.thumbs.insert(id_s.clone(), h);
+                        } else {
+                            self.thumb_failed.insert(id_s.clone());
+                        }
+                        if self.ready.get(&id_s).is_some_and(|prev| prev != &n) {
+                            self.previews.remove(&id_s);
+                            self.preview_order.retain(|k| k != &id_s);
+                            self.preview_failed.remove(&id_s);
+                        }
                         self.ready.insert(id_s, n);
                     }
                 }
-                return self.decode_next();
+                return Task::batch([self.load_preview(), self.decode_next()]);
+            }
+            Msg::PreviewLoaded(id, handle) => {
+                self.finish_preview(id, handle);
+                return self.load_preview();
             }
             Msg::Text { id, text, bytes } => {
                 self.reading = None;
@@ -402,7 +442,7 @@ impl Clipboard {
         let Some(it) = self.selected_item().cloned() else { return Task::none() };
         if it.binary {
             self.want(&it, true);
-            return self.decode_next();
+            return Task::batch([self.load_preview(), self.decode_next()]);
         }
         self.read_text()
     }
@@ -429,10 +469,14 @@ impl Clipboard {
     }
 
     fn want(&mut self, it: &Item, urgent: bool) {
-        if !it.binary || !it.id.bytes().all(|b| b.is_ascii_digit()) || self.ready.contains_key(&it.id) {
+        if !it.binary
+            || !it.id.bytes().all(|b| b.is_ascii_digit())
+            || (self.ready.contains_key(&it.id)
+                && (self.thumbs.contains_key(&it.id) || self.thumb_failed.contains(&it.id)))
+        {
             return;
         }
-        let name = file_name(it);
+        let name = self.ready.get(&it.id).cloned().unwrap_or_else(|| file_name(it));
         if self.queued.contains(&it.id) {
             if urgent && let Some(i) = self.queue.iter().position(|n| *n == name) {
                 self.queue.remove(i);
@@ -448,7 +492,8 @@ impl Clipboard {
         }
     }
 
-    /// Decodes the next batch (8), newest ask first.
+    /// Decodes the next batch (8), newest ask first, producing 52×52 RGBA
+    /// row thumbnails off the UI thread (cached under `thumbs/<id>.png`).
     fn decode_next(&mut self) -> Task<Msg> {
         if self.decoding || self.queue.is_empty() {
             return Task::none();
@@ -457,30 +502,100 @@ impl Clipboard {
         self.decoding = true;
         cosmic::task::future(async move {
             let dir = cache_dir();
+            let tdir = thumb_dir();
             let _ = tokio::fs::create_dir_all(dir).await;
+            let _ = tokio::fs::create_dir_all(&tdir).await;
             let mut done = Vec::new();
             for name in batch {
                 let id = name.split('.').next().unwrap_or_default().to_string();
-                let tmp = dir.join(format!(".{name}.tmp"));
-                let ok = match std::fs::File::create(&tmp) {
-                    Ok(f) => tokio::process::Command::new("cliphist")
-                        .args(["decode", &id])
-                        .stdout(f)
-                        .stderr(Stdio::null())
-                        .status()
-                        .await
-                        .is_ok_and(|s| s.success()),
-                    Err(_) => false,
-                };
-                let filled = ok && tokio::fs::metadata(&tmp).await.is_ok_and(|m| m.len() > 0);
-                if filled && tokio::fs::rename(&tmp, dir.join(&name)).await.is_ok() {
-                    done.push(name);
+                let dst = dir.join(&name);
+                let have_src = if tokio::fs::metadata(&dst).await.is_ok_and(|m| m.is_file() && m.len() > 0) {
+                    true
                 } else {
-                    let _ = tokio::fs::remove_file(&tmp).await;
+                    let tmp = dir.join(format!(".{name}.tmp"));
+                    let ok = match std::fs::File::create(&tmp) {
+                        Ok(f) => tokio::process::Command::new("cliphist")
+                            .args(["decode", &id])
+                            .stdout(f)
+                            .stderr(Stdio::null())
+                            .status()
+                            .await
+                            .is_ok_and(|s| s.success()),
+                        Err(_) => false,
+                    };
+                    let filled = ok && tokio::fs::metadata(&tmp).await.is_ok_and(|m| m.len() > 0);
+                    if filled && tokio::fs::rename(&tmp, &dst).await.is_ok() {
+                        true
+                    } else {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        false
+                    }
+                };
+                if have_src {
+                    let tpath = tdir.join(format!("{id}.png"));
+                    let src = dst;
+                    let thumb = tokio::task::spawn_blocking(move || decode_thumb_file(&src, &tpath)).await.ok().flatten();
+                    done.push((name, thumb));
                 }
             }
             Msg::Decoded(done)
         })
+    }
+
+    /// Next `(id, filename)` whose detail preview needs off-thread decoding.
+    fn next_preview_target(&self) -> Option<(String, String)> {
+        if self.preview_loading.is_some() {
+            return None;
+        }
+        let it = self.selected_item()?;
+        if !it.binary || self.previews.contains_key(&it.id) || self.preview_failed.contains(&it.id) {
+            return None;
+        }
+        let name = self.ready.get(&it.id)?;
+        Some((it.id.clone(), name.clone()))
+    }
+
+    /// Records the outcome of an off-thread detail preview decode.
+    fn finish_preview(&mut self, id: String, handle: Option<widget::image::Handle>) {
+        if self.preview_loading.as_deref() == Some(id.as_str()) {
+            self.preview_loading = None;
+        }
+        if !self.ready.contains_key(&id) {
+            self.preview_failed.remove(&id);
+            return;
+        }
+        match handle {
+            Some(h) => {
+                self.preview_failed.remove(&id);
+                self.insert_preview(id, h);
+            }
+            None => {
+                self.preview_failed.insert(id);
+            }
+        }
+    }
+
+    /// Decodes the selected image's downscaled detail preview off the UI thread.
+    fn load_preview(&mut self) -> Task<Msg> {
+        let Some((id, name)) = self.next_preview_target() else { return Task::none() };
+        self.preview_loading = Some(id.clone());
+        let src = cache_dir().join(name);
+        cosmic::task::future(async move {
+            let handle = tokio::task::spawn_blocking(move || decode_preview_file(&src)).await.ok().flatten();
+            Msg::PreviewLoaded(id, handle)
+        })
+    }
+
+    fn insert_preview(&mut self, id: String, handle: widget::image::Handle) {
+        if !self.previews.contains_key(&id) {
+            while self.preview_order.len() >= PREVIEW_CAP {
+                if let Some(old) = self.preview_order.pop_front() {
+                    self.previews.remove(&old);
+                }
+            }
+            self.preview_order.push_back(id.clone());
+        }
+        self.previews.insert(id, handle);
     }
 
     /// Reads the selected text once (its size, then at most TEXT_CAP of it).
@@ -511,35 +626,45 @@ impl Clipboard {
     /// and the oldest past CACHE_CAP).
     fn sync_cache(&mut self, names: &[String]) -> Vec<String> {
         let images: HashSet<&str> = self.items.iter().filter(|i| i.binary).map(|i| i.id.as_str()).collect();
-        let mut seen = HashSet::new();
+        let mut seen_ids = HashSet::new();
         let mut keep = Vec::new();
         let mut stale = Vec::new();
         for n in names.iter().cloned().chain(self.ready.values().cloned()) {
             let Some((id, ext)) = n.split_once('.') else { continue };
-            if !id.bytes().all(|b| b.is_ascii_digit()) || id.is_empty() || ext.contains('.') || !seen.insert(n.clone()) {
+            if !id.bytes().all(|b| b.is_ascii_digit()) || id.is_empty() || ext.contains('.') {
+                continue;
+            }
+            if !seen_ids.insert(id.to_string()) {
                 continue;
             }
             if images.contains(id) { keep.push(n) } else { stale.push(n) }
         }
         keep.sort_by_key(|n| std::cmp::Reverse(n.split('.').next().and_then(|i| i.parse::<u64>().ok()).unwrap_or(0)));
-        self.ready.clear();
-        self.ready_handles.clear();
-        let dir = cache_dir();
+        let prev_ready = std::mem::take(&mut self.ready);
         for (i, n) in keep.into_iter().enumerate() {
             if i < CACHE_CAP {
                 let id = n.split('.').next().unwrap_or_default().to_string();
-                self.ready_handles.insert(id.clone(), widget::image::Handle::from_path(dir.join(&n)));
                 self.ready.insert(id, n);
             } else {
                 stale.push(n);
             }
         }
+        let unchanged = |id: &String| self.ready.get(id).is_some_and(|n| prev_ready.get(id) == Some(n));
+        self.thumbs.retain(|id, _| unchanged(id));
+        self.thumb_failed.retain(|id| unchanged(id));
+        self.previews.retain(|id, _| unchanged(id));
+        self.preview_failed.retain(|id| unchanged(id));
+        self.preview_order.retain(|id| self.previews.contains_key(id));
         self.queued = self.queue.iter().filter_map(|n| n.split('.').next().map(str::to_string)).collect();
         stale
     }
 
-    fn image_handle(&self, it: &Item) -> Option<&widget::image::Handle> {
-        it.binary.then(|| self.ready_handles.get(&it.id)).flatten()
+    fn thumb_handle(&self, it: &Item) -> Option<&widget::image::Handle> {
+        it.binary.then(|| self.thumbs.get(&it.id)).flatten()
+    }
+
+    fn preview_handle(&self, it: &Item) -> Option<&widget::image::Handle> {
+        it.binary.then(|| self.previews.get(&it.id)).flatten()
     }
 
     // ===== view =====
@@ -612,8 +737,8 @@ impl Clipboard {
         let info = &it.info;
         let selected = i == self.selected;
 
-        // The type tile: the CC card, an accent glyph, or the image itself.
-        let tile_inner: Element<'a, Msg> = match self.image_handle(it) {
+        // The type tile: the CC card, an accent glyph, or the 52×52 RGBA thumbnail.
+        let tile_inner: Element<'a, Msg> = match self.thumb_handle(it) {
             Some(h) => widget::image(h.clone())
                 .width(26)
                 .height(26)
@@ -688,7 +813,7 @@ impl Clipboard {
             };
             let mat = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.05) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
             let line = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
-            let inner: Element<'a, Msg> = match self.image_handle(it) {
+            let inner: Element<'a, Msg> = match self.preview_handle(it) {
                 Some(handle) => widget::image(handle.clone())
                     .width(w)
                     .height(h)
@@ -915,6 +1040,93 @@ fn cache_dir() -> &'static PathBuf {
     &DIR
 }
 
+/// Subfolder holding persisted 52×52 PNG thumbnails (`<id>.png`) so `sync_cache`
+/// keeps full files and thumbnails cleanly separated and both are pruned.
+fn thumb_dir() -> PathBuf {
+    cache_dir().join("thumbs")
+}
+
+/// Aspect-preserving target dimensions for the detail preview, never upscaling.
+fn fit_preview_size(w: u32, h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || (w <= PREVIEW_MAX_W && h <= PREVIEW_MAX_H) {
+        return (w.max(1), h.max(1));
+    }
+    let scale = (PREVIEW_MAX_W as f32 / w as f32).min(PREVIEW_MAX_H as f32 / h as f32);
+    (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1))
+}
+
+/// Loads a cached 52×52 PNG from `thumb_path` if present, without touching full
+/// image files (fast path for the first screenful in `list_task`).
+fn load_cached_thumb(thumb_path: &Path) -> Option<widget::image::Handle> {
+    let img = image::open(thumb_path).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w > THUMB_SIDE || h > THUMB_SIDE {
+        return None;
+    }
+    Some(widget::image::Handle::from_rgba(w, h, img.into_raw()))
+}
+
+/// Off-thread 52×52 cover thumbnail: reuses `thumb_path` when cached, otherwise
+/// decodes `src`, cover-crops to `THUMB_SIDE`, and persists `thumb_path` atomically.
+fn decode_thumb_file(src: &Path, thumb_path: &Path) -> Option<widget::image::Handle> {
+    if let Some(h) = load_cached_thumb(thumb_path) {
+        return Some(h);
+    }
+    let img = image::open(src).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let rgba = super::clip_toast::cover(img.as_raw(), w, h, THUMB_SIDE)?;
+    if let Some(parent) = thumb_path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+        && let Some(buf) = image::RgbaImage::from_raw(THUMB_SIDE, THUMB_SIDE, rgba.clone())
+    {
+        let tmp = parent.join(format!(
+            ".{}.tmp",
+            thumb_path.file_name().and_then(|n| n.to_str()).unwrap_or("thumb")
+        ));
+        if buf.save_with_format(&tmp, image::ImageFormat::Png).is_ok() {
+            if std::fs::rename(&tmp, thumb_path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Some(widget::image::Handle::from_rgba(THUMB_SIDE, THUMB_SIDE, rgba))
+}
+
+/// Off-thread detail preview: decodes `src` and downscales to fit the detail
+/// box (`PREVIEW_MAX_W × PREVIEW_MAX_H`) so iced never decodes full-res files
+/// synchronously on the UI thread.
+fn decode_preview_file(src: &Path) -> Option<widget::image::Handle> {
+    let img = image::open(src).ok()?;
+    let (w, h) = (img.width(), img.height());
+    let (dw, dh) = fit_preview_size(w, h);
+    let rgba = if (dw, dh) != (w, h) {
+        img.resize_exact(dw, dh, image::imageops::FilterType::Triangle).to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    Some(widget::image::Handle::from_rgba(dw, dh, rgba.into_raw()))
+}
+
+/// Removes any thumbnail file in `dir` whose `<id>` stem is no longer in `live_ids`.
+fn prune_thumb_dir(dir: &Path, live_ids: &HashSet<String>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let keep = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| live_ids.contains(stem));
+        if !keep {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn parse_list(out: &str) -> Vec<Item> {
     out.lines()
         .filter(|l| !l.is_empty())
@@ -947,13 +1159,29 @@ fn list_task() -> Task<Msg> {
                 log::warn!("clipboard: cliphist list: {e}");
                 String::new()
             });
+        let items = parse_list(&out);
         let mut cached = Vec::new();
         if let Ok(mut rd) = tokio::fs::read_dir(cache_dir()).await {
             while let Ok(Some(e)) = rd.next_entry().await {
                 cached.push(e.file_name().to_string_lossy().into_owned());
             }
         }
-        Msg::Listed(parse_list(&out), cached)
+        // Preload already-persisted 52×52 PNG thumbs for the first screenful
+        // off-thread so the first paint has thumbnails without flicker.
+        let first_ids: Vec<String> = items.iter().filter(|i| i.binary).take(12).map(|i| i.id.clone()).collect();
+        let tdir = thumb_dir();
+        let preloaded = tokio::task::spawn_blocking(move || {
+            first_ids
+                .into_iter()
+                .filter_map(|id| {
+                    let h = load_cached_thumb(&tdir.join(format!("{id}.png")))?;
+                    Some((id, h))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        Msg::Listed(items, cached, preloaded)
     })
 }
 
@@ -1048,10 +1276,163 @@ mod tests {
 
     #[test]
     fn cache_keeps_live_images_newest_first() {
-        let mut c = Clipboard { items: parse_list("9\t[[ binary data 1 KiB png 1x1 ]]\n7\t[[ binary data 1 KiB png 1x1 ]]\n5\ttext"), ..Clipboard::default() };
+        // Live thumbs/previews stay across opens (no flicker); dead ids are dropped.
+        let mut c = Clipboard {
+            items: parse_list("9\t[[ binary data 1 KiB png 1x1 ]]\n7\t[[ binary data 1 KiB png 1x1 ]]\n5\ttext"),
+            ..Clipboard::default()
+        };
+        let dummy = widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        c.ready.insert("9".into(), "9.png".into());
+        c.ready.insert("3".into(), "3.png".into());
+        c.thumbs.insert("9".into(), dummy.clone());
+        c.thumbs.insert("3".into(), dummy.clone());
+        c.insert_preview("9".into(), dummy.clone());
+        c.insert_preview("3".into(), dummy);
+
         let stale = c.sync_cache(&["9.png".into(), "7.png".into(), "3.png".into(), "x.tmp".into(), ".9.png.tmp".into()]);
         assert_eq!(stale, vec!["3.png".to_string()]);
         assert_eq!(c.ready.get("9").map(String::as_str), Some("9.png"));
         assert_eq!(c.ready.len(), 2);
+        assert!(c.thumbs.contains_key("9"));
+        assert!(!c.thumbs.contains_key("3"));
+        assert!(c.previews.contains_key("9"));
+        assert!(!c.previews.contains_key("3"));
+    }
+
+    #[test]
+    fn preview_failure_does_not_retry_and_selection_change_loads_new_item() {
+        let mut c = Clipboard {
+            items: parse_list(
+                "42\t[[ binary data 1 KiB png 100x100 ]]\n43\t[[ binary data 1 KiB png 100x100 ]]\n44\ttext",
+            ),
+            ..Clipboard::default()
+        };
+        c.rebuild_filtered();
+        c.ready.insert("42".into(), "42.png".into());
+        c.ready.insert("43".into(), "43.png".into());
+        c.selected = 0;
+
+        // First attempt starts for corrupt item 42.
+        assert_eq!(c.next_preview_target(), Some(("42".into(), "42.png".into())));
+        c.preview_loading = Some("42".into());
+
+        // Corrupt decode finishes with None: recorded as failed, must NOT retry 42.
+        c.finish_preview("42".into(), None);
+        assert_eq!(c.preview_loading, None);
+        assert!(c.preview_failed.contains("42"));
+        assert_eq!(c.next_preview_target(), None);
+
+        // Moving away and back to 42 still does not retry.
+        c.selected = 2;
+        assert_eq!(c.next_preview_target(), None);
+        c.selected = 0;
+        assert_eq!(c.next_preview_target(), None);
+
+        // Changing selection WHILE a decode is in flight: when the in-flight decode
+        // completes (even with None), the newly selected item 43 loads next.
+        c.preview_failed.clear();
+        c.preview_loading = Some("42".into());
+        c.selected = 1; // user moved to 43 while 42 was decoding
+        assert_eq!(c.next_preview_target(), None, "serialized while 42 is in flight");
+        c.finish_preview("42".into(), None);
+        assert!(c.preview_failed.contains("42"));
+        assert_eq!(c.next_preview_target(), Some(("43".into(), "43.png".into())));
+
+        // Leaving the list or changing filename clears preview_failed.
+        c.ready.insert("42".into(), "42.png".into());
+        let _ = c.sync_cache(&["42.png".into(), "43.png".into()]);
+        assert!(c.preview_failed.contains("42"), "still failed while same file stays");
+        // File changed (42.png -> 42.webp): failure forgotten so new file can decode.
+        let _ = c.sync_cache(&["42.webp".into(), "43.png".into()]);
+        assert!(!c.preview_failed.contains("42"));
+        c.selected = 0;
+        assert_eq!(c.next_preview_target(), Some(("42".into(), "42.webp".into())));
+
+        // Item leaves list completely: failure pruned.
+        c.preview_failed.insert("42".into());
+        c.items = parse_list("43\t[[ binary data 1 KiB png 100x100 ]]");
+        let _ = c.sync_cache(&["42.webp".into(), "43.png".into()]);
+        assert!(!c.preview_failed.contains("42"));
+    }
+
+    #[test]
+    fn thumb_failure_stops_requeue_until_item_leaves_cache() {
+        let mut c = Clipboard {
+            items: parse_list("42\t[[ binary data 1 KiB png 100x100 ]]"),
+            ..Clipboard::default()
+        };
+        c.ready.insert("42".into(), "42.png".into());
+        c.thumb_failed.insert("42".into());
+
+        // sync_cache with same file keeps thumb_failed; want() does not re-queue.
+        let _ = c.sync_cache(&["42.png".into()]);
+        assert!(c.thumb_failed.contains("42"));
+        let item = c.items[0].clone();
+        c.want(&item, false);
+        assert!(c.queue.is_empty());
+
+        // Item leaves list: thumb_failed is pruned.
+        c.items.clear();
+        let _ = c.sync_cache(&["42.png".into()]);
+        assert!(c.thumb_failed.is_empty());
+    }
+
+    #[test]
+    fn fit_preview_size_preserves_aspect_and_never_upscales() {
+        assert_eq!(fit_preview_size(120, 80), (120, 80));
+        assert_eq!(fit_preview_size(PREVIEW_MAX_W, PREVIEW_MAX_H), (PREVIEW_MAX_W, PREVIEW_MAX_H));
+        let (w, h) = fit_preview_size(1920, 1080);
+        assert!(w <= PREVIEW_MAX_W && h <= PREVIEW_MAX_H);
+        assert!((w as f32 / h as f32 - 1920.0 / 1080.0).abs() < 0.02);
+        let (pw, ph) = fit_preview_size(1000, 2000);
+        assert!(pw <= PREVIEW_MAX_W && ph <= PREVIEW_MAX_H);
+        assert_eq!((pw, ph), (280, 560));
+    }
+
+    #[test]
+    fn decode_thumb_and_preview_downscale_and_prune_subfolder() {
+        let dir = std::env::temp_dir().join(format!("lume-clip-test-{}", std::process::id()));
+        let tdir = dir.join("thumbs");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("42.png");
+        let img = image::RgbaImage::from_pixel(1200, 800, image::Rgba([20, 120, 220, 255]));
+        img.save_with_format(&src, image::ImageFormat::Png).unwrap();
+
+        let tpath = tdir.join("42.png");
+        let thumb = decode_thumb_file(&src, &tpath).expect("thumb decoded");
+        assert!(tpath.is_file(), "52x52 png persisted in subfolder");
+        let persisted = image::open(&tpath).unwrap();
+        assert_eq!((persisted.width(), persisted.height()), (THUMB_SIDE, THUMB_SIDE));
+        assert!(matches!(thumb, widget::image::Handle::Rgba { width: THUMB_SIDE, height: THUMB_SIDE, .. }));
+
+        let preview = decode_preview_file(&src).expect("preview decoded");
+        match preview {
+            widget::image::Handle::Rgba { width, height, .. } => {
+                assert!(width <= PREVIEW_MAX_W && height <= PREVIEW_MAX_H);
+                assert_eq!((width, height), (750, 500));
+            }
+            other => panic!("expected downscaled Rgba handle, got {other:?}"),
+        }
+
+        // Pruning removes orphaned thumbnails in subfolder and keeps live ones.
+        let orphan = tdir.join("99.png");
+        std::fs::copy(&tpath, &orphan).unwrap();
+        prune_thumb_dir(&tdir, &HashSet::from(["42".to_string()]));
+        assert!(tpath.is_file());
+        assert!(!orphan.exists());
+
+        // Preview cache enforces PREVIEW_CAP.
+        let mut c = Clipboard::default();
+        let dummy = widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        for i in 0..(PREVIEW_CAP + 4) {
+            c.insert_preview(i.to_string(), dummy.clone());
+            assert!(c.previews.len() <= PREVIEW_CAP);
+        }
+        assert!(c.previews.contains_key(&(PREVIEW_CAP + 3).to_string()));
+        assert!(!c.previews.contains_key("0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

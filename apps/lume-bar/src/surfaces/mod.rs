@@ -983,6 +983,8 @@ const SCRIM_GRACE: Duration = Duration::from_millis(2000);
 
 /// Sentinel target name in [`Reach::Only`] representing the topbar window.
 const BAR_TARGET: &str = "bar";
+/// Sentinel target name in [`Reach::Only`] representing click-outside scrim windows.
+const SCRIM_TARGET: &str = "scrim";
 
 /// Services whose updates change what the topbar window draws.
 fn bar_reads_service(changed: &str) -> bool {
@@ -1000,6 +1002,25 @@ enum Reach {
     Nothing,
     /// These surfaces and overlays.
     Only(Vec<&'static str>),
+}
+
+impl Reach {
+    fn extend(&mut self, extra: Vec<&'static str>) {
+        if extra.is_empty() {
+            return;
+        }
+        match self {
+            Reach::Everything => {}
+            Reach::Nothing => *self = Reach::Only(extra),
+            Reach::Only(names) => {
+                for name in extra {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+    }
 }
 /// Startup data preload delay: warm slow popovers once off the UI thread so
 /// the first click opens immediately with cached data and 0% idle CPU.
@@ -1054,7 +1075,9 @@ impl Registry {
             // Beside the task, never chained after it: an overlay's own may
             // wait (a timer, a file). Its layers waited with it, and a sync
             // could land after a newer one.
-            task = Task::batch([self.sync_overlays(&screens), task]);
+            let (sync, flipped) = self.sync_overlays(&screens);
+            self.reach.extend(flipped);
+            task = Task::batch([sync, task]);
         }
         match std::mem::take(&mut self.reach) {
             Reach::Everything => window::all_changed(),
@@ -1076,6 +1099,9 @@ impl Registry {
         }
         for (_, o) in OVERLAY_NAMES.iter().zip(self.overlays.slots()).filter(|(n, _)| names.contains(n)) {
             ids.extend(o.windows().iter().map(|w| w.id));
+        }
+        if names.contains(&SCRIM_TARGET) {
+            ids.extend(self.scrims.iter().map(|s| s.id));
         }
         // The bar's pill shows what the island knows, and the topbar itself
         // shows services marked with `BAR_TARGET`.
@@ -1105,6 +1131,9 @@ impl Registry {
             }
         }
         tasks.push(self.scrim_release());
+        if let Some(epoch) = self.press.scrims.take() {
+            tasks.push(self.scrim_park(epoch));
+        }
         chain(tasks)
     }
 
@@ -1117,20 +1146,35 @@ impl Registry {
         NAMES.iter().copied().filter(|n| self.is_open(n)).collect()
     }
 
-    /// The overlays' layers in line with what they want.
-    fn sync_overlays(&mut self, screens: &[(Screen, WlOutput)]) -> Task<Message> {
+    /// Targets that may redraw when surface `closed` closes: the surface itself,
+    /// click-outside scrims (dim), the topbar (island pill/orbs), and any mounted
+    /// overlay whose `HIDE_UNDER` lists `closed` (`Overlays::view` reads `w.hidden`).
+    fn close_reach(&self, closed: &'static str) -> Vec<&'static str> {
+        let mut names = vec![closed, SCRIM_TARGET, BAR_TARGET];
+        for (&overlay, slot) in OVERLAY_NAMES.iter().zip(self.overlays.slots()) {
+            if !slot.windows().is_empty() && slot.hide_under().contains(&closed) {
+                names.push(overlay);
+            }
+        }
+        names
+    }
+
+    /// The overlays' layers in line with what they want, plus the names of any
+    /// overlays whose `OWin.hidden` visibility flipped during this sync.
+    fn sync_overlays(&mut self, screens: &[(Screen, WlOutput)]) -> (Task<Message>, Vec<&'static str>) {
         let open = self.open_names();
         let pieces = self.pieces.clone();
-        chain(
-            self.overlays
-                .slots_mut()
-                .into_iter()
-                .map(|o| {
-                    let live = o.piece().is_none_or(|p| pieces.owns(p));
-                    o.sync(screens, &open, live)
-                })
-                .collect(),
-        )
+        let mut tasks = Vec::new();
+        let mut flipped = Vec::new();
+        for (&name, o) in OVERLAY_NAMES.iter().zip(self.overlays.slots_mut()) {
+            let live = o.piece().is_none_or(|p| pieces.owns(p));
+            let (t, vis_changed) = o.sync(screens, &open, live);
+            tasks.push(t);
+            if vis_changed {
+                flipped.push(name);
+            }
+        }
+        (chain(tasks), flipped)
     }
 
     fn event(&mut self, event: Event, shared: &Shared, env: Env) -> Task<Message> {
@@ -1207,8 +1251,12 @@ impl Registry {
             }
             Event::Msg(msg) => {
                 let (name, task, fx) = self.dispatch(msg, shared);
-                if !fx.close && !fx.open {
-                    self.reach = Reach::Only(vec![name]);
+                if !fx.open {
+                    self.reach = if fx.close {
+                        Reach::Only(self.close_reach(name))
+                    } else {
+                        Reach::Only(vec![name])
+                    };
                 }
                 let close = match (fx.close, fx.snap) {
                     (true, true) => self.snap_close(name),
@@ -1243,6 +1291,7 @@ impl Registry {
             }
             Event::Placed(gen_id, name, seg, bar, under) => {
                 if gen_id != self.place_gen {
+                    self.reach = Reach::Nothing;
                     return Task::none();
                 }
                 self.open(name, seg, bar, under, shared, env)
@@ -1343,27 +1392,39 @@ impl Registry {
                 return self.close_all();
             }
             Request::Close(n) => {
+                let n = norm(n);
                 self.place_gen = self.place_gen.wrapping_add(1);
-                return self.close(norm(n));
+                self.reach = Reach::Only(self.close_reach(n));
+                return self.close(n);
             }
             Request::Toggle(n, _) if self.is_open(norm(n)) => {
+                let n = norm(n);
                 self.place_gen = self.place_gen.wrapping_add(1);
-                if norm(n) == "island" {
-                    // Back into its pill, as with a click outside.
+                if n == "island" {
+                    // Back into its pill, as with a click outside: no state
+                    // changes here; `Msg::Close` drives the morph and reach.
+                    self.reach = Reach::Nothing;
                     let close = Event::Msg(SurfaceMsg::island(island::Msg::Close));
                     return Task::done(cosmic::Action::App(Message::Surfaces(close)));
                 }
-                return self.close(norm(n));
+                self.reach = Reach::Only(self.close_reach(n));
+                return self.close(n);
             }
-            Request::Open(n, _) if self.is_open(norm(n)) => return Task::none(),
+            Request::Open(n, _) if self.is_open(norm(n)) => {
+                self.reach = Reach::Nothing;
+                return Task::none();
+            }
             Request::Toggle(n, w) | Request::Open(n, w) => (norm(n), w),
         };
         if let Some(piece) = self.slot(name).and_then(|s| s.piece()).filter(|p| !self.pieces.owns(p)) {
             log::info!("lume-bar: {name} is the QML shell's (piece {piece} is not in settings.json rust_owns)");
+            self.reach = Reach::Nothing;
             return Task::none();
         }
         // Measured first: where the widget is, and the panel's width, strictly
         // scoped to the bar's own window so open popups cannot corrupt bounds.
+        // No window changed yet; `Event::Placed` handles the open.
+        self.reach = Reach::Nothing;
         self.place_gen = self.place_gen.wrapping_add(1);
         let gen_id = self.place_gen;
         let widget = if name == "island" && widget.is_none() {
@@ -1790,7 +1851,11 @@ impl Registry {
 
     fn scrim_park(&mut self, epoch: u64) -> Task<Message> {
         let any_live = self.slots().iter().any(|s| s.modal() && s.host().reveal.is_some());
-        if self.scrim_epoch != epoch || self.scrims.is_empty() || any_live || self.press.down {
+        if self.scrim_epoch != epoch || self.scrims.is_empty() || any_live {
+            return Task::none();
+        }
+        if self.press.down {
+            self.press.scrims = Some(epoch);
             return Task::none();
         }
         let gone = std::mem::take(&mut self.scrims);
@@ -2016,6 +2081,8 @@ struct Press {
     epoch: u64,
     /// Surfaces whose unmap waits for the release.
     waiting: Vec<&'static str>,
+    /// Scrim grace epoch whose park arrived while a button was held down.
+    scrims: Option<u64>,
 }
 
 /// The registry: `name => Type` for each surface, the module `name.rs` in
@@ -2411,5 +2478,121 @@ mod popover_tests {
         assert!(!reg.overlays.fps.overlay.view_affected_by("sys"));
         assert!(!reg.overlays.display_identify.overlay.view_affected_by("hypr"));
         assert!(!reg.overlays.selector.overlay.view_affected_by("hypr"));
+    }
+
+    #[test]
+    fn close_reach_includes_every_dependent_window() {
+        let mut reg = Registry::default();
+        let bar_id = window::Id::unique();
+        let scrim_id = window::Id::unique();
+        reg.scrims.push(Scrim { id: scrim_id, output: "DP-1".into(), active: true });
+
+        // Closing any surface must reach its scrim and the topbar (island pill/orbs).
+        let island_targets = reg.close_reach("island");
+        let island_ids = reg.windows_of(&island_targets, Some(bar_id));
+        assert!(island_ids.contains(&scrim_id), "scrim must redraw on close");
+        assert!(island_ids.contains(&bar_id), "topbar must redraw on close");
+
+        // Every overlay with HIDE_UNDER must be reached when any surface in its
+        // HIDE_UNDER list closes while that overlay has a mounted window.
+        let hide_under_pairs: Vec<(&'static str, &'static [&'static str])> = OVERLAY_NAMES
+            .iter()
+            .zip(reg.overlays.slots())
+            .filter(|(_, slot)| !slot.hide_under().is_empty())
+            .map(|(&name, slot)| (name, slot.hide_under()))
+            .collect();
+        assert!(!hide_under_pairs.is_empty(), "expected overlays using HIDE_UNDER");
+
+        // Mount one dummy window per HIDE_UNDER overlay and confirm close_reach
+        // reaches it for every surface that hides it (and ignores unmounted overlays).
+        let mount = |win: &mut Vec<overlay::OWin>| {
+            let id = window::Id::unique();
+            win.push(overlay::OWin::dummy_for_test(id, "DP-1", true));
+            id
+        };
+        let mounted: Vec<(&'static str, window::Id)> = vec![
+            ("toasts", mount(&mut reg.overlays.toasts.windows)),
+            ("island_toasts", mount(&mut reg.overlays.island_toasts.windows)),
+            ("volume_osd", mount(&mut reg.overlays.volume_osd.windows)),
+            ("brightness_osd", mount(&mut reg.overlays.brightness_osd.windows)),
+            ("preview", mount(&mut reg.overlays.preview.windows)),
+        ];
+        // Every HIDE_UNDER overlay must be covered by this test.
+        for (name, _) in &hide_under_pairs {
+            assert!(
+                mounted.iter().any(|(m, _)| m == name),
+                "overlay `{name}` declares HIDE_UNDER; add it to close_reach_includes_every_dependent_window"
+            );
+        }
+        for (overlay_name, surfaces) in hide_under_pairs {
+            let win_id = mounted.iter().find(|(m, _)| *m == overlay_name).unwrap().1;
+            for &surface in surfaces {
+                let targets = reg.close_reach(surface);
+                assert!(
+                    targets.contains(&overlay_name),
+                    "closing `{surface}` must reach HIDE_UNDER overlay `{overlay_name}`"
+                );
+                let ids = reg.windows_of(&targets, Some(bar_id));
+                assert!(
+                    ids.contains(&win_id),
+                    "windows_of on closing `{surface}` must include `{overlay_name}` window"
+                );
+            }
+        }
+        // An unmounted overlay is not woken needlessly.
+        reg.overlays.island_toasts.windows.clear();
+        assert!(!reg.close_reach("island").contains(&"island_toasts"));
+    }
+
+    #[test]
+    fn scrim_park_waits_for_button_release_then_destroys_in_settle() {
+        let mut reg = Registry::default();
+        reg.scrim_epoch = 5;
+        reg.scrims.push(Scrim { id: window::Id::unique(), output: "DP-1".into(), active: false });
+        reg.press.down = true;
+
+        // ScrimIdle arrives while a button is held: scrims stay until release, epoch remembered.
+        let _ = reg.scrim_park(5);
+        assert_eq!(reg.scrims.len(), 1);
+        assert_eq!(reg.press.scrims, Some(5));
+
+        // Button released: settle replays scrim_park(5) and destroys the scrims.
+        reg.press.down = false;
+        let _ = reg.settle();
+        assert!(reg.scrims.is_empty());
+        assert_eq!(reg.press.scrims, None);
+
+        // If a new modal opened and bumped scrim_epoch before release, the stale saved epoch does not destroy it.
+        reg.scrim_epoch = 6;
+        reg.scrims.push(Scrim { id: window::Id::unique(), output: "DP-1".into(), active: false });
+        reg.press.down = true;
+        let _ = reg.scrim_park(6);
+        assert_eq!(reg.press.scrims, Some(6));
+        reg.sound.host.reveal_open(false, false, true);
+        reg.scrim_epoch = 7;
+        reg.scrims[0].active = true;
+        reg.press.down = false;
+        let _ = reg.settle();
+        assert_eq!(reg.scrims.len(), 1);
+        assert!(reg.scrims[0].active);
+        assert_eq!(reg.press.scrims, None);
+    }
+
+    #[test]
+    fn click_during_scrim_grace_keeps_scrims_until_idle_fires() {
+        let mut reg = Registry::default();
+        reg.scrim_epoch = 3;
+        reg.scrims.push(Scrim { id: window::Id::unique(), output: "DP-1".into(), active: false });
+
+        // Click starts and ends BEFORE the 2 s grace timer fires: scrims must stay alive.
+        reg.press.down = true;
+        reg.press.down = false;
+        let _ = reg.settle();
+        assert_eq!(reg.scrims.len(), 1, "scrims must survive a click that ends before ScrimIdle");
+        assert_eq!(reg.press.scrims, None);
+
+        // When ScrimIdle finally fires with button up, scrims are destroyed cleanly.
+        let _ = reg.scrim_park(3);
+        assert!(reg.scrims.is_empty());
     }
 }
