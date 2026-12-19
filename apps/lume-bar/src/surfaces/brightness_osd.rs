@@ -18,6 +18,7 @@ use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
 pub enum Msg {
     Hide(u64),
     Settle(u64),
+    Step,
 }
 
 /// The surfaces that already show the brightness.
@@ -35,6 +36,11 @@ impl Overlay for BrightnessOsd {
     const NAMESPACE: &'static str = "lume_brightness_osd";
     const PIECE: Option<&'static str> = Some("osd-brightness");
     const HIDE_UNDER: &'static [&'static str] = SUPPRESS;
+    const SERVICES: &'static [&'static str] = &["backlight"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "backlight" && self.osd.is_shown()
+    }
 
     fn outputs(&self) -> Vec<String> {
         self.osd.outputs()
@@ -82,25 +88,19 @@ impl Overlay for BrightnessOsd {
         match msg {
             Msg::Hide(epoch) => return self.osd.hide(epoch, Msg::Settle),
             Msg::Settle(epoch) => self.osd.settle(epoch),
+            Msg::Step => self.osd.frame(),
         }
         Task::none()
     }
 
     fn view<'a>(&'a self, output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
+        let busy = self.osd.animating();
         let Some(opacity) = self.osd.opacity(output) else { return widget::Space::new().into() };
         let level = shared.sv.backlight.level;
-        self.osd.watch(card(&self.osd, &shared.look, opacity, symbol::SUN_MAX_FILL, level, false))
-    }
-
-    fn frame(&mut self) {
-        self.osd.frame();
+        self.osd.watch(card(&self.osd, &shared.look, opacity, symbol::SUN_MAX_FILL, level, false), busy, Msg::Step)
     }
 
     fn take_absorbed(&mut self) -> bool {
         self.osd.take_absorbed()
-    }
-
-    fn animating(&self) -> bool {
-        self.osd.animating()
     }
 }

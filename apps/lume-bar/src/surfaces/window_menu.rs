@@ -248,8 +248,7 @@ impl WindowMenu {
         self.title_epoch = self.title_epoch.wrapping_add(1);
     }
 
-    fn moving(&self) -> bool {
-        let now = Instant::now();
+    fn moving_at(&self, now: Instant) -> bool {
         self.plate.running(now) || self.tiles.running(now) || self.title.running(now)
     }
 
@@ -268,6 +267,7 @@ impl Surface for WindowMenu {
     const NAMESPACE: &'static str = "lume_window_menu";
     const WIDTH: f32 = CARD_W;
     const PLACEMENT: Placement = Placement::TopRight;
+    const SERVICES: &'static [&'static str] = &[];
     const KEYBOARD: bool = true;
     const MENU: bool = true;
     const FRAMELESS: bool = true;
@@ -480,7 +480,7 @@ impl Surface for WindowMenu {
         let bg = look.card.bg;
         let edge = look.card.edge;
         let shadow = look.card.shadow;
-        container(widget::column::with_children(col).padding(INSET))
+        let card = container(widget::column::with_children(col).padding(INSET))
             .width(CARD_W)
             .height(self.card_h())
             .clip(true)
@@ -489,16 +489,15 @@ impl Surface for WindowMenu {
                 border: Border { radius: CARD_RADIUS.into(), width: 1.0, color: edge },
                 shadow: Shadow { color: shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
                 ..Default::default()
-            })))
-            .into()
+            })));
+        lume_ui::pace::paced(card, self.moving_at(now), |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         if !open {
             return Subscription::none();
         }
-        let keys = event::listen_with(key);
-        if self.moving() { Subscription::batch([keys, lume_ui::anim::frames().map(|_| Msg::Frame)]) } else { keys }
+        event::listen_with(key)
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {

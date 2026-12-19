@@ -190,6 +190,7 @@ impl Surface for SystemMenu {
     const NAMESPACE: &'static str = "lume_system_menu";
     const WIDTH: f32 = CARD_W;
     const PLACEMENT: Placement = Placement::TopLeft;
+    const SERVICES: &'static [&'static str] = &[];
     const KEYBOARD: bool = true;
     const MENU: bool = true;
     const RADIUS: f32 = CARD_RADIUS;
@@ -287,19 +288,14 @@ impl Surface for SystemMenu {
             }
         }
         let list = kit::plated(look, &self.plate, now, CARD_W, PAD, rows, spans, Msg::HoverRow, Msg::LeaveRows);
-        container(list).padding([PAD, 0.0]).width(Length::Fill).into()
+        lume_ui::pace::paced(container(list).padding([PAD, 0.0]).width(Length::Fill), self.plate.running(now), |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         if !open {
             return Subscription::none();
         }
-        let keys = event::listen_with(key);
-        if self.plate.running(Instant::now()) {
-            Subscription::batch([keys, lume_ui::anim::frames().map(|_| Msg::Frame)])
-        } else {
-            keys
-        }
+        event::listen_with(key)
     }
 }
 

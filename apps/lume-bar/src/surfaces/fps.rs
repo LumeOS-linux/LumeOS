@@ -80,6 +80,11 @@ impl Overlay for Fps {
     const NAMESPACE: &'static str = "lume_fps_hud";
     const SHORTCUTS: &'static [(&'static str, &'static str, &'static str, &'static str)] =
         &[("fps-toggle", "FPS monitor: show / hide on every screen", "fps", "toggle")];
+    const SERVICES: &'static [&'static str] = &["hypr", "sys"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        self.on && Self::SERVICES.contains(&changed)
+    }
 
     fn outputs(&self) -> Vec<String> {
         self.outputs.clone()

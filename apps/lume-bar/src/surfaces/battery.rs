@@ -23,6 +23,7 @@ impl Surface for Battery {
     const NAMESPACE: &'static str = "lume_battery_popover";
     type Msg = Msg;
     const WIDTH: f32 = 280.0;
+    const SERVICES: &'static [&'static str] = &["power"];
 
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
         match msg {

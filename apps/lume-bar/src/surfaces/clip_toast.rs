@@ -63,6 +63,7 @@ pub enum Msg {
     Hide(u64),
     Settle(u64),
     Spin,
+    Step,
 }
 
 /// What is on the card: an event of a file (its source and seq) or one of
@@ -225,19 +226,31 @@ struct Motion {
 }
 
 impl Motion {
+    fn progress_at(&self, now: Instant) -> f32 {
+        if self.ms == 0 {
+            1.0
+        } else {
+            (now.saturating_duration_since(self.start).as_secs_f32() * 1000.0 / self.ms as f32).min(1.0)
+        }
+    }
+
     fn progress(&self) -> f32 {
-        if self.ms == 0 { 1.0 } else { (self.start.elapsed().as_secs_f32() * 1000.0 / self.ms as f32).min(1.0) }
+        self.progress_at(Instant::now())
+    }
+
+    fn opacity_at(&self, now: Instant) -> f32 {
+        let t = self.progress_at(now);
+        if self.opening { self.from + (1.0 - self.from) * ease::out_quint(t) } else { self.from * (1.0 - ease::in_quad(t)) }
     }
 
     fn opacity(&self) -> f32 {
-        let t = self.progress();
-        if self.opening { self.from + (1.0 - self.from) * ease::out_quint(t) } else { self.from * (1.0 - ease::in_quad(t)) }
+        self.opacity_at(Instant::now())
     }
 
     /// Vertical offset: drops down from behind the Dynamic Island on open,
     /// and pulls straight UP into the Dynamic Island when absorbed on close!
-    fn drop(&self) -> f32 {
-        let t = self.progress();
+    fn drop_at(&self, now: Instant) -> f32 {
+        let t = self.progress_at(now);
         if self.opening {
             if self.rises { -18.0 * (1.0 - ease::out_quint(t)) } else { 0.0 }
         } else {
@@ -245,8 +258,8 @@ impl Motion {
         }
     }
 
-    fn scale(&self) -> f32 {
-        let t = self.progress();
+    fn scale_at(&self, now: Instant) -> f32 {
+        let t = self.progress_at(now);
         if self.opening {
             if self.rises { 0.80 + 0.20 * ease::out_quint(t) } else { 1.0 }
         } else {
@@ -254,8 +267,12 @@ impl Motion {
         }
     }
 
+    fn running_at(&self, now: Instant) -> bool {
+        self.progress_at(now) < 1.0
+    }
+
     fn running(&self) -> bool {
-        self.progress() < 1.0
+        self.running_at(Instant::now())
     }
 }
 
@@ -492,6 +509,11 @@ fn event_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
 impl Overlay for ClipToast {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_clip_toast";
+    const SERVICES: &'static [&'static str] = &["media", "buds"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        Self::SERVICES.contains(&changed) && self.motion.is_some()
+    }
 
     fn outputs(&self) -> Vec<String> {
         self.warm.clone()
@@ -577,7 +599,7 @@ impl Overlay for ClipToast {
             // Gone: the sync after this parks the layer. The key stays, so a
             // verdict later than the hold still finds its card.
             Msg::Settle(epoch) if epoch == self.epoch => self.motion = None,
-            Msg::Hide(_) | Msg::Settle(_) => {}
+            Msg::Hide(_) | Msg::Settle(_) | Msg::Step => {}
             Msg::Spin => self.spin = (self.spin + 1) % SPINNER_SPOKES,
         }
         Task::none()
@@ -587,18 +609,20 @@ impl Overlay for ClipToast {
         let (Some((_, content)), Some(motion), true) = (&self.shown, self.motion, self.shown_on(output)) else {
             return widget::Space::new().into();
         };
+        let now = Instant::now();
+        let busy = motion.running_at(now);
         let dark_look = kit::obsidian_popup_look(&shared.look, 1.0);
         let card = pill(&dark_look, content.card(), self.thumb.as_ref().map(|(_, h)| h), self.spin);
         let card = widget::motion(card)
-            .opacity(motion.opacity())
-            .scale(motion.scale())
-            .offset(Vector::new(0.0, motion.drop()));
-        container(card)
+            .opacity(motion.opacity_at(now))
+            .scale(motion.scale_at(now))
+            .offset(Vector::new(0.0, motion.drop_at(now)));
+        let body = container(card)
             .padding(Padding { top: TOP_GAP, ..Padding::ZERO })
             .width(MAX_W + 2.0 * BLEED)
             .height(TOP_GAP + CARD_H + TRAVEL + BLEED_BELOW)
-            .align_x(Alignment::Center)
-            .into()
+            .align_x(Alignment::Center);
+        lume_ui::pace::paced(body, busy, |_| Msg::Step)
     }
 
     fn take_absorbed(&mut self) -> bool {
@@ -613,10 +637,6 @@ impl Overlay for ClipToast {
     fn subscription(&self) -> Subscription<Msg> {
         let events = Subscription::run(event_stream);
         if self.busy() { Subscription::batch([events, Subscription::run(spin_stream)]) } else { events }
-    }
-
-    fn animating(&self) -> bool {
-        self.motion.is_some_and(|m| m.running())
     }
 }
 

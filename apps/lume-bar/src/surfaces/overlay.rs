@@ -96,17 +96,19 @@ pub trait Overlay: Default + 'static {
     fn subscription(&self) -> Subscription<Self::Msg> {
         Subscription::none()
     }
-    /// Something moves: the host sends frames while this is true.
-    fn animating(&self) -> bool {
-        false
-    }
-    /// A frame went by while it is `animating`: where an entrance whose card
-    /// was just drawn for the first time starts its clock.
-    fn frame(&mut self) {}
     /// Returns `true` once when an island-docked overlay is being absorbed into
     /// the Dynamic Island pill, triggering the pill's liquid swallow pulse.
     fn take_absorbed(&mut self) -> bool {
         false
+    }
+    /// Services whose updates change this overlay's view (`&[]` if none).
+    /// Required on every overlay so new overlays cannot silently miss updates.
+    const SERVICES: &'static [&'static str];
+    /// Whether this overlay has visible content that needs redrawing for `changed`.
+    /// Parked 1×1 overlays (auto-hidden dock, hidden OSDs, idle clip toast) can
+    /// override this to skip redraws when nothing on screen changed.
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        Self::SERVICES.contains(&changed)
     }
     /// A service's new state was applied: `changed` is its field in
     /// services.rs (`audio`, `backlight`), its state `cx.shared.sv.<field>`;
@@ -147,9 +149,6 @@ impl<O: Overlay> Default for OSlot<O> {
 /// The host's side of an overlay slot.
 pub(super) trait AnyOverlay {
     fn windows(&self) -> &[OWin];
-    fn animating(&self) -> bool;
-    fn frame(&mut self);
-    fn take_absorbed(&mut self) -> bool;
     fn piece(&self) -> Option<&'static str>;
     /// Brings its layers in line with what it wants (none unless `live`):
     /// made, moved, given their input, or destroyed.
@@ -159,18 +158,6 @@ pub(super) trait AnyOverlay {
 impl<O: Overlay> AnyOverlay for OSlot<O> {
     fn windows(&self) -> &[OWin] {
         &self.windows
-    }
-
-    fn animating(&self) -> bool {
-        self.overlay.animating()
-    }
-
-    fn frame(&mut self) {
-        self.overlay.frame();
-    }
-
-    fn take_absorbed(&mut self) -> bool {
-        self.overlay.take_absorbed()
     }
 
     fn piece(&self) -> Option<&'static str> {

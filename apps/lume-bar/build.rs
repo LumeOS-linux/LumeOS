@@ -12,11 +12,11 @@ fn main() {
         .filter_map(|e| e.file_name().to_str()?.strip_suffix(".svg").map(str::to_string))
         .collect();
     names.sort();
-    let mut out = String::from("match name {\n");
+    let mut out = String::from("&[\n");
     for n in &names {
-        writeln!(out, "    {n:?} => Some(include_bytes!({:?}).as_slice()),", dir.join(format!("{n}.svg")).display().to_string())
+        writeln!(out, "    ({n:?}, include_bytes!({:?}).as_slice()),", dir.join(format!("{n}.svg")).display().to_string())
             .unwrap();
     }
-    out.push_str("    _ => None,\n}\n");
+    out.push_str("]\n");
     std::fs::write(std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("symbols_table.rs"), out).unwrap();
 }

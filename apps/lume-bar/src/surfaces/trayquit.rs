@@ -18,7 +18,7 @@ use cosmic::iced::{
     Background, Color, ContentFit, Event as IcedEvent, Length, Padding, Subscription, event, keyboard,
 };
 use cosmic::widget::{self, container, image, svg, text};
-use lume_shell_core::{icons, tray};
+use lume_shell_core::tray;
 use crate::icon_cache;
 use lume_ui::palette::over;
 
@@ -141,6 +141,7 @@ impl Surface for TrayQuit {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_tray_quit";
     const WIDTH: f32 = 240.0;
+    const SERVICES: &'static [&'static str] = &["tray"];
 
     fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
         self.screen = Some(screen.clone());
@@ -493,7 +494,7 @@ fn class_icon(id: &str) -> Option<PathBuf> {
         return None;
     }
     let generic = icon_cache::lookup("application-x-executable");
-    icons::for_class(id).filter(|p| generic.as_ref() != Some(p))
+    icon_cache::for_class(id).filter(|p| generic.as_ref() != Some(p))
 }
 
 fn icon_from_path(path: PathBuf, monochrome: bool, fg: [u8; 4]) -> ResolvedIcon {

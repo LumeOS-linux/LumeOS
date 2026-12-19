@@ -150,6 +150,8 @@ pub enum Msg {
     FinishClose(u64),
     /// Watchdog check for session `serial`.
     Watchdog(u64),
+    /// Per-window animation step requested by `lume_ui::pace::paced`.
+    Step,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,6 +704,11 @@ impl Overlay for Selector {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_screenshot";
     const LAYER: Layer = Layer::Overlay;
+    const SERVICES: &'static [&'static str] = &["hypr", "notifications"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        self.session.is_some() && Self::SERVICES.contains(&changed)
+    }
 
     fn outputs(&self) -> Vec<String> {
         match &self.session {
@@ -741,24 +748,6 @@ impl Overlay for Selector {
         match &self.session {
             Some(s) if s.closing.is_none() && s.key_screen == output => KeyboardInteractivity::Exclusive,
             _ => KeyboardInteractivity::None,
-        }
-    }
-
-    fn animating(&self) -> bool {
-        // `window::frames` runs ONLY while an active transition or flash animates.
-        let Some(s) = &self.session else { return false };
-        if s.closing.is_some() {
-            return true;
-        }
-        s.animations && (s.guide_expand.is_running() || s.frames.iter().any(|f| f.ui.animating()))
-    }
-
-    fn frame(&mut self) {
-        let Some(s) = self.session.as_mut() else { return };
-        let now = Instant::now();
-        s.guide_expand.tick(now);
-        for frame in &mut s.frames {
-            frame.ui.tick(now);
         }
     }
 
@@ -1297,6 +1286,15 @@ impl Overlay for Selector {
                     Msg::Watchdog(serial)
                 });
             }
+            Msg::Step => {
+                if let Some(s) = self.session.as_mut() {
+                    let now = Instant::now();
+                    s.guide_expand.tick(now);
+                    for frame in &mut s.frames {
+                        frame.ui.tick(now);
+                    }
+                }
+            }
         }
         Task::none()
     }
@@ -1485,10 +1483,15 @@ impl Overlay for Selector {
             widget::Space::new().into()
         };
 
-        stack([base_image, overlay_surface, target_layer, size_layer, guide_layer, loupe_layer, toolbar_layer])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let busy = session.closing.as_ref().is_some_and(|f| f.output == output)
+            || (session.animations && (session.guide_expand.is_running() || frame.ui.animating()));
+        lume_ui::pace::paced(
+            stack([base_image, overlay_surface, target_layer, size_layer, guide_layer, loupe_layer, toolbar_layer])
+                .width(Length::Fill)
+                .height(Length::Fill),
+            busy,
+            |_| Msg::Step,
+        )
     }
 }
 

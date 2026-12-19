@@ -112,6 +112,7 @@ impl Surface for Voice {
     const NAMESPACE: &'static str = "lume_voice";
     const WIDTH: f32 = 644.0;
     const MAX_HEIGHT: f32 = HEADER_H + 1.0 + EDITOR_MAX_H + 1.0 + FOOTER_H;
+    const SERVICES: &'static [&'static str] = &[];
     const PLACEMENT: Placement = Placement::Center;
     const KEYBOARD_EXCLUSIVE: bool = true;
     /// The QML VoiceIsland too.

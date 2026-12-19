@@ -545,7 +545,16 @@ enum BtnKind {
 }
 
 fn inline_svg<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Msg> {
-    svg(svg::Handle::from_memory(bytes))
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<(usize, usize), svg::Handle>>> =
+        std::sync::LazyLock::new(Default::default);
+    let handle = {
+        let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .entry((bytes.as_ptr() as usize, bytes.len()))
+            .or_insert_with(|| svg::Handle::from_memory(bytes))
+            .clone()
+    };
+    svg(handle)
         .width(size)
         .height(size)
         .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(color) })))
@@ -2571,6 +2580,7 @@ impl Surface for Island {
     const WIDTH: f32 = WIDTH;
     const MAX_HEIGHT: f32 = MAX_HEIGHT;
     const PLACEMENT: Placement = Placement::TopEdge;
+    const SERVICES: &'static [&'static str] = &["audio", "caffeine", "hypr", "media", "net", "notifications", "sys"];
     const RADIUS: f32 = RADIUS;
     const FRAMELESS: bool = true;
 

@@ -87,6 +87,7 @@ impl Surface for Uplink {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_uplink_island";
     const WIDTH: f32 = 280.0;
+    const SERVICES: &'static [&'static str] = &["net"];
 
     fn on_open(&mut self, shared: &Shared, _: &Screen) -> Task<Msg> {
         self.animations = shared.animations;

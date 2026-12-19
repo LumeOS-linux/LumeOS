@@ -18,6 +18,7 @@ use lume_shell_core::icons;
 const FRESH: Duration = Duration::from_secs(60);
 
 static FOUND: Mutex<Option<HashMap<String, (Instant, Option<PathBuf>)>>> = Mutex::new(None);
+static CLASSES: Mutex<Option<HashMap<String, (Instant, Option<PathBuf>)>>> = Mutex::new(None);
 
 /// `icons::lookup`, remembered.
 pub fn lookup(name: &str) -> Option<PathBuf> {
@@ -30,5 +31,19 @@ pub fn lookup(name: &str) -> Option<PathBuf> {
     }
     let path = icons::lookup(name);
     found.insert(name.to_string(), (Instant::now(), path.clone()));
+    path
+}
+
+/// `icons::for_class`, remembered so views never scan `.desktop` / theme dirs per frame.
+pub fn for_class(class: &str) -> Option<PathBuf> {
+    let mut found = CLASSES.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = found.get_or_insert_default();
+    if let Some((at, path)) = found.get(class)
+        && at.elapsed() < FRESH
+    {
+        return path.clone();
+    }
+    let path = icons::for_class(class);
+    found.insert(class.to_string(), (Instant::now(), path.clone()));
     path
 }

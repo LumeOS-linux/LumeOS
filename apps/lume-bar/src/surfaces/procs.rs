@@ -108,6 +108,7 @@ impl Surface for Procs {
     /// Content width + 14 px padding on each side (`ResourcesIsland.qml`: `cardW + 2 * pad`).
     const WIDTH: f32 = DEFAULT_WIDTH + 2.0 * PAD;
     const MAX_HEIGHT: f32 = FIXED_HEIGHT + DEFAULT_LIST_HEIGHT + 2.0 * PAD + HEIGHT_SLACK;
+    const SERVICES: &'static [&'static str] = &["sys"];
     const PLACEMENT: Placement = Placement::UnderPill;
     /// OnDemand for the search field; never Exclusive (clicks outside must reach the scrim).
     const KEYBOARD: bool = true;

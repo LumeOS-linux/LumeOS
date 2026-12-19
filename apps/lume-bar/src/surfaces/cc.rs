@@ -51,7 +51,6 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Length, Padding, Point, Subscription, Vector, event, keyboard, mouse,
-    window,
 };
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_settings_core::store::{self, Store};
@@ -847,6 +846,10 @@ impl Surface for ControlCenter {
     const WIDTH: f32 = CC_W;
     const MAX_HEIGHT: f32 = MAIN_MAX_H;
     const PLACEMENT: Placement = Placement::TopRight;
+    const SERVICES: &'static [&'static str] = &[
+        "airplane", "audio", "backlight", "bluelight", "bt", "caffeine", "cast", "media", "net", "notifications",
+        "pieces", "power",
+    ];
 
     fn max_height(&self, screen: &Screen) -> f32 {
         Self::MAX_HEIGHT.min((screen.height - super::TOP - super::BLEED).max(AUDIO_VIEW_H))
@@ -1168,10 +1171,11 @@ impl Surface for ControlCenter {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
-        match self.view {
+        let body = match self.view {
             View::Main => self.main_view(shared),
             View::Audio => self.audio_view(shared),
-        }
+        };
+        lume_ui::pace::paced(body, !self.slides.is_empty(), Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
@@ -1179,7 +1183,7 @@ impl Surface for ControlCenter {
             return Subscription::none();
         }
         // Keyboard is only held while a sub-view is open (for Esc back to main).
-        let keys = if self.view != View::Main {
+        if self.view != View::Main {
             event::listen_with(|ev, _, _| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -1189,14 +1193,7 @@ impl Surface for ControlCenter {
             })
         } else {
             Subscription::none()
-        };
-        // Frames run only while non-dragged tiles are sliding (`anim::QUICK`), never at rest.
-        let frames = if !self.slides.is_empty() {
-            lume_ui::anim::frames().map(Msg::Frame)
-        } else {
-            Subscription::none()
-        };
-        Subscription::batch([keys, frames])
+        }
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {

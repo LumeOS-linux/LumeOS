@@ -73,25 +73,15 @@ fn decode_key(event: Event, _status: event::Status, _id: window::Id) -> Option<K
     key_cmd(&key, modifiers)
 }
 
-/// The pickers' subscription: the keys while open, the frames while a slide
-/// runs. Generic over the item fns, never fn pointers: iced's
-/// `Subscription::map` takes only zero-sized (capture-free) closures, which a
-/// pointer in the closure breaks at const-eval (`build --release`).
+/// The pickers' subscription: keyboard navigation while open.
 pub(super) fn subscription<M: 'static>(
     open: bool,
-    moving: bool,
     on_key: impl Fn(KeyCmd) -> M + Copy + Send + Sync + 'static,
-    on_frame: impl Fn(Instant) -> M + Copy + Send + Sync + 'static,
 ) -> Subscription<M> {
     if !open {
         return Subscription::none();
     }
-    let keys = event::listen_with(decode_key).map(on_key);
-    if moving {
-        Subscription::batch([keys, lume_ui::anim::frames().map(on_frame)])
-    } else {
-        keys
-    }
+    event::listen_with(decode_key).map(on_key)
 }
 
 /// Runs `f` after the card's exit fade has completed (plus a short commit
@@ -284,6 +274,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
     tiles: Vec<Tile<'a, M>>,
     on_hover: fn(usize, bool) -> M,
     on_press: fn(usize) -> M,
+    on_frame: fn(Instant) -> M,
 ) -> Element<'a, M> {
     let row_w = tiles.len() as f32 * TILE_W + tiles.len().saturating_sub(1) as f32 * GAP;
 
@@ -373,7 +364,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
     let tiles_box = container(tiles_stack)
         .padding(Padding { top: 0.0, left: PAD, right: PAD, bottom: PAD - 2.0 });
 
-    column![header, tiles_box].width(CARD_W).height(CARD_H).into()
+    lume_ui::pace::paced(column![header, tiles_box].width(CARD_W).height(CARD_H), picker.moving(), on_frame)
 }
 
 // ---- PowerOsd ---------------------------------------------------------------
@@ -446,6 +437,7 @@ impl Surface for PowerOsd {
     const NAMESPACE: &'static str = "lume_power_osd";
     const WIDTH: f32 = CARD_W;
     const MAX_HEIGHT: f32 = CARD_H;
+    const SERVICES: &'static [&'static str] = &[];
     const PLACEMENT: Placement = Placement::Center;
     const KEYBOARD_EXCLUSIVE: bool = true;
     const PIECE: Option<&'static str> = Some("power-menu");
@@ -519,10 +511,10 @@ impl Surface for PowerOsd {
                 Tile { label: opt.label, usable, graphic: kit::icon(opt.icon, ICON_SIZE, ink) }
             })
             .collect();
-        picker_card("Power", &self.picker, colors, tiles, Msg::Hover, Msg::Press)
+        picker_card("Power", &self.picker, colors, tiles, Msg::Hover, Msg::Press, Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
-        subscription(open, self.picker.moving(), map_key, Msg::Frame)
+        subscription(open, map_key)
     }
 }

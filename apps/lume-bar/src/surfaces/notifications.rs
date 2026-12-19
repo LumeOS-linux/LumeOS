@@ -100,6 +100,7 @@ impl Surface for NotificationCenter {
     const WIDTH: f32 = WIDTH;
     const FRAMELESS: bool = true;
     const PIECE: Option<&'static str> = Some("notifications");
+    const SERVICES: &'static [&'static str] = &["audio", "net", "notifications", "power", "sys"];
     const SHORTCUT: Option<(&'static str, &'static str)> = Some(("notifcenter-toggle", "Notification center: show / hide"));
     const PLACEMENT: Placement = Placement::TopRight;
 
@@ -490,10 +491,11 @@ impl Surface for NotificationCenter {
         let backdrop = mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fixed(max_h)))
             .on_press(Msg::Close);
         let fg = container(scroll_content).width(Length::Fill).max_height(max_h);
-        cosmic::iced::widget::Stack::with_children(vec![backdrop.into(), fg.into()])
+        let body = cosmic::iced::widget::Stack::with_children(vec![backdrop.into(), fg.into()])
             .width(Length::Fill)
-            .height(Length::Fixed(max_h))
-            .into()
+            .height(Length::Fixed(max_h));
+        let busy = self.group_springs.values().any(GroupSpring::running);
+        lume_ui::pace::paced(body, busy, |_| Msg::AnimTick)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
@@ -501,12 +503,7 @@ impl Surface for NotificationCenter {
             return Subscription::none();
         }
         // A screenshot card's thumbnail decodes off the UI thread: redraw when it lands.
-        let thumbs = Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::ThumbReady);
-        if self.group_springs.values().any(GroupSpring::running) {
-            Subscription::batch([lume_ui::anim::frames().map(|_| Msg::AnimTick), thumbs])
-        } else {
-            thumbs
-        }
+        Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::ThumbReady)
     }
 }
 

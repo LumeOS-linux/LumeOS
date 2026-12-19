@@ -72,6 +72,7 @@ impl Surface for Fan {
     const NAMESPACE: &'static str = "lume_fan_island";
     const WIDTH: f32 = 300.0;
     const PLACEMENT: Placement = Placement::UnderPill;
+    const SERVICES: &'static [&'static str] = &[];
 
     fn on_warm(&mut self, _shared: &Shared) -> Task<Msg> {
         self.read_now()

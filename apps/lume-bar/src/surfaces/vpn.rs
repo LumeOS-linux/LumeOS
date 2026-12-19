@@ -103,6 +103,7 @@ impl Surface for Vpn {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_vpn_island";
     const WIDTH: f32 = 300.0;
+    const SERVICES: &'static [&'static str] = &[];
 
     fn max_height(&self, screen: &Screen) -> f32 {
         (screen.height - 100.0).clamp(300.0, 960.0)

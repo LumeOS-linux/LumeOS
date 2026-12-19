@@ -29,19 +29,19 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::advanced::layout::{self, Layout as WidgetLayout};
 use cosmic::iced::advanced::renderer;
-use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
-use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay};
+use cosmic::iced::advanced::widget::{Tree, Widget};
+use cosmic::iced::advanced::{Clipboard, Shell, mouse};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, Layer};
 use cosmic::iced::platform_specific::shell::commands::motion;
 use cosmic::iced::widget::{image, pin, stack, svg};
-use cosmic::iced::{Border, Color, ContentFit, Event, Length, Point, Rectangle, Shadow, Size, Vector, touch, window};
+use cosmic::iced::{Border, Color, ContentFit, Event, Length, Point, Rectangle, Shadow, Size, Vector, touch};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::capture::{Capturer, Frame};
 use lume_shell_core::dock::{self as core, App, Click, Layout};
 use lume_shell_core::notifications::apps::Index;
 use lume_shell_core::{desks, hypr, icons, overview};
 use lume_ui::anim::ease;
-use lume_ui::pace::FrameClock;
+use lume_ui::pace::{FrameClock, paced_with_pointer};
 use lume_ui::shell::menu_plate::MenuPlate;
 use resvg::{tiny_skia, usvg};
 
@@ -1167,6 +1167,11 @@ impl Overlay for Dock {
     const NAMESPACE: &'static str = "lume_dock";
     const LAYER: Layer = Layer::Top;
     const PIECE: Option<&'static str> = Some("dock");
+    const SERVICES: &'static [&'static str] = &["hypr"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "hypr" && self.up.is_some()
+    }
 
     fn outputs(&self) -> Vec<String> {
         if !self.cfg.enabled {
@@ -1794,13 +1799,20 @@ impl Overlay for Dock {
             .on_press(Msg::Press)
             .on_release(Msg::Release)
             .on_right_press(Msg::Menu);
-        Element::new(Paced { content: area.into(), output: output.to_string(), busy: self.busy(up) })
+        let out_frame = output.to_string();
+        let out_move = output.to_string();
+        paced_with_pointer(
+            area,
+            self.busy(up),
+            move |_, p| Msg::Step(out_frame.clone(), p),
+            move |p| Msg::Move(out_move.clone(), p),
+        )
     }
 }
 
 impl Dock {
-    /// The dock has frames to draw. They are its own ([`Paced`]): the other
-    /// windows have nothing to do with them.
+    /// The dock has frames to draw. They are its own ([`paced_with_pointer`]):
+    /// the other windows have nothing to do with them.
     fn busy(&self, up: &Up) -> bool {
         up.slide.running()
             || self.glass_moving(up)
@@ -2779,160 +2791,6 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     })
 }
 
-/// Moves the dock on once a frame, while that frame is being made: it is drawn
-/// with the pointer where it is now and everything a step further, all in one
-/// message. A mouse reports its motion several times per refresh, and nobody
-/// sees the positions in between.
-struct Paced<'a> {
-    content: Element<'a, Msg>,
-    output: String,
-    /// It has more frames to draw, the pointer aside.
-    busy: bool,
-}
-
-#[derive(Debug, Default)]
-struct Pending {
-    /// Where the pointer went since the last step.
-    pointer: Option<Point>,
-    /// The last frame stepped. One frame asks several times.
-    frame: Option<Instant>,
-}
-
-#[derive(Debug, PartialEq)]
-enum Told {
-    Nothing,
-    /// The pointer's position, before what is about to happen there.
-    Move(Point),
-    Step(Option<Point>),
-    /// It waits for a frame.
-    Wait,
-}
-
-impl Pending {
-    /// What to tell on `event`, with the pointer `at`. Motion waits for the
-    /// frame; a press or a release finds the position told first, so a click
-    /// acts on the icon it was made on. A pointer that left has nothing to
-    /// tell.
-    fn tell(&mut self, event: &Event, at: Option<Point>, busy: bool) -> Told {
-        match event {
-            Event::Window(window::Event::RedrawRequested(now)) => {
-                if self.frame != Some(*now) && (busy || self.pointer.is_some()) {
-                    self.frame = Some(*now);
-                    return Told::Step(self.pointer.take());
-                }
-                if busy { Told::Wait } else { Told::Nothing }
-            }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) | Event::Touch(touch::Event::FingerMoved { .. }) => {
-                self.pointer = at;
-                if at.is_some() { Told::Wait } else { Told::Nothing }
-            }
-            Event::Mouse(mouse::Event::CursorLeft) | Event::Touch(touch::Event::FingerLost { .. }) => {
-                self.pointer = None;
-                Told::Nothing
-            }
-            _ => self.pointer.take().map_or(Told::Nothing, Told::Move),
-        }
-    }
-}
-
-impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for Paced<'_> {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Pending>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(Pending::default())
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
-    }
-
-    fn size_hint(&self) -> Size<Length> {
-        self.content.as_widget().size_hint()
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
-
-    fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.content));
-    }
-
-    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: WidgetLayout<'_>,
-        renderer: &cosmic::Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        layout: WidgetLayout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &cosmic::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Msg>,
-        viewport: &Rectangle,
-    ) {
-        let pending = tree.state.downcast_mut::<Pending>();
-        match pending.tell(event, cursor.position_in(layout.bounds()), self.busy) {
-            Told::Nothing => {}
-            Told::Move(p) => shell.publish(Msg::Move(self.output.clone(), p)),
-            Told::Step(p) => shell.publish(Msg::Step(self.output.clone(), p)),
-            Told::Wait => shell.request_redraw(),
-        }
-        self.content
-            .as_widget_mut()
-            .update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: WidgetLayout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &cosmic::Renderer,
-    ) -> mouse::Interaction {
-        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut cosmic::Renderer,
-        theme: &cosmic::Theme,
-        style: &renderer::Style,
-        layout: WidgetLayout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: WidgetLayout<'b>,
-        renderer: &cosmic::Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Msg, cosmic::Theme, cosmic::Renderer>> {
-        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
-    }
-}
-
 /// Bottom-edge auto-hide sensor widget: catches `CursorEntered`, `CursorMoved`,
 /// and touch press directly on the `lume_dock` strip without `mouse_area`'s
 /// strict `is_over(bounds)` edge-pixel check (which drops hits on `y == STRIP`
@@ -3033,43 +2891,5 @@ mod tests {
         spans.dedup();
         assert!(spans.len() <= 3, "{spans:?}");
         assert_eq!(glass_span(0.0, 63.0), (0.0, 64.0));
-    }
-
-    #[test]
-    fn motion_is_told_once_a_frame_and_before_a_press() {
-        let t0 = Instant::now();
-        let frame = |n: u64| Event::Window(window::Event::RedrawRequested(t0 + Duration::from_millis(16 * n)));
-        let moved = Event::Mouse(mouse::Event::CursorMoved { position: Point::ORIGIN });
-        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let (a, b) = (Point::new(1.0, 2.0), Point::new(3.0, 4.0));
-        let mut pending = Pending::default();
-        // Two reports between frames: the last one, once.
-        assert_eq!(pending.tell(&moved, Some(a), false), Told::Wait);
-        assert_eq!(pending.tell(&moved, Some(b), false), Told::Wait);
-        assert_eq!(pending.tell(&frame(1), Some(b), false), Told::Step(Some(b)));
-        assert_eq!(pending.tell(&frame(1), Some(b), false), Told::Nothing);
-        // A press finds the pointer where it is.
-        assert_eq!(pending.tell(&moved, Some(a), false), Told::Wait);
-        assert_eq!(pending.tell(&press, Some(a), false), Told::Move(a));
-        assert_eq!(pending.tell(&frame(2), Some(a), false), Told::Nothing);
-        // Out of the dock, whatever waited is gone.
-        assert_eq!(pending.tell(&moved, Some(a), false), Told::Wait);
-        assert_eq!(pending.tell(&moved, None, false), Told::Nothing);
-        assert_eq!(pending.tell(&frame(3), None, false), Told::Nothing);
-    }
-
-    #[test]
-    fn what_moves_takes_one_step_a_frame() {
-        let t0 = Instant::now();
-        let frame = |n: u64| Event::Window(window::Event::RedrawRequested(t0 + Duration::from_millis(16 * n)));
-        let mut pending = Pending::default();
-        for n in 1..4 {
-            assert_eq!(pending.tell(&frame(n), None, true), Told::Step(None));
-            // Asked again with the step taken: the next frame is wanted.
-            assert_eq!(pending.tell(&frame(n), None, true), Told::Wait);
-        }
-        // The last step was the last one there is.
-        assert_eq!(pending.tell(&frame(4), None, true), Told::Step(None));
-        assert_eq!(pending.tell(&frame(4), None, false), Told::Nothing);
     }
 }

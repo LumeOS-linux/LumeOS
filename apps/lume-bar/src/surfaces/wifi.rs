@@ -187,6 +187,7 @@ impl Surface for Wifi {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_wifi_island";
     const WIDTH: f32 = 300.0;
+    const SERVICES: &'static [&'static str] = &["net"];
 
     fn on_warm(&mut self, shared: &Shared) -> Task<Msg> {
         if !shared.sv.net.wifi_enabled {

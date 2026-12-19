@@ -114,6 +114,11 @@ impl Overlay for DisplayIdentify {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_display_identify";
     const LAYER: Layer = Layer::Overlay;
+    const SERVICES: &'static [&'static str] = &["hypr"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        self.visible && changed == "hypr"
+    }
 
     fn outputs(&self) -> Vec<String> {
         if !self.visible {

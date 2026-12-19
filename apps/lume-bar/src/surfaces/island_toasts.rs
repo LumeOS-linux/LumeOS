@@ -81,6 +81,7 @@ impl Overlay for IslandToasts {
     const NAMESPACE: &'static str = "lume_island_banner";
     const PIECE: Option<&'static str> = Some("notifications");
     const HIDE_UNDER: &'static [&'static str] = &["notifications", "cc", "island"];
+    const SERVICES: &'static [&'static str] = &[];
 
     fn outputs(&self) -> Vec<String> {
         self.monitors
@@ -205,11 +206,16 @@ impl Overlay for IslandToasts {
 
     fn view<'a>(&'a self, output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
         let now = Instant::now();
+        let base = Duration::from_millis(anim::BASE);
+        let mut busy = false;
         let look = kit::obsidian_popup_look(&shared.look, 1.0);
         let width = shared.config.notification_width;
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
         for key in self.keys_on(output) {
             let Some((banner, latest)) = self.banner_of(&key) else { continue };
+            if now.duration_since(banner.born) < base || banner.exit_at.is_some() {
+                busy = true;
+            }
             let reveal = self.reveal(banner, now);
             let h = card_height(latest);
             let card = banner_card(&look, &key, output, latest, &banner.draft, width, h);
@@ -230,26 +236,18 @@ impl Overlay for IslandToasts {
                     .into(),
             );
         }
-        container(widget::column::with_children(col).width(width))
+        let body = container(widget::column::with_children(col).width(width))
             .padding(Padding { top: TOP_GAP, right: BLEED, left: BLEED, bottom: 0.0 })
             .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into()
+            .align_x(Alignment::Center);
+        lume_ui::pace::paced(body, busy, |_| Msg::Tick)
     }
 
     fn subscription(&self) -> Subscription<Msg> {
         let state = Subscription::run(state_stream);
-        // As the toasts': the host's frames draw the motion, this ends it.
+        // Per-window `lume_ui::pace::paced` draws the motion; this ends lives and exits.
         let tick = super::toasts::wake_at(self.next_due()).map(|()| Msg::Tick);
         Subscription::batch([state, tick])
-    }
-
-    fn animating(&self) -> bool {
-        let now = Instant::now();
-        let base = Duration::from_millis(anim::BASE);
-        self.banners
-            .values()
-            .any(|b| now.duration_since(b.born) < base || b.exit_at.is_some())
     }
 }
 

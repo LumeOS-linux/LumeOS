@@ -122,6 +122,7 @@ impl Surface for TrayMenu {
     const NAMESPACE: &'static str = "lume_tray_menu";
     const WIDTH: f32 = 240.0;
     const RADIUS: f32 = tm::CARD_RADIUS;
+    const SERVICES: &'static [&'static str] = &[];
     const MENU: bool = true;
 
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
@@ -296,7 +297,7 @@ impl Surface for TrayMenu {
             list_col
         };
 
-        if header_rows.is_empty() {
+        let content: Element<'a, Msg> = if header_rows.is_empty() {
             container(body).padding([PAD_V as u16, 0]).width(Length::Fill).into()
         } else {
             header_rows.push(body);
@@ -304,25 +305,21 @@ impl Surface for TrayMenu {
                 .padding([PAD_V as u16, 0])
                 .width(Length::Fill)
                 .into()
-        }
+        };
+        lume_ui::pace::paced(content, self.plate.running(now), |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         if !open {
             return Subscription::none();
         }
-        let keys = event::listen_with(|ev, _, _| match ev {
+        event::listen_with(|ev, _, _| match ev {
             IcedEvent::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
             }) => Some(Msg::Close),
             _ => None,
-        });
-        if self.plate.running(Instant::now()) {
-            Subscription::batch([keys, lume_ui::anim::frames().map(|_| Msg::Frame)])
-        } else {
-            keys
-        }
+        })
     }
 }
 

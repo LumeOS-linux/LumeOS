@@ -180,6 +180,8 @@ pub enum Msg {
     CapturerReady(Option<Capturer>),
     SlotCaptured { slot: usize, capture_gen: u64, member: usize, frame: Option<Frame> },
     TipCaptured { gen_id: u64, address: String, frame: Option<Frame> },
+    /// A per-window animation step requested by `lume_ui::pace::paced`.
+    Step,
 }
 
 #[derive(Debug, Clone)]
@@ -1440,12 +1442,26 @@ impl Preview {
         let inset_x = (card_screen_x - margin_left).max(0.0);
         vec![Rectangle::new(Point::new(inset_x, 0.0), Size::new(card_w, POPUP_MARGIN + card_h))]
     }
+    fn animating_at(&self, now: Instant) -> bool {
+        let vis = self.vis_anim.is_some_and(|a| a.running(now));
+        let shown = self.win_open || self.tip_open || self.card_visible(now);
+        vis
+            || (shown
+                && (self.glide.is_some_and(|g| g.running(now))
+                    || self.size_morph.is_some_and(|m| m.running(now))
+                    || self.back_leaving(now)))
+    }
 }
 
 impl Overlay for Preview {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_ws_preview";
     const HIDE_UNDER: &'static [&'static str] = &["sound", "battery", "display"];
+    const SERVICES: &'static [&'static str] = &["hypr"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "hypr" && !self.parked
+    }
 
     fn outputs(&self) -> Vec<String> {
         if self.alive
@@ -1481,24 +1497,6 @@ impl Overlay for Preview {
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
         // Preview cards are flat and opaque; never run compositor blur on this surface.
         Some(Vec::new())
-    }
-    fn frame(&mut self) {
-        if self.drawn.replace(false)
-            && let Some(a) = self.vis_anim.as_mut()
-        {
-            a.start_clock(Instant::now());
-        }
-    }
-
-    fn animating(&self) -> bool {
-        let now = Instant::now();
-        let vis = self.vis_anim.is_some_and(|a| a.running(now));
-        let shown = self.win_open || self.tip_open || self.card_visible(now);
-        vis
-            || (shown
-                && (self.glide.is_some_and(|g| g.running(now))
-                    || self.size_morph.is_some_and(|m| m.running(now))
-                    || self.back_leaving(now)))
     }
 
     fn update(&mut self, msg: Msg, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
@@ -2035,17 +2033,27 @@ impl Overlay for Preview {
                 }
                 Task::none()
             }
+
+            Msg::Step => {
+                if self.drawn.replace(false)
+                    && let Some(a) = self.vis_anim.as_mut()
+                {
+                    a.start_clock(now);
+                }
+                Task::none()
+            }
         }
     }
 
     fn view<'a>(&'a self, _output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
         let now = Instant::now();
+        let busy = self.animating_at(now);
         let (opacity, y_offset, scale) = match self.vis_anim {
             Some(a) => a.eval(now),
             None => if self.win_open || self.tip_open { (1.0, 0.0, 1.0) } else { (0.0, 0.0, 1.0) },
         };
         if opacity <= 0.001 {
-            return widget::Space::new().into();
+            return lume_ui::pace::paced(widget::Space::new(), busy, |_| Msg::Step);
         }
 
         let card = match self.mode {
@@ -2053,7 +2061,7 @@ impl Overlay for Preview {
             ActiveMode::Workspace => self.view_workspace_card(shared, now),
         };
         let Some(card) = card else {
-            return widget::Space::new().into();
+            return lume_ui::pace::paced(widget::Space::new(), busy, |_| Msg::Step);
         };
 
         self.drawn.set(true);
@@ -2074,11 +2082,11 @@ impl Overlay for Preview {
         let wrapped: Element<'a, Msg> =
             Element::new(CardArea { content: body.into(), bridge_h: POPUP_MARGIN, interactive, spans });
 
-        container(wrapped)
+        let surface = container(wrapped)
             .padding(Padding { top: 0.0, left: inset_x, right: 0.0, bottom: 0.0 })
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        lume_ui::pace::paced(surface, busy, |_| Msg::Step)
     }
 }
 
