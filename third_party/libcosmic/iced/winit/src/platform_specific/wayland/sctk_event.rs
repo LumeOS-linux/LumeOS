@@ -851,6 +851,7 @@ impl SctkEvent {
                         surface_id,
                         window.raw.clone(),
                         &mut window.dnd_destinations,
+                        &mut window.autosizes,
                         clipboard,
                     );
 
@@ -869,7 +870,6 @@ impl SctkEvent {
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
-                        window.autosizes = true;
                         let requested_physical_size =
                             winit::dpi::PhysicalSize::new(
                                 (requested_size.width as f64
@@ -1061,6 +1061,7 @@ impl SctkEvent {
                             surface_id,
                             window.raw.clone(),
                             &mut window.dnd_destinations,
+                            &mut window.autosizes,
                             clipboard,
                         );
 
@@ -1082,7 +1083,6 @@ impl SctkEvent {
                             .unwrap()
                             .take()
                         {
-                            window.autosizes = true;
                             let requested_physical_size =
                                 winit::dpi::PhysicalSize::new(
                                     (requested_size.width as f64
@@ -1319,6 +1319,7 @@ impl SctkEvent {
                     surface_id,
                     window.raw.clone(),
                     &mut window.dnd_destinations,
+                    &mut window.autosizes,
                     clipboard,
                 );
 
@@ -1337,7 +1338,6 @@ impl SctkEvent {
                 if let Some(requested_size) =
                     clipboard.requested_logical_size.lock().unwrap().take()
                 {
-                    window.autosizes = true;
                     let requested_physical_size = winit::dpi::PhysicalSize::new(
                         (requested_size.width as f64
                             * window.state.scale_factor())
@@ -1655,6 +1655,7 @@ impl SctkEvent {
                         surface_id,
                         window.raw.clone(),
                         &mut window.dnd_destinations,
+                        &mut window.autosizes,
                         clipboard,
                     );
 
@@ -1673,7 +1674,6 @@ impl SctkEvent {
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
-                        window.autosizes = true;
                         let requested_physical_size =
                             winit::dpi::PhysicalSize::new(
                                 (requested_size.width as f64
