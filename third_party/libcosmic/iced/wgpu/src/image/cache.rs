@@ -18,6 +18,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const EPOCH: Duration = Duration::from_secs(10);
 /// Epochs an entry may go without being drawn before it is let go.
 const KEEP_EPOCHS: u64 = 6;
+/// Minimum longest side (px) routed to the dedicated thumbnail atlas so
+/// transient window captures do not pin multi-layer storage behind bar icons.
+#[cfg(feature = "image")]
+const THUMB_MIN_SIDE: u32 = 160;
+
+#[cfg(feature = "image")]
+fn pool_for(width: u32, height: u32) -> crate::image::raster::Pool {
+    if width.max(height) >= THUMB_MIN_SIDE {
+        crate::image::raster::Pool::Thumbs
+    } else {
+        crate::image::raster::Pool::Icons
+    }
+}
 
 /// When an entry was last drawn, in epochs.
 ///
@@ -196,6 +209,8 @@ pub struct Cache {
     device: wgpu::Device,
     atlas: Atlas,
     #[cfg(feature = "image")]
+    thumbs: Atlas,
+    #[cfg(feature = "image")]
     raster: Raster,
     #[cfg(feature = "svg")]
     vector: crate::image::vector::Cache,
@@ -219,9 +234,14 @@ impl Cache {
         let worker =
             Worker::new(device, _queue, backend, layout.clone(), _shell);
 
+        #[cfg(feature = "image")]
+        let thumbs = Atlas::new(device, backend, layout.clone());
+
         Self {
             device: device.clone(),
             atlas: Atlas::new(device, backend, layout),
+            #[cfg(feature = "image")]
+            thumbs,
             #[cfg(feature = "image")]
             raster: Raster {
                 cache: crate::image::raster::Cache::default(),
@@ -371,16 +391,24 @@ impl Cache {
             }
 
             if let Some(_bind_group) =
-                self.raster.cache.evict(id, &mut self.atlas)
+                self.raster.cache.evict(id, &mut self.atlas, &mut self.thumbs)
             {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.worker.drop(_bind_group);
             }
 
-            let atlas = &mut self.atlas;
+            let icons = &mut self.atlas;
+            let thumbs = &mut self.thumbs;
             self.raster.resampled.retain(|(entry_id, _, _), resampled| {
                 if *entry_id == id {
-                    atlas.remove(&resampled.entry);
+                    match resampled.pool {
+                        crate::image::raster::Pool::Icons => {
+                            icons.remove(&resampled.entry);
+                        }
+                        crate::image::raster::Pool::Thumbs => {
+                            thumbs.remove(&resampled.entry);
+                        }
+                    }
                     false
                 } else {
                     true
@@ -389,7 +417,8 @@ impl Cache {
             self.raster.sizes.remove_key(id);
         }
 
-        if self.atlas.shrink_if_empty() {
+        let shrunk = self.atlas.shrink_if_empty() | self.thumbs.drop_if_empty();
+        if shrunk {
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
     }
@@ -417,7 +446,13 @@ impl Cache {
                     },
                 );
 
-                let entry = self.atlas.upload(
+                let pool = pool_for(image.width(), image.height());
+                let atlas = match pool {
+                    crate::image::raster::Pool::Icons => &mut self.atlas,
+                    crate::image::raster::Pool::Thumbs => &mut self.thumbs,
+                };
+
+                let entry = atlas.upload(
                     device,
                     &mut encoder,
                     &mut self.raster.belt,
@@ -451,6 +486,7 @@ impl Cache {
                     handle,
                     Memory::Device {
                         entry,
+                        pool,
                         bind_group: None,
                         allocation: Some(allocation.downgrade()),
                     },
@@ -570,8 +606,13 @@ impl Cache {
             if !self.raster.resampled.contains_key(&key) {
                 let image = memory.host().or_else(|| load(handle).ok())?;
                 let image = downsample(&image, target);
+                let pool = pool_for(target.width, target.height);
+                let atlas = match pool {
+                    crate::image::raster::Pool::Icons => &mut self.atlas,
+                    crate::image::raster::Pool::Thumbs => &mut self.thumbs,
+                };
 
-                let entry = self.atlas.upload(
+                let entry = atlas.upload(
                     device,
                     encoder,
                     belt,
@@ -584,6 +625,7 @@ impl Cache {
                     key,
                     ResampledEntry {
                         entry,
+                        pool,
                         last_used: now,
                     },
                 );
@@ -595,21 +637,29 @@ impl Cache {
                 resampled.last_used = now;
             }
 
-            return Some((
-                &self.raster.resampled.get(&key)?.entry,
-                self.atlas.bind_group(),
-            ));
+            let resampled = self.raster.resampled.get(&key)?;
+            let bind_group = match resampled.pool {
+                crate::image::raster::Pool::Icons => self.atlas.bind_group(),
+                crate::image::raster::Pool::Thumbs => self.thumbs.bind_group(),
+            };
+            return Some((&resampled.entry, bind_group));
         }
 
         if let Memory::Device {
-            entry, bind_group, ..
+            entry,
+            pool,
+            bind_group,
+            ..
         } = memory
         {
             return Some((
                 entry,
-                bind_group
-                    .as_ref()
-                    .unwrap_or_else(|| self.atlas.bind_group()),
+                bind_group.as_ref().unwrap_or_else(|| match pool {
+                    crate::image::raster::Pool::Icons => self.atlas.bind_group(),
+                    crate::image::raster::Pool::Thumbs => {
+                        self.thumbs.bind_group()
+                    }
+                }),
             ));
         }
 
@@ -619,7 +669,12 @@ impl Cache {
 
         // TODO: Concurrent Wasm support
         if image.len() < MAX_SYNC_SIZE || cfg!(target_arch = "wasm32") {
-            let entry = self.atlas.upload(
+            let pool = pool_for(image.width(), image.height());
+            let atlas = match pool {
+                crate::image::raster::Pool::Icons => &mut self.atlas,
+                crate::image::raster::Pool::Thumbs => &mut self.thumbs,
+            };
+            let entry = atlas.upload(
                 device,
                 encoder,
                 belt,
@@ -630,12 +685,21 @@ impl Cache {
 
             *memory = Memory::Device {
                 entry,
+                pool,
                 bind_group: None,
                 allocation: None,
             };
 
-            if let Memory::Device { entry, .. } = memory {
-                return Some((entry, self.atlas.bind_group()));
+            if let Memory::Device { entry, pool, .. } = memory {
+                let bind_group = match pool {
+                    crate::image::raster::Pool::Icons => {
+                        self.atlas.bind_group()
+                    }
+                    crate::image::raster::Pool::Thumbs => {
+                        self.thumbs.bind_group()
+                    }
+                };
+                return Some((entry, bind_group));
             }
         }
 
@@ -704,12 +768,18 @@ impl Cache {
 
         #[cfg(feature = "image")]
         {
-            self.raster.cache.trim(&mut self.atlas, now, |_bind_group| {
-                #[cfg(not(target_arch = "wasm32"))]
-                self.worker.drop(_bind_group);
-            });
+            self.raster.cache.trim(
+                &mut self.atlas,
+                &mut self.thumbs,
+                now,
+                |_bind_group| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.worker.drop(_bind_group);
+                },
+            );
 
-            let atlas = &mut self.atlas;
+            let icons = &mut self.atlas;
+            let thumbs = &mut self.thumbs;
             let sizes = &mut self.raster.sizes;
 
             self.raster
@@ -718,7 +788,14 @@ impl Cache {
                     let retain = !resampled.last_used.is_expired(now);
 
                     if !retain {
-                        atlas.remove(&resampled.entry);
+                        match resampled.pool {
+                            crate::image::raster::Pool::Icons => {
+                                icons.remove(&resampled.entry);
+                            }
+                            crate::image::raster::Pool::Thumbs => {
+                                thumbs.remove(&resampled.entry);
+                            }
+                        }
                         sizes.remove(*id, (*width, *height));
                     }
 
@@ -731,7 +808,12 @@ impl Cache {
         #[cfg(feature = "svg")]
         self.vector.trim(&mut self.atlas, now); // TODO: Concurrency
 
-        if self.atlas.shrink_if_empty() {
+        let mut shrunk = self.atlas.shrink_if_empty();
+        #[cfg(feature = "image")]
+        {
+            shrunk |= self.thumbs.drop_if_empty();
+        }
+        if shrunk {
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
     }
@@ -772,6 +854,7 @@ impl Cache {
                         &handle,
                         Memory::Device {
                             entry,
+                            pool: crate::image::raster::Pool::Icons,
                             bind_group: Some(bind_group),
                             allocation: Some(reference),
                         },
@@ -810,6 +893,7 @@ impl Drop for Cache {
 #[cfg(feature = "image")]
 struct ResampledEntry {
     entry: atlas::Entry,
+    pool: crate::image::raster::Pool,
     last_used: Stamp,
 }
 
@@ -1572,7 +1656,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         // Simulate evict removing pending before receive drains the channel:
         let _ = cache.raster.pending.remove(&late_handle.id());
-        let _ = cache.raster.cache.evict(late_handle.id(), &mut cache.atlas);
+        let _ = cache.raster.cache.evict(
+            late_handle.id(),
+            &mut cache.atlas,
+            &mut cache.thumbs,
+        );
         let now = cache.now();
         cache.receive(now);
         assert!(
@@ -1668,6 +1756,91 @@ mod tests {
         assert!(
             small_debug.contains("free_chunks: 1"),
             "small upload should reuse worker's persistent belt: {small_debug}"
+        );
+    }
+
+    #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+    #[test]
+    fn thumbnails_use_dedicated_atlas_and_release_storage_while_icons_stay() {
+        let Some((device, _queue, mut cache)) = headless_test_cache() else {
+            return;
+        };
+        let mut belt =
+            wgpu::util::StagingBelt::new(device.clone(), 2 * 1024 * 1024);
+        let min_layers = cache.atlas.min_layers();
+
+        // Keep one bar icon permanently alive in the main icon atlas.
+        let icon = core::image::Handle::from_rgba(
+            48,
+            48,
+            vec![0xaau8; 48 * 48 * 4],
+        );
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            assert!(
+                cache
+                    .upload_raster(
+                        &device,
+                        &mut enc,
+                        &mut belt,
+                        &icon,
+                        Size::new(48.0, 48.0),
+                        true,
+                    )
+                    .is_some()
+            );
+        }
+        assert!(cache.atlas.has_storage());
+        assert!(!cache.thumbs.has_storage());
+
+        // Upload 10 window thumbnails (512x300, matching Overview/Alt+Tab cap).
+        let thumbs: Vec<core::image::Handle> = (0..10)
+            .map(|i| {
+                core::image::Handle::from_rgba(
+                    512,
+                    300,
+                    vec![i as u8; 512 * 300 * 4],
+                )
+            })
+            .collect();
+        for handle in &thumbs {
+            let mut enc = device.create_command_encoder(&Default::default());
+            assert!(
+                cache
+                    .upload_raster(
+                        &device,
+                        &mut enc,
+                        &mut belt,
+                        handle,
+                        Size::new(512.0, 300.0),
+                        true,
+                    )
+                    .is_some()
+            );
+        }
+
+        // Main icon atlas never grew; thumbnail atlas absorbed all 10 captures.
+        assert_eq!(
+            cache.atlas.layer_count(),
+            min_layers,
+            "bar icon atlas must not grow when thumbnails are uploaded"
+        );
+        assert!(cache.thumbs.has_storage());
+        assert!(
+            cache.thumbs.layer_count() > min_layers,
+            "10 thumbnails of 512x300 should span multiple layers in thumbs atlas"
+        );
+
+        // Evict all thumbnails while keeping the bar icon alive.
+        let ids: Vec<_> = thumbs.iter().map(core::image::Handle::id).collect();
+        cache.evict(&ids);
+
+        assert!(cache.raster.cache.contains(&icon));
+        assert!(cache.atlas.has_storage());
+        assert_eq!(cache.thumbs.layer_count(), min_layers);
+        assert!(
+            !cache.thumbs.has_storage(),
+            "thumbnail atlas must drop GPU storage once empty even while bar icons stay live"
         );
     }
 }
