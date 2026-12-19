@@ -700,6 +700,8 @@ pub fn mouse_button(mouse_button: winit::event::MouseButton) -> mouse::Button {
 /// Converts a `MouseScrollDelta` from [`winit`] to an [`iced`] scroll delta.
 ///
 /// lume: the pixels of [`winit`] are physical, those of [`iced`] are logical.
+/// The fingers leaving the touchpad come through as a delta of zero, see
+/// [`mouse::ScrollDelta::is_release`].
 ///
 /// [`winit`]: https://github.com/rust-windowing/winit
 /// [`iced`]: https://github.com/iced-rs/iced/tree/0.12
@@ -1723,5 +1725,15 @@ mod tests {
             scroll_delta(MouseScrollDelta::LineDelta(0.0, -1.0), 1.5),
             mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
         );
+    }
+
+    #[test]
+    fn the_fingers_leaving_the_touchpad_come_through() {
+        let release = |delta| scroll_delta(delta, 1.5).is_release();
+
+        assert!(release(finger(0.0, 0.0, 1.5)));
+        // One axis stopped, the other goes on.
+        assert!(!release(finger(0.0, 2.0, 1.5)));
+        assert!(!release(MouseScrollDelta::LineDelta(0.0, 1.0)));
     }
 }
