@@ -935,6 +935,20 @@ fn load_webp(path: &Path) -> Result<LoadedImage, LoadError> {
     let reader = BufReader::new(file);
     let decoder = WebPDecoder::new(reader)?;
 
+    if !decoder.has_animation() {
+        let img = DynamicImage::from_decoder(decoder)?;
+        let (width, height) = (img.width(), img.height());
+        let handle = vec![display_handle(&img)];
+        return Ok(LoadedImage {
+            frames: handle,
+            image: img,
+            frame_delays: vec![],
+            width,
+            height,
+            path: path.to_path_buf(),
+        });
+    }
+
     let frames: Vec<Frame> = decoder.into_frames().collect_frames()?;
 
     convert_frames_to_loaded_image(path, frames)
