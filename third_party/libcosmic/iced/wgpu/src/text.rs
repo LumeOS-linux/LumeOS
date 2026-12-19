@@ -121,6 +121,7 @@ impl Storage {
         cache: &Cache,
         new_transformation: Transformation,
         bounds: Rectangle,
+        swash: &mut cryoglyph::SwashCache,
     ) {
         let group_count = self.groups.len();
 
@@ -161,6 +162,7 @@ impl Storage {
                             &cache.text,
                             bounds,
                             new_transformation,
+                            swash,
                         );
                     }
 
@@ -198,6 +200,7 @@ impl Storage {
                         &cache.text,
                         bounds,
                         new_transformation,
+                        swash,
                     );
                 }
 
@@ -307,17 +310,31 @@ impl Pipeline {
     }
 }
 
-#[derive(Default)]
 pub struct State {
     renderers: Vec<cryoglyph::TextRenderer>,
     prepare_layer: usize,
     cache: BufferCache,
     storage: Storage,
+    /// What rasterizes the glyphs that are not in the atlas yet. It keeps what
+    /// it learns of each font.
+    swash: cryoglyph::SwashCache,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl State {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            renderers: Vec::new(),
+            prepare_layer: 0,
+            cache: BufferCache::default(),
+            storage: Storage::default(),
+            swash: cryoglyph::SwashCache::new(),
+        }
     }
 
     pub fn prepare(
@@ -360,6 +377,7 @@ impl State {
                         text,
                         layer_bounds * layer_transformation,
                         layer_transformation * *transformation,
+                        &mut self.swash,
                     );
 
                     match result {
@@ -387,6 +405,7 @@ impl State {
                         cache,
                         layer_transformation * *transformation,
                         layer_bounds * layer_transformation,
+                        &mut self.swash,
                     );
                 }
             }
@@ -456,6 +475,7 @@ fn prepare(
     sections: &[Text],
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
+    swash: &mut cryoglyph::SwashCache,
 ) -> Result<(), cryoglyph::PrepareError> {
     let mut font_system = font_system().write().expect("Write font system");
     let font_system = font_system.raw();
@@ -648,6 +668,6 @@ fn prepare(
         atlas,
         viewport,
         text_areas,
-        &mut cryoglyph::SwashCache::new(),
+        swash,
     )
 }

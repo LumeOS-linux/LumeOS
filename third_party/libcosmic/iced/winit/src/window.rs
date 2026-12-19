@@ -5,6 +5,7 @@ use winit::dpi::PhysicalPosition;
 
 pub use crate::core::window::{Event, Id, RedrawRequest, Settings};
 
+use crate::clipboard::Clipboard;
 use crate::conversion;
 use crate::core::alignment;
 use crate::core::input_method;
@@ -20,6 +21,7 @@ use crate::graphics::Compositor;
 use crate::program::{self, Program};
 use crate::runtime::window::raw_window_handle;
 
+use dnd::{DndDestinationRectangle, DndSurface};
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::monitor::MonitorHandle;
 
@@ -95,7 +97,7 @@ where
                 redraw_at: None,
                 preedit: None,
                 ime_state: None,
-                prev_dnd_destination_rectangles_count: 0,
+                dnd_destinations: DndDestinations::default(),
                 viewport_version: 0,
                 redraw_requested: false,
                 resize_enabled: false,
@@ -199,7 +201,7 @@ where
             ) -> bool,
         >,
     >,
-    pub prev_dnd_destination_rectangles_count: usize,
+    pub dnd_destinations: DndDestinations,
     pub exit_on_close_request: bool,
     pub mouse_interaction: mouse::Interaction,
     pub surface: C::Surface,
@@ -217,6 +219,65 @@ where
     pub keeps_frames: bool,
     /// Max size requested by the application, in logical pixels.
     pub max_size: Option<Size>,
+}
+
+/// lume: where a window was last said to take drops, and to which clipboard.
+#[derive(Debug, Default)]
+pub struct DndDestinations {
+    clipboard: Option<u64>,
+    rectangles: Vec<DndDestinationRectangle>,
+}
+
+impl DndDestinations {
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.rectangles.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.rectangles.is_empty()
+    }
+
+    /// Takes `rectangles` as the ones there are now, and returns whether
+    /// `clipboard` has yet to be told of them. One that is not connected hears
+    /// nothing, and knows nothing once it is.
+    fn replace(
+        &mut self,
+        clipboard: Option<u64>,
+        rectangles: Vec<DndDestinationRectangle>,
+    ) -> bool {
+        let same = self.rectangles.len() == rectangles.len()
+            && self.rectangles.iter().zip(&rectangles).all(|(a, b)| {
+                let (r, s) = (&a.rectangle, &b.rectangle);
+
+                (a.id, a.actions, a.preferred) == (b.id, b.actions, b.preferred)
+                    && (r.x, r.y, r.width, r.height)
+                        == (s.x, s.y, s.width, s.height)
+                    && a.mime_types == b.mime_types
+            });
+        let known = self.clipboard == clipboard || rectangles.is_empty();
+
+        self.clipboard = clipboard;
+        self.rectangles = rectangles;
+
+        clipboard.is_some() && !(same && known)
+    }
+
+    /// Tells `clipboard` where `window` takes drops, if it does not know.
+    pub(crate) fn register(
+        &mut self,
+        clipboard: &Clipboard,
+        window: &Arc<dyn winit::window::Window>,
+        rectangles: Vec<DndDestinationRectangle>,
+    ) {
+        if self.replace(clipboard.connection(), rectangles) {
+            clipboard.register_dnd_destination(
+                DndSurface(Arc::new(Box::new(window.clone()))),
+                self.rectangles.clone(),
+            );
+        }
+    }
 }
 
 /// lume: whether the shell's surfaces leave a frame that did not change on
@@ -579,5 +640,39 @@ where
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destinations_are_told_once_to_each_clipboard() {
+        let at = |x: f64| DndDestinationRectangle {
+            id: 1,
+            rectangle: dnd::Rectangle {
+                x,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            mime_types: vec!["text/plain".into()],
+            actions: dnd::DndAction::Copy,
+            preferred: dnd::DndAction::Copy,
+        };
+        let mut destinations = DndDestinations::default();
+        // None, and nobody to tell.
+        assert!(!destinations.replace(None, vec![]));
+        assert!(!destinations.replace(Some(0), vec![]));
+        // Before there is a clipboard, and once there is one.
+        assert!(!destinations.replace(None, vec![at(0.0)]));
+        assert!(destinations.replace(Some(1), vec![at(0.0)]));
+        assert!(!destinations.replace(Some(1), vec![at(0.0)]));
+        // Moved; another clipboard; gone.
+        assert!(destinations.replace(Some(1), vec![at(5.0)]));
+        assert!(destinations.replace(Some(2), vec![at(5.0)]));
+        assert!(destinations.replace(Some(2), vec![]));
+        assert!(!destinations.replace(Some(2), vec![]));
     }
 }

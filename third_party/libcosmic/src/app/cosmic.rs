@@ -516,7 +516,12 @@ where
             crate::Action::App(message) => self.app.update(message),
             crate::Action::Cosmic(message) => self.cosmic_update(message),
             crate::Action::Surface(action) => self.surface_update(action),
-            crate::Action::None => iced::Task::none(),
+            crate::Action::None => {
+                // lume: nobody has anything else to show, or to listen to.
+                iced_runtime::window::changed(None);
+                iced_futures::subscription::unchanged();
+                iced::Task::none()
+            }
             #[cfg(feature = "single-instance")]
             crate::Action::DbusActivation(message) => {
                 let mut task = self.app.dbus_activation(message);
@@ -554,7 +559,7 @@ where
         }
 
         #[cfg(all(target_env = "gnu", not(target_os = "windows")))]
-        crate::malloc::trim(0);
+        crate::malloc::trim_at_rest();
 
         task
     }
@@ -768,7 +773,7 @@ where
         };
 
         #[cfg(all(target_env = "gnu", not(target_os = "windows")))]
-        crate::malloc::trim(0);
+        crate::malloc::trim_at_rest();
 
         view
     }
@@ -781,7 +786,7 @@ where
         let view = self.app.view_main();
 
         #[cfg(all(target_env = "gnu", not(target_os = "windows")))]
-        crate::malloc::trim(0);
+        crate::malloc::trim_at_rest();
 
         view
     }

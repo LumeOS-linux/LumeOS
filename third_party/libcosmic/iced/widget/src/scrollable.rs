@@ -1011,7 +1011,9 @@ where
 
                 let had_input_method = shell.input_method().is_enabled();
 
-                let mut c_event = match event.clone() {
+                // lume: the rest, the pointer's motion first of all, goes on
+                // as it is.
+                let translated = match event {
                     Event::Dnd(dnd::DndEvent::Offer(
                         id,
                         dnd::OfferEvent::Enter {
@@ -1020,25 +1022,25 @@ where
                             mime_types,
                             surface,
                         },
-                    )) => Event::Dnd(dnd::DndEvent::Offer(
-                        id.clone(),
+                    )) => Some(Event::Dnd(dnd::DndEvent::Offer(
+                        *id,
                         dnd::OfferEvent::Enter {
                             x: x + translation.x as f64,
                             y: y + translation.y as f64,
                             mime_types: mime_types.clone(),
                             surface: surface.clone(),
                         },
-                    )),
+                    ))),
                     Event::Dnd(dnd::DndEvent::Offer(
                         id,
                         dnd::OfferEvent::Motion { x, y },
-                    )) => Event::Dnd(dnd::DndEvent::Offer(
-                        id.clone(),
+                    )) => Some(Event::Dnd(dnd::DndEvent::Offer(
+                        *id,
                         dnd::OfferEvent::Motion {
                             x: x + translation.x as f64,
                             y: y + translation.y as f64,
                         },
-                    )),
+                    ))),
                     Event::Touch(touch::Event::FingerLifted {
                         id,
                         position,
@@ -1047,13 +1049,16 @@ where
                         Interaction::TouchScrolling(_)
                     ) =>
                     {
-                        Event::Touch(touch::Event::FingerLost { id, position })
+                        Some(Event::Touch(touch::Event::FingerLost {
+                            id: *id,
+                            position: *position,
+                        }))
                     }
-                    e => e,
+                    _ => None,
                 };
                 self.content.as_widget_mut().update(
                     &mut tree.children[0],
-                    &c_event,
+                    translated.as_ref().unwrap_or(event),
                     content.with_virtual_offset(
                         translation + layout.virtual_offset(),
                     ),

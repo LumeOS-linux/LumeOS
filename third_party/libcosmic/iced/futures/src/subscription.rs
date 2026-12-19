@@ -32,10 +32,39 @@ pub enum Event {
     SystemThemeChanged(theme::Mode),
 }
 
+thread_local! {
+    static UNCHANGED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// lume: what the program subscribes to is the same after the message being
+/// handled as it was before it.
+///
+/// It is asked for again after a message that does not say so, and that is a
+/// list to build and to compare, often every frame of something that moves.
+/// Said where it is not so, what should begin or end with the message only
+/// does with the next one.
+pub fn unchanged() {
+    UNCHANGED.set(true);
+}
+
+/// Whether the last message said it left the subscriptions [`unchanged`].
+pub fn take_unchanged() -> bool {
+    UNCHANGED.take()
+}
+
 /// A stream of runtime events.
 ///
 /// It is the input of a [`Subscription`].
 pub type EventStream = BoxStream<Event>;
+
+/// lume: the answer of a [`Recipe`] to an event, given on the spot.
+#[cfg(not(target_arch = "wasm32"))]
+pub type Listener<T> = Box<dyn Fn(Event) -> Option<T> + Send>;
+
+/// lume: the answer of a [`Recipe`] to an event, given on the spot.
+#[cfg(target_arch = "wasm32")]
+pub type Listener<T> = Box<dyn Fn(Event) -> Option<T>>;
 
 /// The hasher used for identifying subscriptions.
 pub type Hasher = rustc_hash::FxHasher;
@@ -260,6 +289,19 @@ impl<T> Subscription<T> {
                         .map(move |element| (value.clone(), element)),
                 )
             }
+
+            fn is_listener(&self) -> bool {
+                self.recipe.is_listener()
+            }
+
+            fn listener(self: Box<Self>) -> Option<Listener<Self::Output>> {
+                let value = self.value;
+                let answer = self.recipe.listener()?;
+
+                Some(Box::new(move |event| {
+                    answer(event).map(|element| (value.clone(), element))
+                }))
+            }
         }
 
         Subscription {
@@ -317,6 +359,17 @@ impl<T> Subscription<T> {
                 use futures::StreamExt;
 
                 Box::pin(self.recipe.stream(input).map(self.mapper))
+            }
+
+            fn is_listener(&self) -> bool {
+                self.recipe.is_listener()
+            }
+
+            fn listener(self: Box<Self>) -> Option<Listener<Self::Output>> {
+                let mapper = self.mapper;
+                let answer = self.recipe.listener()?;
+
+                Some(Box::new(move |event| answer(event).map(&mapper)))
             }
         }
 
@@ -384,6 +437,17 @@ impl<T> Subscription<T> {
                         .filter_map(move |a| future::ready(mapper(a))),
                 )
             }
+
+            fn is_listener(&self) -> bool {
+                self.recipe.is_listener()
+            }
+
+            fn listener(self: Box<Self>) -> Option<Listener<Self::Output>> {
+                let mapper = self.mapper;
+                let answer = self.recipe.listener()?;
+
+                Some(Box::new(move |event| answer(event).and_then(&mapper)))
+            }
         }
 
         Subscription {
@@ -446,6 +510,22 @@ pub trait Recipe {
     /// Executes the [`Recipe`] and produces the stream of events of its
     /// [`Subscription`].
     fn stream(self: Box<Self>, input: EventStream) -> BoxStream<Self::Output>;
+
+    /// lume: whether all it does is answer each event by itself, with
+    /// [`Recipe::listener`] instead of [`Recipe::stream`].
+    fn is_listener(&self) -> bool {
+        false
+    }
+
+    /// lume: what it answers to an event. Only asked of who
+    /// [`is_listener`](Recipe::is_listener), which has to have an answer.
+    ///
+    /// Every event goes to every subscription, and nearly all of them have
+    /// nothing to say: sent down a stream, each of those silences woke a task
+    /// up, several for every move of the pointer.
+    fn listener(self: Box<Self>) -> Option<Listener<Self::Output>> {
+        None
+    }
 }
 
 /// Creates a [`Subscription`] from a hashable id and a filter function.
@@ -455,15 +535,45 @@ where
     F: Fn(Event) -> Option<T> + MaybeSend + 'static,
     T: 'static + MaybeSend,
 {
-    from_recipe(Runner {
-        data: id,
-        spawn: |_, events| {
-            use futures::future;
-            use futures::stream::StreamExt;
+    from_recipe(Filter { id, f })
+}
 
-            events.filter_map(move |event| future::ready(f(event)))
-        },
-    })
+struct Filter<I, F> {
+    id: I,
+    f: F,
+}
+
+impl<I, F, T> Recipe for Filter<I, F>
+where
+    I: Hash + 'static,
+    F: Fn(Event) -> Option<T> + MaybeSend + 'static,
+    T: 'static + MaybeSend,
+{
+    type Output = T;
+
+    fn hash(&self, state: &mut Hasher) {
+        TypeId::of::<I>().hash(state);
+        self.id.hash(state);
+    }
+
+    fn stream(self: Box<Self>, input: EventStream) -> BoxStream<Self::Output> {
+        use futures::future;
+        use futures::stream::StreamExt;
+
+        let f = self.f;
+
+        crate::boxed_stream(
+            input.filter_map(move |event| future::ready(f(event))),
+        )
+    }
+
+    fn is_listener(&self) -> bool {
+        true
+    }
+
+    fn listener(self: Box<Self>) -> Option<Listener<Self::Output>> {
+        Some(Box::new(self.f))
+    }
 }
 
 struct Runner<I, F, S, T>

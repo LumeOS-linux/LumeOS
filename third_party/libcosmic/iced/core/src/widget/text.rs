@@ -458,7 +458,8 @@ where
         let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
         let bounds = layout.bounds();
         let content: &str = self.fragment.as_ref();
-        let grapheme_count = content.graphemes(true).count();
+        // Counted where it is needed: the pointer moves over many texts.
+        let grapheme_count = || content.graphemes(true).count();
         let paragraph = state.paragraph.raw();
 
         // Any click outside this widget clears selection and focus.
@@ -535,7 +536,7 @@ where
                         }
                         click::Kind::Triple => {
                             sel.anchor = 0;
-                            sel.end = grapheme_count;
+                            sel.end = grapheme_count();
                             sel.dragging = true;
                         }
                     }
@@ -629,7 +630,7 @@ where
                         }
                         Some('a') => {
                             sel.anchor = 0;
-                            sel.end = grapheme_count;
+                            sel.end = grapheme_count();
                             shell.capture_event();
                             shell.request_redraw();
                             return;
@@ -666,14 +667,14 @@ where
                             sel.end = if by_word {
                                 next_end_of_word(content, sel.end)
                             } else {
-                                (sel.end + 1).min(grapheme_count)
+                                (sel.end + 1).min(grapheme_count())
                             };
                         } else {
                             let right = sel.anchor.max(sel.end);
                             let pos = if by_word {
                                 next_end_of_word(content, right)
                             } else {
-                                (right + 1).min(grapheme_count)
+                                (right + 1).min(grapheme_count())
                             };
                             sel.anchor = pos;
                             sel.end = pos;
@@ -693,10 +694,10 @@ where
                     }
                     keyboard::Key::Named(keyboard::key::Named::End) => {
                         if modifiers.shift() {
-                            sel.end = grapheme_count;
+                            sel.end = grapheme_count();
                         } else {
-                            sel.anchor = grapheme_count;
-                            sel.end = grapheme_count;
+                            sel.anchor = grapheme_count();
+                            sel.end = grapheme_count();
                         }
                         shell.capture_event();
                         shell.request_redraw();
