@@ -294,7 +294,7 @@ fn vector_bounds(
     clip_bounds: Rectangle,
     scale: f32,
 ) -> (Rectangle, Rectangle) {
-    if f32::from(svg.rotation) == 0.0 {
+    if svg.snap && f32::from(svg.rotation) == 0.0 {
         pixel_aligned(bounds, clip_bounds, scale)
     } else {
         (bounds, clip_bounds)
@@ -477,6 +477,7 @@ impl State {
                             belt,
                             &image.handle,
                             bounds.size() * scale,
+                            image.snap,
                         )
                     {
                         match atlas.as_mut() {
@@ -537,6 +538,7 @@ impl State {
                             svg.color,
                             bounds.size(),
                             scale,
+                            svg.snap,
                         )
                     {
                         match atlas.as_mut() {
@@ -561,7 +563,7 @@ impl State {
                             border::radius(0),
                             f32::from(svg.rotation),
                             svg.opacity,
-                            true,
+                            svg.snap,
                             atlas_entry,
                             if exact {
                                 &mut self.nearest_instances

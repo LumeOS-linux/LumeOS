@@ -84,6 +84,8 @@ pub struct Renderer {
     layers: layer::Stack,
     /// lume: the group opacities in effect, innermost last (multiplied).
     opacity: Vec<f32>,
+    /// lume: what [`core::Renderer::start_motion`] was told, innermost last.
+    motion: Vec<bool>,
 
     quad: quad::State,
     triangle: triangle::State,
@@ -112,6 +114,7 @@ impl Renderer {
             default_text_size,
             layers: layer::Stack::new(),
             opacity: Vec::new(),
+            motion: Vec::new(),
 
             quad: quad::State::new(),
             triangle: triangle::State::new(
@@ -791,6 +794,13 @@ impl Renderer {
     fn alpha(&self) -> f32 {
         self.opacity.last().copied().unwrap_or(1.0)
     }
+
+    /// lume: whether what is drawn now is on its way somewhere.
+    fn moving(&self) -> bool {
+        self.motion.last().copied().unwrap_or_else(|| {
+            (self.layers.transformation().scale_factor() - 1.0).abs() > 1e-4
+        })
+    }
 }
 
 impl core::Renderer for Renderer {
@@ -801,6 +811,14 @@ impl core::Renderer for Renderer {
 
     fn end_opacity(&mut self) {
         let _ = self.opacity.pop();
+    }
+
+    fn start_motion(&mut self, moving: bool) {
+        self.motion.push(moving);
+    }
+
+    fn end_motion(&mut self) {
+        let _ = self.motion.pop();
     }
 
     fn start_layer(&mut self, bounds: Rectangle) {
@@ -831,12 +849,14 @@ impl core::Renderer for Renderer {
             quad.border.color = quad.border.color.scale_alpha(alpha);
             quad.shadow.color = quad.shadow.color.scale_alpha(alpha);
         }
+        quad.snap &= !self.moving();
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_quad(quad, background, transformation);
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {
         self.opacity.clear();
+        self.motion.clear();
         self.layers.reset(new_bounds);
     }
 
@@ -967,6 +987,10 @@ impl core::image::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         image.opacity *= self.alpha();
+        if self.moving() {
+            image.snap = false;
+            image.filter_method = core::image::FilterMethod::Linear;
+        }
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
     }
@@ -989,6 +1013,7 @@ impl core::svg::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         svg.opacity *= self.alpha();
+        svg.snap &= !self.moving();
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
     }

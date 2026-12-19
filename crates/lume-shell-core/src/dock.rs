@@ -798,15 +798,19 @@ pub fn glass(pinned: usize, others: usize, room: f32, icon: f32, x: f32) -> Vec<
 /// The point of the dock under the pointer stays under it: the icons grow
 /// away from it, to both sides.
 pub fn layout(pinned: usize, others: usize, room: f32, icon: f32, lens: Option<(f32, &[f32])>) -> Layout {
-    layout_with(pinned, others, room, icon, MAGNIFY, lens)
+    layout_with(pinned, others, room, icon, MAGNIFY, 1.0, lens)
 }
 
+/// [`layout`] for a display of `px` pixels per logical one. With no icon
+/// grown everything is on whole pixels, so nothing moves when the dock comes
+/// to rest.
 pub fn layout_with(
     pinned: usize,
     others: usize,
     room: f32,
     icon: f32,
     magnify: f32,
+    px: f32,
     lens: Option<(f32, &[f32])>,
 ) -> Layout {
     let n = pinned + others;
@@ -818,10 +822,11 @@ pub fn layout_with(
     // Too many apps for the screen: smaller icons.
     let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
     let width = fixed + icon * n as f32;
-    let left = ((room - width) / 2.0).round();
+    let whole = |x: f32| (x * px).round() / px;
+    let left = whole((room - width) / 2.0);
 
     let base = |i: usize| {
-        left + PAD_X + i as f32 * (icon + GAP) + if split && i >= pinned { SEPARATOR } else { 0.0 }
+        whole(left + PAD_X + i as f32 * (icon + GAP) + if split && i >= pinned { SEPARATOR } else { 0.0 })
     };
     let grow = |i: usize| match lens {
         Some((_, open)) => icon * magnify.max(0.0) * open.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0),
@@ -838,7 +843,7 @@ pub fn layout_with(
     let mut separator = None;
     for i in 0..n {
         if split && i == pinned {
-            separator = Some(base(i) + pushed - (GAP + SEPARATOR) / 2.0);
+            separator = Some(whole(base(i) - (GAP + SEPARATOR) / 2.0) + pushed);
         }
         slots.push(Slot { x: base(i) + pushed, size: icon + grow(i) });
         pushed += grow(i);
@@ -948,6 +953,21 @@ mod tests {
         assert!(sep > l.slots[1].x + 48.0 && sep < l.slots[2].x);
         assert_eq!(layout(0, 3, 1000.0, 48.0, None).separator, None);
         assert!(layout(0, 30, 1000.0, 48.0, None).width <= 1000.0);
+    }
+
+    #[test]
+    fn at_rest_everything_is_on_whole_pixels() {
+        for px in [1.0f32, 1.25, 1.5, 1.6, 2.0] {
+            for room in [1920.0, 2560.0, 1707.0] {
+                let l = layout_with(3, 4, room, 47.0, MAGNIFY, px, None);
+                let open = vec![0.0; 7];
+                assert_eq!(l, layout_with(3, 4, room, 47.0, MAGNIFY, px, Some((900.3, &open))), "the glass closed");
+                let edges = l.slots.iter().map(|s| s.x).chain([l.x]).chain(l.separator);
+                for x in edges {
+                    assert!((x * px - (x * px).round()).abs() < 1e-2, "{x} at {px}");
+                }
+            }
+        }
     }
 
     #[test]

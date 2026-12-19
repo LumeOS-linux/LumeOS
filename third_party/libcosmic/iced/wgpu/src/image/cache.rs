@@ -128,6 +128,42 @@ impl<K: Copy + Eq + std::hash::Hash> Sizes<K> {
         }
     }
 
+    /// The size to draw `key` from while it is on its way, its size a new one
+    /// on every frame: one that is held, or else the one to make, which then
+    /// does for all of the way.
+    ///
+    /// A size of its own for a frame of it was rasterized or resampled, and
+    /// uploaded, to be seen once; and the one before and the one after it were
+    /// each a little sharper or softer.
+    pub(super) fn on_the_way(
+        &self,
+        key: K,
+        size: (u32, u32),
+    ) -> Result<(u32, u32), (u32, u32)> {
+        // Stretched a little it is as good; shrunk by more than this the
+        // sampler skips pixels.
+        let does = |held: u32, wanted: u32| {
+            held * 9 >= wanted * 8 && held <= wanted * 2 + 1
+        };
+
+        let held = self.held.get(&key).into_iter().flatten().copied();
+
+        held.filter(|held| does(held.0, size.0) && does(held.1, size.1))
+            .min_by_key(|held| (held.0 < size.0, held.0.abs_diff(size.0)))
+            .ok_or_else(|| {
+                let side = size.0.max(size.1).max(1);
+                // With room to grow before the next one.
+                let wide = (side * 5 / 4).next_multiple_of(16);
+                let of = |length: u32| {
+                    (u64::from(length) * u64::from(wide)
+                        / u64::from(side))
+                    .max(1) as u32
+                };
+
+                (of(size.0), of(size.1))
+            })
+    }
+
     pub(super) fn add(&mut self, key: K, size: (u32, u32)) {
         self.held.entry(key).or_default().push(size);
     }
@@ -423,6 +459,7 @@ impl Cache {
         belt: &mut wgpu::util::StagingBelt,
         handle: &core::image::Handle,
         bounds: Size<f32>,
+        rests: bool,
     ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
         use crate::graphics::image::{downsample, downsample_target, load};
         use crate::image::raster::Memory;
@@ -440,10 +477,28 @@ impl Cache {
             now,
         )?;
 
-        if let Some(target) = downsample_target(memory.dimensions(), bounds) {
+        let native = memory.dimensions();
+        let mut target = downsample_target(native, bounds);
+
+        if !rests && let Some(exact) = target {
+            let (width, height) = match self
+                .raster
+                .sizes
+                .on_the_way(handle.id(), (exact.width, exact.height))
+            {
+                Ok(size) | Err(size) => size,
+            };
+
+            // As large as the image itself: that one, then.
+            target = (width < native.width && height < native.height)
+                .then_some(Size::new(width, height));
+        }
+
+        if let Some(target) = target {
             let mut key = (handle.id(), target.width, target.height);
 
-            if !self.raster.resampled.contains_key(&key)
+            if rests
+                && !self.raster.resampled.contains_key(&key)
                 && let Some((width, height)) = self.raster.sizes.stand_in(
                     handle.id(),
                     (target.width, target.height),
@@ -546,6 +601,7 @@ impl Cache {
         color: Option<core::Color>,
         size: Size,
         scale: f32,
+        rests: bool,
     ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>, bool)> {
         // TODO: Concurrency
         let now = self.now();
@@ -560,9 +616,10 @@ impl Cache {
             &mut self.atlas,
             now,
             self.clock.frame,
+            rests,
         )?;
 
-        self.provisional |= !exact;
+        self.provisional |= rests && !exact;
 
         Some((entry, self.atlas.bind_group(), exact))
     }
@@ -1053,6 +1110,34 @@ mod tests {
         assert_eq!(sizes.stand_in(1, (45, 45), 7), Some((48, 48)));
         assert_eq!(sizes.stand_in(1, (200, 200), 7), None);
         assert_eq!(sizes.stand_in(2, (48, 48), 7), None);
+    }
+
+    #[test]
+    fn one_size_does_for_all_of_the_way() {
+        let mut sizes = Sizes::default();
+        sizes.add(1, (48, 48));
+
+        // A hover's little growth is drawn from the size at rest.
+        for side in 44..=54 {
+            assert_eq!(sizes.on_the_way(1, (side, side)), Ok((48, 48)));
+        }
+
+        // Magnified, one larger is made, once for the way up and back.
+        let Err(made) = sizes.on_the_way(1, (55, 55)) else {
+            panic!("a size this small would show")
+        };
+        sizes.add(1, made);
+
+        for side in (55..=88).chain((44..88).rev()) {
+            assert!(sizes.on_the_way(1, (side, side)).is_ok(), "{side}");
+        }
+
+        // Its shape is kept, and none is made of nothing.
+        let Err((width, height)) = sizes.on_the_way(2, (100, 50)) else {
+            panic!("nothing is held")
+        };
+        assert!(width.abs_diff(height * 2) <= 1 && width >= 100);
+        assert!(matches!(sizes.on_the_way(2, (1, 1)), Err((w, _)) if w > 0));
     }
 
     #[test]

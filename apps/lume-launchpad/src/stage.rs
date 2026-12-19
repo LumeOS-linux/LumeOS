@@ -757,23 +757,23 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for FolderStage<'_> {
         let lerp = |a: f32, b: f32| a + (b - a) * t;
         let cursor = if self.motion.is_leaving() { mouse::Cursor::Unavailable } else { cursor };
         faded(renderer, opacity, |renderer| {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: now,
-                    border: Border {
-                        radius: lerp(frame.origin.width * ICON_RADIUS, card_radius).into(),
-                        width: 1.0,
-                        color: mix(tile.edge, card.edge, t),
-                    },
-                    shadow: Shadow {
-                        color: mix(tile.shadow.color, card.shadow.color, t),
-                        offset: Vector::new(0.0, lerp(tile.shadow.offset.y, card.shadow.offset.y)),
-                        blur_radius: lerp(tile.shadow.blur_radius, card.shadow.blur_radius),
-                    },
-                    ..Default::default()
+            let quad = renderer::Quad {
+                bounds: now,
+                border: Border {
+                    radius: lerp(frame.origin.width * ICON_RADIUS, card_radius).into(),
+                    width: 1.0,
+                    color: mix(tile.edge, card.edge, t),
                 },
-                Background::Color(mix(tile.fill, card.fill, t)),
-            );
+                shadow: Shadow {
+                    color: mix(tile.shadow.color, card.shadow.color, t),
+                    offset: Vector::new(0.0, lerp(tile.shadow.offset.y, card.shadow.offset.y)),
+                    blur_radius: lerp(tile.shadow.blur_radius, card.shadow.blur_radius),
+                },
+                ..Default::default()
+            };
+            renderer.with_motion(t < 1.0, |renderer| {
+                renderer.fill_quad(quad, Background::Color(mix(tile.fill, card.fill, t)));
+            });
             self.content
                 .as_widget()
                 .draw(&tree.children[0], renderer, theme, style, inside, cursor, viewport);

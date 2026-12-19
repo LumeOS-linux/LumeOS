@@ -41,6 +41,7 @@ use lume_shell_core::dock::{self as core, App, Click, Layout};
 use lume_shell_core::notifications::apps::Index;
 use lume_shell_core::{desks, hypr, icons, overview};
 use lume_ui::anim::ease;
+use lume_ui::pace::FrameClock;
 use lume_ui::shell::menu_plate::MenuPlate;
 use resvg::{tiny_skia, usvg};
 
@@ -119,6 +120,8 @@ const HIDE_MS: u64 = 300;
 /// How softly each icon's size follows the pointer: a time constant, in
 /// seconds.
 const GLASS_TAU: f32 = 0.042;
+/// The glass is where the pointer is, in logical pixels.
+const LENS_NEAR: f32 = 0.1;
 /// A press that moves this far drags the icon.
 const DRAG_AT: f32 = 6.0;
 /// Installed apps are read again at most this often, as the dock comes up.
@@ -231,7 +234,10 @@ struct Up {
     magnify: bool,
     /// ...and how open it is over each icon, on its way, since the last frame.
     glass: Vec<f32>,
-    glass_at: Option<Instant>,
+    /// Where it is along the dock: it follows the pointer as the icons do, or
+    /// the dock would slide ahead of their growth. Stays until it has closed.
+    lens: Option<f32>,
+    glass_clock: FrameClock,
     pointer: Option<Point>,
     /// When the pointer last did anything here; None until it does (a dock
     /// opened by a command waits for it).
@@ -269,7 +275,8 @@ impl Up {
             slide,
             magnify: false,
             glass: Vec::new(),
-            glass_at: None,
+            lens: None,
+            glass_clock: FrameClock::default(),
             pointer: None,
             seen: None,
             linger: None,
@@ -438,7 +445,8 @@ impl Dock {
         up.pointer = None;
         up.magnify = false;
         up.glass.clear();
-        up.glass_at = None;
+        up.lens = None;
+        up.glass_clock.stop();
     }
 
     fn refresh_monitors(&mut self) {
@@ -561,6 +569,14 @@ impl Dock {
             .unwrap_or(1080.0)
     }
 
+    /// The pixels of `output` per logical one.
+    fn pixels(&self, output: &str) -> f32 {
+        self.hypr_monitors
+            .iter()
+            .find(|m| m.name == output)
+            .map_or(1.0, |m| lume_shell_core::monitors::snap_scale(m.scale) as f32)
+    }
+
     fn axis_len(&self, output: &str) -> f32 {
         if self.position(output).is_vertical() {
             self.height(output)
@@ -594,16 +610,21 @@ impl Dock {
             self.axis_len(output),
             self.icon_size(),
             self.magnify_scale(),
+            self.pixels(output),
             lens,
         )
     }
 
     /// The icons where they are drawn now.
     fn layout_now(&self, up: &Up) -> Layout {
-        self.layout(
-            &up.output,
-            up.pointer.map(|p| (self.axis_coord(&up.output, p), up.glass.as_slice())),
-        )
+        self.layout(&up.output, up.lens.map(|x| (x, up.glass.as_slice())))
+    }
+
+    /// Where the glass is heading along the dock, if it is wanted.
+    fn lens_to(&self, up: &Up) -> Option<f32> {
+        up.pointer
+            .filter(|_| up.magnify && self.cfg.magnify)
+            .map(|p| self.axis_coord(&up.output, p))
     }
 
     /// Where lume-comp has to look for something to put glass behind. It finds
@@ -647,7 +668,15 @@ impl Dock {
 
     fn glass_moving(&self, up: &Up) -> bool {
         let to = self.glass_to(up);
-        up.glass.len() != to.len() || up.glass.iter().zip(&to).any(|(at, to)| (at - to).abs() > 0.002)
+        up.glass.len() != to.len()
+            || up.glass.iter().zip(&to).any(|(at, to)| (at - to).abs() > 0.002)
+            || self.lens_to(up).is_some_and(|to| up.lens.is_none_or(|at| (at - to).abs() > LENS_NEAR))
+    }
+
+    /// The dock is not at rest: its icons go where they are told, between
+    /// pixels too. Rounded one by one they tremble.
+    fn lively(&self, up: &Up) -> bool {
+        up.drag.is_some() || (up.magnify && self.cfg.magnify) || up.glass.iter().any(|g| *g > 0.0)
     }
 
     /// The icon under the pointer. With a menu open the whole layer takes the
@@ -718,6 +747,7 @@ impl Dock {
                 axis,
                 self.icon_size(),
                 self.magnify_scale(),
+                lume_shell_core::monitors::snap_scale(m.scale) as f32,
                 None,
             );
             for (app, slot) in self.apps.iter().zip(layout.slots.iter()) {
@@ -1248,11 +1278,10 @@ impl Overlay for Dock {
     /// Each icon's size follows the pointer by itself, so a quick pass
     /// swells them in a wave instead of carrying the bulge along.
     fn frame(&mut self) {
-        let Some(to) = self.up.as_ref().map(|u| self.glass_to(u)) else { return };
+        let Some((to, lens)) = self.up.as_ref().map(|u| (self.glass_to(u), self.lens_to(u))) else { return };
         let still = self.still;
         let Some(up) = self.up.as_mut() else { return };
-        let now = Instant::now();
-        let dt = up.glass_at.map_or(1.0 / 60.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.05));
+        let dt = up.glass_clock.step(Instant::now());
         let k = if still { 1.0 } else { 1.0 - (-dt / GLASS_TAU).exp() };
         up.glass.resize(to.len(), 0.0);
         let mut moving = false;
@@ -1264,7 +1293,18 @@ impl Overlay for Dock {
                 *at = to;
             }
         }
-        up.glass_at = moving.then_some(now);
+        up.lens = match (up.lens, lens) {
+            (Some(at), Some(to)) if !still && (at - to).abs() > LENS_NEAR => {
+                moving = true;
+                Some(at + (to - at) * k)
+            }
+            (_, Some(to)) => Some(to),
+            // It closes where it is.
+            (at, None) => at.filter(|_| up.glass.iter().any(|g| *g > 0.0)),
+        };
+        if !moving {
+            up.glass_clock.stop();
+        }
     }
 
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
@@ -1754,6 +1794,7 @@ impl Overlay for Dock {
                 }
             });
             up.glass = self.glass_to(&up);
+            up.lens = self.lens_to(&up);
             demo = up;
             Some(&demo)
         } else {
@@ -1918,13 +1959,13 @@ impl Dock {
         if let Some(sep) = l.separator {
             match pos {
                 core::DockPosition::Bottom => {
-                    layers.push(fill(sep.round(), plate_top + 12.0, 1.0, plate_h - 24.0, 0.0, look.divider));
+                    layers.push(fill(sep, plate_top + 12.0, 1.0, plate_h - 24.0, 0.0, look.divider));
                 }
                 core::DockPosition::Left => {
-                    layers.push(fill(BOTTOM + 12.0, sep.round(), plate_h - 24.0, 1.0, 0.0, look.divider));
+                    layers.push(fill(BOTTOM + 12.0, sep, plate_h - 24.0, 1.0, 0.0, look.divider));
                 }
                 core::DockPosition::Right => {
-                    layers.push(fill(plate_left_right + 12.0, sep.round(), plate_h - 24.0, 1.0, 0.0, look.divider));
+                    layers.push(fill(plate_left_right + 12.0, sep, plate_h - 24.0, 1.0, 0.0, look.divider));
                 }
             }
         }
@@ -2026,20 +2067,20 @@ impl Dock {
             }
         } else if let Some((app, widths, thumb_h, card)) = self.peek(up) {
             let t = up.peek_anim.value().clamp(0.0, 1.0);
-            let (draw_x, draw_y, anim_off) = match pos {
-                core::DockPosition::Bottom => {
-                    let dx = if up.peek_axis.running() { up.peek_axis.value() } else { card.x };
-                    (dx, card.y, Vector::new(0.0, (1.0 - t) * 10.0))
-                }
-                core::DockPosition::Left => {
-                    let dy = if up.peek_axis.running() { up.peek_axis.value() } else { card.y };
-                    (card.x, dy, Vector::new(-(1.0 - t) * 10.0, 0.0))
-                }
-                core::DockPosition::Right => {
-                    let dy = if up.peek_axis.running() { up.peek_axis.value() } else { card.y };
-                    (card.x, dy, Vector::new((1.0 - t) * 10.0, 0.0))
-                }
+            // Where it is on its way along the dock. Only the drawing glides:
+            // all of it by the same whole pixels.
+            let (draw_x, draw_y) = match pos {
+                _ if !up.peek_axis.running() => (card.x, card.y),
+                core::DockPosition::Bottom => (up.peek_axis.value(), card.y),
+                core::DockPosition::Left | core::DockPosition::Right => (card.x, up.peek_axis.value()),
             };
+            let rise = (1.0 - t) * 10.0;
+            let anim_off = Vector::new(draw_x - card.x, draw_y - card.y)
+                + match pos {
+                    core::DockPosition::Bottom => Vector::new(0.0, rise),
+                    core::DockPosition::Left => Vector::new(-rise, 0.0),
+                    core::DockPosition::Right => Vector::new(rise, 0.0),
+                };
             let scale = 0.965 + 0.035 * t;
             // Geometric hit-test from `up.pointer` avoids mouse_area on_enter/on_exit races
             // and never loses hover across tile borders, badges, or quick action buttons.
@@ -2049,7 +2090,7 @@ impl Dock {
             // child widget state or drops hover/press tracking.
             let animated: Element<'a, Msg> =
                 widget::motion(card_el).opacity(t).offset(anim_off).scale(scale).into();
-            layers.push(pin(animated).x(draw_x).y(draw_y).into());
+            layers.push(pin(animated).x(card.x).y(card.y).into());
         } else if let Some(i) = hovered.filter(|_| up.drag.is_none() && !up.hiding) {
             let (bg, edge) = (Color { a: 1.0, ..look.card.bg }, look.card.edge);
             let name = container(
@@ -2102,7 +2143,7 @@ impl Dock {
                 container(stack(layers).width(Length::Fill).height(Length::Fill)).width(layer_w).height(Length::Fill)
             }
         };
-        widget::motion(root).offset(slide_off).into()
+        widget::motion(root).offset(slide_off).moving(self.lively(up)).into()
     }
 
     /// An app's windows ("Cards Táteis" Tahoe redesign):

@@ -327,7 +327,7 @@ pub enum Message {
     BackendReady(BackendTx),
     BackendConnected,
     AppsLoaded(Arc<Response>),
-    IconsDecoded(Vec<(String, image::Handle)>),
+    IconsDecoded(icons::Decoded),
     SearchInput(String),
     ClearSearch,
     SetSort(LaunchpadSortMode),
@@ -576,6 +576,148 @@ impl Application for Launchpad {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.on_message(message);
+        Task::batch([task, self.fit_icons()])
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        widget::Space::new().into()
+    }
+
+    fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if Some(id) != self.window {
+            return widget::Space::new().into();
+        }
+        let look = self.look;
+
+        // 1. The glass: a veil over what the compositor blurs behind the whole
+        //    surface. Clicking empty space dismisses Launchpad.
+        let backdrop = mouse_area(Veil::new(look.veil(), self.clears_to_veil()))
+            .on_press(if self.context_menu.is_some() {
+                Message::CloseContextMenu
+            } else if self.info_app_id.is_some() {
+                Message::CloseAppInfo
+            } else if self.show_hidden_sheet {
+                Message::ToggleHiddenSheet
+            } else {
+                Message::Dismiss
+            })
+            .on_scroll(Message::Scroll);
+
+        // 2. Top bar: centered search pill + non-destructive sort pills (+ optional Hidden pill).
+        let top_bar = self.top_bar_view(look);
+
+        // 3. Main body: either flat filtered search grid OR paginated horizontal grid.
+        let searching = !self.query.trim().is_empty();
+        let center_body: Element<'_, Message> = if searching {
+            self.search_grid_view(look)
+        } else {
+            self.paginated_grid_view(look)
+        };
+
+        // 4. Bottom page indicator dots (hidden while searching).
+        let bottom_bar: Element<'_, Message> = if searching {
+            widget::Space::new().height(self.metrics.bottom_pad).into()
+        } else {
+            let page_count = self.cached_pages.len();
+            container(PageDots::new(
+                self.pager.clone(),
+                page_count,
+                self.page_stride(),
+                look.dark,
+                Message::GoToPage,
+            ))
+            .width(Length::Fill)
+            .height(self.metrics.bottom_pad)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let main_col = column![top_bar, center_body, bottom_bar]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        // Every layer has its place in the stack whether it is up or not: were
+        // they pushed only when needed, the grid under them would change
+        // parents and lose its widgets' state (labels shaped again, hovers
+        // starting over) whenever a folder, a menu or a drag comes or goes.
+        // An empty one draws nothing and merges away.
+        let nothing = || -> Element<'_, Message> { widget::Space::new().into() };
+
+        // 5. Left/right page chevrons packed into ONE overlay layer.
+        let page_count = self.cached_pages.len();
+        let chevrons: Element<'_, Message> = if searching || page_count < 2 {
+            nothing()
+        } else {
+            let mid_y = (self.metrics.top_pad + self.metrics.grid_h * 0.5 - 20.0).max(0.0);
+            let inset = (self.metrics.side_pad * 0.5 - 20.0).clamp(14.0, 56.0);
+            let chevron = |is_next: bool, shown: bool| {
+                let step = if is_next { 1 } else { -1 };
+                Chevron::new(is_next, look.dark, self.animations_enabled, Message::StepPage(step)).shown(shown)
+            };
+            container(
+                row![
+                    chevron(false, self.pager.page() > 0),
+                    widget::Space::new().width(Length::Fill),
+                    chevron(true, self.pager.page() + 1 < page_count),
+                ]
+                .width(Length::Fill)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(Padding { top: mid_y, right: inset, bottom: 0.0, left: inset })
+            .into()
+        };
+
+        // 6. The open centered 4×3 frosted folder, over one still closing.
+        let leaving_folder = self.leaving_folder.as_ref().map_or_else(nothing, |f| self.folder_view(f, look));
+        let open_folder = self.open_folder.as_ref().map_or_else(nothing, |f| self.folder_view(f, look));
+
+        // 7. Hidden apps sheet (when toggled from top bar).
+        let hidden_sheet = if self.show_hidden_sheet { self.hidden_sheet_view(look) } else { nothing() };
+
+        // 8. App Info frosted modal.
+        let app_info = self.info_app_id.as_ref().map_or_else(nothing, |id| self.app_info_modal(id, look));
+
+        // 9. Right-click context menu (`MenuPlate`).
+        let menu = self.context_menu.as_ref().map_or_else(nothing, |menu| self.context_menu_view(menu, look));
+
+        // 10. Floating dragged icon ghost tracking pointer.
+        let ghost = self
+            .drag
+            .as_ref()
+            .filter(|drag| drag.active)
+            .map_or_else(nothing, |drag| self.drag_ghost_view(drag, look));
+
+        let fg_layers = stack![
+            main_col,
+            chevrons,
+            leaving_folder,
+            open_folder,
+            hidden_sheet,
+            app_info,
+            menu,
+            ghost,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        // The veil fades in edge to edge while the tiles spread into
+        // place over it. Both layers are pass-throughs at rest.
+        let bg_layer = EntranceLayer::new(backdrop, Rc::clone(&self.entrance), LayerKind::Glass);
+        let fg_layer = EntranceLayer::new(fg_layers, Rc::clone(&self.entrance), LayerKind::Content)
+            .laid_out_for(self.surface);
+
+        stack![bg_layer, fg_layer]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+}
+
+impl Launchpad {
+    fn on_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Ipc(cmd) => match cmd.trim() {
                 "toggle" => {
@@ -1324,141 +1466,6 @@ impl Application for Launchpad {
             Message::Nop => Task::none(),
         }
     }
-
-    fn view(&self) -> Element<'_, Message> {
-        widget::Space::new().into()
-    }
-
-    fn view_window(&self, id: window::Id) -> Element<'_, Message> {
-        if Some(id) != self.window {
-            return widget::Space::new().into();
-        }
-        let look = self.look;
-
-        // 1. The glass: a veil over what the compositor blurs behind the whole
-        //    surface. Clicking empty space dismisses Launchpad.
-        let backdrop = mouse_area(Veil::new(look.veil(), self.clears_to_veil()))
-            .on_press(if self.context_menu.is_some() {
-                Message::CloseContextMenu
-            } else if self.info_app_id.is_some() {
-                Message::CloseAppInfo
-            } else if self.show_hidden_sheet {
-                Message::ToggleHiddenSheet
-            } else {
-                Message::Dismiss
-            })
-            .on_scroll(Message::Scroll);
-
-        // 2. Top bar: centered search pill + non-destructive sort pills (+ optional Hidden pill).
-        let top_bar = self.top_bar_view(look);
-
-        // 3. Main body: either flat filtered search grid OR paginated horizontal grid.
-        let searching = !self.query.trim().is_empty();
-        let center_body: Element<'_, Message> = if searching {
-            self.search_grid_view(look)
-        } else {
-            self.paginated_grid_view(look)
-        };
-
-        // 4. Bottom page indicator dots (hidden while searching).
-        let bottom_bar: Element<'_, Message> = if searching {
-            widget::Space::new().height(self.metrics.bottom_pad).into()
-        } else {
-            let page_count = self.cached_pages.len();
-            container(PageDots::new(
-                self.pager.clone(),
-                page_count,
-                self.page_stride(),
-                look.dark,
-                Message::GoToPage,
-            ))
-            .width(Length::Fill)
-            .height(self.metrics.bottom_pad)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
-        };
-
-        let main_col = column![top_bar, center_body, bottom_bar]
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        // Every layer has its place in the stack whether it is up or not: were
-        // they pushed only when needed, the grid under them would change
-        // parents and lose its widgets' state (labels shaped again, hovers
-        // starting over) whenever a folder, a menu or a drag comes or goes.
-        // An empty one draws nothing and merges away.
-        let nothing = || -> Element<'_, Message> { widget::Space::new().into() };
-
-        // 5. Left/right page chevrons packed into ONE overlay layer.
-        let page_count = self.cached_pages.len();
-        let chevrons: Element<'_, Message> = if searching || page_count < 2 {
-            nothing()
-        } else {
-            let mid_y = (self.metrics.top_pad + self.metrics.grid_h * 0.5 - 20.0).max(0.0);
-            let inset = (self.metrics.side_pad * 0.5 - 20.0).clamp(14.0, 56.0);
-            let chevron = |is_next: bool, shown: bool| {
-                let step = if is_next { 1 } else { -1 };
-                Chevron::new(is_next, look.dark, self.animations_enabled, Message::StepPage(step)).shown(shown)
-            };
-            container(
-                row![
-                    chevron(false, self.pager.page() > 0),
-                    widget::Space::new().width(Length::Fill),
-                    chevron(true, self.pager.page() + 1 < page_count),
-                ]
-                .width(Length::Fill)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding(Padding { top: mid_y, right: inset, bottom: 0.0, left: inset })
-            .into()
-        };
-
-        // 6. The open centered 4×3 frosted folder, over one still closing.
-        let leaving_folder = self.leaving_folder.as_ref().map_or_else(nothing, |f| self.folder_view(f, look));
-        let open_folder = self.open_folder.as_ref().map_or_else(nothing, |f| self.folder_view(f, look));
-
-        // 7. Hidden apps sheet (when toggled from top bar).
-        let hidden_sheet = if self.show_hidden_sheet { self.hidden_sheet_view(look) } else { nothing() };
-
-        // 8. App Info frosted modal.
-        let app_info = self.info_app_id.as_ref().map_or_else(nothing, |id| self.app_info_modal(id, look));
-
-        // 9. Right-click context menu (`MenuPlate`).
-        let menu = self.context_menu.as_ref().map_or_else(nothing, |menu| self.context_menu_view(menu, look));
-
-        // 10. Floating dragged icon ghost tracking pointer.
-        let ghost = self
-            .drag
-            .as_ref()
-            .filter(|drag| drag.active)
-            .map_or_else(nothing, |drag| self.drag_ghost_view(drag, look));
-
-        let fg_layers = stack![
-            main_col,
-            chevrons,
-            leaving_folder,
-            open_folder,
-            hidden_sheet,
-            app_info,
-            menu,
-            ghost,
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        // The veil fades in edge to edge while the tiles spread into
-        // place over it. Both layers are pass-throughs at rest.
-        let bg_layer = EntranceLayer::new(backdrop, Rc::clone(&self.entrance), LayerKind::Glass);
-        let fg_layer = EntranceLayer::new(fg_layers, Rc::clone(&self.entrance), LayerKind::Content)
-            .laid_out_for(self.surface);
-
-        stack![bg_layer, fg_layer]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1673,7 +1680,17 @@ impl Launchpad {
         if missing.is_empty() {
             return Task::none();
         }
-        cosmic::task::future(async move { Message::IconsDecoded(icons::decode_batch(missing).await) })
+        let side = icons.side();
+        cosmic::task::future(async move { Message::IconsDecoded(icons::decode_batch(missing, side).await) })
+    }
+
+    /// Has the icons decoded in the size the tiles are now, all of them: the
+    /// pages not seen yet too.
+    fn fit_icons(&mut self) -> Task<Message> {
+        if !self.icons.fit(self.metrics.icon_sz * self.monitor.scale) {
+            return Task::none();
+        }
+        Self::decode_missing_icons(&mut self.icons, &self.all_apps)
     }
 
     /// Asks for the blur again after Settings turned it on or off.

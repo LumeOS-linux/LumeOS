@@ -313,7 +313,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
         };
         let spread = |p: Point| center + (p - center) * zoom;
 
-        let icon_rest = icon.bounds();
+        let pixels = style.scale_factor as f32;
+        let icon_rest = on_pixels(icon.bounds(), pixels);
         let label_rest = label.bounds();
         let mut icon_now = around(spread(icon_rest.center()), icon_rest.size(), zoom);
         let mut label_by = spread(label_rest.center()) - label_rest.center();
@@ -339,112 +340,122 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
         icon_now = around(
             icon_now.center(),
             icon_now.size(),
-            1.0 + HOVER_ZOOM * hover - PRESS_ZOOM * press,
+            1.0 + grown(icon_rest.width, HOVER_ZOOM, pixels) * hover
+                - grown(icon_rest.width, PRESS_ZOOM, pixels) * press,
         );
-
-        // The card behind a lit tile.
-        let card = mix(self.paint.hover.scale_alpha(hover), self.paint.selected, select).scale_alpha(card_alpha);
-        if card.a > 0.002 {
-            let rest = layout.bounds().shrink(self.geometry.inset);
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: around(spread(rest.center()), rest.size(), zoom),
-                    border: Border {
-                        radius: self.geometry.radius.into(),
-                        width: if select > 0.0 { 1.0 } else { 0.0 },
-                        color: self.paint.selected_edge.scale_alpha(select * card_alpha),
-                    },
-                    ..Default::default()
-                },
-                Background::Color(card),
-            );
-        }
-
-        if let Role::Source(motion) = &self.role {
-            motion.report_origin(icon_now);
-            let shut = 1.0 - motion.progress();
-            label_alpha = shut;
-            icon_alpha = if motion.dissolves() { shut } else { 0.0 };
-        }
-
-        if icon_alpha > 0.005 {
-            let corner = icon_now.width * ICON_RADIUS;
-            if merge > 0.005 {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: icon_now.expand(RING_OUTSET),
-                        border: Border {
-                            radius: (corner + RING_OUTSET * 0.5).into(),
-                            width: 2.0,
-                            color: Color::WHITE.scale_alpha(0.85 * merge),
-                        },
-                        ..Default::default()
-                    },
-                    Background::Color(self.paint.ring.scale_alpha(merge)),
-                );
-            }
-            if let Some(shadow) = self.paint.icon_shadow
-                && lit * card_alpha > 0.005
-            {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: icon_now,
-                        border: Border { radius: corner.into(), ..Default::default() },
-                        shadow: Shadow {
-                            color: shadow.scale_alpha(lit * card_alpha),
-                            offset: Vector::new(0.0, 5.0),
-                            blur_radius: 12.0,
-                        },
-                        ..Default::default()
-                    },
-                    Background::Color(Color::TRANSPARENT),
-                );
-            }
-            if press > 0.005 {
-                // Pictures are drawn over every quad of the layer, so a dim
-                // cannot be laid on the icon: it shows through it instead.
-                let solid = self.paint.icon_shadow.is_some();
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: icon_now.shrink(1.0),
-                        border: Border { radius: corner.into(), ..Default::default() },
-                        ..Default::default()
-                    },
-                    Background::Color(Color::BLACK.scale_alpha(press * if solid { 1.0 } else { PRESS_DIM })),
-                );
-                if solid {
-                    icon_alpha *= 1.0 - PRESS_DIM * press;
-                }
-            }
-
-            let scale = icon_now.width / icon_rest.width.max(1.0);
-            let still = scale == 1.0 && icon_now.center() == icon_rest.center();
-            // Far past the screen: what the icon holds is clipped in its own
-            // coordinates, which the scale moves.
-            let seen = viewport.expand(if still { 0.0 } else { 20_000.0 });
-            let draw = |renderer: &mut cosmic::Renderer| {
-                self.icon.as_widget().draw(
-                    &tree.children[0],
-                    renderer,
-                    theme,
-                    style,
-                    icon,
-                    mouse::Cursor::Unavailable,
-                    &seen,
-                );
+        // Once lit it is at rest there, sharp again.
+        let moving = state.running(now)
+            || zoom != 1.0
+            || match &self.role {
+                Role::Inside { motion, .. } => motion.frame().progress < 1.0,
+                _ => false,
             };
-            faded(renderer, icon_alpha, |renderer| {
-                if still {
-                    draw(renderer);
-                } else {
-                    let (to, from) = (icon_now.center(), icon_rest.center());
-                    let transformation = Transformation::translate(to.x, to.y)
-                        * Transformation::scale(scale)
-                        * Transformation::translate(-from.x, -from.y);
-                    renderer.with_transformation(transformation, draw);
+
+        renderer.with_motion(moving, |renderer| {
+            // The card behind a lit tile.
+            let card = mix(self.paint.hover.scale_alpha(hover), self.paint.selected, select).scale_alpha(card_alpha);
+            if card.a > 0.002 {
+                let rest = layout.bounds().shrink(self.geometry.inset);
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: around(spread(rest.center()), rest.size(), zoom),
+                        border: Border {
+                            radius: self.geometry.radius.into(),
+                            width: if select > 0.0 { 1.0 } else { 0.0 },
+                            color: self.paint.selected_edge.scale_alpha(select * card_alpha),
+                        },
+                        ..Default::default()
+                    },
+                    Background::Color(card),
+                );
+            }
+
+            if let Role::Source(motion) = &self.role {
+                motion.report_origin(icon_now);
+                let shut = 1.0 - motion.progress();
+                label_alpha = shut;
+                icon_alpha = if motion.dissolves() { shut } else { 0.0 };
+            }
+
+            if icon_alpha > 0.005 {
+                let corner = icon_now.width * ICON_RADIUS;
+                if merge > 0.005 {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: icon_now.expand(RING_OUTSET),
+                            border: Border {
+                                radius: (corner + RING_OUTSET * 0.5).into(),
+                                width: 2.0,
+                                color: Color::WHITE.scale_alpha(0.85 * merge),
+                            },
+                            ..Default::default()
+                        },
+                        Background::Color(self.paint.ring.scale_alpha(merge)),
+                    );
                 }
-            });
-        }
+                if let Some(shadow) = self.paint.icon_shadow
+                    && lit * card_alpha > 0.005
+                {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: icon_now,
+                            border: Border { radius: corner.into(), ..Default::default() },
+                            shadow: Shadow {
+                                color: shadow.scale_alpha(lit * card_alpha),
+                                offset: Vector::new(0.0, 5.0),
+                                blur_radius: 12.0,
+                            },
+                            ..Default::default()
+                        },
+                        Background::Color(Color::TRANSPARENT),
+                    );
+                }
+                if press > 0.005 {
+                    // Pictures are drawn over every quad of the layer, so a dim
+                    // cannot be laid on the icon: it shows through it instead.
+                    let solid = self.paint.icon_shadow.is_some();
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: icon_now.shrink(1.0),
+                            border: Border { radius: corner.into(), ..Default::default() },
+                            ..Default::default()
+                        },
+                        Background::Color(Color::BLACK.scale_alpha(press * if solid { 1.0 } else { PRESS_DIM })),
+                    );
+                    if solid {
+                        icon_alpha *= 1.0 - PRESS_DIM * press;
+                    }
+                }
+
+                let laid = icon.bounds();
+                let still = icon_now == icon_rest;
+                // Far past the screen: what the icon holds is clipped in its own
+                // coordinates, which the scale moves.
+                let seen = viewport.expand(if still { 0.0 } else { 20_000.0 });
+                let draw = |renderer: &mut cosmic::Renderer| {
+                    self.icon.as_widget().draw(
+                        &tree.children[0],
+                        renderer,
+                        theme,
+                        style,
+                        icon,
+                        mouse::Cursor::Unavailable,
+                        &seen,
+                    );
+                };
+                faded(renderer, icon_alpha, |renderer| {
+                    if still {
+                        renderer.with_motion(false, draw);
+                    } else {
+                        let (to, from) = (icon_now.center(), laid.center());
+                        let transformation = Transformation::translate(to.x, to.y)
+                            * Transformation::scale(icon_now.width / laid.width.max(1.0))
+                            * Transformation::translate(-from.x, -from.y);
+                        renderer.with_transformation(transformation, draw);
+                    }
+                });
+            }
+        });
 
         faded(renderer, label_alpha, |renderer| {
             moved(renderer, label_by, viewport, |renderer, viewport| {
@@ -466,6 +477,20 @@ impl<'a> From<Tile<'a>> for Element<'a, Message> {
     fn from(tile: Tile<'a>) -> Self {
         Element::new(tile)
     }
+}
+
+/// `rest` where it is drawn at rest: on whole pixels, as the renderer puts an
+/// image there. What starts from anywhere else jumps as it starts.
+fn on_pixels(rest: Rectangle, pixels: f32) -> Rectangle {
+    let whole = |x: f32| (x * pixels).round() / pixels;
+    Rectangle { x: whole(rest.x), y: whole(rest.y), width: whole(rest.width), height: whole(rest.height) }
+}
+
+/// About `zoom`, as the share of a side `rest` long that grows it by as many
+/// whole pixels on each end: it comes to rest on pixels again, and sharp.
+fn grown(rest: f32, zoom: f32, pixels: f32) -> f32 {
+    let side = (rest * pixels).max(1.0);
+    2.0 * (side * zoom / 2.0).round() / side
 }
 
 /// `size` times `scale`, centered on `center`.
@@ -514,6 +539,21 @@ pub fn moved(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lit_icon_rests_on_whole_pixels() {
+        for pixels in [1.0f32, 1.25, 1.5, 1.6, 2.0] {
+            for side in [56.0f32, 84.0, 96.0, 97.3] {
+                let rest = on_pixels(Rectangle { x: 100.3, y: 41.9, width: side, height: side }, pixels);
+                let lit = around(rest.center(), rest.size(), 1.0 + grown(rest.width, HOVER_ZOOM, pixels));
+                for v in [lit.x, lit.y, lit.width, lit.height] {
+                    let v = v * pixels;
+                    assert!((v - v.round()).abs() < 1e-2, "{v} at {pixels}, {side} wide");
+                }
+                assert!((lit.width / rest.width - 1.0 - HOVER_ZOOM).abs() < 0.02);
+            }
+        }
+    }
 
     #[test]
     fn a_fade_to_clear_keeps_its_hue() {

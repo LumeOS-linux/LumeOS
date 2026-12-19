@@ -892,21 +892,25 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for PageDots<M> {
             },
             Background::Color(fill),
         );
-        for (dot, active) in self.dots(bounds) {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle {
-                        x: dot.x + DOT_REACH,
-                        y: bounds.center_y() - DOT / 2.0,
-                        width: dot.width - 2.0 * DOT_REACH,
-                        height: DOT,
+        // As one grows the others give way, by parts of a pixel.
+        let y = lume_ui::scroll::snap_offset(bounds.center_y() - DOT / 2.0);
+        renderer.with_motion(true, |renderer| {
+            for (dot, active) in self.dots(bounds) {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: dot.x + DOT_REACH,
+                            y,
+                            width: dot.width - 2.0 * DOT_REACH,
+                            height: DOT,
+                        },
+                        border: Border { radius: (DOT / 2.0).into(), ..Default::default() },
+                        ..Default::default()
                     },
-                    border: Border { radius: (DOT / 2.0).into(), ..Default::default() },
-                    ..Default::default()
-                },
-                Background::Color(ink.scale_alpha(0.30 + 0.66 * active)),
-            );
-        }
+                    Background::Color(ink.scale_alpha(0.30 + 0.66 * active)),
+                );
+            }
+        });
     }
 }
 

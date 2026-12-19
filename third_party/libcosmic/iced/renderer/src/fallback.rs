@@ -79,6 +79,14 @@ where
         delegate!(self, renderer, renderer.end_opacity());
     }
 
+    fn start_motion(&mut self, moving: bool) {
+        delegate!(self, renderer, renderer.start_motion(moving));
+    }
+
+    fn end_motion(&mut self) {
+        delegate!(self, renderer, renderer.end_motion());
+    }
+
     fn allocate_image(
         &mut self,
         handle: &image::Handle,

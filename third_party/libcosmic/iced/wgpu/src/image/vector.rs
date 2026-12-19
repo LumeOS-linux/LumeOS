@@ -130,17 +130,27 @@ impl Cache {
         atlas: &mut Atlas,
         now: Stamp,
         frame: u64,
+        rests: bool,
     ) -> Option<(&atlas::Entry, bool)> {
         let id = handle.id();
 
-        let (width, height) =
+        let (mut width, mut height) =
             (pixels(size.width, scale), pixels(size.height, scale));
 
         let color = color.map(tint);
-        let mut key = (id, width, height, color);
-        let mut exact = true;
+        let mut exact = rests;
 
-        if !self.rasterized.contains_key(&key)
+        if !rests && width > 0 && height > 0 {
+            (width, height) =
+                match self.sizes.on_the_way((id, color), (width, height)) {
+                    Ok(size) | Err(size) => size,
+                };
+        }
+
+        let mut key = (id, width, height, color);
+
+        if rests
+            && !self.rasterized.contains_key(&key)
             && let Some((width, height)) =
                 self.sizes.stand_in((id, color), (width, height), frame)
         {
@@ -224,7 +234,7 @@ impl Cache {
                 );
                 self.sizes.add((id, color), (width, height));
 
-                self.rasterized.get(&key).map(|entry| (&entry.entry, true))
+                self.rasterized.get(&key).map(|entry| (&entry.entry, rests))
             }
             Svg::NotFound => None,
         }

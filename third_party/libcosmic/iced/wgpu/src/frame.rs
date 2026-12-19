@@ -168,6 +168,7 @@ impl State {
                         rotation,
                         opacity,
                         border_radius,
+                        snap,
                     },
                 bounds,
                 clip_bounds,
@@ -179,6 +180,7 @@ impl State {
                 self.float(rotation.0);
                 self.float(*opacity);
                 self.floats(border_radius);
+                self.hasher.write_u8(*snap as u8);
                 self.rectangle(*bounds);
                 self.rectangle(*clip_bounds);
             }

@@ -89,7 +89,7 @@ impl Bench {
             })
             .collect();
         app.by_id = app.all_apps.iter().map(|a| (a.app_id().to_string(), a.clone())).collect();
-        app.icons.insert_batch((0..40).map(|n| (name(n), icon(n))).collect());
+        app.icons.insert_batch(crate::icons::Decoded { side: 128, icons: (0..40).map(|n| (name(n), icon(n))).collect() });
         let mut first: Vec<LaunchpadItem> = (0..8).map(|n| LaunchpadItem::app(name(n))).collect();
         first.push(LaunchpadItem::folder("f1", "Work", (8..15).map(name).collect()));
         first.push(LaunchpadItem::folder("f2", "Games", (15..26).map(name).collect()));
