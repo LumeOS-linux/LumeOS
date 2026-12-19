@@ -6,11 +6,11 @@
 //! so a change in either file manager shows in the other.
 
 use std::any::TypeId;
-use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 
-use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc, executor};
+use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc};
 use cosmic::iced::{Subscription, stream};
+use tokio::io::AsyncBufReadExt;
 
 pub const LIST: &str = "org.gnome.nautilus.list-view";
 pub const ICON: &str = "org.gnome.nautilus.icon-view";
@@ -267,48 +267,129 @@ pub fn set_folder_columns(dir: std::path::PathBuf, columns: Option<(Vec<String>,
     }
 }
 
+/// Spawns a long-lived child on the current Tokio runtime, tied to this process:
+/// `kill_on_drop(true)` ends it when the owning future/subscription drops, and
+/// `lume_settings_core::tied` arms `PR_SET_PDEATHSIG` on a dedicated thread
+/// that lives as long as this process does so the child also dies on normal
+/// exit, `SIGKILL`, or portal cancellation — never when an ephemeral worker
+/// thread exits.
+pub(crate) fn spawn_tied(mut cmd: tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    let runtime = tokio::runtime::Handle::current();
+    lume_settings_core::tied::on_maker(move || {
+        let _in = runtime.enter();
+        lume_settings_core::tied::tie(cmd.as_std_mut());
+        cmd.kill_on_drop(true).spawn()
+    })?
+}
+
+fn is_watched_path(line: &str) -> bool {
+    line.starts_with("/org/gnome/nautilus/")
+        || line.starts_with("/org/gtk/gtk4/settings/file-chooser/")
+        || line.starts_with("/org/gnome/desktop/interface/icon-theme")
+}
+
 /// Fires whenever one of these settings changes, here or in Nautilus
 /// (`dconf watch`, so nothing runs while nothing changes).
 pub fn subscription() -> Subscription<()> {
     struct Watch;
     Subscription::run_with(TypeId::of::<Watch>(), |_| {
         stream::channel(8, |out: futures_mpsc::Sender<()>| async move {
-            std::thread::spawn(move || watch(out));
+            watch(out).await;
             std::future::pending::<()>().await;
         })
     })
 }
 
-fn watch(mut out: futures_mpsc::Sender<()>) {
-    let Ok(mut child) = Command::new("dconf")
-        .args(["watch", "/"])
+async fn watch(out: futures_mpsc::Sender<()>) {
+    watch_command("dconf", &["watch", "/"], out).await;
+}
+
+async fn watch_command(program: &str, args: &[&str], mut out: futures_mpsc::Sender<()>) {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    let Ok(mut child) = spawn_tied(cmd) else {
         return;
     };
     let Some(stdout) = child.stdout.take() else {
         return;
     };
-    for line in BufReader::new(stdout).lines() {
-        let Ok(line) = line else { break };
-        if line.starts_with("/org/gnome/nautilus/")
-            || line.starts_with("/org/gtk/gtk4/settings/file-chooser/")
-            || line.starts_with("/org/gnome/desktop/interface/icon-theme")
-        {
-            if executor::block_on(out.send(())).is_err() {
-                break;
-            }
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if is_watched_path(&line) && out.send(()).await.is_err() {
+            break;
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
     use super::*;
+
+    const WATCH_HELPER_MODE: &str = "LUME_FILES_WATCH_HELPER_MODE";
+    const WATCH_HELPER_PIDFILE: &str = "LUME_FILES_WATCH_HELPER_PIDFILE";
+
+    fn pid_alive(pid: u32) -> bool {
+        // A zombie ("12 (sleep) Z ...") is dead, only not reaped yet.
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit(") ").next().is_some_and(|rest| !rest.starts_with('Z')))
+    }
+
+    fn pid_in(file: &Path) -> Option<u32> {
+        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+    }
+
+    fn wait_until(timeout: Duration, mut ok: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while !ok() {
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    async fn wait_until_async(timeout: Duration, mut ok: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while !ok() {
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    fn write_fake_dconf(dir: &Path) -> std::path::PathBuf {
+        let fake = dir.join("dconf");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             echo $$ >\"$LUME_FILES_WATCH_HELPER_PIDFILE\"\n\
+             exec /bin/sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake
+    }
+
+    fn reap_leftovers(pids: &[u32]) {
+        for &pid in pids {
+            if pid_alive(pid) {
+                let _ = Command::new("/bin/kill").args(["-9", &pid.to_string()]).status();
+            }
+        }
+    }
 
     #[test]
     fn parses_gsettings_values() {
@@ -322,5 +403,141 @@ mod tests {
         apply(&mut s, PREFS, "default-folder-viewer", "'list-view'");
         assert_eq!((s.list_zoom, s.grid_zoom, s.use_tree_view, s.grid_view), (2, 0, true, false));
         assert_eq!(format_strv(&strv(&["name", "size"])), "['name', 'size']");
+    }
+
+    /// Child process helper used by `watch_leaves_no_orphan_dconf_across_exits_and_sigkill`.
+    /// No-op in a normal test run.
+    #[test]
+    fn watch_test_helper() {
+        let Ok(mode) = std::env::var(WATCH_HELPER_MODE) else {
+            return;
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (tx, _rx) = futures_mpsc::channel(8);
+        let _task = rt.spawn(watch(tx));
+        rt.block_on(async {
+            // Let the watch task spawn `dconf` before waiting for the parent to close stdin.
+            tokio::task::yield_now().await;
+            let mut buf = Vec::new();
+            let _ = tokio::task::spawn_blocking(move || std::io::stdin().read_to_end(&mut buf)).await;
+        });
+        if mode == "exit" {
+            std::process::exit(0);
+        }
+    }
+
+    #[test]
+    fn watch_kills_dconf_when_subscription_drops() {
+        let dir = std::env::temp_dir().join(format!("lume-files-watch-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let fake = dir.join("fake-dconf");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho $$ >'{}'\nexec /bin/sleep 60\n", pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (child_pid, died) = rt.block_on(async {
+            let (tx, _rx) = futures_mpsc::channel(8);
+            let prog = fake.to_string_lossy().into_owned();
+            let task = tokio::spawn(async move {
+                watch_command(&prog, &["watch", "/"], tx).await;
+            });
+
+            let spawned = wait_until_async(Duration::from_secs(5), || {
+                pid_in(&pid_file).is_some_and(pid_alive)
+            })
+            .await;
+            assert!(spawned, "fake dconf did not start");
+            let pid = pid_in(&pid_file).unwrap();
+
+            // Simulate window/subscription close while the process stays alive.
+            task.abort();
+            let _ = task.await;
+            let died = wait_until_async(Duration::from_secs(2), || !pid_alive(pid)).await;
+            (pid, died)
+        });
+
+        reap_leftovers(&[child_pid]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(died, "dconf child {child_pid} survived subscription drop");
+    }
+
+    #[test]
+    fn watch_leaves_no_orphan_dconf_across_exits_and_sigkill() {
+        let dir = std::env::temp_dir().join(format!("lume-files-watch-multi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _fake = write_fake_dconf(&dir);
+        let path_env = format!("{}:/usr/bin:/bin", dir.display());
+        let exe = std::env::current_exe().unwrap();
+
+        let modes = ["return", "return", "return", "exit", "exit", "exit", "sigkill", "sigkill", "sigkill"];
+        let mut child_pids = Vec::with_capacity(modes.len());
+
+        for (i, mode) in modes.iter().enumerate() {
+            let pid_file = dir.join(format!("pid-{i}"));
+            let mut parent = Command::new(&exe)
+                .args(["--exact", "gsettings::tests::watch_test_helper"])
+                .env(WATCH_HELPER_MODE, mode)
+                .env(WATCH_HELPER_PIDFILE, &pid_file)
+                .env("PATH", &path_env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+
+            let started = wait_until(Duration::from_secs(5), || {
+                pid_in(&pid_file).is_some_and(pid_alive)
+            });
+            assert!(started, "iteration {i} ({mode}): fake dconf never started");
+            let child_pid = pid_in(&pid_file).unwrap();
+            child_pids.push(child_pid);
+
+            if *mode == "sigkill" {
+                let _ = parent.kill();
+            } else {
+                drop(parent.stdin.take());
+            }
+            let _ = parent.wait();
+
+            let gone = wait_until(Duration::from_secs(2), || !pid_alive(child_pid));
+            if !gone {
+                reap_leftovers(&child_pids);
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("iteration {i} ({mode}): dconf child {child_pid} survived parent exit");
+            }
+        }
+
+        let survivors = child_pids.iter().filter(|&&p| pid_alive(p)).count();
+        reap_leftovers(&child_pids);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(survivors, 0, "orphan dconf children remained after {} cycles", modes.len());
+    }
+
+    #[test]
+    fn spawn_tied_outlives_spawning_thread() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let handle = rt.handle().clone();
+        let mut child = std::thread::spawn(move || {
+            let _guard = handle.enter();
+            let mut cmd = tokio::process::Command::new("/bin/sleep");
+            cmd.arg("60");
+            spawn_tied(cmd).unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let pid = child.id().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let still_running = child.try_wait().unwrap().is_none() && pid_alive(pid);
+        drop(child);
+        let died_on_drop = rt.block_on(wait_until_async(Duration::from_secs(2), || !pid_alive(pid)));
+        reap_leftovers(&[pid]);
+        assert!(still_running, "tied child died prematurely when its spawning thread ended");
+        assert!(died_on_drop, "tied child survived drop");
     }
 }
