@@ -1086,7 +1086,15 @@ async fn run_instance<P>(
                 }
             }
             Event::UserEvent(action) => {
+                let operates = matches!(action, Action::Widget(_));
                 let exited = run_action!(action);
+                if operates {
+                    // What it focused or scrolled shows, though no message may
+                    // come after it.
+                    for (_id, window) in window_manager.iter_mut() {
+                        window.raw.request_redraw();
+                    }
+                }
                 if exited {
                     runtime.track(None.into_iter());
                 }
