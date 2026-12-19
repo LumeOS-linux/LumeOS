@@ -1131,6 +1131,9 @@ impl Registry {
             }
         }
         tasks.push(self.scrim_release());
+        if let Some(epoch) = self.press.scrims.take() {
+            tasks.push(self.scrim_park(epoch));
+        }
         chain(tasks)
     }
 
@@ -1848,7 +1851,11 @@ impl Registry {
 
     fn scrim_park(&mut self, epoch: u64) -> Task<Message> {
         let any_live = self.slots().iter().any(|s| s.modal() && s.host().reveal.is_some());
-        if self.scrim_epoch != epoch || self.scrims.is_empty() || any_live || self.press.down {
+        if self.scrim_epoch != epoch || self.scrims.is_empty() || any_live {
+            return Task::none();
+        }
+        if self.press.down {
+            self.press.scrims = Some(epoch);
             return Task::none();
         }
         let gone = std::mem::take(&mut self.scrims);
@@ -2074,6 +2081,8 @@ struct Press {
     epoch: u64,
     /// Surfaces whose unmap waits for the release.
     waiting: Vec<&'static str>,
+    /// Scrim grace epoch whose park arrived while a button was held down.
+    scrims: Option<u64>,
 }
 
 /// The registry: `name => Type` for each surface, the module `name.rs` in
@@ -2533,5 +2542,55 @@ mod popover_tests {
         // An unmounted overlay is not woken needlessly.
         reg.overlays.island_toasts.windows.clear();
         assert!(!reg.close_reach("island").contains(&"island_toasts"));
+    }
+
+    #[test]
+    fn scrim_park_waits_for_button_release_then_destroys_in_settle() {
+        let mut reg = Registry::default();
+        reg.scrim_epoch = 5;
+        reg.scrims.push(Scrim { id: window::Id::unique(), output: "DP-1".into(), active: false });
+        reg.press.down = true;
+
+        // ScrimIdle arrives while a button is held: scrims stay until release, epoch remembered.
+        let _ = reg.scrim_park(5);
+        assert_eq!(reg.scrims.len(), 1);
+        assert_eq!(reg.press.scrims, Some(5));
+
+        // Button released: settle replays scrim_park(5) and destroys the scrims.
+        reg.press.down = false;
+        let _ = reg.settle();
+        assert!(reg.scrims.is_empty());
+        assert_eq!(reg.press.scrims, None);
+
+        // If a new modal bumped scrim_epoch before release, the stale saved epoch does not destroy it.
+        reg.scrim_epoch = 6;
+        reg.scrims.push(Scrim { id: window::Id::unique(), output: "DP-1".into(), active: false });
+        reg.press.down = true;
+        let _ = reg.scrim_park(6);
+        assert_eq!(reg.press.scrims, Some(6));
+        reg.scrim_epoch = 7;
+        reg.scrims[0].active = true;
+        reg.press.down = false;
+        let _ = reg.settle();
+        assert_eq!(reg.scrims.len(), 1);
+        assert_eq!(reg.press.scrims, None);
+    }
+
+    #[test]
+    fn click_during_scrim_grace_keeps_scrims_until_idle_fires() {
+        let mut reg = Registry::default();
+        reg.scrim_epoch = 3;
+        reg.scrims.push(Scrim { id: window::Id::unique(), output: "DP-1".into(), active: false });
+
+        // Click starts and ends BEFORE the 2 s grace timer fires: scrims must stay alive.
+        reg.press.down = true;
+        reg.press.down = false;
+        let _ = reg.settle();
+        assert_eq!(reg.scrims.len(), 1, "scrims must survive a click that ends before ScrimIdle");
+        assert_eq!(reg.press.scrims, None);
+
+        // When ScrimIdle finally fires with button up, scrims are destroyed cleanly.
+        let _ = reg.scrim_park(3);
+        assert!(reg.scrims.is_empty());
     }
 }
