@@ -5,8 +5,8 @@
 //! Smart-warm hybrid daemon:
 //! - Stays warm between invocations for ~15–25 ms reopen.
 //! - Destroys the layer surface immediately when hidden (zero compositor cost).
-//! - Exits cleanly after `launchpad_idle_exit_secs` (default 300 s = 5 min) so
-//!   idle RAM / VRAM drops to 0 MB.
+//! - Exits after `launchpad_idle_exit_secs` hidden. By default only machines
+//!   with 8 GiB of RAM or less do, after 5 minutes; the others keep it ready.
 //!
 //! CLI:
 //!   lume-launchpad            run daemon (hidden)
@@ -67,9 +67,8 @@ use cosmic::iced::platform_specific::shell::commands::motion::{
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{column, pin, row, stack};
 use cosmic::iced::{
-    self, Alignment, Background, Border, Color, Event, Gradient, Length, Limits,
-    Padding, Point, Radians, Rectangle, Shadow, Size, Subscription, Vector, event, keyboard, mouse,
-    window,
+    self, Alignment, Border, Color, Event, Length, Limits, Padding, Point, Rectangle,
+    Shadow, Size, Subscription, Vector, event, keyboard, mouse, window,
 };
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::{Application, Element, executor};
@@ -85,7 +84,7 @@ use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
 use motion::{CLOSE_TIMEOUT, ENTRANCE_ZOOM, Entrance, FolderMotion};
 use pager::{Chevron, DragPayload, DragState, DropIntent, EdgeDir, PageDots, Pager};
-use stage::{EntranceLayer, LayerKind, Page, PageStrip};
+use stage::{EntranceLayer, LayerKind, Page, PageStrip, Veil, VeilPaint};
 use tile::{ICON_RADIUS, Role, Tile, TileGeometry, TilePaint};
 
 const NAMESPACE: &str = "lume_launchpad";
@@ -185,7 +184,7 @@ impl Look {
     }
 
     /// What lies over the blur. Opaque without it.
-    fn veil(&self) -> Background {
+    fn veil(&self) -> VeilPaint {
         let (top, middle, bottom) = match (self.is_glass(), self.dark) {
             (true, dark) => {
                 let tint = if dark { Color::from_rgb8(14, 17, 24) } else { Color::from_rgb8(235, 239, 247) };
@@ -202,12 +201,7 @@ impl Look {
                 (top, mix(top, bottom), bottom)
             }
         };
-        Background::Gradient(Gradient::Linear(
-            cosmic::iced::gradient::Linear::new(Radians(std::f32::consts::PI))
-                .add_stop(0.0, top)
-                .add_stop(0.5, middle)
-                .add_stop(1.0, bottom),
-        ))
+        VeilPaint { top, middle, bottom }
     }
 
     /// How a tile lights up. `picture`: its icon is an opaque picture, which
@@ -347,8 +341,9 @@ pub enum Message {
     Key(keyboard::Key, keyboard::Modifiers, event::Status),
     PointerMoved(Point),
     PointerReleased(mouse::Button),
-    WindowResized(Size),
-    WindowRescaled(f32),
+    /// The surface has this size, and the view was made for another.
+    Surface(Size),
+    WindowRescaled(window::Id, f32),
     TilePress { page: usize, index: usize },
     SearchTileActivate(usize),
     OpenAppContextMenu { app_id: String, in_folder: Option<String> },
@@ -394,6 +389,10 @@ struct Launchpad {
     // Domain state
     config: LaunchpadConfig,
     store: LaunchpadStore,
+    /// The pages as they were arranged, while `store` has them split to fit a
+    /// smaller display. This is what is saved, or every visit to a small
+    /// display would break the pages up for good.
+    arranged: Option<Vec<Vec<LaunchpadItem>>>,
     sort_mode: LaunchpadSortMode,
     cached_pages: Vec<Vec<LaunchpadItem>>,
     all_apps: Vec<AppRow>,
@@ -403,7 +402,12 @@ struct Launchpad {
     dock_favorites: Vec<String>,
 
     // Geometry & visuals
+    /// What the view is made for. A guess until the surface has told its size.
     monitor: MonitorGeometry,
+    /// The size the surface told, and the scale the compositor gave it.
+    surface: Option<Size>,
+    surface_scale: Option<f32>,
+    monitors: Vec<MonitorGeometry>,
     metrics: GridMetrics,
     look: Look,
     icons: IconCache,
@@ -446,8 +450,10 @@ impl Application for Launchpad {
         let config = LaunchpadConfig::read();
         let store = LaunchpadStore::load();
         let sort_mode = store.sort_mode;
-        let monitor = backend::focused_monitor();
+        let monitors = backend::monitors();
+        let monitor = monitors[0];
         lume_ui::scroll::set_display_scale(monitor.scale);
+        motion::set_refresh(monitor.hz);
         let metrics = GridMetrics::compute(monitor.width, monitor.height, monitor.scale, config.density);
         let look = Look::read(&config);
         let animations_enabled = lume_ui::anim::shell_animations();
@@ -463,6 +469,7 @@ impl Application for Launchpad {
             search_req_id: 0,
             config,
             store,
+            arranged: None,
             sort_mode,
             cached_pages: vec![Vec::new()],
             all_apps: Vec::new(),
@@ -471,6 +478,9 @@ impl Application for Launchpad {
             query: String::new(),
             dock_favorites: dock::favorites(),
             monitor,
+            surface: None,
+            surface_scale: None,
+            monitors,
             metrics,
             look,
             icons: IconCache::default(),
@@ -511,7 +521,7 @@ impl Application for Launchpad {
             lume_ui::theme::subscription().map(|_| Message::ThemeChanged),
             Subscription::run(backend::ipc_server),
             Subscription::run(backend::worker),
-            event::listen_with(|event, status, _id| match event {
+            event::listen_with(|event, status, id| match event {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     Some(Message::Key(key, modifiers, status))
                 }
@@ -531,9 +541,8 @@ impl Application for Launchpad {
                     }
                 }
                 Event::Mouse(mouse::Event::Pinched { delta }) => Some(Message::Pinch(delta)),
-                Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
                 Event::Window(window::Event::Rescaled(scale)) => {
-                    Some(Message::WindowRescaled(scale))
+                    Some(Message::WindowRescaled(id, scale))
                 }
                 _ => None,
             }),
@@ -560,7 +569,7 @@ impl Application for Launchpad {
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
         Some(cosmic::iced::theme::Style {
-            background_color: Color::TRANSPARENT,
+            background_color: if self.clears_to_veil() { self.look.veil().ground() } else { Color::TRANSPARENT },
             text_color: self.look.fg,
             icon_color: self.look.fg,
         })
@@ -614,13 +623,7 @@ impl Application for Launchpad {
                     for a in &self.all_apps {
                         self.by_id.insert(a.app_id().to_string(), a.clone());
                     }
-                    let live_ids: Vec<String> =
-                        self.all_apps.iter().map(|a| a.app_id().to_string()).collect();
-                    let cap = self.metrics.capacity();
-                    if self.store.reconcile(&live_ids, cap) {
-                        let _ = self.store.save();
-                    }
-                    self.rebuild_pages();
+                    self.fit_pages();
                     self.sync_open_folder_from_store();
                     self.pager.clamp_to(self.cached_pages.len(), self.page_stride());
                     return Self::decode_missing_icons(&mut self.icons, &self.all_apps);
@@ -685,7 +688,7 @@ impl Application for Launchpad {
                 if self.sort_mode != mode {
                     self.sort_mode = mode;
                     self.store.sort_mode = mode;
-                    let _ = self.store.save();
+                    self.save_settings();
                     self.rebuild_pages();
                     self.dismiss_folder();
                     self.context_menu = None;
@@ -738,20 +741,12 @@ impl Application for Launchpad {
                 Task::none()
             }
 
-            Message::WindowResized(size) => {
-                if size.width > 100.0 && size.height > 100.0 {
-                    self.monitor.width = size.width;
-                    self.monitor.height = size.height;
-                    self.recompute_grid();
-                }
-                Task::none()
-            }
+            Message::Surface(size) => self.fit_surface(size),
 
-            Message::WindowRescaled(scale) => {
-                if scale.is_finite() && scale > 0.1 {
-                    self.monitor.scale = scale;
-                    lume_ui::scroll::set_display_scale(scale);
-                    self.recompute_grid();
+            Message::WindowRescaled(id, scale) => {
+                if Some(id) == self.window && scale.is_finite() && scale > 0.1 {
+                    self.surface_scale = Some(scale);
+                    self.set_monitor(MonitorGeometry { scale, ..self.monitor });
                 }
                 Task::none()
             }
@@ -804,7 +799,7 @@ impl Application for Launchpad {
                     let target_page = self.pager.page();
                     let cap = self.metrics.capacity();
                     if self.store.eject_from_folder(&folder_id, &app_id, Some(target_page), cap) {
-                        let _ = self.store.save();
+                        self.save_pages();
                         self.rebuild_pages();
                         self.sync_open_folder_from_store();
                     }
@@ -861,7 +856,7 @@ impl Application for Launchpad {
                     self.rebuild_pages();
                     self.pager.clamp_to(self.cached_pages.len(), self.page_stride());
                     if changed {
-                        let _ = self.store.save();
+                        self.save_pages();
                     }
                 } else if let DragPayload::FolderApp { folder_id, app_id, .. } = drag.payload {
                     // Dropped outside the folder modal -> immediate eject even before dwell.
@@ -870,7 +865,7 @@ impl Application for Launchpad {
                         let target_page = self.pager.page();
                         let cap = self.metrics.capacity();
                         if self.store.eject_from_folder(&folder_id, &app_id, Some(target_page), cap) {
-                            let _ = self.store.save();
+                            self.save_pages();
                             self.rebuild_pages();
                             self.sync_open_folder_from_store();
                         }
@@ -1043,7 +1038,7 @@ impl Application for Launchpad {
                         let page = self.pager.page();
                         let cap = self.metrics.capacity();
                         if self.store.eject_from_folder(&folder_id, &app_id, Some(page), cap) {
-                            let _ = self.store.save();
+                            self.save_pages();
                             self.rebuild_pages();
                             self.sync_open_folder_from_store();
                         }
@@ -1051,7 +1046,7 @@ impl Application for Launchpad {
                     }
                     ContextAction::HideApp(id) => {
                         if self.store.hide_app(&id) {
-                            let _ = self.store.save();
+                            self.save_pages();
                             self.rebuild_pages();
                             self.sync_open_folder_from_store();
                             self.pager.clamp_to(self.cached_pages.len(), self.page_stride());
@@ -1100,7 +1095,6 @@ impl Application for Launchpad {
                     let trimmed = f.name_draft.trim().to_string();
                     if !trimmed.is_empty() && !f.read_only {
                         if self.store.rename_folder(&f.folder_id, &trimmed) {
-                            let _ = self.store.save();
                             renamed = true;
                         }
                         f.name = trimmed;
@@ -1108,6 +1102,7 @@ impl Application for Launchpad {
                     f.editing_name = false;
                 }
                 if renamed {
+                    self.save_pages();
                     self.rebuild_pages();
                 }
                 Task::none()
@@ -1182,13 +1177,13 @@ impl Application for Launchpad {
                     let trimmed = f.name_draft.trim().to_string();
                     if !trimmed.is_empty() && !f.read_only {
                         if self.store.rename_folder(&f.folder_id, &trimmed) {
-                            let _ = self.store.save();
                             renamed = true;
                         }
                         f.name = trimmed;
                     }
                 }
                 if renamed {
+                    self.save_pages();
                     self.rebuild_pages();
                 }
                 self.dismiss_folder();
@@ -1232,7 +1227,7 @@ impl Application for Launchpad {
             Message::UnhideApp(id) => {
                 let cap = self.metrics.capacity();
                 if self.store.unhide_app(&id, cap) {
-                    let _ = self.store.save();
+                    self.save_pages();
                     self.rebuild_pages();
                     if self.store.hidden.is_empty() {
                         self.show_hidden_sheet = false;
@@ -1313,7 +1308,7 @@ impl Application for Launchpad {
                     let page = self.pager.page();
                     let cap = self.metrics.capacity();
                     if self.store.eject_from_folder(&folder_id, &app_id, Some(page), cap) {
-                        let _ = self.store.save();
+                        self.save_pages();
                         self.rebuild_pages();
                         self.sync_open_folder_from_store();
                     }
@@ -1342,16 +1337,7 @@ impl Application for Launchpad {
 
         // 1. The glass: a veil over what the compositor blurs behind the whole
         //    surface. Clicking empty space dismisses Launchpad.
-        let veil = look.veil();
-        let glass = container(widget::Space::new())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(veil),
-                ..Default::default()
-            })));
-
-        let backdrop = mouse_area(glass)
+        let backdrop = mouse_area(Veil::new(look.veil(), self.clears_to_veil()))
             .on_press(if self.context_menu.is_some() {
                 Message::CloseContextMenu
             } else if self.info_app_id.is_some() {
@@ -1465,7 +1451,8 @@ impl Application for Launchpad {
         // The veil fades in edge to edge while the tiles spread into
         // place over it. Both layers are pass-throughs at rest.
         let bg_layer = EntranceLayer::new(backdrop, Rc::clone(&self.entrance), LayerKind::Glass);
-        let fg_layer = EntranceLayer::new(fg_layers, Rc::clone(&self.entrance), LayerKind::Content);
+        let fg_layer = EntranceLayer::new(fg_layers, Rc::clone(&self.entrance), LayerKind::Content)
+            .laid_out_for(self.surface);
 
         stack![bg_layer, fg_layer]
             .width(Length::Fill)
@@ -1521,6 +1508,47 @@ impl Launchpad {
         self.cached_pages = next;
     }
 
+    /// Splits the pages the display is too small for, and puts them back
+    /// together where they fit again. What is saved is what changed in them:
+    /// apps that came and went, not the display they were seen on.
+    fn fit_pages(&mut self) {
+        let cap = self.metrics.capacity();
+        if let Some(arranged) = self.arranged.take() {
+            self.store.pages = arranged;
+        }
+        if !self.all_apps.is_empty() {
+            let live_ids: Vec<String> =
+                self.all_apps.iter().map(|a| a.app_id().to_string()).collect();
+            let roomy = self.store.pages.iter().map(Vec::len).max().unwrap_or(0).max(cap);
+            if self.store.reconcile(&live_ids, roomy) {
+                self.save_pages();
+            }
+        }
+        if self.store.pages.iter().any(|page| page.len() > cap) {
+            let split = self.store.pages.iter().flat_map(|page| page.chunks(cap).map(<[_]>::to_vec)).collect();
+            self.arranged = Some(std::mem::replace(&mut self.store.pages, split));
+        }
+        self.rebuild_pages();
+    }
+
+    /// Saves the pages as they are in `store`: from here on that is how they
+    /// are arranged.
+    fn save_pages(&mut self) {
+        self.arranged = None;
+        let _ = self.store.save();
+    }
+
+    /// Saves what is not about the pages.
+    fn save_settings(&mut self) {
+        let Some(arranged) = self.arranged.as_mut() else {
+            let _ = self.store.save();
+            return;
+        };
+        std::mem::swap(arranged, &mut self.store.pages);
+        let _ = self.store.save();
+        std::mem::swap(arranged, &mut self.store.pages);
+    }
+
     fn recompute_grid(&mut self) {
         let next_metrics = GridMetrics::compute(
             self.monitor.width,
@@ -1532,20 +1560,71 @@ impl Launchpad {
             return;
         }
         self.metrics = next_metrics;
-        if !self.all_apps.is_empty() {
-            let live_ids: Vec<String> =
-                self.all_apps.iter().map(|a| a.app_id().to_string()).collect();
-            if self.store.reconcile(&live_ids, self.metrics.capacity()) {
-                let _ = self.store.save();
-            }
-        }
-        self.rebuild_pages();
+        self.fit_pages();
         self.pager.clamp_to(self.cached_pages.len(), self.page_stride());
+    }
+
+    /// Makes the grid, the pages and the pager for `monitor`.
+    fn set_monitor(&mut self, monitor: MonitorGeometry) {
+        let stride = self.page_stride();
+        self.monitor = monitor;
+        lume_ui::scroll::set_display_scale(monitor.scale);
+        motion::set_refresh(monitor.hz);
+        self.pager.restride(stride, self.page_stride());
+        self.recompute_grid();
+    }
+
+    /// The surface has this size: on another display than was guessed, or the
+    /// display it is on has changed.
+    fn fit_surface(&mut self, size: Size) -> Task<Message> {
+        let is_new = self.surface.replace(size).is_none();
+        let Size { width, height } = size;
+        if self.monitor.width == width && self.monitor.height == height {
+            return Task::none();
+        }
+        let here = |all: &[MonitorGeometry]| all.iter().copied().find(|m| m.is(width, height));
+        let found = here(&self.monitors).or_else(|| {
+            self.monitors = backend::monitors();
+            here(&self.monitors)
+        });
+        let known = found.unwrap_or(self.monitor);
+        let moved = !self.monitor.is(width, height);
+        self.set_monitor(MonitorGeometry {
+            width,
+            height,
+            scale: self.surface_scale.unwrap_or(known.scale),
+            hz: known.hz,
+        });
+        if !moved {
+            return Task::none();
+        }
+        // Where they were on the other grid means nothing on this one.
+        self.drag = None;
+        self.context_menu = None;
+        match self.window {
+            // Nothing of it was shown yet: it grows around its real center.
+            Some(id) if is_new && self.entrance.by_compositor() && !self.entrance.is_closing() => self.enter(id),
+            _ => Task::none(),
+        }
+    }
+
+    /// Whether the surface is cleared with the veil's own color, instead of
+    /// having it drawn over nothing.
+    fn clears_to_veil(&self) -> bool {
+        self.window.is_some() && !self.entrance.fades()
+    }
+
+    /// The compositor brings the surface in, from its first frame on.
+    fn enter(&self, id: window::Id) -> Task<Message> {
+        let (shown, away) = self.surface_looks();
+        let entrance = Motion::to(shown).from(away).over(Entrance::OPEN_TIME, Curve::Spring).with_frame();
+        surface::surface_motion(id, entrance).discard()
     }
 
     fn reload_state(&mut self) -> Task<Message> {
         self.config = LaunchpadConfig::read();
         self.store = LaunchpadStore::load();
+        self.arranged = None;
         self.sort_mode = self.store.sort_mode;
         self.animations_enabled = lume_ui::anim::shell_animations();
         self.look = Look::read(&self.config);
@@ -1619,24 +1698,21 @@ impl Launchpad {
         // Cancel any pending idle exit.
         self.hide_epoch = self.hide_epoch.wrapping_add(1);
 
-        // Still fading out on this very monitor: turn around from there, as
-        // it was, instead of blinking through a new surface.
+        // Still fading out: turn around from there, as it was, instead of
+        // blinking through a new surface.
         if let Some(id) = self.window {
-            let here = backend::focused_monitor();
-            if (here.width - self.monitor.width).abs() < 1.0 && (here.height - self.monitor.height).abs() < 1.0 {
-                self.entrance.revive();
-                let back = if self.entrance.by_compositor() {
-                    let (shown, _) = self.surface_looks();
-                    surface::surface_motion(id, Motion::to(shown).over(Entrance::OPEN_TIME, Curve::Spring)).discard()
-                } else {
-                    Task::none()
-                };
-                return Task::batch([
-                    back,
-                    set_input_zone(id, None),
-                    set_keyboard_interactivity(id, KeyboardInteractivity::Exclusive),
-                ]);
-            }
+            self.entrance.revive();
+            let back = if self.entrance.by_compositor() {
+                let (shown, _) = self.surface_looks();
+                surface::surface_motion(id, Motion::to(shown).over(Entrance::OPEN_TIME, Curve::Spring)).discard()
+            } else {
+                Task::none()
+            };
+            return Task::batch([
+                back,
+                set_input_zone(id, None),
+                set_keyboard_interactivity(id, KeyboardInteractivity::Exclusive),
+            ]);
         }
 
         // Reload live config, theme, font scale, dock pins, and monitor geometry.
@@ -1648,9 +1724,11 @@ impl Launchpad {
             lume_ui::text::set_scale(scale);
             cosmic::font::set_text_scale(scale * 13.0 / 14.0);
         }
-        self.monitor = backend::focused_monitor();
-        lume_ui::scroll::set_display_scale(self.monitor.scale);
-        self.recompute_grid();
+        // Where it will most likely open. The surface has the last word.
+        self.monitors = backend::monitors();
+        self.surface = None;
+        self.surface_scale = None;
+        self.set_monitor(self.monitors[0]);
 
         // Avoid redundant full-catalog IPC round-trips on warm reopen (sync at
         // most once per 30 s unless catalog is empty or explicitly reloaded).
@@ -1681,13 +1759,6 @@ impl Launchpad {
         self.pager.clamp_to(self.cached_pages.len(), self.page_stride());
         self.selected = Some((self.pager.page(), 0));
 
-        // If a previous surface was still fading out, destroy it cleanly first.
-        let prev_cleanup = self
-            .window
-            .take()
-            .map(destroy_layer_surface)
-            .unwrap_or_else(Task::none);
-
         let id = window::Id::unique();
         self.window = Some(id);
         let big = Limits::NONE
@@ -1710,14 +1781,8 @@ impl Launchpad {
             ..Default::default()
         });
         let glass = set_blur_region(id, self.glass_region()).discard();
-        let entrance = if by_compositor {
-            let (shown, away) = self.surface_looks();
-            let entrance = Motion::to(shown).from(away).over(Entrance::OPEN_TIME, Curve::Spring).with_frame();
-            surface::surface_motion(id, entrance).discard()
-        } else {
-            Task::none()
-        };
-        Task::batch([entrance, prev_cleanup.chain(surface_task).chain(glass)])
+        let entrance = if by_compositor { self.enter(id) } else { Task::none() };
+        Task::batch([entrance, surface_task.chain(glass)])
     }
 
     /// The whole surface at rest, and where it comes from and goes to.

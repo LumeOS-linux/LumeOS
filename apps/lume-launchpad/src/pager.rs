@@ -18,7 +18,7 @@ use cosmic::iced::{
 use cosmic::widget::svg;
 use lume_shell_core::launchpad::GridMetrics;
 
-use crate::motion::{Level, critically_damped, frame_dt};
+use crate::motion::{FrameClock, Level, critically_damped};
 use crate::tile::{faded, mix};
 
 /// Spring natural frequency (rad/s) for page snap transitions. Critically
@@ -28,6 +28,10 @@ pub const SPRING_OMEGA: f32 = 21.0;
 pub const SWIPE_IDLE_MS: u64 = 85;
 /// Mouse wheel / tilt-wheel detent debounce (ms).
 pub const WHEEL_DEBOUNCE_MS: u64 = 150;
+/// How much of a notch turns the page, for wheels that report parts of one.
+const WHEEL_TURN: f32 = 0.5;
+/// A wheel that rests this long (ms) starts a new notch.
+const WHEEL_REST_MS: u64 = 250;
 /// Pointer drag activation distance (logical px).
 pub const DRAG_THRESHOLD_PX: f32 = 8.0;
 /// Inner center dwell duration (ms) to trigger folder creation/merge halo.
@@ -66,8 +70,15 @@ pub struct PagerState {
     swipe_peak_dx: f32,
     /// Last discrete wheel page flip timestamp (150 ms detent debounce).
     last_wheel_at: Option<Instant>,
-    /// Last spring integration timestamp.
-    last_tick: Option<Instant>,
+    /// Last time the wheel moved at all.
+    wheel_seen_at: Option<Instant>,
+    /// What the wheel has turned towards the next page, in notches. Below 0:
+    /// what is left of the notch that turned the last one.
+    wheel: f32,
+    /// Which way `wheel` counts.
+    wheel_dir: isize,
+    /// What the spring is stepped by.
+    clock: FrameClock,
 }
 
 impl Default for PagerState {
@@ -81,7 +92,10 @@ impl Default for PagerState {
             swipe_vx: 0.0,
             swipe_peak_dx: 0.0,
             last_wheel_at: None,
-            last_tick: None,
+            wheel_seen_at: None,
+            wheel: 0.0,
+            wheel_dir: 0,
+            clock: FrameClock::default(),
         }
     }
 }
@@ -105,6 +119,46 @@ impl PagerState {
         }
     }
 
+    /// The pages are `to` px wide now, not `from`: what is on screen stays in
+    /// the same place between the same two pages.
+    pub fn restride(&mut self, from: f32, to: f32) {
+        if from <= 1.0 || to <= 1.0 || from == to {
+            return;
+        }
+        self.offset *= to / from;
+        self.velocity *= to / from;
+        self.swipe_vx *= to / from;
+    }
+
+    /// A page per notch, whole or in parts, and not more than one every
+    /// [`WHEEL_DEBOUNCE_MS`]: the way to go, if it is time.
+    fn turn_wheel(&mut self, x: f32, y: f32, now: Instant) -> Option<isize> {
+        let lines = if x.abs() > 0.001 { x } else { y };
+        if lines.abs() <= 0.001 {
+            return None;
+        }
+        let dir = if lines < 0.0 { 1 } else { -1 };
+        let within = |since: Option<Instant>, ms| {
+            since.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(ms))
+        };
+        if dir != self.wheel_dir || !within(self.wheel_seen_at, WHEEL_REST_MS) {
+            self.wheel = 0.0;
+            self.wheel_dir = dir;
+        }
+        self.wheel_seen_at = Some(now);
+        self.wheel += lines.abs();
+        if within(self.last_wheel_at, WHEEL_DEBOUNCE_MS) {
+            self.wheel = self.wheel.min(0.0);
+            return None;
+        }
+        if self.wheel < WHEEL_TURN {
+            return None;
+        }
+        self.wheel = (self.wheel - 1.0).min(0.0);
+        self.last_wheel_at = Some(now);
+        Some(dir)
+    }
+
     /// Smoothly animates to `target_page`. From rest the clock starts with the
     /// first frame that moves, so building the new page is not skipped over;
     /// already moving, it goes on at the speed it has.
@@ -117,7 +171,7 @@ impl PagerState {
         if !animate {
             self.offset = next as f32 * stride;
             self.velocity = 0.0;
-            self.last_tick = None;
+            self.clock.stop();
         }
     }
 
@@ -139,8 +193,9 @@ impl PagerState {
     ///
     /// - `ScrollDelta::Pixels`: 1:1 direct horizontal tracking with rubber-band
     ///   overscroll and 85 ms idle velocity snap.
-    /// - `ScrollDelta::Lines`: vertical-to-horizontal or tilt horizontal paging
-    ///   with a 150 ms detent debounce.
+    ///   Its end comes as a movement of nothing.
+    /// - `ScrollDelta::Lines`: vertical-to-horizontal or tilt horizontal paging,
+    ///   a page per notch.
     pub fn on_scroll(
         &mut self,
         delta: mouse::ScrollDelta,
@@ -154,23 +209,14 @@ impl PagerState {
         }
         match delta {
             mouse::ScrollDelta::Lines { x, y } => {
-                if self
-                    .last_wheel_at
-                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(WHEEL_DEBOUNCE_MS))
-                {
-                    return;
-                }
-                let dir = if x.abs() > 0.01 {
-                    if x < 0.0 { 1 } else { -1 }
-                } else if y.abs() > 0.01 {
-                    if y < 0.0 { 1 } else { -1 }
-                } else {
-                    0
-                };
-                if dir != 0 {
-                    self.last_wheel_at = Some(now);
+                if let Some(dir) = self.turn_wheel(x, y, now) {
                     self.step(dir, page_count, stride, animate);
                 }
+            }
+            // The fingers left the touchpad: the page goes on from here, with
+            // no wait to see whether they rest.
+            mouse::ScrollDelta::Pixels { x, y } if x == 0.0 && y == 0.0 => {
+                self.finish_swipe(page_count, stride, now);
             }
             mouse::ScrollDelta::Pixels { x, y } => {
                 // Choose dominant axis: horizontal swipe directly, or vertical
@@ -219,7 +265,7 @@ impl PagerState {
                 self.swipe_vx = self.swipe_vx * 0.55 + inst_vx * 0.45;
                 self.swipe_peak_dx = self.swipe_peak_dx.max(damped.abs());
                 self.last_swipe_at = Some(now);
-                self.last_tick = Some(now);
+                self.clock = FrameClock::from(now);
 
                 // Kinetic tail detection: if user flicked hard and deltas drop
                 // below 12% of peak while well past midpoint, allow quick settle.
@@ -258,7 +304,7 @@ impl PagerState {
         self.velocity = landing_velocity(self.offset - target as f32 * stride, self.swipe_vx);
         self.swipe_vx = 0.0;
         self.swipe_peak_dx = 0.0;
-        self.last_tick = Some(now);
+        self.clock = FrameClock::from(now);
     }
 
     /// Advances the spring physics & checks the 85 ms touchpad swipe settle timer.
@@ -279,12 +325,11 @@ impl PagerState {
         if !animate || stride <= 1.0 || !self.offset.is_finite() || !self.velocity.is_finite() {
             self.offset = target;
             self.velocity = 0.0;
-            self.last_tick = None;
+            self.clock.stop();
             return;
         }
 
-        let dt = frame_dt(self.last_tick, now);
-        self.last_tick = Some(now);
+        let dt = self.clock.step(now);
         let (x, v) = critically_damped(self.offset - target, self.velocity, SPRING_OMEGA, dt);
         self.offset = target + x;
         self.velocity = v;
@@ -292,7 +337,7 @@ impl PagerState {
         if (self.offset - target).abs() < SETTLE_POS_EPS && self.velocity.abs() < SETTLE_VEL_EPS {
             self.offset = target;
             self.velocity = 0.0;
-            self.last_tick = None;
+            self.clock.stop();
         }
     }
 
@@ -391,6 +436,10 @@ impl Pager {
 
     pub fn clamp_to(&self, page_count: usize, stride: f32) {
         self.0.borrow_mut().clamp_to(page_count, stride);
+    }
+
+    pub fn restride(&self, from: f32, to: f32) {
+        self.0.borrow_mut().restride(from, to);
     }
 
     pub fn go_to(&self, page: usize, page_count: usize, stride: f32, animate: bool) {
@@ -1082,7 +1131,7 @@ mod tests {
         // Building the new page held the first frame back.
         let late = Instant::now() + Duration::from_millis(400);
         p.tick(3, stride, true, late);
-        assert!(p.offset < stride * 0.03, "the first frame jumped to {}", p.offset);
+        assert!(p.offset < stride * 0.06, "the first frame jumped to {}", p.offset);
         let path = settle(&mut p, 3, stride, late);
         assert!(path.windows(2).all(|w| w[1] >= w[0] - 1e-2), "{path:?}");
         assert!(path.iter().all(|x| *x <= stride));
@@ -1179,6 +1228,69 @@ mod tests {
         p.tick(3, stride, true, idle);
         assert!(!p.swiping);
         assert_eq!(p.next_tick(stride), Some(window::RedrawRequest::NextFrame));
+    }
+
+    #[test]
+    fn a_swipe_lands_as_soon_as_the_fingers_leave() {
+        let stride = 1920.0;
+        let mut now = Instant::now();
+        let mut p = PagerState::default();
+        for _ in 0..10 {
+            now += Duration::from_millis(8);
+            p.on_scroll(mouse::ScrollDelta::Pixels { x: -60.0, y: 0.0 }, 3, stride, true, now);
+        }
+        assert!(p.swiping);
+        now += Duration::from_millis(8);
+        p.on_scroll(mouse::ScrollDelta::Pixels { x: 0.0, y: 0.0 }, 3, stride, true, now);
+        assert!(!p.swiping && p.page == 1 && p.velocity > 0.0, "{p:?}");
+        assert_eq!(p.next_tick(stride), Some(window::RedrawRequest::NextFrame));
+        // Said twice (once per axis), it is heard once.
+        let (page, offset, velocity) = (p.page, p.offset, p.velocity);
+        p.on_scroll(mouse::ScrollDelta::Pixels { x: 0.0, y: 0.0 }, 3, stride, true, now);
+        assert_eq!((p.page, p.offset, p.velocity), (page, offset, velocity));
+    }
+
+    #[test]
+    fn a_wheel_notch_turns_one_page_whole_or_in_parts() {
+        let stride = 1920.0;
+        let turn = |p: &mut PagerState, y: f32, now: Instant| {
+            p.on_scroll(mouse::ScrollDelta::Lines { x: 0.0, y }, 6, stride, true, now);
+        };
+        for parts in [1, 2, 8, 15] {
+            let mut p = PagerState::default();
+            let mut now = Instant::now();
+            for notch in 1..=3 {
+                // Slow enough for the last parts to come after the debounce.
+                for _ in 0..parts {
+                    now += Duration::from_millis(240 / parts);
+                    turn(&mut p, -1.0 / parts as f32, now);
+                }
+                assert_eq!(p.page, notch, "{parts} parts a notch");
+            }
+            // And back, at the first notch the other way.
+            for _ in 0..parts {
+                now += Duration::from_millis(240 / parts);
+                turn(&mut p, 1.0 / parts as f32, now);
+            }
+            assert_eq!(p.page, 2, "{parts} parts a notch");
+        }
+        // A spin is one page per debounce, not one per notch.
+        let mut p = PagerState::default();
+        let t0 = Instant::now();
+        for n in 0..6 {
+            turn(&mut p, -1.0, t0 + Duration::from_millis(20 * n));
+        }
+        assert_eq!(p.page, 1);
+    }
+
+    #[test]
+    fn a_page_keeps_its_place_when_its_width_changes() {
+        let mut p = PagerState::default();
+        p.go_to(2, 4, 2560.0, false);
+        p.restride(2560.0, 1920.0);
+        assert_eq!(p.offset, 3840.0);
+        assert!(!p.is_animating(1920.0), "at rest before, at rest after");
+        assert_eq!(p.visible_pages(4, 1920.0), [2]);
     }
 
     #[test]

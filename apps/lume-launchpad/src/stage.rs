@@ -42,13 +42,25 @@ pub struct EntranceLayer<'a> {
     content: Element<'a, Message>,
     entrance: Rc<Entrance>,
     kind: LayerKind,
+    laid_out_for: Option<Option<Size>>,
 }
 
 impl<'a> EntranceLayer<'a> {
     pub fn new(content: impl Into<Element<'a, Message>>, entrance: Rc<Entrance>, kind: LayerKind) -> Self {
-        Self { content: content.into(), entrance, kind }
+        Self { content: content.into(), entrance, kind, laid_out_for: None }
+    }
+
+    /// The surface this view was made for, if its size is known at all. On any
+    /// other the app is told before the frame is drawn, and makes the view
+    /// again: not one frame shows the grid of another display.
+    pub fn laid_out_for(mut self, surface: Option<Size>) -> Self {
+        self.laid_out_for = Some(surface);
+        self
     }
 }
+
+/// Parked surfaces are 1 x 1, and one not configured yet has no size.
+const LEAST_SURFACE: f32 = 100.0;
 
 impl Widget<Message, cosmic::Theme, cosmic::Renderer> for EntranceLayer<'_> {
     fn tag(&self) -> tree::Tag {
@@ -102,6 +114,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for EntranceLayer<'_> {
     ) {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             if self.kind == LayerKind::Content {
+                let size = layout.bounds().size();
+                if self.laid_out_for.is_some_and(|known| known != Some(size))
+                    && size.width > LEAST_SURFACE
+                    && size.height > LEAST_SURFACE
+                {
+                    shell.publish(Message::Surface(size));
+                }
                 if self.entrance.tick(*now) {
                     shell.request_redraw();
                 }
@@ -163,6 +182,142 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for EntranceLayer<'_> {
 impl<'a> From<EntranceLayer<'a>> for Element<'a, Message> {
     fn from(layer: EntranceLayer<'a>) -> Self {
         Element::new(layer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The veil
+// ---------------------------------------------------------------------------
+
+/// The veil's colors, top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VeilPaint {
+    pub top: Color,
+    pub middle: Color,
+    pub bottom: Color,
+}
+
+impl VeilPaint {
+    /// The middle, the way a surface is cleared: its color times its alpha.
+    pub fn ground(&self) -> Color {
+        let Color { r, g, b, a } = self.middle;
+        Color { r: r * a, g: g * a, b: b * a, a }
+    }
+
+    /// What over the middle gives `edge`, whose color is the middle's unless
+    /// both are opaque.
+    fn over_middle(&self, edge: Color) -> Color {
+        let rest = 1.0 - self.middle.a;
+        Color { a: if rest > 0.001 { ((edge.a - self.middle.a) / rest).clamp(0.0, 1.0) } else { 1.0 }, ..edge }
+    }
+
+    /// `part` of the way from the middle to `edge`.
+    fn towards(&self, edge: Color, part: f32) -> Color {
+        let mix = |m: f32, e: f32| m + (e - m) * part;
+        let m = self.middle;
+        Color { r: mix(m.r, edge.r), g: mix(m.g, edge.g), b: mix(m.b, edge.b), a: mix(m.a, edge.a) }
+    }
+
+    /// How many shades an 8-bit surface has between the middle and `edge`.
+    fn shades(&self, edge: Color) -> u32 {
+        let m = self.middle;
+        let apart = [
+            edge.r * edge.a - m.r * m.a,
+            edge.g * edge.a - m.g * m.a,
+            edge.b * edge.a - m.b * m.a,
+            edge.a - m.a,
+        ];
+        (apart.into_iter().fold(0.0f32, |most, by| most.max(by.abs())) * 255.0).round() as u32
+    }
+}
+
+/// The veil over the blur, edge to edge: a little denser towards the top and
+/// the bottom.
+///
+/// It is the one thing as big as the screen and lies under every frame of a
+/// slide or a hover, so how it is drawn is most of what a frame costs. Its
+/// plain part is free as the color the surface is cleared with
+/// ([`VeilPaint::ground`]). Between that and its edges there are some fifteen
+/// shades an 8-bit surface can hold: a strip of each is the same picture as a
+/// gradient, and a surface of plain strips stays compressed in the GPU's
+/// memory, where one shaded pixel by pixel does not (2.5 ms a frame at 4K on
+/// an integrated GPU, against 0.6).
+pub struct Veil {
+    paint: VeilPaint,
+    on_ground: bool,
+}
+
+impl Veil {
+    /// `on_ground`: the surface is already cleared with its ground.
+    pub fn new(paint: VeilPaint, on_ground: bool) -> Self {
+        Self { paint, on_ground }
+    }
+
+    /// The strips, on whole pixels of a display at `scale`. One shade each,
+    /// next to each other.
+    fn strips(&self, bounds: Rectangle, scale: f32) -> Vec<(Rectangle, Color)> {
+        let paint = &self.paint;
+        let half = bounds.height / 2.0;
+        let snap = |y: f32| (y * scale).round() / scale;
+        let strip = |from: f32, to: f32| {
+            let (from, to) = (snap(from), snap(to));
+            Rectangle { y: from, height: to - from, ..bounds }
+        };
+        let mut strips = Vec::new();
+        let mut middle = (bounds.y, bounds.y + bounds.height);
+        for (edge, y, down) in [(paint.top, bounds.y, 1.0), (paint.bottom, bounds.y + bounds.height, -1.0)] {
+            let shades = paint.shades(edge);
+            // From the edge to where shade `n` gives way to the next one.
+            let end = |n: u32| y + down * half * (1.0 - (n as f32 - 0.5) / shades as f32).max(0.0);
+            let mut from = y;
+            for n in (1..=shades).rev() {
+                let part = n as f32 / shades as f32;
+                let color = if self.on_ground {
+                    let dense = paint.over_middle(edge);
+                    Color { a: dense.a * part, ..dense }
+                } else {
+                    paint.towards(edge, part)
+                };
+                strips.push((strip(from.min(end(n)), from.max(end(n))), color));
+                from = end(n);
+            }
+            if down > 0.0 { middle.0 = from } else { middle.1 = from }
+        }
+        if !self.on_ground {
+            strips.push((strip(middle.0, middle.1), paint.middle));
+        }
+        strips
+    }
+}
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Veil {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        for (bounds, color) in self.strips(layout.bounds(), style.scale_factor as f32) {
+            renderer.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(color));
+        }
+    }
+}
+
+impl From<Veil> for Element<'_, Message> {
+    fn from(veil: Veil) -> Self {
+        Element::new(veil)
     }
 }
 
@@ -774,5 +929,58 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for StagePiece<'_> {
 impl<'a> From<StagePiece<'a>> for Element<'a, Message> {
     fn from(piece: StagePiece<'a>) -> Self {
         Element::new(piece)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `over` blended on `ground`, which is premultiplied.
+    fn blend(ground: Color, over: Color) -> Color {
+        let rest = 1.0 - over.a;
+        Color {
+            r: over.r * over.a + ground.r * rest,
+            g: over.g * over.a + ground.g * rest,
+            b: over.b * over.a + ground.b * rest,
+            a: over.a + ground.a * rest,
+        }
+    }
+
+    #[test]
+    fn the_veil_is_the_gradient_it_stands_for() {
+        let dark = |a: f32| Color { a, ..Color::from_rgb8(14, 17, 24) };
+        let light = |a: f32| Color { a, ..Color::from_rgb8(235, 239, 247) };
+        let solid = |n: u8| Color::from_rgb8(n, n + 4, n + 9);
+        let paints = [
+            VeilPaint { top: dark(0.56), middle: dark(0.5), bottom: dark(0.56) },
+            VeilPaint { top: light(0.68), middle: light(0.62), bottom: light(0.68) },
+            VeilPaint { top: dark(1.0), middle: dark(0.97), bottom: dark(1.0) },
+            VeilPaint { top: solid(16), middle: solid(21), bottom: solid(26) },
+            VeilPaint { top: solid(20), middle: solid(20), bottom: solid(20) },
+        ];
+        for (size, scale) in [((2560.0, 1440.0), 1.5), ((1920.0, 1200.0), 1.0), ((1366.0, 768.0), 1.25)] {
+            let bounds = Rectangle::with_size(Size::from(size));
+            for paint in paints {
+                for on_ground in [true, false] {
+                    let strips = Veil::new(paint, on_ground).strips(bounds, scale);
+                    assert!(strips.len() < 40, "{}", strips.len());
+                    for row in 0..(bounds.height * scale) as u32 {
+                        let y = (row as f32 + 0.5) / scale;
+                        let mut here = strips.iter().filter(|(s, _)| s.y < y && y < s.y + s.height);
+                        let ground = if on_ground { paint.ground() } else { Color::TRANSPARENT };
+                        let seen = here.next().map_or(ground, |(_, color)| blend(ground, *color));
+                        assert!(here.next().is_none(), "two strips at {y}");
+                        // The gradient, at this row.
+                        let part = (y / bounds.height * 2.0 - 1.0).abs();
+                        let meant = paint.towards(if y < bounds.center_y() { paint.top } else { paint.bottom }, part);
+                        let meant = blend(Color::TRANSPARENT, meant);
+                        for (seen, meant) in [(seen.r, meant.r), (seen.g, meant.g), (seen.b, meant.b), (seen.a, meant.a)] {
+                            assert!((seen - meant).abs() < 0.6 / 255.0, "{paint:?} at {y}: {seen} for {meant}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

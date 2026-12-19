@@ -10,6 +10,8 @@ use cosmic::iced::core::renderer::{Headless, Style};
 use cosmic::iced::core::{clipboard, window::RedrawRequest};
 use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
 
+use cosmic::iced::Background;
+
 use super::*;
 
 const W: f32 = 1280.0;
@@ -17,6 +19,9 @@ const H: f32 = 800.0;
 
 struct Bench {
     app: Launchpad,
+    /// The surface the view is on, and its pixels per logical one.
+    size: Size,
+    scale: f32,
     renderer: cosmic::Renderer,
     cache: Cache,
     now: Instant,
@@ -57,12 +62,17 @@ fn icon(n: usize) -> image::Handle {
 
 impl Bench {
     fn new(backend: Option<&str>) -> Self {
+        Self::on(backend, Size::new(W, H), 1.0)
+    }
+
+    fn on(backend: Option<&str>, size: Size, scale: f32) -> Self {
         sandbox();
         let (mut app, _) = Launchpad::init(Core::default(), false);
         app.animations_enabled = true;
-        app.monitor = MonitorGeometry { width: W, height: H, scale: 1.0 };
-        lume_ui::scroll::set_display_scale(1.0);
-        app.metrics = GridMetrics::compute(W, H, 1.0, app.config.density);
+        app.monitor = MonitorGeometry { width: size.width, height: size.height, scale, hz: 120.0 };
+        app.surface = Some(size);
+        lume_ui::scroll::set_display_scale(scale);
+        app.metrics = GridMetrics::compute(size.width, size.height, scale, app.config.density);
         let name = |n: usize| format!("test.app{n}");
         let names = ["Mail", "Visual Studio Code", "Maps", "Music", "Photos", "A Rather Long Name Indeed"];
         app.all_apps = (0..40)
@@ -91,7 +101,7 @@ impl Bench {
         app.entrance = Entrance::open(true);
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), backend);
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
-        Self { app, renderer, cache: Cache::default(), now: Instant::now(), cursor: mouse::Cursor::Unavailable, sent: Vec::new() }
+        Self { app, size, scale, renderer, cache: Cache::default(), now: Instant::now(), cursor: mouse::Cursor::Unavailable, sent: Vec::new() }
     }
 
     /// One event through the view; the messages it sent (already handled by
@@ -101,7 +111,7 @@ impl Bench {
         let id = self.app.window.expect("a window");
         let mut ui = UserInterface::build(
             self.app.view_window(id),
-            Size::new(W, H),
+            self.size,
             std::mem::take(&mut self.cache),
             &mut self.renderer,
         );
@@ -139,12 +149,12 @@ impl Bench {
         let id = self.app.window.expect("a window");
         let mut ui = UserInterface::build(
             self.app.view_window(id),
-            Size::new(W, H),
+            self.size,
             std::mem::take(&mut self.cache),
             &mut self.renderer,
         );
         let ink = self.app.look.fg;
-        let style = Style { icon_color: ink, text_color: ink, scale_factor: 1.0 };
+        let style = Style { icon_color: ink, text_color: ink, scale_factor: self.scale as f64 };
         ui.draw(&mut self.renderer, &cosmic::theme::active(), &style, self.cursor);
         self.cache = ui.into_cache();
     }
@@ -265,6 +275,62 @@ fn a_folder_opens_closes_and_reopens_from_where_it_is() {
     assert!(!b.entrance_closing());
 }
 
+/// The display it opens on is the pointer's, the one it can ask about is the
+/// keyboard's: the grid is the surface's, from the first frame it is seen in.
+#[test]
+fn the_grid_is_made_for_the_surface_it_is_on() {
+    let grid = |size: Size, scale: f32| {
+        GridMetrics::compute(size.width, size.height, scale, LaunchpadConfig::default().density)
+    };
+    let (uhd, laptop, hd) = (Size::new(2560.0, 1440.0), Size::new(1920.0, 1200.0), Size::new(1920.0, 1080.0));
+    let mut b = Bench::on(Some("tiny-skia"), uhd, 1.0);
+    b.app.entrance = Entrance::moved_by_compositor();
+    // Made for the big one, shown on the other.
+    b.size = laptop;
+    b.frame(8);
+    assert_eq!(b.app.metrics, grid(laptop, 1.0));
+    // What is drawn is where the grid says, and where the pointer finds it.
+    let (x, y) = b.tile(8);
+    b.point(x, y);
+    b.click();
+    assert!(b.app.open_folder.is_some(), "the folder is under its own icon");
+    let _ = b.app.update(Message::CloseFolder);
+    b.settle();
+
+    // The display changes under it, with the second page open.
+    b.cursor = mouse::Cursor::Unavailable;
+    let _ = b.app.update(Message::StepPage(1));
+    b.settle();
+    for size in [hd, uhd, laptop] {
+        b.size = size;
+        b.frame(8);
+        assert_eq!(b.app.metrics, grid(size, 1.0));
+        assert_eq!(b.app.pager.page_x(1, size.width), 0.0, "the page fills the surface");
+        assert_eq!(b.app.pager.visible_pages(2, size.width), [1]);
+        assert!(!b.frame(8), "and stands still");
+    }
+}
+
+#[test]
+fn a_small_display_splits_the_pages_only_while_it_is_there() {
+    let mut b = Bench::on(Some("tiny-skia"), Size::new(2560.0, 1440.0), 1.0);
+    let app = |n: usize| LaunchpadItem::app(format!("test.app{n}"));
+    b.app.store.pages = vec![(0..35).map(app).collect(), (35..40).map(app).collect()];
+    b.app.rebuild_pages();
+    let pages = b.app.store.pages.clone();
+    let lengths = |b: &Bench| b.app.cached_pages.iter().map(Vec::len).collect::<Vec<_>>();
+    assert_eq!(lengths(&b), [35, 5]);
+    b.size = Size::new(W, H);
+    b.frame(8);
+    assert_eq!(lengths(&b), [24, 11, 5]);
+    b.app.save_settings();
+    assert_eq!(LaunchpadStore::load().pages, pages, "saved as they were arranged");
+    b.size = Size::new(2560.0, 1440.0);
+    b.frame(8);
+    assert_eq!(b.app.store.pages, pages);
+    assert_eq!(lengths(&b), [35, 5]);
+}
+
 #[test]
 fn a_press_in_a_card_still_flying_launches_nothing() {
     let mut b = Bench::new(Some("tiny-skia"));
@@ -382,15 +448,37 @@ impl Bench {
         self.app.entrance.is_closing()
     }
 
+    fn pixels(&self) -> Size<u32> {
+        Size::new((self.size.width * self.scale).round() as u32, (self.size.height * self.scale).round() as u32)
+    }
+
+    /// What the runtime clears the surface with.
+    fn ground(&self) -> Color {
+        self.app.style().expect("a style").background_color
+    }
+
     fn shoot(&mut self, dir: &Path, name: &str) {
-        let ground = Color::from_rgb(0.16, 0.22, 0.30);
+        let pixels = self.pixels();
         let mut rgba = Vec::new();
         for _ in 0..2 {
             self.draw();
-            rgba = self.renderer.screenshot(Size::new(W as u32, H as u32), 1.0, ground);
+            rgba = self.renderer.screenshot(pixels, self.scale, self.ground());
         }
-        ::image::save_buffer(dir.join(format!("{name}.png")), &rgba, W as u32, H as u32, ::image::ColorType::Rgba8)
-            .expect("the picture is written");
+        // Over something, as on screen.
+        for pixel in rgba.chunks_exact_mut(4) {
+            let rest = 255 - u32::from(pixel[3]);
+            for (channel, under) in pixel.iter_mut().zip([41, 56, 77, 255]) {
+                *channel = (u32::from(*channel) + under * rest / 255).min(255) as u8;
+            }
+        }
+        ::image::save_buffer(
+            dir.join(format!("{name}.png")),
+            &rgba,
+            pixels.width,
+            pixels.height,
+            ::image::ColorType::Rgba8,
+        )
+        .expect("the picture is written");
     }
 }
 
@@ -443,5 +531,150 @@ fn pictures() {
             b.frame(8);
         }
         b.shoot(&dir, &format!("8-slide-{n}"));
+    }
+}
+
+/// Nanoseconds this process has kept the GPU busy, as the kernel counts them.
+fn gpu_ns() -> u64 {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fdinfo") else { return 0 };
+    let mut clients = HashMap::new();
+    for fd in dir.flatten() {
+        let Ok(text) = std::fs::read_to_string(fd.path()) else { continue };
+        let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
+        if let (Some(client), Some(gfx)) = (field("drm-client-id:"), field("drm-engine-gfx:")) {
+            let ns = gfx.trim_end_matches(" ns").trim().parse::<u64>().unwrap_or(0);
+            clients.insert(client.to_string(), ns);
+        }
+    }
+    clients.values().sum()
+}
+
+/// What a frame costs the CPU and the GPU, on both of the displays this is
+/// for: `cargo test --release -p lume-launchpad frame_costs -- --ignored --nocapture`.
+/// The pictures are read back, which costs the same for every scene: see
+/// "nothing" for how much of the last two columns that is.
+#[test]
+#[ignore = "measures, needs a GPU"]
+fn frame_costs() {
+    for (size, scale) in [(Size::new(2560.0, 1440.0), 1.5), (Size::new(1920.0, 1200.0), 1.0)] {
+        let mut b = Bench::on(None, size, scale);
+        println!("{} {}x{} @ {scale}", b.renderer.name(), size.width, size.height);
+        let shown = b.app.window;
+        let pixels = b.pixels();
+        let scene = |b: &mut Bench, name: &str, frames: usize, step: &mut dyn FnMut(&mut Bench, usize)| {
+            let (mut ui, mut shot) = (Vec::new(), Vec::new());
+            let busy = gpu_ns();
+            for n in 0..frames {
+                let at = Instant::now();
+                step(b, n);
+                ui.push(at.elapsed().as_secs_f64() * 1000.0);
+                let at = Instant::now();
+                let _ = b.renderer.screenshot(pixels, b.scale, b.ground());
+                shot.push(at.elapsed().as_secs_f64() * 1000.0);
+            }
+            let gpu = (gpu_ns() - busy) as f64 / 1e6 / frames as f64;
+            let first = ui[0];
+            ui.sort_by(f64::total_cmp);
+            shot.sort_by(f64::total_cmp);
+            println!(
+                "{name:>10}: view+draw first {first:6.2} median {:6.2} worst {:6.2} ms | encode+gpu+read {:6.2} ms | gpu {gpu:6.2} ms/frame",
+                ui[frames / 2], ui[frames - 1], shot[frames / 2],
+            );
+        };
+        b.app.window = Some(window::Id::unique());
+        let id = b.app.window;
+        b.app.window = None;
+        scene(&mut b, "nothing", 60, &mut |b, _| cosmic::iced::core::Renderer::reset(&mut b.renderer, Rectangle::with_size(b.size)));
+        b.app.window = id.or(shown);
+        b.app.entrance = Entrance::moved_by_compositor();
+        scene(&mut b, "open", 1, &mut |b, _| {
+            b.frame(8);
+        });
+        b.settle();
+        scene(&mut b, "rest", 60, &mut |b, _| {
+            b.frame(16);
+        });
+        let (x, y) = b.tile(2);
+        b.point(x, y);
+        scene(&mut b, "hover", 12, &mut |b, _| {
+            b.frame(16);
+        });
+        b.settle();
+        let _ = b.app.update(Message::StepPage(1));
+        scene(&mut b, "slide", 20, &mut |b, _| {
+            b.frame(16);
+        });
+        b.settle();
+        let _ = b.app.update(Message::StepPage(-1));
+        b.settle();
+        scene(&mut b, "type", 6, &mut |b, n| {
+            let _ = b.app.update(Message::SearchInput("music"[..n.min(4) + 1].to_string()));
+            b.frame(16);
+        });
+    }
+}
+
+/// What the veil alone costs, each way of drawing it: many in one frame, so
+/// that the read back does not count.
+#[test]
+#[ignore = "measures, needs a GPU"]
+fn veil_costs() {
+    use cosmic::iced::core::{Layout, Renderer as _, Widget, layout::Node, widget::Tree};
+    for (size, scale) in [(Size::new(2560.0, 1440.0), 1.5), (Size::new(1920.0, 1200.0), 1.0)] {
+        let mut b = Bench::on(None, size, scale);
+        println!("{} {}x{} @ {scale}", b.renderer.name(), size.width, size.height);
+        let bounds = Rectangle::with_size(size);
+        let paint = b.app.look.veil();
+        let pixels = b.pixels();
+        let style = Style { icon_color: Color::WHITE, text_color: Color::WHITE, scale_factor: scale as f64 };
+        for (name, kind) in [("clear", 0), ("ground", 1), ("mesh", 2), ("gradient", 3), ("solid", 4), ("pass", 5)] {
+            for times in [1, 9] {
+                let mut spent = 0;
+                for n in 0..24 {
+                    let busy = gpu_ns();
+                    b.renderer.reset(bounds);
+                    let node = Node::new(size);
+                    for _ in 0..times {
+                        b.renderer.start_layer(bounds);
+                        match kind {
+                            2 | 3 => Veil::new(paint, kind == 2).draw(
+                                &Tree::empty(),
+                                &mut b.renderer,
+                                &cosmic::theme::active(),
+                                &style,
+                                Layout::new(&node),
+                                mouse::Cursor::Unavailable,
+                                &bounds,
+                            ),
+                            4 => b.renderer.fill_quad(
+                                cosmic::iced::core::renderer::Quad { bounds, ..Default::default() },
+                                Background::Color(paint.middle),
+                            ),
+                            5 => {
+                                let dot = Rectangle::with_size(Size::new(2.0, 2.0 + n as f32));
+                                let small = Node::new(dot.size());
+                                Veil::new(paint, true).draw(
+                                    &Tree::empty(),
+                                    &mut b.renderer,
+                                    &cosmic::theme::active(),
+                                    &style,
+                                    Layout::new(&small),
+                                    mouse::Cursor::Unavailable,
+                                    &bounds,
+                                );
+                            }
+                            _ => {}
+                        }
+                        b.renderer.end_layer();
+                    }
+                    let ground = if kind == 0 { Color::TRANSPARENT } else { paint.ground() };
+                    let _ = b.renderer.screenshot(pixels, scale, ground);
+                    if n >= 4 {
+                        spent += gpu_ns() - busy;
+                    }
+                }
+                println!("{name:>9} x{times}: gpu {:6.2} ms", spent as f64 / 20e6);
+            }
+        }
     }
 }

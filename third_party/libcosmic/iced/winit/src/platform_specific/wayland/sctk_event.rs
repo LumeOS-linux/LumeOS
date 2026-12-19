@@ -1448,6 +1448,14 @@ impl SctkEvent {
             SctkEvent::SurfaceScaleFactorChanged(scale, _, id) => {
                 if let Some(w) = window_manager.get_mut(id) {
                     w.state.update_scale_factor(scale);
+                    // lume: winit tells its windows; layer surfaces and popups
+                    // are told here.
+                    events.push((
+                        Some(id),
+                        iced_runtime::core::Event::Window(
+                            window::Event::Rescaled(scale as f32),
+                        ),
+                    ));
                 }
             }
             SctkEvent::Subcompositor(s) => {
