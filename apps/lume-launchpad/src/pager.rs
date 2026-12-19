@@ -3,19 +3,26 @@
 //! navigation, viewport culling, drag-and-drop dual-zone reorder/folder-merge
 //! state machine, elongating page indicator dots, and hover chevrons.
 
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
+use cosmic::iced::core::svg::Renderer as _;
+use cosmic::iced::core::widget::{Tree, tree};
+use cosmic::iced::core::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, renderer};
 use cosmic::iced::widget::row;
-use cosmic::iced::{Alignment, Border, Color, Point, Shadow, Vector, mouse};
+use cosmic::iced::{
+    Alignment, Background, Border, Color, Event, Length, Point, Rectangle, Shadow, Size, Vector, mouse, touch,
+    window,
+};
 use cosmic::widget::{self, container, mouse_area, svg};
 use lume_shell_core::launchpad::GridMetrics;
 
-/// Spring natural frequency (rad/s) for page snap transitions.
+use crate::motion::{Level, critically_damped, frame_dt};
+use crate::tile::{faded, mix};
+
+/// Spring natural frequency (rad/s) for page snap transitions. Critically
+/// damped: the page arrives once, with no overshoot.
 pub const SPRING_OMEGA: f32 = 21.0;
-/// Spring damping ratio (near-critical, crisp settle without bounce).
-pub const SPRING_ZETA: f32 = 0.94;
 /// Touchpad pixel-scroll idle timeout (ms) before snapping to nearest page.
 pub const SWIPE_IDLE_MS: u64 = 85;
 /// Mouse wheel / tilt-wheel detent debounce (ms).
@@ -97,7 +104,9 @@ impl PagerState {
         }
     }
 
-    /// Smoothly animates to `target_page` using the `ω=21.0, ζ=0.94` spring.
+    /// Smoothly animates to `target_page`. From rest the clock starts with the
+    /// first frame that moves, so building the new page is not skipped over;
+    /// already moving, it goes on at the speed it has.
     pub fn go_to(&mut self, target_page: usize, page_count: usize, stride: f32, animate: bool) {
         let max_page = page_count.saturating_sub(1);
         let next = target_page.min(max_page);
@@ -108,8 +117,6 @@ impl PagerState {
             self.offset = next as f32 * stride;
             self.velocity = 0.0;
             self.last_tick = None;
-        } else {
-            self.last_tick = Some(Instant::now());
         }
     }
 
@@ -201,6 +208,7 @@ impl PagerState {
 
                 if !self.swiping {
                     self.swiping = true;
+                    self.velocity = 0.0;
                     self.swipe_vx = 0.0;
                     self.swipe_peak_dx = 0.0;
                 }
@@ -246,7 +254,7 @@ impl PagerState {
         };
 
         self.page = target;
-        self.velocity = self.swipe_vx.clamp(-3200.0, 3200.0);
+        self.velocity = landing_velocity(self.offset - target as f32 * stride, self.swipe_vx);
         self.swipe_vx = 0.0;
         self.swipe_peak_dx = 0.0;
         self.last_tick = Some(now);
@@ -274,26 +282,11 @@ impl PagerState {
             return;
         }
 
-        let total_dt = self
-            .last_tick
-            .map(|t| now.saturating_duration_since(t).as_secs_f32())
-            .unwrap_or(1.0 / 60.0)
-            .clamp(0.001, 0.05);
+        let dt = frame_dt(self.last_tick, now);
         self.last_tick = Some(now);
-
-        // Substep damped harmonic oscillator (ω = 21.0, ζ = 0.94) for rock-solid
-        // stability across 60 Hz – 240 Hz monitors.
-        let mut rem = total_dt;
-        let w2 = SPRING_OMEGA * SPRING_OMEGA;
-        let c = 2.0 * SPRING_ZETA * SPRING_OMEGA;
-        while rem > 0.0 {
-            let dt = rem.min(0.008);
-            let disp = self.offset - target;
-            let acc = -w2 * disp - c * self.velocity;
-            self.velocity += acc * dt;
-            self.offset += self.velocity * dt;
-            rem -= dt;
-        }
+        let (x, v) = critically_damped(self.offset - target, self.velocity, SPRING_OMEGA, dt);
+        self.offset = target + x;
+        self.velocity = v;
 
         if (self.offset - target).abs() < SETTLE_POS_EPS && self.velocity.abs() < SETTLE_VEL_EPS {
             self.offset = target;
@@ -347,6 +340,17 @@ impl PagerState {
         }
         (self.offset / stride).clamp(0.0, (page_count - 1) as f32)
     }
+}
+
+/// The speed a swipe hands to the spring, `x` px away from the page it lands
+/// on: as fast as it can go without running past the page, and none of it
+/// when it was pulling further away (past the last page).
+fn landing_velocity(x: f32, v: f32) -> f32 {
+    if v * x >= 0.0 {
+        return 0.0;
+    }
+    let most = SPRING_OMEGA * x.abs();
+    v.clamp(-most, most)
 }
 
 // ---------------------------------------------------------------------------
@@ -682,68 +686,173 @@ pub fn page_dots_view<'a, M: Clone + 'a>(
         .into()
 }
 
-/// Renders a subtle frosted glass left/right page navigation chevron button.
-pub fn chevron_button<'a, M: Clone + 'a>(
+/// A subtle frosted left/right page button. It senses the pointer itself and
+/// fades in and out with the pages there are to turn to, so it stays in the
+/// view: [`Chevron::shown`] says whether it is of use.
+pub struct Chevron<M> {
     is_next: bool,
-    hovered: bool,
+    shown: bool,
     dark: bool,
+    animate: bool,
     on_press: M,
-    on_enter: M,
-    on_exit: M,
-) -> Element<'a, M> {
-    let icon = if is_next {
-        ICON_CHEVRON_RIGHT.clone()
-    } else {
-        ICON_CHEVRON_LEFT.clone()
-    };
-    let bg = if dark {
-        Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.20 } else { 0.08 })
-    } else {
-        Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.72 } else { 0.36 })
-    };
-    let edge = if dark {
-        Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.26 } else { 0.10 })
-    } else {
-        Color::from_rgba(0.08, 0.10, 0.16, if hovered { 0.18 } else { 0.08 })
-    };
-    let fg = if dark {
-        Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.96 } else { 0.52 })
-    } else {
-        Color::from_rgba(0.08, 0.10, 0.16, if hovered { 0.90 } else { 0.45 })
-    };
-    let shadow = if hovered {
-        Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.24),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
+}
+
+const CHEVRON_SIDE: f32 = 40.0;
+
+impl<M> Chevron<M> {
+    pub fn new(is_next: bool, dark: bool, animate: bool, on_press: M) -> Self {
+        Self { is_next, shown: true, dark, animate, on_press }
+    }
+
+    pub fn shown(mut self, shown: bool) -> Self {
+        self.shown = shown;
+        self
+    }
+}
+
+#[derive(Debug)]
+struct ChevronState {
+    shown: Level,
+    hover: Level,
+    press: Level,
+    now: Instant,
+}
+
+impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Chevron<M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<ChevronState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(ChevronState {
+            shown: Level::hover(self.shown),
+            hover: Level::hover(false),
+            press: Level::press(),
+            now: Instant::now(),
+        })
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(CHEVRON_SIDE), Length::Fixed(CHEVRON_SIDE))
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, _limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(Size::new(CHEVRON_SIDE, CHEVRON_SIDE))
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &cosmic::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        _viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<ChevronState>();
+        let over = self.shown && cursor.is_over(layout.bounds());
+        match event {
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                let now = *now;
+                state.now = now;
+                state.shown.set(self.shown, now, self.animate);
+                state.hover.set(over, now, self.animate);
+                if !over {
+                    state.press.set(false, now, self.animate);
+                }
+                if [&state.shown, &state.hover, &state.press].iter().any(|l| l.running(now)) {
+                    shell.request_redraw();
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => {
+                if state.hover.set(over, Instant::now(), self.animate) {
+                    shell.request_redraw();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+                if over =>
+            {
+                state.press.set(true, Instant::now(), self.animate);
+                shell.request_redraw();
+                shell.publish(self.on_press.clone());
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
+                if state.press.set(false, Instant::now(), self.animate) {
+                    shell.request_redraw();
+                }
+            }
+            _ => {}
         }
-    } else {
-        Shadow::default()
-    };
+    }
 
-    let btn = container(
-        svg(icon)
-            .width(20)
-            .height(20)
-            .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(fg) }))),
-    )
-    .width(40.0)
-    .height(40.0)
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-        background: Some(bg.into()),
-        border: Border { radius: 20.0.into(), width: 1.0, color: edge },
-        shadow,
-        ..Default::default()
-    })));
+    fn mouse_interaction(
+        &self,
+        _tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        if self.shown && cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::None
+        }
+    }
 
-    mouse_area(btn)
-        .interaction(mouse::Interaction::Pointer)
-        .on_enter(on_enter)
-        .on_exit(on_exit)
-        .on_press(on_press)
-        .into()
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_ref::<ChevronState>();
+        let hover = state.hover.value(state.now);
+        let press = state.press.value(state.now);
+        let white = |a: f32| Color::from_rgba(1.0, 1.0, 1.0, a);
+        let ink = |a: f32| Color::from_rgba(0.08, 0.10, 0.16, a);
+        let (fill, edge, mark, marked) = if self.dark {
+            (mix(white(0.08), white(0.20), hover), mix(white(0.10), white(0.26), hover), white(1.0), (0.52, 0.96))
+        } else {
+            (mix(white(0.36), white(0.72), hover), mix(ink(0.08), ink(0.18), hover), ink(1.0), (0.45, 0.90))
+        };
+        let bounds = layout.bounds().shrink(CHEVRON_SIDE * 0.03 * press);
+        faded(renderer, state.shown.value(state.now), |renderer| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: Border { radius: (bounds.width / 2.0).into(), width: 1.0, color: edge },
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.24 * hover),
+                        offset: Vector::new(0.0, 4.0),
+                        blur_radius: 12.0,
+                    },
+                    ..Default::default()
+                },
+                Background::Color(fill),
+            );
+            let glyph = layout.bounds().shrink(10.0);
+            let handle = if self.is_next { ICON_CHEVRON_RIGHT.clone() } else { ICON_CHEVRON_LEFT.clone() };
+            // Lit by opacity: the tint is part of the key of its raster.
+            let opacity = marked.0 + (marked.1 - marked.0) * hover;
+            renderer.draw_svg(cosmic::iced::core::svg::Svg::new(handle).color(mark).opacity(opacity), glyph, glyph);
+        });
+    }
+}
+
+impl<'a, M: Clone + 'a> From<Chevron<M>> for Element<'a, M> {
+    fn from(chevron: Chevron<M>) -> Self {
+        Element::new(chevron)
+    }
 }
 
 #[cfg(test)]
@@ -768,6 +877,90 @@ mod tests {
         assert!(!p.is_animating(stride), "spring must stop animating once settled");
         assert_eq!(p.offset, stride);
         assert_eq!(p.velocity, 0.0);
+    }
+
+    /// Runs to rest at 120 Hz; the offsets it went through.
+    fn settle(p: &mut PagerState, count: usize, stride: f32, mut now: Instant) -> Vec<f32> {
+        let mut path = vec![p.offset];
+        for _ in 0..400 {
+            if !p.is_animating(stride) {
+                return path;
+            }
+            now += Duration::from_micros(8333);
+            p.tick(count, stride, true, now);
+            path.push(p.offset);
+        }
+        panic!("never settled");
+    }
+
+    #[test]
+    fn a_page_turn_starts_gently_and_never_runs_past_its_page() {
+        let stride = 1920.0;
+        let mut p = PagerState::default();
+        p.go_to(1, 3, stride, true);
+        // Building the new page held the first frame back.
+        let late = Instant::now() + Duration::from_millis(400);
+        p.tick(3, stride, true, late);
+        assert!(p.offset < stride * 0.03, "the first frame jumped to {}", p.offset);
+        let path = settle(&mut p, 3, stride, late);
+        assert!(path.windows(2).all(|w| w[1] >= w[0] - 1e-2), "{path:?}");
+        assert!(path.iter().all(|x| *x <= stride));
+        assert_eq!(p.offset, stride);
+    }
+
+    #[test]
+    fn a_turn_changed_halfway_goes_on_from_where_it_is() {
+        let stride = 1920.0;
+        let mut now = Instant::now();
+        let mut p = PagerState::default();
+        p.go_to(1, 3, stride, true);
+        for _ in 0..10 {
+            now += Duration::from_micros(8333);
+            p.tick(3, stride, true, now);
+        }
+        let (offset, velocity) = (p.offset, p.velocity);
+        assert!(offset > 0.0 && offset < stride && velocity > 0.0);
+        p.go_to(2, 3, stride, true);
+        assert_eq!((p.offset, p.velocity), (offset, velocity));
+        let path = settle(&mut p, 3, stride, now);
+        assert!(path.iter().all(|x| *x <= 2.0 * stride));
+        assert_eq!(p.offset, 2.0 * stride);
+    }
+
+    #[test]
+    fn a_hard_flick_lands_without_a_bounce() {
+        let stride = 1920.0;
+        let now = Instant::now();
+        // A fling that is nearly there, and one past the last page.
+        for (page, offset, vx) in [(0, 1500.0, 9000.0), (2, 2.0 * 1920.0 + 300.0, 4000.0)] {
+            let mut p = PagerState {
+                page,
+                offset,
+                swiping: true,
+                swipe_vx: vx,
+                last_swipe_at: Some(now),
+                ..Default::default()
+            };
+            p.finish_swipe(3, stride, now);
+            let target = p.page as f32 * stride;
+            let side = (p.offset - target).signum();
+            let path = settle(&mut p, 3, stride, now);
+            assert!(path.iter().all(|x| (x - target) * side >= 0.0), "ran past {target}: {path:?}");
+            assert!(path.windows(2).all(|w| (w[1] - target).abs() <= (w[0] - target).abs() + 1e-2));
+        }
+    }
+
+    #[test]
+    fn a_settled_pager_is_left_alone() {
+        let mut p = PagerState::default();
+        assert!(!p.is_animating(1920.0));
+        p.tick(3, 1920.0, true, Instant::now());
+        assert_eq!((p.offset, p.velocity), (0.0, 0.0));
+        assert!(!p.is_animating(1920.0));
+        // With the animations off the page is simply there.
+        p.go_to(2, 3, 1920.0, false);
+        assert_eq!(p.offset, 3840.0);
+        assert!(!p.is_animating(1920.0));
     }
 
     #[test]
