@@ -302,6 +302,28 @@ fn closing_is_told_once_and_turns_around() {
 }
 
 #[test]
+fn the_compositor_moves_a_picture_at_rest() {
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.app.entrance = Entrance::moved_by_compositor();
+    b.settle();
+    assert!(!b.frame(8), "drawn at rest from the first frame");
+    let _ = b.app.begin_hide();
+    b.frame(8);
+    assert!(!b.frame(8), "not one frame on its way out");
+    assert_eq!((b.app.entrance.content(), b.app.entrance.veil(), b.app.entrance.zoom()), (1.0, 1.0, 1.0));
+    assert!(b.entrance_closing() && b.app.window.is_some(), "there until the compositor says so");
+
+    // Told after it was turned around: it stays.
+    b.app.entrance.revive();
+    let _ = b.app.update(Message::Hidden);
+    assert!(b.app.window.is_some());
+
+    let _ = b.app.begin_hide();
+    let _ = b.app.update(Message::Hidden);
+    assert!(b.app.window.is_none());
+}
+
+#[test]
 fn a_page_turn_needs_no_message_and_goes_quiet() {
     let mut b = Bench::new(Some("tiny-skia"));
     b.settle();

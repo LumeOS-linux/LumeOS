@@ -36,6 +36,8 @@ pub const ENTRANCE_ZOOM: f32 = 0.05;
 /// its target after `6.64 / omega` s: 300 ms in, 220 ms out.
 const ENTRANCE_OMEGA: f32 = 22.0;
 const EXIT_OMEGA: f32 = 30.0;
+/// `omega * seconds` at which such a spring counts as arrived.
+const SETTLED: f32 = 6.64;
 /// 290 ms open, 245 ms closed.
 const FOLDER_OPEN_OMEGA: f32 = 23.0;
 const FOLDER_CLOSE_OMEGA: f32 = 27.0;
@@ -213,6 +215,10 @@ const TRAVEL_EPS: f32 = 0.001;
 /// The Launchpad coming in and going out, shared by its two layers and the
 /// tiles. One progress drives everything, so closing halfway through the
 /// opening (and the other way round) plays the same picture backwards.
+///
+/// Where the compositor moves surfaces by itself ([`Entrance::by_compositor`])
+/// the picture stays as it is at rest, and this only knows whether the
+/// Launchpad is on its way out.
 #[derive(Debug)]
 pub struct Entrance {
     glide: Cell<Glide>,
@@ -221,9 +227,14 @@ pub struct Entrance {
     gone: Cell<bool>,
     center: Cell<Point>,
     animate: bool,
+    by_compositor: bool,
 }
 
 impl Entrance {
+    /// The same springs, as the compositor takes them.
+    pub const OPEN_TIME: Duration = Duration::from_millis((SETTLED * 1000.0 / ENTRANCE_OMEGA) as u64);
+    pub const CLOSE_TIME: Duration = Duration::from_millis((SETTLED * 1000.0 / EXIT_OMEGA) as u64);
+
     /// A new surface coming in.
     pub fn open(animate: bool) -> Rc<Self> {
         let mut glide = Glide::at(0.0, FADE_EPS);
@@ -234,11 +245,28 @@ impl Entrance {
             gone: Cell::new(false),
             center: Cell::new(Point::ORIGIN),
             animate,
+            by_compositor: false,
         })
     }
 
+    /// A new surface the compositor brings in: drawn at rest from the start.
+    pub fn moved_by_compositor() -> Rc<Self> {
+        Rc::new(Self {
+            glide: Cell::new(Glide::at(1.0, FADE_EPS)),
+            closing: Cell::new(false),
+            gone: Cell::new(false),
+            center: Cell::new(Point::ORIGIN),
+            animate: true,
+            by_compositor: true,
+        })
+    }
+
+    pub fn by_compositor(&self) -> bool {
+        self.by_compositor
+    }
+
     pub fn begin_close(&self) {
-        if self.closing.replace(true) {
+        if self.closing.replace(true) || self.by_compositor {
             return;
         }
         self.head(0.0, EXIT_OMEGA);

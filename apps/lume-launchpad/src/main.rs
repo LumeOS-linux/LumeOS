@@ -61,6 +61,9 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_input_zone,
     set_keyboard_interactivity,
 };
+use cosmic::iced::platform_specific::shell::commands::motion::{
+    self as surface, Curve, Look as SurfaceLook, Motion,
+};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{column, pin, row, stack};
 use cosmic::iced::{
@@ -81,7 +84,7 @@ use backdrop::{BackdropCache, BackdropResult};
 use backend::{AppRow, BackendTx, MonitorGeometry, Response};
 use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
-use motion::{CLOSE_TIMEOUT, Entrance, FolderMotion};
+use motion::{CLOSE_TIMEOUT, ENTRANCE_ZOOM, Entrance, FolderMotion};
 use pager::{Chevron, DragPayload, DragState, DropIntent, EdgeDir, PageDots, Pager};
 use stage::{EntranceLayer, LayerKind, Page, PageStrip};
 use tile::{ICON_RADIUS, Role, Tile, TileGeometry, TilePaint};
@@ -470,7 +473,7 @@ impl Application for Launchpad {
 
         Subscription::batch([
             if needs_frames {
-                window::frames().map(|_| Message::Frame)
+                lume_ui::anim::frames().map(|_| Message::Frame)
             } else {
                 Subscription::none()
             },
@@ -1602,7 +1605,14 @@ impl Launchpad {
             let here = backend::focused_monitor();
             if (here.width - self.monitor.width).abs() < 1.0 && (here.height - self.monitor.height).abs() < 1.0 {
                 self.entrance.revive();
+                let back = if self.entrance.by_compositor() {
+                    let (shown, _) = self.surface_looks();
+                    surface::surface_motion(id, Motion::to(shown).over(Entrance::OPEN_TIME, Curve::Spring)).discard()
+                } else {
+                    Task::none()
+                };
                 return Task::batch([
+                    back,
                     set_input_zone(id, None),
                     set_keyboard_interactivity(id, KeyboardInteractivity::Exclusive),
                 ]);
@@ -1642,7 +1652,12 @@ impl Launchpad {
         self.info_app_id = None;
         self.show_hidden_sheet = false;
         self.pinch_accum = 0.0;
-        self.entrance = Entrance::open(self.animations_enabled);
+        let by_compositor = self.animations_enabled && surface::is_supported();
+        self.entrance = if by_compositor {
+            Entrance::moved_by_compositor()
+        } else {
+            Entrance::open(self.animations_enabled)
+        };
         self.pager.clamp_to(self.cached_pages.len(), self.page_stride());
         self.selected = Some((self.pager.page(), 0));
 
@@ -1677,7 +1692,23 @@ impl Launchpad {
             ..Default::default()
         });
         let backdrop_task = self.refresh_backdrop();
-        Task::batch([prev_cleanup.chain(surface_task), backdrop_task])
+        let entrance = if by_compositor {
+            let (shown, away) = self.surface_looks();
+            let entrance = Motion::to(shown).from(away).over(Entrance::OPEN_TIME, Curve::Spring).with_frame();
+            surface::surface_motion(id, entrance).discard()
+        } else {
+            Task::none()
+        };
+        Task::batch([entrance, prev_cleanup.chain(surface_task), backdrop_task])
+    }
+
+    /// The whole surface at rest, and where it comes from and goes to.
+    fn surface_looks(&self) -> (SurfaceLook, SurfaceLook) {
+        let center = Point::new(self.monitor.width / 2.0, self.monitor.height / 2.0);
+        (
+            SurfaceLook::new().opacity(1.0).scale(1.0, center),
+            SurfaceLook::new().opacity(0.0).scale(1.0 + ENTRANCE_ZOOM, center),
+        )
     }
 
     fn warm_up(&mut self) -> Task<Message> {
@@ -1720,7 +1751,15 @@ impl Launchpad {
         self.context_menu = None;
         self.hide_epoch = self.hide_epoch.wrapping_add(1);
         let epoch = self.hide_epoch;
+        let exit = if self.entrance.by_compositor() {
+            let (_, away) = self.surface_looks();
+            surface::surface_motion(id, Motion::to(away).over(Entrance::CLOSE_TIME, Curve::Spring))
+                .map(|()| cosmic::Action::App(Message::Hidden))
+        } else {
+            Task::none()
+        };
         Task::batch([
+            exit,
             set_input_zone(id, Some(Vec::new())),
             set_keyboard_interactivity(id, KeyboardInteractivity::None),
             cosmic::task::future(async move {
