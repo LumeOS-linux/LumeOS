@@ -155,10 +155,14 @@ pub struct Clipboard {
     ready: HashMap<String, String>,
     /// id -> 52×52 RGBA row thumbnail (decoded off-thread; never full-res `from_path`).
     thumbs: HashMap<String, widget::image::Handle>,
+    /// Binary ids whose thumbnail decode failed (pruned when entry leaves `ready` or changes file).
+    thumb_failed: HashSet<String>,
     /// id -> downscaled RGBA detail preview (decoded off-thread, capped at `PREVIEW_CAP`).
     previews: HashMap<String, widget::image::Handle>,
     preview_order: VecDeque<String>,
     preview_loading: Option<String>,
+    /// Binary ids whose detail preview decode failed (stops infinite retry loops).
+    preview_failed: HashSet<String>,
     /// ids asked for this session (queued, in flight or failed): never twice.
     queued: HashSet<String>,
     queue: VecDeque<String>,
@@ -186,9 +190,11 @@ impl Default for Clipboard {
             selected: 0,
             ready: HashMap::new(),
             thumbs: HashMap::new(),
+            thumb_failed: HashSet::new(),
             previews: HashMap::new(),
             preview_order: VecDeque::new(),
             preview_loading: None,
+            preview_failed: HashSet::new(),
             queued: HashSet::new(),
             queue: VecDeque::new(),
             decoding: false,
@@ -321,7 +327,15 @@ impl Clipboard {
                     if let Some(id) = n.split('.').next() {
                         let id_s = id.to_string();
                         if let Some(h) = thumb {
+                            self.thumb_failed.remove(&id_s);
                             self.thumbs.insert(id_s.clone(), h);
+                        } else {
+                            self.thumb_failed.insert(id_s.clone());
+                        }
+                        if self.ready.get(&id_s).is_some_and(|prev| prev != &n) {
+                            self.previews.remove(&id_s);
+                            self.preview_order.retain(|k| k != &id_s);
+                            self.preview_failed.remove(&id_s);
                         }
                         self.ready.insert(id_s, n);
                     }
@@ -329,14 +343,7 @@ impl Clipboard {
                 return Task::batch([self.load_preview(), self.decode_next()]);
             }
             Msg::PreviewLoaded(id, handle) => {
-                if self.preview_loading.as_deref() == Some(id.as_str()) {
-                    self.preview_loading = None;
-                }
-                if let Some(h) = handle
-                    && self.ready.contains_key(&id)
-                {
-                    self.insert_preview(id, h);
-                }
+                self.finish_preview(id, handle);
                 return self.load_preview();
             }
             Msg::Text { id, text, bytes } => {
@@ -464,7 +471,8 @@ impl Clipboard {
     fn want(&mut self, it: &Item, urgent: bool) {
         if !it.binary
             || !it.id.bytes().all(|b| b.is_ascii_digit())
-            || (self.ready.contains_key(&it.id) && self.thumbs.contains_key(&it.id))
+            || (self.ready.contains_key(&it.id)
+                && (self.thumbs.contains_key(&it.id) || self.thumb_failed.contains(&it.id)))
         {
             return;
         }
@@ -534,14 +542,42 @@ impl Clipboard {
         })
     }
 
+    /// Next `(id, filename)` whose detail preview needs off-thread decoding.
+    fn next_preview_target(&self) -> Option<(String, String)> {
+        if self.preview_loading.is_some() {
+            return None;
+        }
+        let it = self.selected_item()?;
+        if !it.binary || self.previews.contains_key(&it.id) || self.preview_failed.contains(&it.id) {
+            return None;
+        }
+        let name = self.ready.get(&it.id)?;
+        Some((it.id.clone(), name.clone()))
+    }
+
+    /// Records the outcome of an off-thread detail preview decode.
+    fn finish_preview(&mut self, id: String, handle: Option<widget::image::Handle>) {
+        if self.preview_loading.as_deref() == Some(id.as_str()) {
+            self.preview_loading = None;
+        }
+        if !self.ready.contains_key(&id) {
+            self.preview_failed.remove(&id);
+            return;
+        }
+        match handle {
+            Some(h) => {
+                self.preview_failed.remove(&id);
+                self.insert_preview(id, h);
+            }
+            None => {
+                self.preview_failed.insert(id);
+            }
+        }
+    }
+
     /// Decodes the selected image's downscaled detail preview off the UI thread.
     fn load_preview(&mut self) -> Task<Msg> {
-        let Some(it) = self.selected_item().cloned() else { return Task::none() };
-        if !it.binary || self.previews.contains_key(&it.id) || self.preview_loading.as_deref() == Some(it.id.as_str()) {
-            return Task::none();
-        }
-        let Some(name) = self.ready.get(&it.id).cloned() else { return Task::none() };
-        let id = it.id;
+        let Some((id, name)) = self.next_preview_target() else { return Task::none() };
         self.preview_loading = Some(id.clone());
         let src = cache_dir().join(name);
         cosmic::task::future(async move {
@@ -590,18 +626,21 @@ impl Clipboard {
     /// and the oldest past CACHE_CAP).
     fn sync_cache(&mut self, names: &[String]) -> Vec<String> {
         let images: HashSet<&str> = self.items.iter().filter(|i| i.binary).map(|i| i.id.as_str()).collect();
-        let mut seen = HashSet::new();
+        let mut seen_ids = HashSet::new();
         let mut keep = Vec::new();
         let mut stale = Vec::new();
         for n in names.iter().cloned().chain(self.ready.values().cloned()) {
             let Some((id, ext)) = n.split_once('.') else { continue };
-            if !id.bytes().all(|b| b.is_ascii_digit()) || id.is_empty() || ext.contains('.') || !seen.insert(n.clone()) {
+            if !id.bytes().all(|b| b.is_ascii_digit()) || id.is_empty() || ext.contains('.') {
+                continue;
+            }
+            if !seen_ids.insert(id.to_string()) {
                 continue;
             }
             if images.contains(id) { keep.push(n) } else { stale.push(n) }
         }
         keep.sort_by_key(|n| std::cmp::Reverse(n.split('.').next().and_then(|i| i.parse::<u64>().ok()).unwrap_or(0)));
-        self.ready.clear();
+        let prev_ready = std::mem::take(&mut self.ready);
         for (i, n) in keep.into_iter().enumerate() {
             if i < CACHE_CAP {
                 let id = n.split('.').next().unwrap_or_default().to_string();
@@ -610,8 +649,11 @@ impl Clipboard {
                 stale.push(n);
             }
         }
-        self.thumbs.retain(|id, _| self.ready.contains_key(id));
-        self.previews.retain(|id, _| self.ready.contains_key(id));
+        let unchanged = |id: &String| self.ready.get(id).is_some_and(|n| prev_ready.get(id) == Some(n));
+        self.thumbs.retain(|id, _| unchanged(id));
+        self.thumb_failed.retain(|id| unchanged(id));
+        self.previews.retain(|id, _| unchanged(id));
+        self.preview_failed.retain(|id| unchanged(id));
         self.preview_order.retain(|id| self.previews.contains_key(id));
         self.queued = self.queue.iter().filter_map(|n| n.split('.').next().map(str::to_string)).collect();
         stale
@@ -1234,11 +1276,14 @@ mod tests {
 
     #[test]
     fn cache_keeps_live_images_newest_first() {
+        // Live thumbs/previews stay across opens (no flicker); dead ids are dropped.
         let mut c = Clipboard {
             items: parse_list("9\t[[ binary data 1 KiB png 1x1 ]]\n7\t[[ binary data 1 KiB png 1x1 ]]\n5\ttext"),
             ..Clipboard::default()
         };
         let dummy = widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        c.ready.insert("9".into(), "9.png".into());
+        c.ready.insert("3".into(), "3.png".into());
         c.thumbs.insert("9".into(), dummy.clone());
         c.thumbs.insert("3".into(), dummy.clone());
         c.insert_preview("9".into(), dummy.clone());
@@ -1248,11 +1293,88 @@ mod tests {
         assert_eq!(stale, vec!["3.png".to_string()]);
         assert_eq!(c.ready.get("9").map(String::as_str), Some("9.png"));
         assert_eq!(c.ready.len(), 2);
-        // Live thumbs/previews stay across opens (no flicker); dead ids are dropped.
         assert!(c.thumbs.contains_key("9"));
         assert!(!c.thumbs.contains_key("3"));
         assert!(c.previews.contains_key("9"));
         assert!(!c.previews.contains_key("3"));
+    }
+
+    #[test]
+    fn preview_failure_does_not_retry_and_selection_change_loads_new_item() {
+        let mut c = Clipboard {
+            items: parse_list(
+                "42\t[[ binary data 1 KiB png 100x100 ]]\n43\t[[ binary data 1 KiB png 100x100 ]]\n44\ttext",
+            ),
+            ..Clipboard::default()
+        };
+        c.rebuild_filtered();
+        c.ready.insert("42".into(), "42.png".into());
+        c.ready.insert("43".into(), "43.png".into());
+        c.selected = 0;
+
+        // First attempt starts for corrupt item 42.
+        assert_eq!(c.next_preview_target(), Some(("42".into(), "42.png".into())));
+        c.preview_loading = Some("42".into());
+
+        // Corrupt decode finishes with None: recorded as failed, must NOT retry 42.
+        c.finish_preview("42".into(), None);
+        assert_eq!(c.preview_loading, None);
+        assert!(c.preview_failed.contains("42"));
+        assert_eq!(c.next_preview_target(), None);
+
+        // Moving away and back to 42 still does not retry.
+        c.selected = 2;
+        assert_eq!(c.next_preview_target(), None);
+        c.selected = 0;
+        assert_eq!(c.next_preview_target(), None);
+
+        // Changing selection WHILE a decode is in flight: when the in-flight decode
+        // completes (even with None), the newly selected item 43 loads next.
+        c.preview_failed.clear();
+        c.preview_loading = Some("42".into());
+        c.selected = 1; // user moved to 43 while 42 was decoding
+        assert_eq!(c.next_preview_target(), None, "serialized while 42 is in flight");
+        c.finish_preview("42".into(), None);
+        assert!(c.preview_failed.contains("42"));
+        assert_eq!(c.next_preview_target(), Some(("43".into(), "43.png".into())));
+
+        // Leaving the list or changing filename clears preview_failed.
+        c.ready.insert("42".into(), "42.png".into());
+        let _ = c.sync_cache(&["42.png".into(), "43.png".into()]);
+        assert!(c.preview_failed.contains("42"), "still failed while same file stays");
+        // File changed (42.png -> 42.webp): failure forgotten so new file can decode.
+        let _ = c.sync_cache(&["42.webp".into(), "43.png".into()]);
+        assert!(!c.preview_failed.contains("42"));
+        c.selected = 0;
+        assert_eq!(c.next_preview_target(), Some(("42".into(), "42.webp".into())));
+
+        // Item leaves list completely: failure pruned.
+        c.preview_failed.insert("42".into());
+        c.items = parse_list("43\t[[ binary data 1 KiB png 100x100 ]]");
+        let _ = c.sync_cache(&["42.webp".into(), "43.png".into()]);
+        assert!(!c.preview_failed.contains("42"));
+    }
+
+    #[test]
+    fn thumb_failure_stops_requeue_until_item_leaves_cache() {
+        let mut c = Clipboard {
+            items: parse_list("42\t[[ binary data 1 KiB png 100x100 ]]"),
+            ..Clipboard::default()
+        };
+        c.ready.insert("42".into(), "42.png".into());
+        c.thumb_failed.insert("42".into());
+
+        // sync_cache with same file keeps thumb_failed; want() does not re-queue.
+        let _ = c.sync_cache(&["42.png".into()]);
+        assert!(c.thumb_failed.contains("42"));
+        let item = c.items[0].clone();
+        c.want(&item, false);
+        assert!(c.queue.is_empty());
+
+        // Item leaves list: thumb_failed is pruned.
+        c.items.clear();
+        let _ = c.sync_cache(&["42.png".into()]);
+        assert!(c.thumb_failed.is_empty());
     }
 
     #[test]
