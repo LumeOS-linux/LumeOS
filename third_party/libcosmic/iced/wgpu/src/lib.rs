@@ -72,6 +72,19 @@ use crate::graphics::mesh;
 use crate::graphics::text::{Editor, Paragraph};
 use crate::graphics::{Shell, Viewport};
 
+/// Cap suballocated Vulkan memory blocks at 4 MiB (device & host) so large
+/// transient textures (screenshots, multi-layer thumbnail atlases) and large
+/// staging buffers (> 4 MiB) always get dedicated `VkDeviceMemory` blocks
+/// returned to the OS immediately on drop, instead of sharing a 64 MiB general
+/// block that subsequent small allocations pin in VRAM indefinitely.
+pub(crate) fn device_memory_hints() -> wgpu::MemoryHints {
+    const FOUR_MIB: u64 = 4 * 1024 * 1024;
+
+    wgpu::MemoryHints::Manual {
+        suballocated_device_memory_block_size: FOUR_MIB..FOUR_MIB,
+    }
+}
+
 /// A [`wgpu`] graphics renderer for [`iced`].
 ///
 /// [`wgpu`]: https://github.com/gfx-rs/wgpu-rs
@@ -1131,7 +1144,7 @@ impl renderer::Headless for Renderer {
                     max_bind_groups: 2,
                     ..wgpu::Limits::default()
                 },
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints: device_memory_hints(),
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
             })
