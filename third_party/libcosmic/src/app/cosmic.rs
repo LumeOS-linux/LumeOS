@@ -554,7 +554,7 @@ where
         }
 
         #[cfg(all(target_env = "gnu", not(target_os = "windows")))]
-        crate::malloc::trim(0);
+        crate::malloc::trim_at_rest();
 
         task
     }
@@ -768,7 +768,7 @@ where
         };
 
         #[cfg(all(target_env = "gnu", not(target_os = "windows")))]
-        crate::malloc::trim(0);
+        crate::malloc::trim_at_rest();
 
         view
     }
@@ -781,7 +781,7 @@ where
         let view = self.app.view_main();
 
         #[cfg(all(target_env = "gnu", not(target_os = "windows")))]
-        crate::malloc::trim(0);
+        crate::malloc::trim_at_rest();
 
         view
     }
