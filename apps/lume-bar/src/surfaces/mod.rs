@@ -1171,13 +1171,6 @@ impl Registry {
                 self.open(name, seg, bar, under, shared, env)
             }
             Event::Measured(name, bounds) => {
-                // Never let a mid-morph measurement shrink `lume_island`'s Wayland
-                // input zone while it is expanding or collapsing!
-                if name == "island" && self.island.surface.is_morphing() {
-                    if bounds.is_some_and(|b| b.height < 180.0) {
-                        return Task::none();
-                    }
-                }
                 let Some(slot) = self.slot_mut(name) else { return Task::none() };
                 if let Some(b) = bounds {
                     slot.host_mut().card_h = b.height;
@@ -1267,6 +1260,11 @@ impl Registry {
             }
             Request::Toggle(n, _) if self.is_open(norm(n)) => {
                 self.place_gen = self.place_gen.wrapping_add(1);
+                if norm(n) == "island" {
+                    // Back into its pill, as with a click outside.
+                    let close = Event::Msg(SurfaceMsg::island(island::Msg::Close));
+                    return Task::done(cosmic::Action::App(Message::Surfaces(close)));
+                }
                 return self.close(norm(n));
             }
             Request::Open(n, _) if self.is_open(norm(n)) => return Task::none(),

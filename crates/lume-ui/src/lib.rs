@@ -10,6 +10,7 @@ pub mod anim;
 pub mod glass;
 pub mod lights;
 pub mod lume_icons;
+pub mod pace;
 pub mod palette;
 pub mod scroll;
 pub mod symbol;

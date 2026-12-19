@@ -525,9 +525,9 @@ pub struct Ctx<'a> {
     pub island: surfaces::island::PillState,
     /// True while the unified expanded Dynamic Island layer surface is open.
     pub island_open: bool,
-    /// Smooth opacity `[0..1]` for companion side orbs while the Dynamic Island
-    /// expands/collapses so neighbor orbs emerge smoothly instead of vanishing.
-    pub island_orb_alpha: f32,
+    /// The island's shape while it is open, for the orbs beside its pill: they
+    /// leave and come back with it.
+    pub island_morph: Option<&'a Cell<surfaces::island::Morph>>,
     /// Effective look for bare items sitting on the topbar (may have adaptive Tahoe ink).
     pub look: Look,
     /// Base system palette for self-backed Tactile Card surfaces (Dynamic Island pill, floating islands).
@@ -750,15 +750,6 @@ pub struct Topbar {
     orb_drag_layout: Option<OrbLayout>,
     /// Start timestamp of the liquid swallow pulse when a popup is absorbed by the island.
     island_absorb_at: Option<Instant>,
-    /// Whether the island was last drawn as the dormant handle, the only look
-    /// the wake spring moves.
-    island_dormant: Cell<bool>,
-    /// Smoothly animated wake progress for the dormant frosted idle island (`0.0` = 48×7 handle, `1.0` = 88×23 "Open Hub").
-    island_idle_hover: f32,
-    /// Velocity for the 2nd-order spring waking/sleeping the idle handle.
-    island_idle_vel: f32,
-    /// Last animation frame timestamp while waking/sleeping the idle handle (`None` = 0 FPS at rest).
-    island_idle_anim_at: Option<Instant>,
 }
 
 impl Topbar {
@@ -807,10 +798,6 @@ impl Topbar {
             island_bounds: None,
             orb_drag_layout: None,
             island_absorb_at: None,
-            island_dormant: Cell::new(false),
-            island_idle_hover: 0.0,
-            island_idle_vel: 0.0,
-            island_idle_anim_at: None,
         };
         t.read_settings();
         t
@@ -931,11 +918,10 @@ impl Topbar {
     fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         use lume_ui::text::{self as ui_text, Style as TextStyle};
 
-        self.island_dormant.set(false);
         if !s.config.island_enabled {
             return widget::Space::new().width(0).height(0).into();
         }
-        if s.island_open && s.island_orb_alpha <= 0.01 {
+        if s.island_open && s.config.island_max_orbs == 0 {
             return widget::Space::new().width(0).height(0).into();
         }
 
@@ -1244,26 +1230,7 @@ impl Topbar {
             })
             .unwrap_or(0.0);
 
-        self.island_dormant.set(is_idle && !s.island_open);
-        let idle_h = if s.island_open { 0.0 } else { self.island_idle_hover.clamp(0.0, 1.0) };
-        let inner: Element<'a, Msg> = if is_idle {
-            if idle_h >= 0.35 {
-                let txt_a = ((idle_h - 0.35) / 0.65).clamp(0.0, 1.0);
-                ui_text::emphasized("Open Hub", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94 * txt_a)))
-                    .into()
-            } else {
-                widget::Space::new().width(0).height(0).into()
-            }
-        } else {
-            inner
-        };
-
-        let base_pill_h = if is_idle {
-            let open_h = if is_notch { 24.0 } else { 24.0 };
-            8.0 + (open_h - 8.0) * idle_h
-        } else if is_notch {
+        let base_pill_h = if is_notch {
             32.0
         } else if is_compact {
             26.0
@@ -1272,9 +1239,7 @@ impl Topbar {
         };
         let pill_h = (base_pill_h + 2.2 * absorb_swell).clamp(8.0, 34.0);
         let extra_pad = (7.5 * absorb_swell).max(0.0);
-        let pad_x = if is_idle {
-            (0.0, 0.0)
-        } else if is_compact {
+        let pad_x = if is_compact {
             (8.0 + extra_pad, 9.0 + extra_pad)
         } else if is_notch {
             (13.0 + extra_pad, 14.0 + extra_pad)
@@ -1282,71 +1247,62 @@ impl Topbar {
             (9.0 + extra_pad, 11.0 + extra_pad)
         };
 
-        // Solid Obsidian black idle capsule (exact integer 48×8 @ y=15, r=4) with the same
-        // crisp opaque rim border as "Open Hub" — 100% opaque fill + 100% opaque border means
-        // bit-identical pixel handoff with `island.rs` (zero double-blending, zero blink).
-        let (capsule_bg, pill_edge, capsule_shadow, border_w) = if is_idle {
-            let fbg = Color::from_rgb(0.020, 0.024, 0.035);
-            let boost = (0.12 * absorb_swell).max(0.0);
-            let fedge = Color::from_rgb(
-                (0.22 + boost).min(0.45),
-                (0.24 + boost).min(0.47),
-                (0.29 + boost).min(0.52),
-            );
-            let fshadow = Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.18 * idle_h),
-                offset: Vector::new(0.0, 1.0 * idle_h),
-                blur_radius: 5.0 * idle_h,
-            };
-            (fbg, fedge, fshadow, if is_notch { 0.0 } else { 0.75 })
+        let pill_edge = if absorb_swell > 0.02 {
+            let boost = 0.16 * absorb_swell;
+            Color { a: (edge.a + boost).min(0.32), ..edge }
         } else {
-            let pe = if absorb_swell > 0.02 {
-                let boost = 0.16 * absorb_swell;
-                Color { a: (edge.a + boost).min(0.32), ..edge }
-            } else {
-                edge
-            };
-            let sh = Shadow {
-                color: shadow_color,
-                offset: Vector::new(0.0, 0.5),
-                blur_radius: 3.5,
-            };
-            (bg, pe, sh, if is_notch { 0.0 } else { 0.5 })
+            edge
         };
+        let capsule_shadow = Shadow {
+            color: shadow_color,
+            offset: Vector::new(0.0, 0.5),
+            blur_radius: 3.5,
+        };
+        let border_w = if is_notch { 0.0 } else { 0.5 };
 
         let radius = if is_notch {
-            let br = if is_idle { 7.0 + 5.0 * idle_h } else { 14.0 };
             cosmic::iced::border::Radius {
                 top_left: 0.0,
                 top_right: 0.0,
-                bottom_right: br,
-                bottom_left: br,
+                bottom_right: 14.0,
+                bottom_left: 14.0,
             }
         } else {
             (pill_h / 2.0).into()
         };
 
-        let mut capsule = container(inner)
-            .id(Seg::Island.id())
-            .height(pill_h)
-            .padding(Padding { top: 0.0, bottom: 0.0, left: pad_x.0, right: pad_x.1 })
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(capsule_bg.into()),
-                border: Border {
-                    radius,
-                    width: border_w,
-                    color: if is_notch { Color::TRANSPARENT } else { pill_edge },
-                },
-                shadow: capsule_shadow,
-                ..Default::default()
-            })));
-        if is_idle {
-            let (rest_w, open_w) = if is_notch { (54.0, 94.0) } else { (48.0, 88.0) };
-            let idle_w = rest_w + (open_w - rest_w) * idle_h + 16.0 * absorb_swell;
-            capsule = capsule.width(idle_w.max(44.0));
-        }
+        let capsule: Element<'a, Msg> = if is_idle {
+            crate::idle_pill::IdlePill {
+                id: Seg::Island.id(),
+                label: ui_text::emphasized("Open Hub", TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94)))
+                    .into(),
+                awake: hovered && !s.island_open,
+                animated: self.animations,
+                notch: is_notch,
+                swell: absorb_swell,
+            }
+            .into()
+        } else {
+            container(inner)
+                .id(Seg::Island.id())
+                .height(pill_h)
+                .padding(Padding { top: 0.0, bottom: 0.0, left: pad_x.0, right: pad_x.1 })
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(bg.into()),
+                    border: Border {
+                        radius,
+                        width: border_w,
+                        color: if is_notch { Color::TRANSPARENT } else { pill_edge },
+                    },
+                    shadow: capsule_shadow,
+                    ..Default::default()
+                })))
+                .into()
+        };
 
         let mut main_area = mouse_area(capsule)
             .interaction(mouse::Interaction::Pointer)
@@ -1368,10 +1324,9 @@ impl Topbar {
             // `lume_island` owns the pill visuals on `Layer::Overlay`.
             widget::motion(main_area).opacity(0.0).into()
         } else if is_idle {
-            // Generous invisible hover target around the dormant 48×7 handle so
-            // waking it up is effortless and never flickers during growth.
-            let pad = (22.0 * (1.0 - idle_h)).max(4.0);
-            bar_hit_x(main_area, pad, pad)
+            // All the woken pill's place, and a little more: the handle is easy
+            // to find and the pointer stays on it while it grows.
+            bar_hit_x(main_area, 4.0, 4.0)
         } else {
             bar_hit(main_area)
         };
@@ -1501,10 +1456,9 @@ impl Topbar {
                 area = area.on_right_press(Msg::MediaCmd(media::Command::PlayPause));
             }
             let hit = bar_hit(area);
-            if s.island_orb_alpha < 0.995 {
-                widget::motion(hit).opacity(s.island_orb_alpha.clamp(0.0, 1.0)).into()
-            } else {
-                hit
+            match s.island_morph {
+                Some(morph) => surfaces::island::beside(hit, morph),
+                None => hit,
             }
         };
 
@@ -1650,13 +1604,11 @@ impl Topbar {
         let absorbing = self
             .island_absorb_at
             .is_some_and(|t0| now.saturating_duration_since(t0) < Duration::from_millis(440));
-        let idle_waking = self.island_idle_anim_at.is_some();
         let animating = (recording && self.animations)
             || !self.group_slides.is_empty()
             || self.presence_animating()
             || switching
-            || absorbing
-            || idle_waking;
+            || absorbing;
         let tray_key = self.tray_layout_key(s);
         Subscription::batch([
             if recording {
@@ -1861,16 +1813,8 @@ impl Topbar {
             Msg::PointerLeft => {
                 // A drag keeps its target: the release still lands on the bar.
                 if self.drag.is_none() {
-                    let was_island = self.hover == Some(Seg::Island);
                     self.hover = None;
                     self.ws_hover = None;
-                    if s.island_open {
-                        self.island_idle_hover = 0.0;
-                        self.island_idle_vel = 0.0;
-                        self.island_idle_anim_at = None;
-                    } else if was_island {
-                        self.sync_island_idle_hover();
-                    }
                 }
             }
             Msg::DragEnd => {
@@ -2044,9 +1988,6 @@ impl Topbar {
             Msg::Hover(seg) => {
                 let prev = self.hover;
                 self.hover = seg;
-                if (seg == Some(Seg::Island)) != (prev == Some(Seg::Island)) {
-                    self.sync_island_idle_hover();
-                }
                 // Fallback hover-based swap only if base slot rects haven't arrived yet.
                 if self.group_slots.is_empty()
                     && let Some(Drag { what: Dragged::Group(dragged), active: true, .. }) = &self.drag
@@ -2108,9 +2049,6 @@ impl Topbar {
             Msg::HoverExit(seg) => {
                 if self.hover == Some(seg) {
                     self.hover = None;
-                    if seg == Seg::Island {
-                        self.sync_island_idle_hover();
-                    }
                     if seg == Seg::Ram {
                         self.ram_hover_gen = self.ram_hover_gen.wrapping_add(1);
                     }
@@ -2153,32 +2091,7 @@ impl Topbar {
                 if let Some(h) = self.hover
                     && !self.seg_present(h)
                 {
-                    let was_island = h == Seg::Island;
                     self.hover = None;
-                    if was_island {
-                        self.sync_island_idle_hover();
-                    }
-                }
-                if let Some(prev_t) = self.island_idle_anim_at {
-                    // Deduplicate multi-surface `window::frames()` callbacks firing within the
-                    // same VSync tick (<4 ms) so the spring advances cleanly once per refresh.
-                    let raw = now.saturating_duration_since(prev_t).as_secs_f32();
-                    if raw >= 0.004 {
-                        let dt = raw.min(0.025);
-                        let target = if self.hover == Some(Seg::Island) { 1.0 } else { 0.0 };
-                        // Silky iOS damped spring (ω ≈ 16.5, ζ ≈ 0.84) for wake/sleep morph.
-                        let (k, d) = if target > self.island_idle_hover { (280.0, 27.0) } else { (240.0, 26.5) };
-                        let acc = (target - self.island_idle_hover) * k - self.island_idle_vel * d;
-                        self.island_idle_vel += acc * dt;
-                        self.island_idle_hover = (self.island_idle_hover + self.island_idle_vel * dt).clamp(-0.04, 1.06);
-                        if (target - self.island_idle_hover).abs() < 0.003 && self.island_idle_vel.abs() < 0.02 {
-                            self.island_idle_hover = target;
-                            self.island_idle_vel = 0.0;
-                            self.island_idle_anim_at = None;
-                        } else {
-                            self.island_idle_anim_at = Some(now);
-                        }
-                    }
                 }
             }
             // Topbar app/workspace hover previews disabled by user request:
@@ -2287,25 +2200,6 @@ impl Topbar {
         let left = self.group_slots.iter().map(|(_, r)| r.x).reduce(f32::min)?;
         let seg_x = self.group_slots.iter().find(|(s, _)| *s == seg)?.1.x;
         Some(seg_x - left)
-    }
-
-    fn sync_island_idle_hover(&mut self) {
-        let target = if self.hover == Some(Seg::Island) { 1.0 } else { 0.0 };
-        // Only the dormant handle shows the spring: over a live pill it ran
-        // some 400 ms of frames, every window's, that changed nothing.
-        if !self.animations || !self.island_dormant.get() {
-            self.island_idle_hover = target;
-            self.island_idle_vel = 0.0;
-            self.island_idle_anim_at = None;
-        } else if (self.island_idle_hover - target).abs() > 0.003 || self.island_idle_vel.abs() > 0.02 {
-            let now = Instant::now();
-            self.frame_now = now;
-            self.island_idle_anim_at = Some(now);
-        } else {
-            self.island_idle_hover = target;
-            self.island_idle_vel = 0.0;
-            self.island_idle_anim_at = None;
-        }
     }
 
     /// Current horizontal slide offset (px) for a neighbor segment during a group drag.

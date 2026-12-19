@@ -15,6 +15,7 @@
 mod glyphs;
 mod halo;
 mod hover;
+mod idle_pill;
 mod icon_cache;
 mod left;
 mod logging;
@@ -225,11 +226,7 @@ macro_rules! ctx {
             media: &$bar.media,
             island: $bar.surfaces.island.surface.pill_state(),
             island_open: $bar.surfaces.is_open("island") && $bar.surfaces.island.surface.covers_topbar(),
-            island_orb_alpha: if $bar.surfaces.is_open("island") {
-                $bar.surfaces.island.surface.orb_visibility()
-            } else {
-                1.0
-            },
+            island_morph: $bar.surfaces.is_open("island").then(|| $bar.surfaces.island.surface.morph()),
             look: $bar.effective_bar_look(),
             base_look: $bar.look,
             config: $bar.config,
@@ -320,11 +317,15 @@ impl Bar {
                     lume_ui::scroll::set_display_scale(scale as f32);
                 }
                 let (lw, lh) = m.logical_size();
+                let on_it = bar.as_deref() == Some(m.name.as_str());
+                if on_it {
+                    lume_ui::pace::set_refresh(m.refresh as f32);
+                }
                 let screen = surfaces::Screen {
                     name: m.name.clone(),
                     width: lw as f32,
                     height: lh as f32,
-                    bar: bar.as_deref() == Some(m.name.as_str()),
+                    bar: on_it,
                     focused: m.focused,
                 };
                 Some((screen, output.clone()))

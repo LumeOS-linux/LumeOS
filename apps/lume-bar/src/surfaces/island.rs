@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::app::Task;
@@ -22,7 +22,7 @@ use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse};
 use cosmic::iced::keyboard::{Key, key::Named};
 use cosmic::iced::widget::{column, row, text::Wrapping};
-use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Point, Rectangle, Shadow, Size, Subscription, Vector, window};
+use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Rectangle, Shadow, Size, Subscription, Vector, window};
 use cosmic::widget::text_editor::{self, Binding};
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use lume_shell_core::{audio, caffeine, detached, hypr, media, notifications};
@@ -33,12 +33,22 @@ use super::{Cx, Placement, Screen, Shared, Surface, kit, run};
 use crate::topbar::{IslandPhysics, IslandSkin, IslandStyle};
 use crate::{Look, Message, glyphs};
 
+mod morph;
+
+pub use morph::Morph;
+pub(crate) use morph::Spring;
+use morph::{Pill, Shape, Told};
+
 const WIDTH: f32 = 504.0;
 const EXPANDED_W: f32 = 468.0;
 const MAX_HEIGHT: f32 = 520.0;
 const RADIUS: f32 = 26.0;
 const CARD_RADIUS: f32 = 16.0;
 const CTL_RADIUS: f32 = 999.0;
+
+/// How long the island's window stays over the bar once it is the pill again:
+/// the bar has drawn its own by then.
+const HANDOVER: Duration = Duration::from_millis(50);
 
 // Crisp monochrome vector SVGs matching `docs/dynamic-island-lume.html`.
 const PREV_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M11.6 11.15L19.15 6.35C19.82 5.92 20.7 6.4 20.7 7.2V16.8C20.7 17.6 19.82 18.08 19.15 17.65L11.6 12.85C10.97 12.45 10.97 11.55 11.6 11.15Z"/><path d="M3.6 11.15L11.15 6.35C11.82 5.92 12.7 6.4 12.7 7.2V16.8C12.7 17.6 11.82 18.08 11.15 17.65L3.6 12.85C2.97 12.45 2.97 11.55 3.6 11.15Z"/></svg>"#;
@@ -57,33 +67,6 @@ pub enum Tab {
     Shelf,
     Focus,
     Mirror,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Spring {
-    val: f32,
-    vel: f32,
-    target: f32,
-}
-
-impl Spring {
-    const fn settled_at(v: f32) -> Self {
-        Self { val: v, vel: 0.0, target: v }
-    }
-
-    fn step_eps(&mut self, dt: f32, stiffness: f32, damping: f32, pos_eps: f32, vel_eps: f32) {
-        let force = -stiffness * (self.val - self.target) - damping * self.vel;
-        self.vel += force * dt;
-        self.val += self.vel * dt;
-        if self.settled_eps(pos_eps, vel_eps) {
-            self.val = self.target;
-            self.vel = 0.0;
-        }
-    }
-
-    fn settled_eps(&self, pos_eps: f32, vel_eps: f32) -> bool {
-        (self.val - self.target).abs() < pos_eps && self.vel.abs() < vel_eps
-    }
 }
 
 /// External Live Activity posted via IPC (`lume-bar msg island activity ...`).
@@ -123,7 +106,11 @@ pub enum Msg {
     OpenTab(Tab),
     Close,
     Tick,
-    MorphFrame,
+    /// The morph's, told by [`MorphClip`].
+    Morph(Told),
+    /// The bar's pill is on screen again: the window may go (which collapse
+    /// asked for it).
+    HandedOver(u32),
     // Live tab
     MediaPlayPause,
     MediaPrev,
@@ -170,33 +157,19 @@ pub struct Island {
     tab: Tab,
     recording: bool,
     playing: bool,
-    // Unified iOS spring morph state (animates width, height, radius, y, dx & crossfade progress p)
-    morph_w: Spring,
-    morph_h: Spring,
-    morph_r: Spring,
-    morph_y: Spring,
-    morph_dx: Spring,
-    morph_p: Spring,
-    /// Exact compact pill geometry `(w, h, r, y, dx)` captured from `Seg::Island` on open.
-    morph_start: (f32, f32, f32, f32, f32),
+    /// The capsule's shape, moved and drawn by [`MorphClip`].
+    morph: Cell<Morph>,
+    /// The bar's pill it grew out of.
+    pill: Pill,
     anchor_rect: Option<Rectangle>,
     anchor_dx: f32,
-    morph_at: Option<Instant>,
-    morph_physics: IslandPhysics,
-    closing: bool,
-    /// True when opened from the hovered idle "Open Hub" pill (`88×23`) rather than dormant (`48×7`).
+    /// Opened from the hovered idle "Open Hub" pill, not the dormant handle.
     opened_from_idle_hover: bool,
-    /// Keeps the capsule frozen at compact pill geometry while Wayland destroys the surface
-    /// (prevents a 1-frame full-width flash after collapse finishes!).
-    collapsed_done: bool,
-    /// Wall-clock deadline (~60ms = ~3–4 real VSync frames) to keep `lume_island`
-    /// mapped after `covers_topbar()` flips `false`, guaranteeing `lume_bar` commits
-    /// and presents the real pill underneath before `lume_island` unmaps (immune to
-    /// multi-window `window::frames()` firing 7× in the same VSync tick!).
-    handoff_until: Option<Instant>,
-    opened_at: Option<Instant>,
-    close_started: Option<Instant>,
-    measured_h: Cell<f32>,
+    /// The island's window shows the pill now: the bar's is hidden.
+    covers: bool,
+    /// Counts the collapses: an island opened again before the window went
+    /// must not be closed by the one before.
+    handover: u32,
     // Media art cache & PipeWire output menu
     art_cache: HashMap<String, Option<PathBuf>>,
     art_inflight: Option<String>,
@@ -226,24 +199,13 @@ impl Default for Island {
             tab: Tab::Live,
             recording: false,
             playing: false,
-            morph_w: Spring::settled_at(EXPANDED_W),
-            morph_h: Spring::settled_at(240.0),
-            morph_r: Spring::settled_at(RADIUS),
-            morph_y: Spring::settled_at(5.0),
-            morph_dx: Spring::settled_at(0.0),
-            morph_p: Spring::settled_at(1.0),
-            morph_start: (216.0, 30.0, 15.0, 4.0, 0.0),
+            morph: Cell::new(Morph::open(Pill::DORMANT, EXPANDED_W, 0.0, IslandPhysics::Ios, false)),
+            pill: Pill::DORMANT,
             anchor_rect: None,
             anchor_dx: 0.0,
-            morph_at: None,
-            morph_physics: IslandPhysics::Ios,
-            closing: false,
             opened_from_idle_hover: false,
-            collapsed_done: false,
-            handoff_until: None,
-            opened_at: None,
-            close_started: None,
-            measured_h: Cell::new(0.0),
+            covers: false,
+            handover: 0,
             art_cache: HashMap::new(),
             art_inflight: None,
             out_menu_open: false,
@@ -270,78 +232,56 @@ impl Island {
         self.anchor_dx = dx.clamp(-160.0, 160.0);
     }
 
-    /// True while the `lume_island` overlay owns the pill visuals on screen.
-    /// - On open: waits ~34ms (~2 real VSync frames) so `lume_island` is already
-    ///   mapped and drawn on `Layer::Overlay` before `lume_bar` hides its pill.
-    /// - On close: flips `false` immediately on settle while `lume_island` stays
-    ///   mapped for ~60ms (`handoff_until`) so `lume_bar` presents the real pill
-    ///   underneath before `lume_island` unmaps — zero-blink handoff!
+    /// Whether the island's window shows the pill, and the bar must not. Told
+    /// once its first frame is on screen, and until the pill it goes back to is
+    /// drawn: neither end blinks.
     pub fn covers_topbar(&self) -> bool {
-        if self.collapsed_done || self.handoff_until.is_some() {
-            return false;
-        }
-        self.opened_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(34)) || !self.morphing()
+        self.covers
     }
 
-    pub fn is_morphing(&self) -> bool {
-        self.morphing()
+    /// The capsule's shape, for what moves with it in the bar.
+    pub fn morph(&self) -> &Cell<Morph> {
+        &self.morph
     }
 
-    /// Smooth opacity `[0..1]` for the topbar's companion side orbs while the
-    /// Dynamic Island expands/collapses so neighbor orbs emerge smoothly as the
-    /// island pulls back to pill width instead of vanishing and popping in.
-    pub fn orb_visibility(&self) -> f32 {
-        if self.collapsed_done || self.handoff_until.is_some() {
-            return 1.0;
+    /// The bar's pill as it will be once the island is back in it.
+    fn pill_to_return_to(&self, shared: &Shared<'_>) -> Pill {
+        let notch = shared.config.island_style == IslandStyle::Notch;
+        if !self.is_live(shared) {
+            Pill::dormant(notch)
+        } else if self.pill.h >= 16.0 && !self.opened_from_idle_hover {
+            self.pill
+        } else {
+            // It was empty when the island came out of it.
+            Pill::live(notch)
         }
-        let p = self.morph_p.val.clamp(0.0, 1.0);
-        ((0.72 - p) / 0.47).clamp(0.0, 1.0)
     }
 
-    fn morphing(&self) -> bool {
-        if self.handoff_until.is_some() {
-            return true;
-        }
-        if self.collapsed_done {
-            return false;
-        }
-        self.closing
-            || !self.morph_w.settled_eps(0.05, 0.08)
-            || !self.morph_h.settled_eps(0.05, 0.08)
-            || !self.morph_r.settled_eps(0.04, 0.08)
-            || !self.morph_y.settled_eps(0.04, 0.08)
-            || !self.morph_dx.settled_eps(0.05, 0.08)
-            || !self.morph_p.settled_eps(0.002, 0.006)
+    /// Something to show in the pill.
+    fn is_live(&self, shared: &Shared<'_>) -> bool {
+        shared.media.current().is_some()
+            || self.recording
+            || shared.sys.transcribing
+            || self.pomo_running
+            || self.activity.is_some()
+    }
+
+    /// The open island's top: level with the pill's.
+    fn open_top(shared: &Shared<'_>) -> f32 {
+        if shared.config.island_style == IslandStyle::Notch { 0.0 } else { 5.0 }
+    }
+
+    /// Open, or on its way there, as wide as the tab wants it.
+    fn head_open(&mut self, shared: &Shared<'_>) {
+        self.handover = self.handover.wrapping_add(1);
+        let width = self.target_width();
+        self.morph.get_mut().reopen(width, Self::open_top(shared));
     }
 
     fn target_width(&self) -> f32 {
         match self.tab {
             Tab::Live | Tab::Shelf => EXPANDED_W,
             Tab::Focus | Tab::Mirror => 448.0,
-        }
-    }
-
-    fn target_height(&self, shared: &Shared<'_>) -> f32 {
-        match self.tab {
-            Tab::Live => {
-                let mut h: f32 = if shared.media.current().is_some() { 222.0 } else { 184.0 };
-                if self.out_menu_open {
-                    h += 146.0;
-                }
-                if self.activity.is_some() {
-                    h += 56.0;
-                }
-                if shared.sys.screenrec.is_some() || shared.sys.voice.is_some() || shared.sys.transcribing {
-                    h += 56.0;
-                }
-                if self.pomo_running {
-                    h += 50.0;
-                }
-                h.min(MAX_HEIGHT - 12.0)
-            }
-            Tab::Shelf => if self.shelf.is_empty() { 244.0 } else { 326.0 },
-            Tab::Focus => 332.0,
-            Tab::Mirror => 226.0,
         }
     }
 
@@ -483,42 +423,7 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn from_config(look: &Look, skin: IslandSkin, content_alpha: f32) -> Self {
-        let a = content_alpha.clamp(0.0, 1.0);
-        let fade = |c: Color| Color { a: c.a * a, ..c };
-        let fade_sh = |s: Shadow| Shadow { color: fade(s.color), ..s };
-        let mut t = Self::base(look, skin);
-        t.card_bg = fade(t.card_bg);
-        t.card_hover = fade(t.card_hover);
-        t.ctl_bg = fade(t.ctl_bg);
-        t.ctl_hover = fade(t.ctl_hover);
-        t.well = fade(t.well);
-        t.edge = fade(t.edge);
-        t.edge_soft = fade(t.edge_soft);
-        t.divider = fade(t.divider);
-        t.sh_card = fade_sh(t.sh_card);
-        t.sh_btn = fade_sh(t.sh_btn);
-        t.sh_play = fade_sh(t.sh_play);
-        t.fg = fade(t.fg);
-        t.sec = fade(t.sec);
-        t.ter = fade(t.ter);
-        t.track = fade(t.track);
-        t.fill = fade(t.fill);
-        t.play_bg = fade(t.play_bg);
-        t.play_fg = fade(t.play_fg);
-        t.accent = fade(t.accent);
-        t.accent_soft = fade(t.accent_soft);
-        t.accent_edge = fade(t.accent_edge);
-        t.good = fade(t.good);
-        t.good_soft = fade(t.good_soft);
-        t.good_edge = fade(t.good_edge);
-        t.red = fade(t.red);
-        t.red_soft = fade(t.red_soft);
-        t.red_edge = fade(t.red_edge);
-        t
-    }
-
-    fn base(look: &Look, skin: IslandSkin) -> Self {
+    fn new(look: &Look, skin: IslandSkin) -> Self {
         let rgba = Color::from_rgba;
         if skin == IslandSkin::Obsidian {
             return Self {
@@ -767,30 +672,103 @@ fn dot<'a>(size: f32, color: Color) -> Element<'a, Msg> {
         .into()
 }
 
-/// Zero-squish dual-layer liquid morph capsule (matching HTML `.island-shell`):
-/// - Child 0 (`expanded`): always laid out at full natural `target_w × MAX_HEIGHT`,
-///   measuring its exact natural height into `measured_h` so the spring never
-///   squashes buttons or snaps at the end.
-/// - Child 1 (`compact`): laid out at `(cur_w, cur_h)` centered inside the capsule
-///   so opening/closing seamlessly crossfades between the exact topbar pill and the
-///   expanded view with zero blank jump!
-struct MorphClip<'a> {
-    /// `[0] = expanded`, `[1] = compact`
-    children: [Element<'a, Msg>; 2],
-    target_w: f32,
-    cur_w: f32,
-    cur_h: f32,
-    offset_x: f32,
-    use_morph_size: bool,
-    show_expanded: bool,
-    show_compact: bool,
+/// What the capsule is painted with: the open island's colors, and what of
+/// them follows the morph.
+#[derive(Clone, Copy)]
+struct Coat {
     bg: Color,
     edge: Color,
-    border_width: f32,
-    shadow: Shadow,
-    radius: cosmic::iced::border::Radius,
-    closing: bool,
-    measured_h: &'a Cell<f32>,
+    shadow: Color,
+    accent: Color,
+    obsidian: bool,
+    dark: bool,
+    /// Tinted by what is playing.
+    ambient: bool,
+    /// There is something to show in the pill: it has the pill's shadow.
+    live: bool,
+    notch: bool,
+}
+
+impl Coat {
+    /// The fill, the border and the shadow at `shape`, the island's content
+    /// `open` opaque.
+    fn at(&self, shape: &Shape, open: f32) -> (Color, Border, Shadow) {
+        let p = shape.p;
+        let mix = |a: Color, b: Color, k: f32| {
+            let of = |a: f32, b: f32| a + (b - a) * k;
+            Color::from_rgba(of(a.r, b.r), of(a.g, b.g), of(a.b, b.b), of(a.a, b.a))
+        };
+        let mut edge = self.edge;
+        if self.ambient {
+            edge = mix(edge, Color { a: if self.obsidian { 0.10 } else { 0.16 }, ..self.accent }, open);
+        }
+        let mut bg = self.bg;
+        if self.ambient && self.obsidian {
+            bg = Color::from_rgb(0.020 + 0.012 * open, 0.024, 0.035 + 0.002 * open);
+        }
+        let mut width = 0.5;
+        if !self.live {
+            // The dormant handle's own colors (`topbar.rs`), opaque, so the one
+            // takes the other's place without a blink.
+            bg = mix(Color::from_rgb(0.020, 0.024, 0.035), Color { a: 1.0, ..bg }, p);
+            edge = mix(Color::from_rgb(0.22, 0.24, 0.29), edge, p);
+            width = 0.75 + (0.5 - 0.75) * p;
+        }
+        let (pill_alpha, pill_y, pill_blur) = match () {
+            _ if !self.live => (0.0, 0.0, 0.0),
+            _ if self.obsidian => (0.22, 0.5, 3.5),
+            _ if self.dark => (0.18, 0.5, 3.5),
+            _ => (0.12, 0.5, 3.5),
+        };
+        let shadow = Shadow {
+            color: Color { a: pill_alpha + (self.shadow.a - pill_alpha) * p, ..self.shadow },
+            offset: Vector::new(0.0, pill_y + (14.0 - pill_y) * p),
+            blur_radius: pill_blur + (30.0 - pill_blur) * p,
+        };
+        let border = if self.notch {
+            let radius = cosmic::iced::border::Radius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: shape.r,
+                bottom_left: shape.r,
+            };
+            Border { radius, width: 0.0, color: Color::TRANSPARENT }
+        } else {
+            Border { radius: shape.r.into(), width, color: edge }
+        };
+        (bg, border, shadow)
+    }
+}
+
+/// The tallest the pill's content may be.
+const PILL_CONTENT_H: f32 = 64.0;
+
+/// The capsule: the open island and the bar's pill, one fading into the other
+/// while it changes shape.
+///
+/// It is laid out once, as it is open and at rest; its shape ([`Morph`]) is
+/// moved on here and only drawn, on the frames of the island's own window. So a
+/// frame costs the drawing of this window, and no view is built again.
+struct MorphClip<'a> {
+    /// `[0]` the island, `[1]` the pill.
+    children: [Element<'a, Msg>; 2],
+    /// The open island's, and where its top is.
+    width: f32,
+    top: f32,
+    coat: Coat,
+    morph: &'a Cell<Morph>,
+}
+
+impl MorphClip<'_> {
+    /// The capsule's bounds at `shape`, laid out at `open`.
+    fn capsule(&self, open: Rectangle, shape: &Shape) -> Rectangle {
+        Rectangle {
+            x: open.center_x() + shape.dx - shape.w / 2.0,
+            y: open.y + shape.y - self.top,
+            width: shape.w,
+            height: shape.h,
+        }
+    }
 }
 
 impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
@@ -803,47 +781,21 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
     }
 
     fn size(&self) -> Size<Length> {
-        if self.use_morph_size {
-            Size::new(Length::Fixed(self.cur_w), Length::Fixed(self.cur_h))
-        } else {
-            Size::new(Length::Fixed(self.target_w), Length::Shrink)
-        }
+        Size::new(Length::Fixed(self.width), Length::Shrink)
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, _limits: &layout::Limits) -> layout::Node {
-        let mut exp = if self.show_expanded || !self.use_morph_size || self.measured_h.get() < 40.0 {
-            let exp_limits = layout::Limits::new(Size::new(self.target_w, 0.0), Size::new(self.target_w, MAX_HEIGHT));
-            let node = self.children[0].as_widget_mut().layout(&mut tree.children[0], renderer, &exp_limits);
-            let nat_h = node.size().height.clamp(24.0, MAX_HEIGHT);
-            self.measured_h.set(nat_h);
-            node
-        } else {
-            layout::Node::new(Size::new(self.target_w, self.measured_h.get().max(24.0)))
-        };
-
-        let nat_h = self.measured_h.get().clamp(24.0, MAX_HEIGHT);
-        let (box_w, box_h) = if self.use_morph_size {
-            (self.cur_w, self.cur_h)
-        } else {
-            (self.target_w, nat_h)
-        };
-        let dx = (box_w - exp.size().width) / 2.0;
-        exp.move_to_mut(Point::new(dx, 0.0));
-
-        let cmp_limits = layout::Limits::new(Size::ZERO, Size::new(box_w, box_h));
-        let mut cmp = self.children[1].as_widget_mut().layout(&mut tree.children[1], renderer, &cmp_limits);
-        let cx = (box_w - cmp.size().width) / 2.0;
-        let cy = (box_h - cmp.size().height) / 2.0;
-        cmp.move_to_mut(Point::new(cx, cy));
-
-        layout::Node::with_children(Size::new(box_w, box_h), vec![exp, cmp])
+        let open = layout::Limits::new(Size::new(self.width, 0.0), Size::new(self.width, MAX_HEIGHT));
+        let island = self.children[0].as_widget_mut().layout(&mut tree.children[0], renderer, &open);
+        let pill = layout::Limits::new(Size::ZERO, Size::new(self.width, PILL_CONTENT_H));
+        let pill = self.children[1].as_widget_mut().layout(&mut tree.children[1], renderer, &pill);
+        let size = Size::new(self.width, island.size().height.clamp(24.0, MAX_HEIGHT));
+        layout::Node::with_children(size, vec![island, pill])
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
-        if let Some(exp_layout) = layout.children().next() {
-            self.children[0]
-                .as_widget_mut()
-                .operate(&mut tree.children[0], exp_layout, renderer, operation);
+        if let Some(island) = layout.children().next() {
+            self.children[0].as_widget_mut().operate(&mut tree.children[0], island, renderer, operation);
         }
     }
 
@@ -858,46 +810,46 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         shell: &mut Shell<'_, Msg>,
         viewport: &Rectangle,
     ) {
-        if !self.closing
-            && self.show_expanded
+        let open = layout.bounds();
+        let mut morph = self.morph.get();
+        let frame = if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            let told = morph.advance(*now, open.height);
+            self.morph.set(morph);
+            if let Some(told) = told {
+                shell.publish(Msg::Morph(told));
+            }
+            if morph.is_moving() {
+                shell.request_redraw();
+            }
+            true
+        } else {
+            false
+        };
+        let (pill_shown, island_shown) = morph.fades();
+        if island_shown > 0.02
+            && morph.is_open()
             && matches!(
                 event,
-                Event::Mouse(mouse::Event::ButtonPressed(
-                    mouse::Button::Left | mouse::Button::Right
-                ))
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left | mouse::Button::Right))
             )
+            && cursor.position().is_some_and(|at| !self.capsule(open, &morph.shape(open.height)).contains(at))
         {
-            let capsule_bounds = Rectangle {
-                x: layout.bounds().x + self.offset_x,
-                ..layout.bounds()
-            };
-            if let Some(pos) = cursor.position()
-                && !capsule_bounds.contains(pos)
-            {
-                shell.publish(Msg::Close);
-                shell.capture_event();
-                return;
-            }
-        }
-        let mut kids = layout.children();
-        let exp_layout = kids.next();
-        let cmp_layout = kids.next();
-        if self.show_compact
-            && matches!(event, Event::Window(cosmic::iced::window::Event::RedrawRequested(_)))
-            && let Some(cl) = cmp_layout
-        {
-            self.children[1]
-                .as_widget_mut()
-                .update(&mut tree.children[1], event, cl, cursor, renderer, clipboard, shell, viewport);
-        }
-        if !self.show_expanded {
+            shell.publish(Msg::Close);
+            shell.capture_event();
             return;
         }
-        if let Some(el) = exp_layout {
-            let clip = layout.bounds().intersection(viewport).unwrap_or_else(|| layout.bounds());
+        let mut kids = layout.children();
+        let (island, pill) = (kids.next(), kids.next());
+        if frame && pill_shown > 0.0 && let Some(pill) = pill {
+            self.children[1]
+                .as_widget_mut()
+                .update(&mut tree.children[1], event, pill, cursor, renderer, clipboard, shell, viewport);
+        }
+        if (if frame { island_shown > 0.0 } else { island_shown > 0.02 }) && let Some(island) = island {
+            let clip = open.intersection(viewport).unwrap_or(open);
             self.children[0]
                 .as_widget_mut()
-                .update(&mut tree.children[0], event, el, cursor, renderer, clipboard, shell, &clip);
+                .update(&mut tree.children[0], event, island, cursor, renderer, clipboard, shell, &clip);
         }
     }
 
@@ -909,16 +861,13 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         viewport: &Rectangle,
         renderer: &cosmic::Renderer,
     ) -> mouse::Interaction {
-        if !self.show_expanded {
-            return mouse::Interaction::default();
-        }
-        if let Some(exp_layout) = layout.children().next() {
-            let clip = layout.bounds().intersection(viewport).unwrap_or_else(|| layout.bounds());
-            self.children[0]
-                .as_widget()
-                .mouse_interaction(&tree.children[0], exp_layout, cursor, &clip, renderer)
-        } else {
-            mouse::Interaction::default()
+        let open = layout.bounds();
+        match layout.children().next() {
+            Some(island) if self.morph.get().fades().1 > 0.02 => {
+                let clip = open.intersection(viewport).unwrap_or(open);
+                self.children[0].as_widget().mouse_interaction(&tree.children[0], island, cursor, &clip, renderer)
+            }
+            _ => mouse::Interaction::default(),
         }
     }
 
@@ -932,42 +881,40 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let mut bounds = layout.bounds();
-        bounds.x += self.offset_x;
+        let open = layout.bounds();
+        let morph = self.morph.get();
+        let shape = morph.shape(open.height);
+        let (pill_shown, island_shown) = morph.fades();
+        let bounds = self.capsule(open, &shape);
+        let (bg, border, shadow) = self.coat.at(&shape, island_shown);
+        let rest = renderer::Quad::default();
         renderer.fill_quad(
-            renderer::Quad {
-                bounds,
-                border: Border { radius: self.radius, width: self.border_width, color: self.edge },
-                shadow: self.shadow,
-                ..Default::default()
-            },
-            Background::Color(self.bg),
+            // On its way its edges fall between pixels: snapped, each would
+            // step on its own and the capsule tremble.
+            renderer::Quad { bounds, border, shadow, snap: rest.snap && !morph.is_moving() },
+            Background::Color(bg),
         );
-        let Some(clip) = bounds.intersection(viewport) else { return };
-        if clip.width <= 1.0 || clip.height <= 1.0 {
-            return;
-        }
+        let Some(clip) = bounds.intersection(viewport).filter(|c| c.width > 1.0 && c.height > 1.0) else { return };
         let mut kids = layout.children();
-        let exp_layout = kids.next();
-        let cmp_layout = kids.next();
-        // Inside `with_translation(+offset_x, 0)`, children draw in local
-        // (untranslated) coordinates — translate `clip` back so the left/right
-        // side of `compact_preview` (e.g. the music icon when an orb shifts the
-        // pill right) is NEVER culled by `container::draw`!
-        let local_clip = Rectangle { x: clip.x - self.offset_x, ..clip };
-        renderer.with_layer(clip, |r| {
-            renderer::Renderer::with_translation(r, Vector::new(self.offset_x, 0.0), |r| {
-                if self.show_compact && let Some(cl) = cmp_layout {
-                    self.children[1]
-                        .as_widget()
-                        .draw(&tree.children[1], r, theme, style, cl, cursor, &local_clip);
-                }
-                if self.show_expanded && let Some(el) = exp_layout {
-                    self.children[0]
-                        .as_widget()
-                        .draw(&tree.children[0], r, theme, style, el, cursor, &local_clip);
-                }
-            });
+        let children = [(1, kids.nth(1), pill_shown), (0, layout.children().next(), island_shown)];
+        renderer.with_layer(clip, |renderer| {
+            for (n, child, opacity) in children {
+                let Some(child) = child.filter(|_| opacity > 0.0) else { continue };
+                let at = child.bounds();
+                // The pill's content stays in the middle of the capsule, the
+                // island's hangs from its top.
+                let by = if n == 1 {
+                    Vector::new(bounds.center_x() - at.center_x(), bounds.center_y() - at.center_y())
+                } else {
+                    Vector::new(bounds.center_x() - open.center_x(), bounds.y - open.y)
+                };
+                renderer::Renderer::with_translation(renderer, by, |renderer| {
+                    renderer::Renderer::with_opacity(renderer, opacity, |renderer| {
+                        let seen = Rectangle { x: clip.x - by.x, y: clip.y - by.y, ..clip };
+                        self.children[n].as_widget().draw(&tree.children[n], renderer, theme, style, child, cursor, &seen);
+                    });
+                });
+            }
         });
     }
 
@@ -979,13 +926,98 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Msg, cosmic::Theme, cosmic::Renderer>> {
-        if !self.show_expanded {
-            return None;
+        let island = layout.children().next().filter(|_| self.morph.get().fades().1 > 0.02)?;
+        self.children[0].as_widget_mut().overlay(&mut tree.children[0], island, renderer, viewport, translation)
+    }
+}
+
+/// What sits beside the pill, out of the island's way while it is open. Drawn
+/// with the island's shape, on the bar's own frames.
+pub(crate) struct Beside<'a, M> {
+    content: Element<'a, M>,
+    morph: &'a Cell<Morph>,
+}
+
+pub(crate) fn beside<'a, M: 'a>(content: impl Into<Element<'a, M>>, morph: &'a Cell<Morph>) -> Element<'a, M> {
+    Element::new(Beside { content: content.into(), morph })
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Beside<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        self.content.as_widget_mut().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+        self.content.as_widget_mut().operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let morph = self.morph.get();
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) && morph.is_moving() {
+            shell.request_redraw();
         }
-        let exp_layout = layout.children().next()?;
-        self.children[0]
-            .as_widget_mut()
-            .overlay(&mut tree.children[0], exp_layout, renderer, viewport, translation)
+        if morph.beside() > 0.5 {
+            self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let opacity = self.morph.get().beside();
+        if opacity > 0.005 {
+            renderer::Renderer::with_opacity(renderer, opacity, |renderer| {
+                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            });
+        }
     }
 }
 
@@ -1131,31 +1163,27 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for ScrubBar {
 }
 
 impl Island {
-    /// Renders the matching compact pill interior at opacity `alpha` inside `MorphClip`
-    /// so opening and closing crossfade seamlessly with the topbar pill (zero jump!).
-    fn compact_preview<'a>(&self, shared: &Shared<'a>, alpha: f32) -> Element<'a, Msg> {
-        let a = alpha.clamp(0.0, 1.0);
-        if a <= 0.02 {
-            return widget::Space::new().width(0).height(0).into();
-        }
+    /// The bar's pill as it is drawn there, for the capsule to leave from and
+    /// come back to.
+    fn compact_preview<'a>(&self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let obsidian = shared.config.island_skin == IslandSkin::Obsidian;
         let dark = obsidian || shared.look.dark;
         let fg = if dark {
-            Color::from_rgba(1.0, 1.0, 1.0, a)
+            Color::WHITE
         } else {
-            Color::from_rgba(0.071, 0.082, 0.110, a)
+            Color::from_rgb(0.071, 0.082, 0.110)
         };
         let fg_muted = if dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.62 * a)
+            Color::from_rgba(1.0, 1.0, 1.0, 0.62)
         } else {
-            Color::from_rgba(0.071, 0.082, 0.110, 0.62 * a)
+            Color::from_rgba(0.071, 0.082, 0.110, 0.62)
         };
         let red = if dark {
-            Color::from_rgba(1.0, 0.271, 0.227, a)
+            Color::from_rgb(1.0, 0.271, 0.227)
         } else {
-            Color::from_rgba(0.898, 0.224, 0.208, a)
+            Color::from_rgb(0.898, 0.224, 0.208)
         };
-        let amber = Color::from_rgba(0.961, 0.620, 0.043, a);
+        let amber = Color::from_rgb(0.961, 0.620, 0.043);
 
         let rec_since = shared.sys.screenrec.or(shared.sys.voice);
         let inner: Element<'a, Msg> = if let Some(since) = rec_since {
@@ -1174,7 +1202,7 @@ impl Island {
             .into()
         } else if shared.sys.transcribing {
             row![
-                dot(7.0, Color { a, ..shared.look.accent }),
+                dot(7.0, shared.look.accent),
                 ui_text::emphasized("Transcrevendo…", TextStyle::Subheadline)
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -1189,8 +1217,8 @@ impl Island {
             let artist = if is_compact { String::new() } else { truncate_chars(p.artist.trim(), 12) };
             let art_side = if is_compact { 16.0 } else { 19.0 };
             let art_note = if is_compact { 9.0 } else { 10.0 };
-            let art_bg = Color::from_rgba(0.576, 0.145, 0.114, a);
-            let art = container(kit::icon("music_note", art_note, Color::from_rgba(1.0, 1.0, 1.0, a)))
+            let art_bg = Color::from_rgb(0.576, 0.145, 0.114);
+            let art = container(kit::icon("music_note", art_note, Color::WHITE))
                 .width(art_side)
                 .height(art_side)
                 .align_x(Alignment::Center)
@@ -1215,9 +1243,9 @@ impl Island {
                 );
             }
             let eq_color = if obsidian || dark {
-                Color::from_rgba(1.0, 0.420, 0.388, a)
+                Color::from_rgb(1.0, 0.420, 0.388)
             } else {
-                Color { a, ..shared.look.accent }
+                shared.look.accent
             };
             // Same phase-locked 60fps GPU Equalizer widget as `topbar.rs` — zero cut/jump!
             let eq = crate::topbar::equalizer_bars(p.playing, shared.animations, eq_color, 11.0);
@@ -1238,10 +1266,10 @@ impl Island {
             .spacing(6)
             .align_y(Alignment::Center)
             .into()
-        } else if !self.closing && !self.collapsed_done && self.opened_from_idle_hover && self.morph_h.val >= 16.0 {
+        } else if self.opened_from_idle_hover && self.morph.get().is_open() {
             ui_text::emphasized("Open Hub", TextStyle::Subheadline)
                 .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94 * a)))
+                .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94)))
                 .into()
         } else {
             widget::Space::new().width(0).height(0).into()
@@ -2559,58 +2587,27 @@ impl Surface for Island {
         }
         self.tab = self.effective_tab(shared);
 
-        // Start unified iOS liquid spring morph from EXACT measured topbar pill geometry!
-        self.closing = false;
-        self.collapsed_done = false;
-        self.handoff_until = None;
-        self.opened_at = Some(Instant::now());
-        self.close_started = None;
-        self.measured_h.set(0.0);
-        self.morph_physics = shared.config.island_physics;
-        let is_notch = shared.config.island_style == IslandStyle::Notch;
-        let has_live = shared.media.current().is_some()
-            || self.recording
-            || shared.sys.transcribing
-            || self.pomo_running
-            || self.activity.is_some();
-        let (sw, sh, sy, sdx) = match self.anchor_rect {
-            Some(r) if r.width >= 40.0 && r.height >= 6.0 => (
-                r.width,
-                r.height,
-                r.y.max(0.0),
-                self.anchor_dx,
-            ),
-            _ if has_live => (220.0, 30.0, if is_notch { 0.0 } else { 4.0 }, 0.0),
-            _ => (
-                if is_notch { 54.0 } else { 48.0 },
-                8.0,
-                if is_notch { 0.0 } else { (crate::BAR_H - 8.0) * 0.5 },
-                0.0,
-            ),
+        // Out of the bar's pill, as measured there.
+        let notch = shared.config.island_style == IslandStyle::Notch;
+        let live = self.is_live(shared);
+        self.pill = match self.anchor_rect {
+            Some(r) if r.width >= 40.0 && r.height >= 6.0 => {
+                let radius = if notch { (r.height * 0.65).clamp(7.0, 15.0) } else { r.height / 2.0 };
+                Pill { w: r.width, h: r.height, r: radius, y: r.y.max(0.0), dx: self.anchor_dx }
+            }
+            _ if live => Pill::live(notch),
+            _ => Pill::dormant(notch),
         };
-        let sr = if is_notch { (sh * 0.65).clamp(7.0, 15.0) } else { sh / 2.0 };
-        let target_y = if is_notch { 0.0 } else { 5.0 };
-        self.opened_from_idle_hover = !has_live && sh >= 16.0;
-        self.morph_start = (sw, sh, sr, sy, sdx);
-        let target_w = self.target_width();
-        let target_h = self.target_height(shared);
-        if !shared.animations || self.morph_physics == IslandPhysics::Reduced {
-            self.morph_w = Spring::settled_at(target_w);
-            self.morph_h = Spring::settled_at(target_h);
-            self.morph_r = Spring::settled_at(RADIUS);
-            self.morph_y = Spring::settled_at(target_y);
-            self.morph_dx = Spring::settled_at(0.0);
-            self.morph_p = Spring::settled_at(1.0);
-            self.morph_at = None;
-        } else {
-            self.morph_w = Spring { val: sw, vel: 0.0, target: target_w };
-            self.morph_h = Spring { val: sh, vel: 0.0, target: target_h };
-            self.morph_r = Spring { val: sr, vel: 0.0, target: RADIUS };
-            self.morph_y = Spring { val: sy, vel: 0.0, target: target_y };
-            self.morph_dx = Spring { val: sdx, vel: 0.0, target: 0.0 };
-            self.morph_p = Spring { val: 0.0, vel: 0.0, target: 1.0 };
-            self.morph_at = None;
-        }
+        self.opened_from_idle_hover = !live && self.pill.h >= 16.0;
+        self.covers = false;
+        self.handover = self.handover.wrapping_add(1);
+        self.morph.set(Morph::open(
+            self.pill,
+            self.target_width(),
+            Self::open_top(shared),
+            shared.config.island_physics,
+            shared.animations,
+        ));
 
         let mut tasks = vec![self.maybe_load_art(shared)];
         if self.tab == Tab::Shelf {
@@ -2622,12 +2619,11 @@ impl Surface for Island {
     }
 
     fn on_close(&mut self) {
-        // Keep current collapsed morph geometry intact so any final frame drawn
-        // before Wayland destroys the layer surface NEVER flashes back to full width!
+        // The shape stays as it is: a last frame may be drawn before the
+        // window is gone.
         self.out_menu_open = false;
-        self.opened_at = None;
-        self.handoff_until = None;
-        self.morph_at = None;
+        self.covers = false;
+        self.handover = self.handover.wrapping_add(1);
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
@@ -2681,22 +2677,9 @@ impl Surface for Island {
         match msg {
             Msg::SelectTab(tab) => {
                 self.tab = tab;
-                self.closing = false;
-                self.collapsed_done = false;
-                self.measured_h.set(0.0);
                 self.out_menu_open = false;
                 self.status_hint = None;
-                self.morph_physics = cx.shared.config.island_physics;
-                let target_w = self.target_width();
-                let target_h = self.target_height(cx.shared);
-                if !cx.shared.animations || self.morph_physics == IslandPhysics::Reduced {
-                    self.morph_w = Spring::settled_at(target_w);
-                    self.morph_h = Spring::settled_at(target_h);
-                } else {
-                    self.morph_w.target = target_w;
-                    self.morph_h.target = target_h;
-                    self.morph_at = None;
-                }
+                self.head_open(cx.shared);
                 cx.keyboard(tab == Tab::Focus);
                 cx.remeasure();
                 return match tab {
@@ -2717,8 +2700,9 @@ impl Surface for Island {
             }
             Msg::OpenTab(tab) => {
                 self.tab = tab;
-                self.closing = false;
                 self.out_menu_open = false;
+                // Closed, the open starts it over.
+                self.head_open(cx.shared);
                 cx.open();
                 cx.keyboard(tab == Tab::Focus);
                 cx.remeasure();
@@ -2739,193 +2723,34 @@ impl Surface for Island {
                 };
             }
             Msg::Close => {
-                if !cx.shared.animations
-                    || cx.shared.config.island_physics == IslandPhysics::Reduced
-                    || self.closing
-                    || self.collapsed_done
-                {
-                    self.collapsed_done = true;
-                    self.closing = false;
-                    self.handoff_until = None;
-                    self.close_started = None;
+                let pill = self.pill_to_return_to(cx.shared);
+                let morph = self.morph.get_mut();
+                let reduced = cx.shared.config.island_physics == IslandPhysics::Reduced;
+                if !cx.shared.animations || reduced || !morph.is_open() {
                     cx.close();
                 } else {
-                    // Seed current height from the exact natural height measured by MorphClip
-                    // so collapse starts with zero jump!
-                    let exact_h = self.measured_h.get();
-                    if exact_h > 40.0 && !self.morphing() {
-                        self.morph_h.val = exact_h;
-                        self.morph_h.vel = 0.0;
-                    }
-                    self.closing = true;
-                    self.collapsed_done = false;
-                    self.opened_from_idle_hover = false;
-                    self.close_started = Some(Instant::now());
-                    self.morph_physics = cx.shared.config.island_physics;
-                    let has_live = cx.shared.media.current().is_some()
-                        || self.recording
-                        || cx.shared.sys.transcribing
-                        || self.pomo_running
-                        || self.activity.is_some();
-                    if !has_live {
-                        let is_notch = cx.shared.config.island_style == IslandStyle::Notch;
-                        self.morph_w.target = if is_notch { 54.0 } else { 48.0 };
-                        self.morph_h.target = 8.0;
-                        self.morph_r.target = if is_notch { 7.0 } else { 4.0 };
-                        self.morph_y.target = if is_notch { 0.0 } else { (crate::BAR_H - 8.0) * 0.5 };
-                        self.morph_dx.target = 0.0;
-                    } else {
-                        self.morph_w.target = self.morph_start.0;
-                        self.morph_h.target = self.morph_start.1;
-                        self.morph_r.target = self.morph_start.2;
-                        self.morph_y.target = self.morph_start.3;
-                        self.morph_dx.target = self.morph_start.4;
-                    }
-                    self.morph_p.target = 0.0;
-                    self.morph_at = None;
+                    morph.close(pill);
                 }
             }
-            Msg::MorphFrame => {
-                let now = Instant::now();
-                if let Some(until) = self.handoff_until {
-                    if now >= until {
-                        self.handoff_until = None;
-                        cx.close();
-                    }
-                    return Task::none();
-                }
-                // `window::frames()` fires once per active Wayland surface in `lume-bar`
-                // (~6–7× per VSync tick, <0.5ms apart). Deduplicate by real elapsed time
-                // so spring physics advance cleanly ONCE per display refresh (up to 240Hz)!
-                let dt = match self.morph_at {
-                    Some(prev) => {
-                        let raw = now.saturating_duration_since(prev).as_secs_f32();
-                        if raw < 0.004 {
-                            return Task::none();
-                        }
-                        raw.min(0.024)
-                    }
-                    None => 1.0 / 60.0,
-                };
-                self.morph_at = Some(now);
-
-                // Sync exact pixel-accurate natural height measured by MorphClip on open/tab switch
-                // so the spring lands at the exact natural height with zero end-of-animation snap!
-                if !self.closing {
-                    let exact_h = self.measured_h.get();
-                    if exact_h > 40.0 {
-                        self.morph_h.target = exact_h;
-                    }
-                }
-
-                let is_idle_collapse = self.closing && self.morph_h.target <= 9.0;
-                // Exact approved asymmetric spring curves from `docs/dynamic-island-redesign.html`
-                // (iOS Liquid: ζ ≈ 0.66 expand, ζ ≈ 0.67 collapse — one organic ~6% cushion, zero wiggle).
-                // When collapsing into the sleek 48×8 dormant idle handle, use a silky critically-damped
-                // deceleration so it melts seamlessly into the topbar handle with zero bounce or snap.
-                let ((kw, dw), (kh, dh), (kr, dr), (ky, dy), (kp, dp)) = match (self.morph_physics, self.closing) {
-                    (IslandPhysics::Ios, false) => (
-                        (265.0, 21.5),
-                        (230.0, 20.2),
-                        (250.0, 22.0),
-                        (265.0, 22.5),
-                        (290.0, 25.0),
-                    ),
-                    (IslandPhysics::Ios, true) if is_idle_collapse => (
-                        (210.0, 26.0),
-                        (220.0, 27.5),
-                        (220.0, 27.5),
-                        (215.0, 27.0),
-                        (260.0, 27.5),
-                    ),
-                    (IslandPhysics::Ios, true) => (
-                        (205.0, 19.2),
-                        (245.0, 21.4),
-                        (215.0, 20.4),
-                        (225.0, 20.6),
-                        (310.0, 26.5),
-                    ),
-                    (IslandPhysics::Snappy, false) => (
-                        (420.0, 31.0),
-                        (380.0, 29.0),
-                        (420.0, 31.0),
-                        (420.0, 31.0),
-                        (460.0, 35.0),
-                    ),
-                    (IslandPhysics::Snappy, true) if is_idle_collapse => (
-                        (360.0, 34.0),
-                        (380.0, 36.0),
-                        (380.0, 36.0),
-                        (370.0, 35.0),
-                        (440.0, 36.0),
-                    ),
-                    (IslandPhysics::Snappy, true) => (
-                        (320.0, 25.0),
-                        (360.0, 27.0),
-                        (340.0, 26.0),
-                        (350.0, 26.0),
-                        (440.0, 34.0),
-                    ),
-                    (IslandPhysics::Reduced, _) => {
-                        self.morph_w = Spring::settled_at(self.morph_w.target);
-                        self.morph_h = Spring::settled_at(self.morph_h.target);
-                        self.morph_r = Spring::settled_at(self.morph_r.target);
-                        self.morph_y = Spring::settled_at(self.morph_y.target);
-                        self.morph_dx = Spring::settled_at(self.morph_dx.target);
-                        self.morph_p = Spring::settled_at(self.morph_p.target);
-                        self.morph_at = None;
-                        if self.closing {
-                            self.collapsed_done = true;
-                            self.closing = false;
-                            self.close_started = None;
-                            self.handoff_until = Some(now + Duration::from_millis(60));
-                            return cosmic::iced::Task::perform(
-                                tokio::time::sleep(Duration::from_millis(65)),
-                                |_| cosmic::Action::App(Msg::MorphFrame),
-                            );
-                        }
-                        return Task::none();
-                    }
-                };
-                self.morph_w.step_eps(dt, kw, dw, 0.05, 0.08);
-                self.morph_h.step_eps(dt, kh, dh, 0.05, 0.08);
-                self.morph_r.step_eps(dt, kr, dr, 0.04, 0.08);
-                self.morph_y.step_eps(dt, ky, dy, 0.04, 0.08);
-                self.morph_dx.step_eps(dt, kw, dw, 0.05, 0.08);
-                self.morph_p.step_eps(dt, kp, dp, 0.002, 0.006);
-                if self.closing {
-                    let elapsed = self
-                        .close_started
-                        .map(|t| now.saturating_duration_since(t))
-                        .unwrap_or_default();
-                    let settled = (self.morph_w.val - self.morph_w.target).abs() < 0.6
-                        && (self.morph_h.val - self.morph_h.target).abs() < 0.5
-                        && (self.morph_y.val - self.morph_y.target).abs() < 0.5
-                        && self.morph_w.vel.abs() < 5.0
-                        && self.morph_h.vel.abs() < 5.0
-                        && self.morph_p.val < 0.02;
-                    if settled || elapsed > Duration::from_millis(620) {
-                        // Lock at exact collapse target geometry until Wayland unmaps!
-                        self.morph_w = Spring::settled_at(self.morph_w.target);
-                        self.morph_h = Spring::settled_at(self.morph_h.target);
-                        self.morph_r = Spring::settled_at(self.morph_r.target);
-                        self.morph_y = Spring::settled_at(self.morph_y.target);
-                        self.morph_dx = Spring::settled_at(self.morph_dx.target);
-                        self.morph_p = Spring::settled_at(0.0);
-                        self.collapsed_done = true;
-                        self.closing = false;
-                        self.close_started = None;
-                        self.morph_at = None;
-                        let handoff_ms = if is_idle_collapse { 20 } else { 55 };
-                        self.handoff_until = Some(now + Duration::from_millis(handoff_ms));
-                        return cosmic::iced::Task::perform(
-                            tokio::time::sleep(Duration::from_millis(handoff_ms + 5)),
-                            |_| cosmic::Action::App(Msg::MorphFrame),
-                        );
-                    }
-                } else if !self.morphing() {
-                    self.morph_at = None;
+            Msg::Morph(Told::Seen) => {
+                self.covers = self.morph.get().is_open();
+                if !self.morph.get().is_moving() {
                     cx.remeasure();
+                }
+            }
+            Msg::Morph(Told::Settled) => cx.remeasure(),
+            Msg::Morph(Told::Collapsed) => {
+                // The bar draws its pill under this one, and then the window
+                // goes: the other way round it blinked.
+                self.covers = false;
+                let which = self.handover;
+                return cosmic::iced::Task::perform(tokio::time::sleep(HANDOVER), move |()| {
+                    cosmic::Action::App(Msg::HandedOver(which))
+                });
+            }
+            Msg::HandedOver(which) => {
+                if which == self.handover && self.morph.get().is_closed() {
+                    cx.close();
                 }
             }
             Msg::Tick => {
@@ -3112,6 +2937,7 @@ impl Surface for Island {
                 self.pomo_secs = 25 * 60;
                 self.pomo_running = true;
                 self.tab = Tab::Focus;
+                self.head_open(cx.shared);
                 self.ensure_note_loaded();
                 cx.keyboard(true);
                 cx.remeasure();
@@ -3154,166 +2980,46 @@ impl Surface for Island {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
-        let use_morph = self.morphing() || self.collapsed_done;
-        let p = if self.collapsed_done { 0.0 } else { self.morph_p.val.clamp(0.0, 1.0) };
-        // Smooth asymmetric crossfade matching `dynamic-island-redesign.html`:
-        // compact pill dissolves cleanly over p: 0 -> 0.42; expanded view fades
-        // cleanly over p: 0.36 -> 1.0 (and vanishes BEFORE collapse clips text!).
-        let compact_op = if use_morph {
-            ((0.42 - p) / 0.42).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let exp_op = if use_morph {
-            ((p - 0.36) / 0.64).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-
-        let t = Tokens::from_config(&shared.look, shared.config.island_skin, exp_op);
+        let t = Tokens::new(&shared.look, shared.config.island_skin);
         let tab = self.effective_tab(shared);
-        let expanded_el: Element<'a, Msg> = if self.collapsed_done || (self.closing && exp_op <= 0.01) {
-            widget::Space::new().width(self.target_width()).height(0).into()
-        } else {
-            let body = match tab {
-                Tab::Live => self.live_tab(shared, t),
-                Tab::Shelf => self.shelf_tab(t),
-                Tab::Focus => self.focus_tab(shared, t),
-                Tab::Mirror => self.mirror_tab(t),
-            };
-            let body_pad = container(body)
-                .padding(Padding { top: 10.0, right: 14.0, bottom: 14.0, left: 14.0 })
-                .width(Length::Fill);
-            column![self.header(shared, t), body_pad].spacing(0).into()
+        let body = match tab {
+            Tab::Live => self.live_tab(shared, t),
+            Tab::Shelf => self.shelf_tab(t),
+            Tab::Focus => self.focus_tab(shared, t),
+            Tab::Mirror => self.mirror_tab(t),
         };
+        let body = container(body)
+            .padding(Padding { top: 10.0, right: 14.0, bottom: 14.0, left: 14.0 })
+            .width(Length::Fill);
+        let island = column![self.header(shared, t), body].spacing(0).into();
 
-        let is_notch = shared.config.island_style == IslandStyle::Notch;
-        let target_w = self.target_width();
-        // Subtle organic velocity stretch matching `dynamic-island-redesign.html`,
-        // damped smoothly to 1.0 near p = 0 so the 48×7 idle handle never distorts.
-        let stretch_w = p.clamp(0.0, 1.0);
-        let (sx, sy) = if use_morph && self.morph_physics != IslandPhysics::Reduced {
-            (
-                1.0 + (self.morph_w.vel * 0.000024 * stretch_w).clamp(-0.024, 0.024),
-                1.0 + (self.morph_h.vel * 0.000028 * stretch_w).clamp(-0.026, 0.026),
-            )
-        } else {
-            (1.0, 1.0)
-        };
-        let cur_w = (self.morph_w.val * sx).clamp(44.0, WIDTH);
-        let cur_h = (self.morph_h.val * sy).clamp(6.0, MAX_HEIGHT);
-        let cur_r = self.morph_r.val.clamp(3.0, 28.0);
-        let cur_y = if is_notch { 0.0 } else { self.morph_y.val.clamp(0.0, 20.0) };
-        let offset_x = if use_morph { self.morph_dx.val } else { 0.0 };
-        let radius = if is_notch {
-            cosmic::iced::border::Radius {
-                top_left: 0.0,
-                top_right: 0.0,
-                bottom_right: cur_r,
-                bottom_left: cur_r,
-            }
-        } else {
-            cur_r.into()
-        };
-
-        let ambient_on = shared.config.island_ambient && tab == Tab::Live && shared.media.current().is_some();
-        let shell_edge = if ambient_on && exp_op > 0.01 {
-            let k = exp_op;
-            let base = t.shell_edge;
-            let target_a = if t.obsidian { 0.10 } else { 0.16 };
-            Color::from_rgba(
-                base.r * (1.0 - k) + t.accent.r * k,
-                base.g * (1.0 - k) + t.accent.g * k,
-                base.b * (1.0 - k) + t.accent.b * k,
-                base.a * (1.0 - k) + target_a * k,
-            )
-        } else {
-            t.shell_edge
-        };
-        let has_live = shared.media.current().is_some()
-            || self.recording
-            || shared.sys.transcribing
-            || self.pomo_running
-            || self.activity.is_some();
-        let base_shell_bg = if ambient_on && t.obsidian {
-            Color::from_rgb(
-                0.020 + 0.012 * exp_op,
-                0.024,
-                0.035 + 0.002 * exp_op,
-            )
-        } else {
-            t.shell_bg
-        };
-        // Match the solid Obsidian black idle capsule (`topbar.rs`, exact integer 48×8 @ y=15, r=4)
-        // with its crisp opaque `#383D4A` 0.75px border — 100% opaque fill + border guarantees
-        // bit-identical pixel handoff with zero blink and zero gap.
-        let (shell_bg, shell_edge, border_w) = if !has_live && p < 0.99 {
-            let idle_bg = Color::from_rgb(0.020, 0.024, 0.035);
-            let bg_mix = Color::from_rgba(
-                idle_bg.r + (base_shell_bg.r - idle_bg.r) * p,
-                idle_bg.g + (base_shell_bg.g - idle_bg.g) * p,
-                idle_bg.b + (base_shell_bg.b - idle_bg.b) * p,
-                1.0,
-            );
-            let edge_mix = Color::from_rgba(
-                0.22 + (shell_edge.r - 0.22) * p,
-                0.24 + (shell_edge.g - 0.24) * p,
-                0.29 + (shell_edge.b - 0.29) * p,
-                1.0 + (shell_edge.a - 1.0) * p,
-            );
-            let bw = 0.75 + (0.5 - 0.75) * p;
-            (bg_mix, edge_mix, bw)
-        } else {
-            (base_shell_bg, shell_edge, 0.5)
-        };
-
-        let compact_el = self.compact_preview(shared, compact_op);
-        let (pill_sh_a, pill_sh_y, pill_sh_blur) = if !has_live {
-            (0.0, 0.0, 0.0)
-        } else if t.obsidian {
-            (0.22, 0.5, 3.5)
-        } else if t.dark {
-            (0.18, 0.5, 3.5)
-        } else {
-            (0.12, 0.5, 3.5)
-        };
-        let sh_alpha = if self.collapsed_done {
-            0.0
-        } else {
-            pill_sh_a + (t.shell_shadow.a - pill_sh_a) * p
-        };
-
-        let capsule: Element<'a, Msg> = Element::new(MorphClip {
-            children: [expanded_el, compact_el],
-            target_w,
-            cur_w,
-            cur_h,
-            offset_x,
-            use_morph_size: use_morph,
-            show_expanded: exp_op > 0.02,
-            show_compact: compact_op > 0.02,
-            bg: shell_bg,
-            edge: if is_notch { Color::TRANSPARENT } else { shell_edge },
-            border_width: if is_notch { 0.0 } else { border_w },
-            shadow: Shadow {
-                color: Color { a: sh_alpha, ..t.shell_shadow },
-                offset: Vector::new(0.0, pill_sh_y + (14.0 - pill_sh_y) * p),
-                blur_radius: pill_sh_blur + (30.0 - pill_sh_blur) * p,
+        let top = Self::open_top(shared);
+        let capsule = Element::new(MorphClip {
+            children: [island, self.compact_preview(shared)],
+            width: self.target_width(),
+            top,
+            coat: Coat {
+                bg: t.shell_bg,
+                edge: t.shell_edge,
+                shadow: t.shell_shadow,
+                accent: t.accent,
+                obsidian: t.obsidian,
+                dark: t.dark,
+                ambient: shared.config.island_ambient && tab == Tab::Live && shared.media.current().is_some(),
+                live: self.is_live(shared),
+                notch: shared.config.island_style == IslandStyle::Notch,
             },
-            radius,
-            closing: self.closing,
-            measured_h: &self.measured_h,
+            morph: &self.morph,
         });
-
         container(capsule)
             .width(Length::Fill)
             .align_x(Alignment::Center)
-            .padding(Padding { top: cur_y, right: 0.0, bottom: 0.0, left: 0.0 })
+            .padding(Padding { top, ..Padding::ZERO })
             .into()
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
-        let tick = if self.pomo_running || (open && (self.recording || self.playing)) {
+        if self.pomo_running || (open && (self.recording || self.playing)) {
             Subscription::run(|| {
                 cosmic::iced::stream::channel(2, async |mut out| {
                     use cosmic::iced::futures::SinkExt;
@@ -3327,13 +3033,7 @@ impl Surface for Island {
             })
         } else {
             Subscription::none()
-        };
-        let morph = if open && self.morphing() {
-            lume_ui::anim::frames().map(|_| Msg::MorphFrame)
-        } else {
-            Subscription::none()
-        };
-        Subscription::batch([tick, morph])
+        }
     }
 }
 

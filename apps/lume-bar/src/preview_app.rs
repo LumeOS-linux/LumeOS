@@ -121,7 +121,7 @@ impl Preview {
             media: &self.media,
             island: self.surfaces.island.surface.pill_state(),
             island_open: false,
-            island_orb_alpha: 1.0,
+            island_morph: None,
             look: self.look,
             base_look: self.look,
             config: crate::topbar::TopbarConfig::default(),
