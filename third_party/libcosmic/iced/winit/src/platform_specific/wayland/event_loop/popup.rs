@@ -4,10 +4,10 @@ use cctk::sctk::shell::xdg::popup::PopupConfigure;
 use cctk::sctk::shell::xdg::popup::Popup;
 use iced_runtime::{platform_specific, core::window::Id};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 
 use crate::event_loop::state::Common;
 use crate::event_loop::state::SctkPopupData;
+use crate::platform_specific::wayland::handlers::wp_fractional_scaling::SurfaceFractionalScale;
 
 #[derive(Debug, Default)]
 pub struct PopupManager {
@@ -155,7 +155,7 @@ pub struct SctkPopup {
         Vec<platform_specific::wayland::popup::Action>,
     pub(crate) data: SctkPopupData,
     pub(crate) common: Arc<Mutex<Common>>,
-    pub(crate) wp_fractional_scale: Option<WpFractionalScaleV1>,
+    pub(crate) wp_fractional_scale: Option<SurfaceFractionalScale>,
     pub(crate) close_with_children: bool,
 }
 

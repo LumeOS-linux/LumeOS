@@ -12,8 +12,10 @@ use crate::{
         Event,
         wayland::{
             handlers::{
-                wp_fractional_scaling::FractionalScalingManager,
-                wp_viewporter::ViewporterState,
+                wp_fractional_scaling::{
+                    FractionalScalingManager, SurfaceFractionalScale,
+                },
+                wp_viewporter::{SurfaceViewport, ViewporterState},
             },
             sctk_event::{LayerSurfaceEventVariant, SctkEvent},
         },
@@ -110,13 +112,11 @@ use wayland_protocols::{
         ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
     },
     wp::{
-        fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
         keyboard_shortcuts_inhibit::zv1::client::{
             zwp_keyboard_shortcuts_inhibit_manager_v1,
             zwp_keyboard_shortcuts_inhibitor_v1,
         },
         text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3,
-        viewporter::client::wp_viewport::WpViewport,
     },
     xdg::shell::client::{xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel},
 };
@@ -188,7 +188,7 @@ impl SctkSeat {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SctkLayerSurface {
     pub(crate) id: core::window::Id,
     pub(crate) surface: LayerSurface,
@@ -201,7 +201,7 @@ pub struct SctkLayerSurface {
     pub(crate) last_configure: Option<LayerSurfaceConfigure>,
     pub(crate) _pending_requests:
         Vec<platform_specific::wayland::layer_surface::Action>,
-    pub(crate) wp_fractional_scale: Option<WpFractionalScaleV1>,
+    pub(crate) wp_fractional_scale: Option<SurfaceFractionalScale>,
     pub(crate) common: Arc<Mutex<Common>>,
 }
 
@@ -267,7 +267,7 @@ impl CommonSurface {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Common {
     pub(crate) fractional_scale: Option<f64>,
     pub(crate) has_focus: bool,
@@ -275,7 +275,7 @@ pub struct Common {
     pub(crate) ime_size: LogicalSize<u32>,
     pub(crate) size: LogicalSize<u32>,
     pub(crate) requested_size: (Option<u32>, Option<u32>),
-    pub(crate) wp_viewport: Option<WpViewport>,
+    pub(crate) wp_viewport: Option<SurfaceViewport>,
 }
 
 impl Default for Common {
@@ -306,7 +306,7 @@ pub struct SctkLockSurface {
     pub(crate) id: core::window::Id,
     pub(crate) session_lock_surface: SessionLockSurface,
     pub(crate) last_configure: Option<SessionLockSurfaceConfigure>,
-    pub(crate) wp_fractional_scale: Option<WpFractionalScaleV1>,
+    pub(crate) wp_fractional_scale: Option<SurfaceFractionalScale>,
     pub(crate) common: Arc<Mutex<Common>>,
     pub(crate) output: WlOutput,
 }
@@ -958,7 +958,7 @@ impl SctkState {
                 fsm.fractional_scaling(popup.wl_surface(), &self.queue_handle)
             });
         let mut common: Common = LogicalSize::new(size.0, size.1).into();
-        common.wp_viewport = wp_viewport;
+        common.wp_viewport = wp_viewport.map(SurfaceViewport::from);
         let common = Arc::new(Mutex::new(common));
         let positioner = Arc::new(positioner);
 
@@ -974,7 +974,8 @@ impl SctkState {
             },
             last_configure: None,
             _pending_requests: Default::default(),
-            wp_fractional_scale,
+            wp_fractional_scale: wp_fractional_scale
+                .map(SurfaceFractionalScale::from),
             common: common.clone(),
             close_with_children: settings.close_with_children,
         });
@@ -1106,7 +1107,7 @@ impl SctkState {
             size.1.unwrap_or(1),
         ));
         common.requested_size = size;
-        common.wp_viewport = wp_viewport;
+        common.wp_viewport = wp_viewport.map(SurfaceViewport::from);
         let common = Arc::new(Mutex::new(common));
         self.layer_surfaces.push(SctkLayerSurface {
             id,
@@ -1120,7 +1121,8 @@ impl SctkState {
             exclusive_zone,
             last_configure: None,
             _pending_requests: Vec::new(),
-            wp_fractional_scale,
+            wp_fractional_scale: wp_fractional_scale
+                .map(SurfaceFractionalScale::from),
             common: common.clone(),
         });
         if let Some(corners) = self.pending_corner_radius.remove(&id) {
@@ -1161,13 +1163,14 @@ impl SctkState {
                     fsm.fractional_scaling(&wl_surface, &self.queue_handle)
                 });
             let mut common = Common::from(LogicalSize::new(1, 1));
-            common.wp_viewport = wp_viewport;
+            common.wp_viewport = wp_viewport.map(SurfaceViewport::from);
             let common = Arc::new(Mutex::new(common));
             self.lock_surfaces.push(SctkLockSurface {
                 id,
                 session_lock_surface: session_lock_surface.clone(),
                 last_configure: None,
-                wp_fractional_scale,
+                wp_fractional_scale: wp_fractional_scale
+                    .map(SurfaceFractionalScale::from),
                 common: common.clone(),
                 output: output.clone(),
             });
@@ -2218,7 +2221,7 @@ impl SctkState {
             z: settings.z,
             parent: parent_wl_surface.clone(),
         };
-        common.wp_viewport = Some(wp_viewport);
+        common.wp_viewport = Some(wp_viewport.into());
         let common = Arc::new(Mutex::new(common));
 
         for focus in &mut self.seats {
