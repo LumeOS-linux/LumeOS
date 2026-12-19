@@ -3505,7 +3505,7 @@ mod tests {
         assert!(tb.tray_raster(&gone, None, [255, 255, 255, 255]).is_some());
         assert_eq!(tb.tray_cache.borrow().len(), 2);
 
-        tb.prune_tray_cache(&tray::State { items: vec![live.clone()] });
+        tb.prune_tray_cache(&tray::State { items: vec![live.clone()], ..tray::State::default() });
         let cache = tb.tray_cache.borrow();
         assert_eq!(cache.len(), 1);
         assert!(cache.contains_key(&tray_cache_key(&live)));
