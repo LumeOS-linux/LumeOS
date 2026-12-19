@@ -11,8 +11,14 @@ export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-gtk3}"
 export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-kvantum}"
 export MOZ_ENABLE_WAYLAND=1
 export ELECTRON_OZONE_PLATFORM_HINT=auto
-export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
-export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+if [[ -z "${XCURSOR_THEME:-}" ]]; then
+    _cursor_theme="$(gsettings get org.gnome.desktop.interface cursor-theme 2>/dev/null | tr -d "'\"")" || true
+    export XCURSOR_THEME="${_cursor_theme:-Adwaita}"
+fi
+if [[ -z "${XCURSOR_SIZE:-}" ]]; then
+    _cursor_size="$(gsettings get org.gnome.desktop.interface cursor-size 2>/dev/null | tr -d "'\"")" || true
+    export XCURSOR_SIZE="${_cursor_size:-24}"
+fi
 if [[ -z "${QS_ICON_THEME:-}" ]]; then
     _icon_theme="$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null | tr -d "'\"")" || true
     export QS_ICON_THEME="${_icon_theme:-WhiteSur-yaru}"

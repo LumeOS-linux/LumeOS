@@ -385,6 +385,7 @@ impl Page {
             Msg::IconTheme(i) => {
                 if let Some(t) = self.sys.icon_themes.get(i).cloned() {
                     gsettings_set("icon-theme", &t);
+                    write_cosmic_icon_theme(&t);
                     self.sys.icon_theme = t;
                 }
             }
@@ -432,7 +433,16 @@ impl Page {
             };
             gs("cursor-theme", &theme);
             gs("cursor-size", &size.to_string());
-            if !is_lume {
+            if is_lume {
+                // `lume-comp` watches cosmic-config's CosmicTheme.{Dark,Light}/v1/cursor_theme
+                // and CosmicComp/v1/cursor_size and reloads all seats + XWayland live.
+                write_cosmic_cursor(&theme, size);
+                let _ = Command::new("dbus-update-activation-environment")
+                    .args(["--systemd", "XCURSOR_THEME", "XCURSOR_SIZE"])
+                    .env("XCURSOR_THEME", &theme)
+                    .env("XCURSOR_SIZE", size.to_string())
+                    .status();
+            } else {
                 let _ = Command::new("hyprctl").args(["setcursor", &theme, &size.to_string()]).status();
             }
         });
@@ -800,9 +810,69 @@ fn slider_row<'a>(
     crate::widgets::slider_row(title, subtitle.map(Into::into), value, slider, 4.0, look)
 }
 
+fn ron_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cosmic_config_dir() -> Option<std::path::PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(std::path::PathBuf::from(xdg).join("cosmic"));
+    }
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config/cosmic"))
+}
+
+fn write_cosmic_entry(dir: &std::path::Path, key: &str, ron_value: &str) {
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(dir.join(key), format!("{ron_value}\n"));
+    }
+}
+
+fn write_cosmic_cursor(theme: &str, size: u32) {
+    let Some(base) = cosmic_config_dir() else { return };
+    let theme_ron = if theme.trim().is_empty() {
+        "None".to_string()
+    } else {
+        format!("Some({})", ron_quote(theme.trim()))
+    };
+    let size_ron = format!("Some({size})");
+    for variant in ["com.system76.CosmicTheme.Dark/v1", "com.system76.CosmicTheme.Light/v1"] {
+        write_cosmic_entry(&base.join(variant), "cursor_theme", &theme_ron);
+    }
+    write_cosmic_entry(&base.join("com.system76.CosmicComp/v1"), "cursor_size", &size_ron);
+}
+
+fn write_cosmic_icon_theme(theme: &str) {
+    if theme.trim().is_empty() {
+        return;
+    }
+    let Some(base) = cosmic_config_dir() else { return };
+    let ron = ron_quote(theme.trim());
+    for variant in ["com.system76.CosmicTheme.Dark/v1", "com.system76.CosmicTheme.Light/v1"] {
+        write_cosmic_entry(&base.join(variant), "icon_theme", &ron);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{px_to_pt, text_size_label};
+    use super::{px_to_pt, ron_quote, text_size_label};
+
+    #[test]
+    fn ron_quote_escapes_quotes_and_backslashes() {
+        assert_eq!(ron_quote("MacTahoe-shadow"), "\"MacTahoe-shadow\"");
+        assert_eq!(ron_quote("A\"B\\C"), "\"A\\\"B\\\\C\"");
+    }
 
     #[test]
     fn text_size_pt_conversion_and_labels() {
