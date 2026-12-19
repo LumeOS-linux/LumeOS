@@ -1139,6 +1139,7 @@ impl Application for Launcher {
                 self.selected = 0;
                 self.hovered = None;
                 self.reset_scroll();
+                self.prune_icons();
                 self.decode_missing_icons()
             }
             Message::Icons(list) => {
@@ -2174,6 +2175,21 @@ impl Launcher {
         }
     }
 
+    /// Drops cached icon handles and failure markers no longer referenced by the
+    /// full app catalog (empty-query Apps response).
+    fn prune_icons(&mut self) {
+        if self.mode != Mode::Apps || !self.query.is_empty() {
+            return;
+        }
+        if self.icons.is_empty() && self.icons_failed.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<&str> =
+            self.rows.rows.iter().filter_map(|r| r.icon_file.as_deref()).collect();
+        self.icons.retain(|path, _| live.contains(path.as_str()));
+        self.icons_failed.retain(|path| live.contains(path.as_str()));
+    }
+
     /// Decodes only missing raster icons within the visible viewport plus a
     /// small lookahead buffer, skipping rows already served by bespoke SVGs.
     fn decode_missing_icons(&mut self) -> Task<Message> {
@@ -3081,5 +3097,81 @@ mod tests {
         assert_eq!(eval_math("firefox"), None);
         assert_eq!(eval_math("42"), None);
         assert_eq!(eval_math("1 / 0"), None);
+    }
+
+    fn app_row(id: &str, icon_file: &str) -> Row {
+        Row {
+            kind: "app".into(),
+            name: id.into(),
+            sub: String::new(),
+            icon_file: Some(icon_file.into()),
+            id: Some(id.into()),
+            path: None,
+            is_dir: None,
+            address: None,
+        }
+    }
+
+    #[test]
+    fn full_apps_results_prune_stale_icons_and_failures() {
+        let (mut app, _) = Launcher::init(Core::default(), false);
+        let dummy = || image::Handle::from_rgba(1, 1, vec![0; 4]);
+
+        for round in 0..5usize {
+            let mut rows = Vec::new();
+            let mut decoded = Vec::new();
+            for i in 0..8usize {
+                let path = format!("/tmp/icon-{i}-gen-{round}.png");
+                rows.push(app_row(&format!("app.{i}"), &path));
+                decoded.push((path, Some(dummy())));
+            }
+            for i in 0..3usize {
+                let path = format!("/tmp/bad-{i}-gen-{round}.png");
+                rows.push(app_row(&format!("bad.{i}"), &path));
+                decoded.push((path, None));
+            }
+
+            let req_id = app.next_id;
+            app.next_id += 1;
+            let _ = app.update(Message::Results(Arc::new(Response { id: req_id, rows, ms: 0.1 })));
+            let _ = app.update(Message::Icons(decoded));
+
+            assert_eq!(app.icons.len(), 8, "round {round}: stale icon handles must be pruned");
+            assert_eq!(app.icons_failed.len(), 3, "round {round}: stale failed paths must be pruned");
+        }
+
+        // Filtered queries and non-Apps modes carry a partial catalog and must
+        // not evict icons cached for the full app list.
+        app.query = "app.0".into();
+        let req_id = app.next_id;
+        app.next_id += 1;
+        let _ = app.update(Message::Results(Arc::new(Response {
+            id: req_id,
+            rows: vec![app_row("app.0", "/tmp/icon-0-gen-4.png")],
+            ms: 0.1,
+        })));
+        assert_eq!(app.icons.len(), 8);
+        assert_eq!(app.icons_failed.len(), 3);
+
+        app.query.clear();
+        app.mode = Mode::Files;
+        let req_id = app.next_id;
+        app.next_id += 1;
+        let _ = app.update(Message::Results(Arc::new(Response { id: req_id, rows: Vec::new(), ms: 0.1 })));
+        assert_eq!(app.icons.len(), 8);
+        assert_eq!(app.icons_failed.len(), 3);
+
+        // Returning to the full empty-query Apps list with a smaller catalog prunes removed apps.
+        app.mode = Mode::Apps;
+        let req_id = app.next_id;
+        app.next_id += 1;
+        let _ = app.update(Message::Results(Arc::new(Response {
+            id: req_id,
+            rows: vec![app_row("app.0", "/tmp/icon-0-gen-4.png")],
+            ms: 0.1,
+        })));
+        assert_eq!(app.icons.len(), 1);
+        assert!(app.icons.contains_key("/tmp/icon-0-gen-4.png"));
+        assert!(app.icons_failed.is_empty());
     }
 }
