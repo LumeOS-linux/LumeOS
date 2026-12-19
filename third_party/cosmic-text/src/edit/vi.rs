@@ -267,7 +267,7 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
     ///
     /// Undoing or redoing changes beyond the pivot point sets the editor to changed.
     pub fn save_point(&mut self) {
-        self.save_pivot = Some(self.commands.current_command_index().unwrap_or_default());
+        self.save_pivot = self.commands.current_command_index();
         self.changed = false;
     }
 

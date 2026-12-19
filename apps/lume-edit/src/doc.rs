@@ -113,24 +113,6 @@ impl Doc {
         self.tab.reload();
         if let Some(path) = self.tab.path_opt.as_deref() {
             self.disk_stamp = DiskStamp::read(path);
-            // EditorTab::reload returns early without clearing `changed` when the
-            // buffer already matches what is on disk.
-            if self.tab.changed()
-                && let Ok(disk) = std::fs::read_to_string(path)
-            {
-                let mut editor = self.tab.editor.lock().unwrap();
-                let matches = editor.with_buffer(|buffer| {
-                    let mut text = String::new();
-                    for line in &buffer.lines {
-                        text.push_str(line.text());
-                        text.push_str(line.ending().as_str());
-                    }
-                    text == disk
-                });
-                if matches {
-                    editor.save_point();
-                }
-            }
         }
         self.disk_changed = false;
         self.tab.editor.lock().unwrap().set_redraw(true);
@@ -169,4 +151,120 @@ fn tilde(dir: &Path) -> String {
         return if rest.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rest.display()) };
     }
     dir.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::close;
+    use cosmic_text::Cursor;
+
+    fn temp_file(tag: &str, content: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "lume-edit-doc-{tag}-{}-{}",
+            std::process::id(),
+            next_draft_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.txt");
+        std::fs::write(&path, content).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn undo_after_reload_marks_dirty_and_prompts_to_save() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("undo-reload", "first\nsecond\n");
+
+        let mut doc = Doc::open(&config, path.clone());
+        assert!(!doc.dirty);
+        assert!(!close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        // External write on disk followed by reload updates the buffer cleanly.
+        std::fs::write(&path, "first\nupdated\n").unwrap();
+        doc.reload();
+        doc.refresh();
+        assert_eq!(doc.text(), "first\nupdated\n");
+        assert!(!doc.dirty);
+        assert!(!close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        // Undoing the reload restores the old text, which differs from disk:
+        // the tab must be dirty and ask to save when closed.
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert_eq!(doc.text(), "first\nsecond\n");
+        assert!(doc.dirty, "undoing a reload must mark the tab dirty");
+        let mut close_state = close::State::default();
+        assert!(
+            close_state.request_tab(std::slice::from_ref(&doc), 0),
+            "closing a tab after undoing a reload must prompt to save"
+        );
+        assert!(close_state.is_open());
+
+        // Redoing returns to the reloaded disk contents and clears dirty.
+        doc.tab.editor.lock().unwrap().redo();
+        doc.refresh();
+        assert_eq!(doc.text(), "first\nupdated\n");
+        assert!(!doc.dirty);
+        assert!(!close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        // Edit + save, then external reload + undo must also mark dirty.
+        {
+            let mut editor = doc.tab.editor.lock().unwrap();
+            editor.start_change();
+            editor.insert_at(Cursor::new(0, 0), "prefix-", None);
+            editor.finish_change();
+        }
+        doc.refresh();
+        assert!(doc.dirty);
+        assert!(doc.save());
+        doc.refresh();
+        assert!(!doc.dirty);
+
+        std::fs::write(&path, "disk-v3\n").unwrap();
+        doc.reload();
+        doc.refresh();
+        assert_eq!(doc.text(), "disk-v3\n");
+        assert!(!doc.dirty);
+
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert_eq!(doc.text(), "prefix-first\nupdated\n");
+        assert!(doc.dirty);
+        assert!(close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_or_save_on_clean_file_does_not_hide_next_edit() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("clean-pivot", "hello\n");
+
+        let mut doc = Doc::open(&config, path.clone());
+        // Reloading unchanged content calls save_point() while commands is empty.
+        doc.reload();
+        doc.refresh();
+        assert!(!doc.dirty);
+
+        // The very next edit (command index 0) must still mark the tab dirty.
+        {
+            let mut editor = doc.tab.editor.lock().unwrap();
+            editor.start_change();
+            editor.insert_at(Cursor::new(0, 5), "!", None);
+            editor.finish_change();
+        }
+        doc.refresh();
+        assert!(doc.dirty);
+        assert!(close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        // Undoing back to initial contents clears dirty.
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert!(!doc.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

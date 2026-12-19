@@ -170,6 +170,7 @@ impl EditorTab {
                     //TODO: compare using line iterator to prevent allocations
                     if file_content == editor_text(&editor) {
                         log::info!("text not changed");
+                        editor.save_point();
                         return;
                     }
 
@@ -219,7 +220,7 @@ impl EditorTab {
                     editor.set_cursor(cursor);
 
                     editor.finish_change();
-                    editor.set_changed(false);
+                    editor.save_point();
                 }
                 Err(err) => {
                     log::error!("failed to reload {:?}: {}", path, err);
