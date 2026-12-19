@@ -298,7 +298,6 @@ pub enum Event {
     Placed(u64, &'static str, Option<Rectangle>, Option<Rectangle>, bool),
     /// The card's bounds, to make only it take clicks.
     Measured(&'static str, Option<Rectangle>),
-    Frame,
     /// A press on the scrim: outside every card.
     Scrim,
     /// The scrim's grace after the last close is over (its epoch then).
@@ -638,10 +637,6 @@ struct Host {
     reveal: Option<Reveal>,
     /// The card's left edge in its surface.
     inset: f32,
-    /// Opened, its clock not started yet: it starts on the first frame
-    /// after the open. Started at the open, a slow first frame (a layer's
-    /// configure, a cold layout) showed the entrance already half over.
-    unseen: bool,
     /// The animations' setting at the open (the restarted clock's).
     animated: bool,
     /// A menu's motion, not a popup's (Surface::MENU).
@@ -666,13 +661,12 @@ struct Host {
 }
 
 impl Host {
-    /// Opened: the clock starts on the next frame.
+    /// Opened.
     fn reveal_open(&mut self, animated: bool, menu: bool, instant: bool) {
         self.animated = animated;
         self.menu = menu;
         self.instant = instant;
         self.reveal = Some(self.entrance());
-        self.unseen = !instant;
     }
 
     fn entrance(&self) -> Reveal {
@@ -683,19 +677,6 @@ impl Host {
         } else {
             Reveal::open(self.animated)
         }
-    }
-
-    /// The first frame since the open: the entrance starts now.
-    fn start_clock(&mut self) {
-        if std::mem::take(&mut self.unseen) && self.is_open() {
-            self.reveal = Some(self.entrance());
-        }
-    }
-
-    /// Something to move: an entrance or exit, or a clock to start.
-    /// (`popover_anim` drives itself via per-window `RedrawRequested`.)
-    fn moving(&self) -> bool {
-        self.unseen || self.reveal.is_some_and(|r| r.running() || !r.opening())
     }
 
     /// Parked, it draws the card once, invisible, then nothing.
@@ -1042,20 +1023,12 @@ impl Registry {
             // could land after a newer one.
             task = Task::batch([self.sync_overlays(&screens), task]);
         }
-        self.moving = self.in_motion();
         match std::mem::take(&mut self.reach) {
             Reach::Everything => {}
             Reach::Nothing => window::changed(None),
             Reach::Only(names) => window::changed(self.windows_of(&names, bar)),
         }
         task
-    }
-
-    /// What has frames to draw now.
-    fn in_motion(&self) -> Vec<&'static str> {
-        let surfaces = self.slots().into_iter().filter(|s| s.host().moving()).map(|s| s.name());
-        let overlays = OVERLAY_NAMES.iter().zip(self.overlays.slots()).filter(|(_, o)| o.animating()).map(|(n, _)| *n);
-        surfaces.chain(overlays).collect()
     }
 
     /// The windows that show any of `names`.
@@ -1156,9 +1129,13 @@ impl Registry {
             }
             Event::Overlay(msg) => {
                 let open = self.open_names();
-                let (name, task) = self.overlays.dispatch(msg, shared, open);
+                let (name, task, absorbed) = self.overlays.dispatch(msg, shared, open);
                 self.reach = Reach::Only(vec![name]);
-                task
+                if absorbed {
+                    Task::batch([task, Task::done(cosmic::Action::App(Message::Topbar(crate::topbar::Msg::IslandAbsorb)))])
+                } else {
+                    task
+                }
             }
             Event::Sync => Task::none(),
             Event::Services(changed) => {
@@ -1235,9 +1212,6 @@ impl Registry {
                     _ => Task::none(),
                 }
             }
-            Event::Frame => self.frame(),
-            // A press on the scrim (its own message may beat Button(true)):
-            // its input must not go while the button is still down there.
             Event::Scrim => {
                 self.place_gen = self.place_gen.wrapping_add(1);
                 if !self.press.down {
@@ -1811,7 +1785,7 @@ impl Registry {
         }
         crate::profile::mark("open");
         let menu = slot.menu();
-        slot.host_mut().reveal_open(true, menu, false);
+        slot.host_mut().reveal_open(false, menu, true);
         let task = slot.opened(shared, screen);
         crate::profile::mark("opened");
         task
@@ -1833,16 +1807,6 @@ impl Registry {
                 let open = self.open_names();
                 self.overlays.services(changed, shared, open)
             }
-            // The entrance's clock, as in the bar (no layer to park here).
-            Event::Frame => {
-                for o in self.overlays.slots_mut() {
-                    o.frame();
-                }
-                for s in self.slots_mut() {
-                    s.host_mut().start_clock();
-                }
-                Task::none()
-            }
             _ => Task::none(),
         }
     }
@@ -1854,11 +1818,9 @@ impl Registry {
     }
 
     pub fn preview_subscription(&self) -> Subscription<Message> {
-        let moving = self.slots().iter().any(|s| s.host().moving()) || self.overlays.slots().iter().any(|o| o.animating());
         Subscription::batch([
             self.surface_subscriptions(),
             self.overlays.subscriptions(&self.pieces),
-            if moving { anim::frames().map(|_| Message::Surfaces(Event::Frame)) } else { Subscription::none() },
         ])
     }
 
@@ -1882,37 +1844,6 @@ impl Registry {
             tasks.push(destroy_layer_surface(id));
         }
         chain(tasks)
-    }
-
-    /// A frame while something moves: overlays (including island absorption),
-    /// closing surfaces, and topbar popover spring animations advance here.
-    fn frame(&mut self) -> Task<Message> {
-        // What came to rest since the last frame has yet to be drawn there.
-        let mut moving = std::mem::take(&mut self.moving);
-        moving.extend(self.in_motion());
-        let mut fire_absorb = false;
-        for o in self.overlays.slots_mut() {
-            o.frame();
-            if o.take_absorbed() {
-                fire_absorb = true;
-            }
-        }
-        let mut done = Vec::new();
-        for s in self.slots_mut() {
-            s.host_mut().start_clock();
-            if s.host().reveal.is_some_and(|r| r.done_closing()) {
-                s.host_mut().reveal = None;
-                done.push(s.name());
-            }
-        }
-        if done.is_empty() {
-            self.reach = Reach::Only(moving);
-        }
-        let mut tasks: Vec<Task<Message>> = done.into_iter().map(|n| self.unmap_when_up(n)).collect();
-        if fire_absorb {
-            tasks.push(Task::done(cosmic::Action::App(Message::Topbar(crate::topbar::Msg::IslandAbsorb))));
-        }
-        Task::batch(tasks)
     }
 
     /// The surface's (or the scrim's) view for this window, if it is one of
@@ -1949,7 +1880,6 @@ impl Registry {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let moving = self.slots().iter().any(|s| s.host().moving()) || self.overlays.slots().iter().any(|o| o.animating());
         Subscription::batch([
             self.surface_subscriptions(),
             self.overlays.subscriptions(&self.pieces),
@@ -1970,7 +1900,6 @@ impl Registry {
                 }
                 _ => None,
             }),
-            if moving { anim::frames().map(|_| Message::Surfaces(Event::Frame)) } else { Subscription::none() },
         ])
     }
 }
@@ -2057,8 +1986,6 @@ macro_rules! surfaces {
             press: Press,
             /// How far the event in hand reaches.
             reach: Reach,
-            /// What had frames to draw after the last event.
-            moving: Vec<&'static str>,
             /// Bumped on every placement/close so rapid sequential clicks drop
             /// stale in-flight bounds measurements.
             place_gen: u64,
@@ -2074,7 +2001,6 @@ macro_rules! surfaces {
                     pieces: Default::default(),
                     press: Press::default(),
                     reach: Reach::default(),
-                    moving: Vec::new(),
                     place_gen: 0,
                 }
             }
@@ -2225,12 +2151,14 @@ macro_rules! overlays {
             }
 
             #[allow(unused_variables)]
-            fn dispatch(&mut self, msg: OverlayMsg, shared: &Shared, open: Vec<&'static str>) -> (&'static str, Task<Message>) {
+            fn dispatch(&mut self, msg: OverlayMsg, shared: &Shared, open: Vec<&'static str>) -> (&'static str, Task<Message>, bool) {
                 #[allow(unused_mut)]
                 let mut cx = OverlayCx { shared, open };
                 match msg {
                     $(OverlayMsg::$name(m) => {
-                        (stringify!($name), overlay::lift(self.$name.overlay.update(m, &mut cx), OverlayMsg::$name))
+                        let task = overlay::lift(self.$name.overlay.update(m, &mut cx), OverlayMsg::$name);
+                        let absorbed = self.$name.overlay.take_absorbed();
+                        (stringify!($name), task, absorbed)
                     })*
                 }
             }

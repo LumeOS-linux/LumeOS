@@ -385,9 +385,20 @@ impl Overlay for Toasts {
             col.push(widget::Space::new().height(6).into());
         }
 
+        let enter_dur = Duration::from_millis(TOAST_IN_MS + 20);
+        let expand_dur = Duration::from_millis(TOAST_EXPAND_MS + 20);
+        let mut busy = false;
         for key in keys {
             let Some((toast, latest)) = self.toast_of(&key) else { continue };
             let Some(popup) = self.state.popups.iter().find(|p| p.key == key) else { continue };
+            if self.animations
+                && (now.duration_since(toast.born) < enter_dur
+                    || toast.exit_at.is_some()
+                    || now.duration_since(toast.expand_at) < expand_dur
+                    || toast.peek_at.is_some_and(|p| now.duration_since(p) < Duration::from_millis(200)))
+            {
+                busy = true;
+            }
             let reveal = self.reveal(toast, now);
             let expand = self.expand_t(toast, now);
             let peek_f = self.peek_t(toast, now) * (1.0 - expand);
@@ -476,17 +487,16 @@ impl Overlay for Toasts {
                     .into(),
             );
         }
-        container(widget::column::with_children(col).width(width))
+        let body = container(widget::column::with_children(col).width(width))
             .padding(Padding { top: self.top(output), right: SIDE, left: BLEED, bottom: 0.0 })
             .width(Length::Fill)
-            .align_x(Alignment::End)
-            .into()
+            .align_x(Alignment::End);
+        super::kit::paced(body, busy, |_| Msg::Tick)
     }
 
     fn subscription(&self) -> Subscription<Msg> {
         let state = Subscription::run(state_stream);
-        // The motion is drawn by the host's frames (`animating`); this only
-        // ends lives and exits, each at its moment.
+        // Per-window `kit::paced` draws the motion; this only ends lives and exits.
         let tick = wake_at(self.next_due()).map(|()| Msg::Tick);
         // A screenshot card's thumbnail decodes off the UI thread: redraw when it lands.
         let thumbs = if self.toasts.is_empty() {
@@ -495,21 +505,6 @@ impl Overlay for Toasts {
             Subscription::run(pill::shot_thumbs::ready_stream).map(|()| Msg::Nothing)
         };
         Subscription::batch([state, tick, thumbs])
-    }
-
-    fn animating(&self) -> bool {
-        if !self.animations {
-            return false;
-        }
-        let now = Instant::now();
-        let enter_dur = Duration::from_millis(TOAST_IN_MS + 20);
-        let expand_dur = Duration::from_millis(TOAST_EXPAND_MS + 20);
-        self.toasts.values().any(|t| {
-            now.duration_since(t.born) < enter_dur
-                || t.exit_at.is_some()
-                || now.duration_since(t.expand_at) < expand_dur
-                || t.peek_at.is_some_and(|p| now.duration_since(p) < Duration::from_millis(200))
-        })
     }
 }
 

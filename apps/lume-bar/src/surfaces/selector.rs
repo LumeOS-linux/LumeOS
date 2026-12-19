@@ -150,6 +150,8 @@ pub enum Msg {
     FinishClose(u64),
     /// Watchdog check for session `serial`.
     Watchdog(u64),
+    /// Per-window animation step requested by `kit::paced`.
+    Step,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,24 +746,6 @@ impl Overlay for Selector {
         }
     }
 
-    fn animating(&self) -> bool {
-        // `window::frames` runs ONLY while an active transition or flash animates.
-        let Some(s) = &self.session else { return false };
-        if s.closing.is_some() {
-            return true;
-        }
-        s.animations && (s.guide_expand.is_running() || s.frames.iter().any(|f| f.ui.animating()))
-    }
-
-    fn frame(&mut self) {
-        let Some(s) = self.session.as_mut() else { return };
-        let now = Instant::now();
-        s.guide_expand.tick(now);
-        for frame in &mut s.frames {
-            frame.ui.tick(now);
-        }
-    }
-
     fn subscription(&self) -> Subscription<Msg> {
         if self.session.as_ref().is_some_and(|s| s.closing.is_none()) {
             event::listen_with(decode_key)
@@ -1297,6 +1281,15 @@ impl Overlay for Selector {
                     Msg::Watchdog(serial)
                 });
             }
+            Msg::Step => {
+                if let Some(s) = self.session.as_mut() {
+                    let now = Instant::now();
+                    s.guide_expand.tick(now);
+                    for frame in &mut s.frames {
+                        frame.ui.tick(now);
+                    }
+                }
+            }
         }
         Task::none()
     }
@@ -1485,10 +1478,15 @@ impl Overlay for Selector {
             widget::Space::new().into()
         };
 
-        stack([base_image, overlay_surface, target_layer, size_layer, guide_layer, loupe_layer, toolbar_layer])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let busy = session.closing.as_ref().is_some_and(|f| f.output == output)
+            || (session.animations && (session.guide_expand.is_running() || frame.ui.animating()));
+        kit::paced(
+            stack([base_image, overlay_surface, target_layer, size_layer, guide_layer, loupe_layer, toolbar_layer])
+                .width(Length::Fill)
+                .height(Length::Fill),
+            busy,
+            |_| Msg::Step,
+        )
     }
 }
 
