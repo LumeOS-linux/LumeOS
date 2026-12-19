@@ -6,6 +6,7 @@
 //! the app hears from them once, when something is gone for good.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use cosmic::Element;
 use cosmic::iced::core::widget::{Operation, Tree, tree};
@@ -18,6 +19,7 @@ use cosmic::iced::{
 
 use crate::Message;
 use crate::motion::{Entrance, FolderMotion};
+use crate::pager::Pager;
 use crate::tile::{ICON_RADIUS, faded, mix, moved};
 
 // ---------------------------------------------------------------------------
@@ -170,37 +172,85 @@ impl<'a> From<EntranceLayer<'a>> for Element<'a, Message> {
 
 pub struct Page<'a> {
     pub index: usize,
-    /// Its left edge in the strip.
-    pub x: f32,
     pub content: Element<'a, Message>,
     /// Where a dragged icon would land, in the page.
     pub mark: Option<(Rectangle, Color)>,
 }
 
-/// The pages on screen side by side, in one layer. A page keeps its widgets'
-/// state for as long as it shows, whether it moves or not and whatever comes
-/// next to it: its labels are not shaped again and its hovers do not blink
-/// when a slide starts or ends.
+/// The pages side by side, in one layer. The strip runs the slide itself: it
+/// reads where the pager is and places the pages there, with no new view and
+/// no new layout per frame. The app hears from it when the page changes and
+/// when one it was not given comes into sight.
+///
+/// A page keeps its widgets' state for as long as it is in the view, whether
+/// it moves or not and whatever comes next to it: its labels are not shaped
+/// again and its hovers do not blink when a slide starts or ends.
 pub struct PageStrip<'a> {
     pages: Vec<Page<'a>>,
+    pager: Pager,
+    page_count: usize,
+    stride: f32,
+    /// The grid's distance from the left edge of its page.
+    pad: f32,
+    animate: bool,
+    scrolls: bool,
 }
 
 impl<'a> PageStrip<'a> {
-    pub fn new(pages: Vec<Page<'a>>) -> Self {
-        Self { pages }
+    /// `pages` are the pager's `near_pages`.
+    pub fn new(pages: Vec<Page<'a>>, pager: Pager, page_count: usize, stride: f32, pad: f32) -> Self {
+        Self { pages, pager, page_count, stride, pad, animate: true, scrolls: true }
+    }
+
+    pub fn animate(mut self, animate: bool) -> Self {
+        self.animate = animate;
+        self
+    }
+
+    /// Whether the wheel and the touchpad turn the pages.
+    pub fn scrolls(mut self, scrolls: bool) -> Self {
+        self.scrolls = scrolls;
+        self
+    }
+
+    /// From the origin to the grid of a page, for a strip laid out at `strip`.
+    fn places(&self, strip: Layout<'_>) -> impl Fn(usize) -> Vector + use<'a> {
+        let (pager, stride) = (self.pager.clone(), self.stride);
+        let origin = strip.position() - Point::ORIGIN + Vector::new(self.pad, 0.0);
+        move |index| origin + Vector::new(pager.page_x(index, stride), 0.0)
+    }
+
+    /// Moves the pager with `turn` and tells the app what it has to know.
+    fn turn(&self, shell: &mut Shell<'_, Message>, turn: impl FnOnce(&Pager)) {
+        let before = self.pager.page();
+        turn(&self.pager);
+        let held = |index: &usize| self.pages.iter().any(|p| p.index == *index);
+        if self.pager.page() != before
+            || !self.pager.visible_pages(self.page_count, self.stride).iter().all(held)
+        {
+            shell.publish(Message::PagesTurned);
+        }
+        if let Some(at) = self.pager.next_tick(self.stride) {
+            shell.request_redraw_at(at);
+        }
     }
 }
 
-/// The pages the children of the tree belong to.
-struct Shown(Vec<usize>);
+/// What the strip keeps between views: the pages the children of the tree
+/// belong to, and their layouts. They are not part of the strip's own layout,
+/// as they move without one.
+struct Strip {
+    shown: Vec<usize>,
+    nodes: Vec<layout::Node>,
+}
 
 impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Shown>()
+        tree::Tag::of::<Strip>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Shown(self.pages.iter().map(|p| p.index).collect()))
+        tree::State::new(Strip { shown: self.pages.iter().map(|p| p.index).collect(), nodes: Vec::new() })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -208,8 +258,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
     }
 
     fn diff(&mut self, tree: &mut Tree) {
-        let shown = tree.state.downcast_mut::<Shown>();
-        let before = std::mem::replace(&mut shown.0, self.pages.iter().map(|p| p.index).collect());
+        let strip = tree.state.downcast_mut::<Strip>();
+        let before = std::mem::replace(&mut strip.shown, self.pages.iter().map(|p| p.index).collect());
         let mut old: Vec<(usize, Tree)> = before.into_iter().zip(tree.children.drain(..)).collect();
         for page in &mut self.pages {
             let mut child = match old.iter().position(|(index, _)| *index == page.index) {
@@ -228,16 +278,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         let size = limits.max();
         let loose = layout::Limits::new(Size::ZERO, size);
-        let pages = self
+        let nodes = self
             .pages
             .iter_mut()
             .zip(&mut tree.children)
-            .map(|(page, tree)| {
-                let node = page.content.as_widget_mut().layout(tree, renderer, &loose);
-                node.move_to(Point::new(page.x, 0.0))
-            })
+            .map(|(page, tree)| page.content.as_widget_mut().layout(tree, renderer, &loose))
             .collect();
-        layout::Node::with_children(size, pages)
+        tree.state.downcast_mut::<Strip>().nodes = nodes;
+        layout::Node::new(size)
     }
 
     fn operate(
@@ -247,8 +295,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation,
     ) {
-        for ((page, tree), layout) in self.pages.iter_mut().zip(&mut tree.children).zip(layout.children()) {
-            page.content.as_widget_mut().operate(tree, layout, renderer, operation);
+        let place = self.places(layout);
+        let nodes = &tree.state.downcast_ref::<Strip>().nodes;
+        for ((page, tree), node) in self.pages.iter_mut().zip(&mut tree.children).zip(nodes) {
+            let by = place(page.index);
+            page.content
+                .as_widget_mut()
+                .operate(tree, Layout::with_offset(by, node), renderer, operation);
         }
     }
 
@@ -263,10 +316,34 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        for ((page, tree), layout) in self.pages.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            self.turn(shell, |pager| pager.tick(self.page_count, self.stride, self.animate, *now));
+        }
+        // Tiles running past a still pointer would light up one after another.
+        let passing = matches!(
+            event,
+            Event::Window(window::Event::RedrawRequested(_)) | Event::Mouse(mouse::Event::CursorMoved { .. })
+        ) && self.pager.is_passing(self.stride);
+        let felt = if passing { mouse::Cursor::Unavailable } else { cursor };
+        let place = self.places(layout);
+        let nodes = &tree.state.downcast_ref::<Strip>().nodes;
+        for ((page, tree), node) in self.pages.iter_mut().zip(&mut tree.children).zip(nodes) {
+            let layout = Layout::with_offset(place(page.index), node);
             page.content
                 .as_widget_mut()
-                .update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+                .update(tree, event, layout, felt, renderer, clipboard, shell, viewport);
+        }
+        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
+            && self.scrolls
+            && !shell.is_event_captured()
+            && cursor.is_over(layout.bounds())
+        {
+            self.turn(shell, |pager| {
+                pager.on_scroll(*delta, self.page_count, self.stride, self.animate, Instant::now());
+            });
+            // It moved under the finger: seen at once, whatever comes next.
+            shell.request_redraw();
+            shell.capture_event();
         }
     }
 
@@ -278,11 +355,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
         viewport: &Rectangle,
         renderer: &cosmic::Renderer,
     ) -> mouse::Interaction {
+        let place = self.places(layout);
+        let nodes = &tree.state.downcast_ref::<Strip>().nodes;
         self.pages
             .iter()
             .zip(&tree.children)
-            .zip(layout.children())
-            .map(|((page, tree), layout)| {
+            .zip(nodes)
+            .map(|((page, tree), node)| {
+                let by = place(page.index);
+                let layout = Layout::with_offset(by, node);
                 page.content.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
             })
             .max()
@@ -299,7 +380,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        for ((page, tree), layout) in self.pages.iter().zip(&tree.children).zip(layout.children()) {
+        let place = self.places(layout);
+        let nodes = &tree.state.downcast_ref::<Strip>().nodes;
+        for ((page, tree), node) in self.pages.iter().zip(&tree.children).zip(nodes) {
+            let x = self.pager.page_x(page.index, self.stride);
+            if x.abs() >= self.stride {
+                continue;
+            }
+            let layout = Layout::with_offset(place(page.index), node);
             page.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
             if let Some((mark, color)) = page.mark {
                 renderer.fill_quad(

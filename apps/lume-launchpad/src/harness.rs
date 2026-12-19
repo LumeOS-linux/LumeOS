@@ -21,6 +21,8 @@ struct Bench {
     cache: Cache,
     now: Instant,
     cursor: mouse::Cursor,
+    /// Every message the view has sent.
+    sent: Vec<Message>,
 }
 
 /// Nothing here may read or write the config of whoever runs the tests.
@@ -89,7 +91,7 @@ impl Bench {
         app.entrance = Entrance::open(true);
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), backend);
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
-        Self { app, renderer, cache: Cache::default(), now: Instant::now(), cursor: mouse::Cursor::Unavailable }
+        Self { app, renderer, cache: Cache::default(), now: Instant::now(), cursor: mouse::Cursor::Unavailable, sent: Vec::new() }
     }
 
     /// One event through the view; the messages it sent (already handled by
@@ -109,6 +111,7 @@ impl Bench {
         for message in &messages {
             let _ = self.app.update(message.clone());
         }
+        self.sent.extend(messages.iter().cloned());
         let redraw = match state {
             State::Updated { redraw_request, .. } => redraw_request,
             State::Outdated => RedrawRequest::NextFrame,
@@ -299,26 +302,57 @@ fn closing_is_told_once_and_turns_around() {
 }
 
 #[test]
-fn a_page_turn_keeps_the_tiles_and_goes_quiet() {
+fn a_page_turn_needs_no_message_and_goes_quiet() {
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.settle();
+    let _ = b.app.update(Message::StepPage(1));
+    b.sent.clear();
+    let frames = b.settle();
+    assert!((20..70).contains(&frames), "{frames} frames of 8 ms");
+    assert_eq!(b.app.pager.page(), 1);
+    assert_eq!(b.app.pager.page_x(1, W), 0.0);
+    assert!(b.sent.is_empty(), "both pages were there from the start: {:?}", b.sent);
+    assert!(!b.frame(16));
+}
+
+#[test]
+fn a_swipe_follows_the_finger_and_lands_by_itself() {
     let mut b = Bench::new(Some("tiny-skia"));
     b.settle();
     let (x, y) = b.tile(1);
     b.point(x, y);
     b.settle();
-    let _ = b.app.update(Message::StepPage(1));
-    let stride = b.app.page_stride();
-    let mut frames = 0;
-    while b.app.pager.is_animating(stride) {
+    b.meet_the_clock();
+    b.sent.clear();
+    for n in 1..=12 {
+        let delta = mouse::ScrollDelta::Pixels { x: -40.0, y: 0.0 };
+        b.send(Event::Mouse(mouse::Event::WheelScrolled { delta }));
+        assert_eq!(b.app.pager.page_x(0, W), -40.0 * n as f32, "one to one with the finger");
         b.frame(8);
-        let _ = b.app.update(Message::Frame);
-        // `Frame` ticks on the real clock; the test only needs it to end.
-        std::thread::sleep(Duration::from_millis(8));
-        frames += 1;
-        assert!(frames < 200);
+        b.meet_the_clock();
     }
+    assert!(matches!(b.sent.as_slice(), [Message::PagesTurned]), "the next page came in sight: {:?}", b.sent);
+    b.sent.clear();
+    let frames = b.settle();
+    assert!((20..90).contains(&frames), "{frames} frames of 8 ms");
+    assert_eq!(b.app.pager.page(), 1);
+    assert!(matches!(b.sent.as_slice(), [Message::PagesTurned]), "told once of its landing: {:?}", b.sent);
+}
+
+#[test]
+fn a_folder_of_another_page_opens_out_of_its_tile() {
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.app.store.pages[1].push(LaunchpadItem::folder("f3", "Far", vec!["test.app3".into(), "test.app4".into()]));
+    b.app.rebuild_pages();
     b.settle();
-    assert_eq!(b.app.pager.page, 1);
-    assert!(!b.frame(16));
+    let _ = b.app.update(Message::GoToPage(1));
+    b.settle();
+    let (x, y) = b.tile(10);
+    b.point(x, y);
+    b.click();
+    b.frame(8);
+    let origin = b.app.open_folder.as_ref().expect("it opens").motion.frame().origin;
+    assert!(origin.contains(Point::new(x, y - 20.0)), "{origin:?} is where the tile is seen");
 }
 
 impl Bench {
@@ -381,4 +415,11 @@ fn pictures() {
     }
     b.settle();
     b.shoot(&dir, "7-back");
+    let _ = b.app.update(Message::StepPage(1));
+    for n in 0..4 {
+        for _ in 0..5 {
+            b.frame(8);
+        }
+        b.shoot(&dir, &format!("8-slide-{n}"));
+    }
 }

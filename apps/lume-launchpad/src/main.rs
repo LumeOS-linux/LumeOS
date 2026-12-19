@@ -82,7 +82,7 @@ use backend::{AppRow, BackendTx, MonitorGeometry, Response};
 use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
 use motion::{CLOSE_TIMEOUT, Entrance, FolderMotion};
-use pager::{Chevron, DragPayload, DragState, DropIntent, EdgeDir, PagerState};
+use pager::{Chevron, DragPayload, DragState, DropIntent, EdgeDir, PageDots, Pager};
 use stage::{EntranceLayer, LayerKind, Page, PageStrip};
 use tile::{ICON_RADIUS, Role, Tile, TileGeometry, TilePaint};
 
@@ -303,6 +303,9 @@ pub enum Message {
     GoToPage(usize),
     StepPage(isize),
     Scroll(mouse::ScrollDelta),
+    /// The strip of pages is on another page, or has come to one the view did
+    /// not hold.
+    PagesTurned,
     Pinch(f32),
     Key(keyboard::Key, keyboard::Modifiers, event::Status),
     PointerMoved(Point),
@@ -372,7 +375,7 @@ struct Launchpad {
     entrance: Rc<Entrance>,
 
     // Navigation & interaction
-    pager: PagerState,
+    pager: Pager,
     selected: Option<(usize, usize)>,
     search_selected: usize,
     cursor: Point,
@@ -438,7 +441,7 @@ impl Application for Launchpad {
             backdrop: BackdropCache::default(),
             last_apps_sync: None,
             entrance: Entrance::open(animations_enabled),
-            pager: PagerState::default(),
+            pager: Pager::default(),
             selected: Some((0, 0)),
             search_selected: 0,
             cursor: Point::ORIGIN,
@@ -458,10 +461,8 @@ impl Application for Launchpad {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let stride = self.page_stride();
         let needs_frames = self.window.is_some()
-            && (self.pager.is_animating(stride)
-                || self.drag.as_ref().is_some_and(DragState::has_pending_timer)
+            && (self.drag.as_ref().is_some_and(DragState::has_pending_timer)
                 || self.menu_plate.running(Instant::now()));
 
         let is_dragging = self.drag.is_some();
@@ -668,23 +669,21 @@ impl Application for Launchpad {
 
             Message::GoToPage(p) => {
                 self.pager.go_to(p, self.cached_pages.len(), self.page_stride(), self.animations_enabled);
-                self.selected = Some((self.pager.page, 0));
+                self.selected = Some((self.pager.page(), 0));
                 Task::none()
             }
 
             Message::StepPage(delta) => {
                 self.pager.step(delta, self.cached_pages.len(), self.page_stride(), self.animations_enabled);
-                self.selected = Some((self.pager.page, 0));
+                self.selected = Some((self.pager.page(), 0));
                 Task::none()
             }
 
+            // Seen by the view that follows.
+            Message::PagesTurned => Task::none(),
+
             Message::Scroll(delta) => {
-                if !self.query.trim().is_empty()
-                    || self.open_folder.is_some()
-                    || self.context_menu.is_some()
-                    || self.info_app_id.is_some()
-                    || self.show_hidden_sheet
-                {
+                if !self.pages_scroll() {
                     return Task::none();
                 }
                 let count = self.cached_pages.len();
@@ -756,7 +755,7 @@ impl Application for Launchpad {
                         {
                             // Case B: dragging on the main paginated grid.
                             let pages = &self.store.pages;
-                            let cur_page = self.pager.page;
+                            let cur_page = self.pager.page();
                             let page_len = pages.get(cur_page).map_or(0, Vec::len);
                             let page_count = pages.len().max(1);
                             flip_dir = drag.evaluate_grid(
@@ -773,7 +772,7 @@ impl Application for Launchpad {
                 }
 
                 if let Some((folder_id, app_id)) = eject_payload {
-                    let target_page = self.pager.page;
+                    let target_page = self.pager.page();
                     let cap = self.metrics.capacity();
                     if self.store.eject_from_folder(&folder_id, &app_id, Some(target_page), cap) {
                         let _ = self.store.save();
@@ -839,7 +838,7 @@ impl Application for Launchpad {
                     // Dropped outside the folder modal -> immediate eject even before dwell.
                     let mb = folder::modal_bounds(self.monitor.width, self.monitor.height);
                     if !mb.contains(load_cursor()) {
-                        let target_page = self.pager.page;
+                        let target_page = self.pager.page();
                         let cap = self.metrics.capacity();
                         if self.store.eject_from_folder(&folder_id, &app_id, Some(target_page), cap) {
                             let _ = self.store.save();
@@ -1012,7 +1011,7 @@ impl Application for Launchpad {
                         Task::none()
                     }
                     ContextAction::RemoveFromFolder { folder_id, app_id } => {
-                        let page = self.pager.page;
+                        let page = self.pager.page();
                         let cap = self.metrics.capacity();
                         if self.store.eject_from_folder(&folder_id, &app_id, Some(page), cap) {
                             let _ = self.store.save();
@@ -1253,10 +1252,6 @@ impl Application for Launchpad {
 
             Message::Frame => {
                 let now = Instant::now();
-                let count = self.cached_pages.len();
-                let stride = self.page_stride();
-                self.pager.tick(count, stride, self.animations_enabled, now);
-
                 // Drive drag dwell timers (220 ms merge, 480 ms edge-flip, 240 ms folder eject).
                 let mut flip_dir: Option<EdgeDir> = None;
                 let mut eject_now: Option<(String, String)> = None;
@@ -1272,7 +1267,7 @@ impl Application for Launchpad {
                         && self.sort_mode == LaunchpadSortMode::Custom
                     {
                         let pages = &self.store.pages;
-                        let cur_page = self.pager.page;
+                        let cur_page = self.pager.page();
                         let page_len = pages.get(cur_page).map_or(0, Vec::len);
                         let page_count = pages.len().max(1);
                         flip_dir = drag.evaluate_grid(
@@ -1287,7 +1282,7 @@ impl Application for Launchpad {
                     }
                 }
                 if let Some((folder_id, app_id)) = eject_now {
-                    let page = self.pager.page;
+                    let page = self.pager.page();
                     let cap = self.metrics.capacity();
                     if self.store.eject_from_folder(&folder_id, &app_id, Some(page), cap) {
                         let _ = self.store.save();
@@ -1368,10 +1363,10 @@ impl Application for Launchpad {
             widget::Space::new().height(self.metrics.bottom_pad).into()
         } else {
             let page_count = self.cached_pages.len();
-            let frac = self.pager.fractional_page(page_count, self.page_stride());
-            container(pager::page_dots_view(
+            container(PageDots::new(
+                self.pager.clone(),
                 page_count,
-                frac,
+                self.page_stride(),
                 look.dark,
                 Message::GoToPage,
             ))
@@ -1406,9 +1401,9 @@ impl Application for Launchpad {
             };
             container(
                 row![
-                    chevron(false, self.pager.page > 0),
+                    chevron(false, self.pager.page() > 0),
                     widget::Space::new().width(Length::Fill),
-                    chevron(true, self.pager.page + 1 < page_count),
+                    chevron(true, self.pager.page() + 1 < page_count),
                 ]
                 .width(Length::Fill)
                 .align_y(Alignment::Center),
@@ -1468,6 +1463,15 @@ impl Application for Launchpad {
 // ---------------------------------------------------------------------------
 
 impl Launchpad {
+    /// Whether the wheel and the touchpad turn the pages: nothing is over them.
+    fn pages_scroll(&self) -> bool {
+        self.query.trim().is_empty()
+            && self.open_folder.is_none()
+            && self.context_menu.is_none()
+            && self.info_app_id.is_none()
+            && !self.show_hidden_sheet
+    }
+
     fn page_stride(&self) -> f32 {
         self.monitor.width.max(320.0)
     }
@@ -1640,7 +1644,7 @@ impl Launchpad {
         self.pinch_accum = 0.0;
         self.entrance = Entrance::open(self.animations_enabled);
         self.pager.clamp_to(self.cached_pages.len(), self.page_stride());
-        self.selected = Some((self.pager.page, 0));
+        self.selected = Some((self.pager.page(), 0));
 
         // If a previous surface was still fading out, destroy it cleanly first.
         let prev_cleanup = self
@@ -1863,7 +1867,7 @@ impl Launchpad {
                 self.pager.step(-1, count, stride, self.animations_enabled);
             }
             EdgeDir::Next => {
-                let cur = self.pager.page;
+                let cur = self.pager.page();
                 if cur + 1 >= self.store.pages.len() {
                     // Create provisional blank trailing page when dragging past last page.
                     let prov = self.store.ensure_provisional_page();
@@ -2009,17 +2013,17 @@ impl Launchpad {
             let page_lens: Vec<usize> = self.cached_pages.iter().map(Vec::len).collect();
             let page_count = page_lens.len();
             let stride = self.page_stride();
-            let (cur_p, cur_i) = self.selected.unwrap_or((self.pager.page, 0));
+            let (cur_p, cur_i) = self.selected.unwrap_or((self.pager.page(), 0));
 
             match key {
                 keyboard::Key::Named(Named::PageDown) => {
                     self.pager.step(1, page_count, stride, self.animations_enabled);
-                    self.selected = Some((self.pager.page, 0));
+                    self.selected = Some((self.pager.page(), 0));
                     return Task::none();
                 }
                 keyboard::Key::Named(Named::PageUp) => {
                     self.pager.step(-1, page_count, stride, self.animations_enabled);
-                    self.selected = Some((self.pager.page, 0));
+                    self.selected = Some((self.pager.page(), 0));
                     return Task::none();
                 }
                 keyboard::Key::Named(Named::Home) => {
@@ -2036,7 +2040,7 @@ impl Launchpad {
                 }
                 keyboard::Key::Named(Named::ArrowLeft) => {
                     let (np, ni) = pager::navigate_grid(cur_p, cur_i, -1, 0, self.metrics.cols, &page_lens);
-                    if np != self.pager.page {
+                    if np != self.pager.page() {
                         self.pager.go_to(np, page_count, stride, self.animations_enabled);
                     }
                     self.selected = Some((np, ni));
@@ -2044,7 +2048,7 @@ impl Launchpad {
                 }
                 keyboard::Key::Named(Named::ArrowRight) => {
                     let (np, ni) = pager::navigate_grid(cur_p, cur_i, 1, 0, self.metrics.cols, &page_lens);
-                    if np != self.pager.page {
+                    if np != self.pager.page() {
                         self.pager.go_to(np, page_count, stride, self.animations_enabled);
                     }
                     self.selected = Some((np, ni));
@@ -2243,22 +2247,25 @@ impl Launchpad {
     fn paginated_grid_view(&self, look: Look) -> Element<'_, Message> {
         let stride = self.page_stride();
         let m = self.metrics;
+        let count = self.cached_pages.len();
         let pages = self
             .pager
-            .visible_pages(self.cached_pages.len(), stride)
+            .near_pages(count, stride)
             .into_iter()
-            .map(|(index, dx)| {
+            .map(|index| {
                 let items = self.cached_pages.get(index).map(Vec::as_slice).unwrap_or(&[]);
                 Page {
                     index,
-                    x: m.side_pad + dx,
                     content: self.page_view(index, items, look),
                     mark: self.drop_mark(index, look),
                 }
             })
             .collect();
 
-        mouse_area(PageStrip::new(pages)).on_scroll(Message::Scroll).into()
+        PageStrip::new(pages, self.pager.clone(), count, stride, m.side_pad)
+            .animate(self.animations_enabled)
+            .scrolls(self.pages_scroll())
+            .into()
     }
 
     /// The insertion bar of a dragged icon, in the coordinates of its page.
