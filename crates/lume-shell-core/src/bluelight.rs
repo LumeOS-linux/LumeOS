@@ -262,10 +262,9 @@ impl SunsetRunner {
         };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
 
-        match cmd.spawn() {
+        match crate::tied::spawn(cmd) {
             Ok(child) => {
                 log::debug!("bluelight: started {:?} at {temp}K", backend);
                 self.child = Some(child);
