@@ -1920,11 +1920,7 @@ impl App {
                 return Task::batch([t, self.sync_blur_region()]);
             }
             Message::LaunchUrl(url) => {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(url)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
+                open_external_url(&url);
             }
         }
         Task::none()
@@ -2122,5 +2118,129 @@ fn sidebar_new_class(chrome: TermChrome) -> cosmic::style::Button {
         disabled: Box::new(move |_| mk(chrome.ctl)),
         hovered: Box::new(move |_, _| mk(chrome.ctl_hover)),
         pressed: Box::new(move |_, _| mk(chrome.tab_on)),
+    }
+}
+
+/// Open `url` via `xdg-open` and reap the child on a tiny background thread so
+/// the terminal never accumulates zombie processes.
+fn open_external_url(url: &str) {
+    match std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => {
+            log::warn!("xdg-open failed: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const OPEN_LINK_HELPER: &str = "LUME_TERM_TEST_OPEN_LINK_HELPER";
+    const OPEN_LINK_LOG: &str = "LUME_TERM_TEST_OPEN_LINK_LOG";
+
+    fn count_zombie_children(parent_pid: u32) -> usize {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        let mut zombies = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, after)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let mut fields = after.split_whitespace();
+            let Some(state) = fields.next() else { continue };
+            let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if ppid == parent_pid && state == "Z" {
+                zombies += 1;
+            }
+        }
+        zombies
+    }
+
+    fn count_lines(path: &Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
+    }
+
+    /// Subprocess helper for `open_external_url_reaps_children_without_zombies`.
+    /// No-op in a normal test run.
+    #[test]
+    fn open_link_reaper_helper() {
+        if std::env::var_os(OPEN_LINK_HELPER).is_none() {
+            return;
+        }
+        let log_path = std::path::PathBuf::from(std::env::var_os(OPEN_LINK_LOG).unwrap());
+        const RUNS: usize = 10;
+        for i in 0..RUNS {
+            open_external_url(&format!("https://example.com/{i}"));
+        }
+
+        let start = Instant::now();
+        while count_lines(&log_path) < RUNS {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "fake xdg-open only logged {} of {RUNS} runs",
+                count_lines(&log_path)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let my_pid = std::process::id();
+        let reap_start = Instant::now();
+        while count_zombie_children(my_pid) > 0 && reap_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let zombies = count_zombie_children(my_pid);
+        assert_eq!(zombies, 0, "open_external_url left {zombies} zombie children");
+    }
+
+    #[test]
+    fn open_external_url_reaps_children_without_zombies() {
+        let dir = std::env::temp_dir().join(format!("lume-term-open-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("runs.log");
+        let fake = dir.join("xdg-open");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho \"$1\" >>\"$LUME_TERM_TEST_OPEN_LINK_LOG\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::open_link_reaper_helper"])
+            .env(OPEN_LINK_HELPER, "1")
+            .env(OPEN_LINK_LOG, &log_path)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .status()
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "open_link_reaper_helper failed (zombie children left behind)");
     }
 }
