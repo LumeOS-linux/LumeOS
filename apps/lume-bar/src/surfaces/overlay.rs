@@ -135,6 +135,21 @@ pub(super) struct OWin {
     pub(super) hidden: bool,
 }
 
+#[cfg(test)]
+impl OWin {
+    pub(super) fn dummy_for_test(id: window::Id, output: &str, hidden: bool) -> Self {
+        Self {
+            id,
+            output: output.to_string(),
+            geometry: Geometry { anchor: Anchor::TOP | Anchor::LEFT, margin: (0, 0, 0, 0), size: (1, 1) },
+            input: Vec::new(),
+            blur: None,
+            keyboard: KeyboardInteractivity::None,
+            hidden,
+        }
+    }
+}
+
 pub struct OSlot<O: Overlay> {
     pub overlay: O,
     pub(super) windows: Vec<OWin>,
@@ -150,9 +165,11 @@ impl<O: Overlay> Default for OSlot<O> {
 pub(super) trait AnyOverlay {
     fn windows(&self) -> &[OWin];
     fn piece(&self) -> Option<&'static str>;
+    fn hide_under(&self) -> &'static [&'static str];
     /// Brings its layers in line with what it wants (none unless `live`):
-    /// made, moved, given their input, or destroyed.
-    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> Task<Message>;
+    /// made, moved, given their input, or destroyed. Also reports whether any
+    /// existing layer flipped its `hidden` flag (requiring a view rebuild).
+    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> (Task<Message>, bool);
 }
 
 impl<O: Overlay> AnyOverlay for OSlot<O> {
@@ -164,10 +181,15 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
         O::PIECE
     }
 
-    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> Task<Message> {
+    fn hide_under(&self) -> &'static [&'static str] {
+        O::HIDE_UNDER
+    }
+
+    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> (Task<Message>, bool) {
         let wanted = if live { self.overlay.outputs() } else { Vec::new() };
         let hidden = O::HIDE_UNDER.iter().any(|n| open.contains(n));
         let mut tasks = Vec::new();
+        let mut flipped = false;
         // Gone: not wanted any more, or its screen left.
         self.windows.retain(|w| {
             let keep = wanted.contains(&w.output) && screens.iter().any(|(s, _)| s.name == w.output);
@@ -206,7 +228,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                         tasks.push(set_keyboard_interactivity(w.id, keyboard));
                         w.keyboard = keyboard;
                     }
-                    w.hidden = hidden;
+                    if w.hidden != hidden {
+                        w.hidden = hidden;
+                        flipped = true;
+                    }
                 }
                 None => {
                     let id = window::Id::unique();
@@ -237,7 +262,7 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                 }
             }
         }
-        chain(tasks)
+        (chain(tasks), flipped)
     }
 }
 

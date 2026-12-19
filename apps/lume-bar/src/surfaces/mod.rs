@@ -1003,6 +1003,25 @@ enum Reach {
     /// These surfaces and overlays.
     Only(Vec<&'static str>),
 }
+
+impl Reach {
+    fn extend(&mut self, extra: Vec<&'static str>) {
+        if extra.is_empty() {
+            return;
+        }
+        match self {
+            Reach::Everything => {}
+            Reach::Nothing => *self = Reach::Only(extra),
+            Reach::Only(names) => {
+                for name in extra {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+    }
+}
 /// Startup data preload delay: warm slow popovers once off the UI thread so
 /// the first click opens immediately with cached data and 0% idle CPU.
 pub const WARM_AFTER: Duration = Duration::from_millis(1500);
@@ -1056,7 +1075,9 @@ impl Registry {
             // Beside the task, never chained after it: an overlay's own may
             // wait (a timer, a file). Its layers waited with it, and a sync
             // could land after a newer one.
-            task = Task::batch([self.sync_overlays(&screens), task]);
+            let (sync, flipped) = self.sync_overlays(&screens);
+            self.reach.extend(flipped);
+            task = Task::batch([sync, task]);
         }
         match std::mem::take(&mut self.reach) {
             Reach::Everything => window::all_changed(),
@@ -1122,20 +1143,35 @@ impl Registry {
         NAMES.iter().copied().filter(|n| self.is_open(n)).collect()
     }
 
-    /// The overlays' layers in line with what they want.
-    fn sync_overlays(&mut self, screens: &[(Screen, WlOutput)]) -> Task<Message> {
+    /// Targets that may redraw when surface `closed` closes: the surface itself,
+    /// click-outside scrims (dim), the topbar (island pill/orbs), and any mounted
+    /// overlay whose `HIDE_UNDER` lists `closed` (`Overlays::view` reads `w.hidden`).
+    fn close_reach(&self, closed: &'static str) -> Vec<&'static str> {
+        let mut names = vec![closed, SCRIM_TARGET, BAR_TARGET];
+        for (&overlay, slot) in OVERLAY_NAMES.iter().zip(self.overlays.slots()) {
+            if !slot.windows().is_empty() && slot.hide_under().contains(&closed) {
+                names.push(overlay);
+            }
+        }
+        names
+    }
+
+    /// The overlays' layers in line with what they want, plus the names of any
+    /// overlays whose `OWin.hidden` visibility flipped during this sync.
+    fn sync_overlays(&mut self, screens: &[(Screen, WlOutput)]) -> (Task<Message>, Vec<&'static str>) {
         let open = self.open_names();
         let pieces = self.pieces.clone();
-        chain(
-            self.overlays
-                .slots_mut()
-                .into_iter()
-                .map(|o| {
-                    let live = o.piece().is_none_or(|p| pieces.owns(p));
-                    o.sync(screens, &open, live)
-                })
-                .collect(),
-        )
+        let mut tasks = Vec::new();
+        let mut flipped = Vec::new();
+        for (&name, o) in OVERLAY_NAMES.iter().zip(self.overlays.slots_mut()) {
+            let live = o.piece().is_none_or(|p| pieces.owns(p));
+            let (t, vis_changed) = o.sync(screens, &open, live);
+            tasks.push(t);
+            if vis_changed {
+                flipped.push(name);
+            }
+        }
+        (chain(tasks), flipped)
     }
 
     fn event(&mut self, event: Event, shared: &Shared, env: Env) -> Task<Message> {
@@ -1214,7 +1250,7 @@ impl Registry {
                 let (name, task, fx) = self.dispatch(msg, shared);
                 if !fx.open {
                     self.reach = if fx.close {
-                        Reach::Only(vec![name, SCRIM_TARGET, BAR_TARGET])
+                        Reach::Only(self.close_reach(name))
                     } else {
                         Reach::Only(vec![name])
                     };
@@ -1355,7 +1391,7 @@ impl Registry {
             Request::Close(n) => {
                 let n = norm(n);
                 self.place_gen = self.place_gen.wrapping_add(1);
-                self.reach = Reach::Only(vec![n, SCRIM_TARGET, BAR_TARGET]);
+                self.reach = Reach::Only(self.close_reach(n));
                 return self.close(n);
             }
             Request::Toggle(n, _) if self.is_open(norm(n)) => {
@@ -1368,7 +1404,7 @@ impl Registry {
                     let close = Event::Msg(SurfaceMsg::island(island::Msg::Close));
                     return Task::done(cosmic::Action::App(Message::Surfaces(close)));
                 }
-                self.reach = Reach::Only(vec![n, SCRIM_TARGET, BAR_TARGET]);
+                self.reach = Reach::Only(self.close_reach(n));
                 return self.close(n);
             }
             Request::Open(n, _) if self.is_open(norm(n)) => {
@@ -2433,5 +2469,69 @@ mod popover_tests {
         assert!(!reg.overlays.fps.overlay.view_affected_by("sys"));
         assert!(!reg.overlays.display_identify.overlay.view_affected_by("hypr"));
         assert!(!reg.overlays.selector.overlay.view_affected_by("hypr"));
+    }
+
+    #[test]
+    fn close_reach_includes_every_dependent_window() {
+        let mut reg = Registry::default();
+        let bar_id = window::Id::unique();
+        let scrim_id = window::Id::unique();
+        reg.scrims.push(Scrim { id: scrim_id, output: "DP-1".into(), active: true });
+
+        // Closing any surface must reach its scrim and the topbar (island pill/orbs).
+        let island_targets = reg.close_reach("island");
+        let island_ids = reg.windows_of(&island_targets, Some(bar_id));
+        assert!(island_ids.contains(&scrim_id), "scrim must redraw on close");
+        assert!(island_ids.contains(&bar_id), "topbar must redraw on close");
+
+        // Every overlay with HIDE_UNDER must be reached when any surface in its
+        // HIDE_UNDER list closes while that overlay has a mounted window.
+        let hide_under_pairs: Vec<(&'static str, &'static [&'static str])> = OVERLAY_NAMES
+            .iter()
+            .zip(reg.overlays.slots())
+            .filter(|(_, slot)| !slot.hide_under().is_empty())
+            .map(|(&name, slot)| (name, slot.hide_under()))
+            .collect();
+        assert!(!hide_under_pairs.is_empty(), "expected overlays using HIDE_UNDER");
+
+        // Mount one dummy window per HIDE_UNDER overlay and confirm close_reach
+        // reaches it for every surface that hides it (and ignores unmounted overlays).
+        let mount = |win: &mut Vec<overlay::OWin>| {
+            let id = window::Id::unique();
+            win.push(overlay::OWin::dummy_for_test(id, "DP-1", true));
+            id
+        };
+        let mounted: Vec<(&'static str, window::Id)> = vec![
+            ("toasts", mount(&mut reg.overlays.toasts.windows)),
+            ("island_toasts", mount(&mut reg.overlays.island_toasts.windows)),
+            ("volume_osd", mount(&mut reg.overlays.volume_osd.windows)),
+            ("brightness_osd", mount(&mut reg.overlays.brightness_osd.windows)),
+            ("preview", mount(&mut reg.overlays.preview.windows)),
+        ];
+        // Every HIDE_UNDER overlay must be covered by this test.
+        for (name, _) in &hide_under_pairs {
+            assert!(
+                mounted.iter().any(|(m, _)| m == name),
+                "overlay `{name}` declares HIDE_UNDER; add it to close_reach_includes_every_dependent_window"
+            );
+        }
+        for (overlay_name, surfaces) in hide_under_pairs {
+            let win_id = mounted.iter().find(|(m, _)| *m == overlay_name).unwrap().1;
+            for &surface in surfaces {
+                let targets = reg.close_reach(surface);
+                assert!(
+                    targets.contains(&overlay_name),
+                    "closing `{surface}` must reach HIDE_UNDER overlay `{overlay_name}`"
+                );
+                let ids = reg.windows_of(&targets, Some(bar_id));
+                assert!(
+                    ids.contains(&win_id),
+                    "windows_of on closing `{surface}` must include `{overlay_name}` window"
+                );
+            }
+        }
+        // An unmounted overlay is not woken needlessly.
+        reg.overlays.island_toasts.windows.clear();
+        assert!(!reg.close_reach("island").contains(&"island_toasts"));
     }
 }
