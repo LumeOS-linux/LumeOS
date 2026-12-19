@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "lume-greeter"
+description = "LumeOS macOS Tahoe-style Login Greeter and Session Lock Screen on libcosmic"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+libcosmic = { path = "../../third_party/libcosmic", default-features = false, features = [
+    "multi-window",
+    "tokio",
+    "winit",
+    "surface-message",
+    "wgpu",
+    "wayland",
+] }
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt", "rt-multi-thread"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+tracing = "0.1"
+
+[patch."https://github.com/pop-os/cosmic-files.git"]
+cosmic-files = { path = "../../third_party/cosmic-files" }
+
+[patch."https://github.com/wash2/iced_video_player.git"]
+iced_video_player = { path = "../../third_party/iced_video_player" }
+
+[patch.crates-io]
+cosmic-text = { path = "../../third_party/cosmic-text" }
+
+[patch."https://github.com/iced-rs/cryoglyph.git"]
+cryoglyph = { path = "../../third_party/cryoglyph" }
+
+[patch."https://github.com/pop-os/libcosmic.git"]
+build_helpers = { path = "../../third_party/libcosmic/iced/build_helpers" }
+cosmic-config = { path = "../../third_party/libcosmic/cosmic-config" }
+cosmic-config-derive = { path = "../../third_party/libcosmic/cosmic-config-derive" }
+cosmic-launch = { path = "../../third_party/libcosmic/cosmic-launch" }
+cosmic-theme = { path = "../../third_party/libcosmic/cosmic-theme" }
+iced = { path = "../../third_party/libcosmic/iced" }
+iced_accessibility = { path = "../../third_party/libcosmic/iced/accessibility" }
+iced_core = { path = "../../third_party/libcosmic/iced/core" }
+iced_debug = { path = "../../third_party/libcosmic/iced/debug" }
+iced_futures = { path = "../../third_party/libcosmic/iced/futures" }
+iced_graphics = { path = "../../third_party/libcosmic/iced/graphics" }
+iced_program = { path = "../../third_party/libcosmic/iced/program" }
+iced_renderer = { path = "../../third_party/libcosmic/iced/renderer" }
+iced_runtime = { path = "../../third_party/libcosmic/iced/runtime" }
+iced_tiny_skia = { path = "../../third_party/libcosmic/iced/tiny_skia" }
+iced_wgpu = { path = "../../third_party/libcosmic/iced/wgpu" }
+iced_widget = { path = "../../third_party/libcosmic/iced/widget" }
+iced_winit = { path = "../../third_party/libcosmic/iced/winit" }
+libcosmic = { path = "../../third_party/libcosmic" }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+opt-level = 3
+codegen-units = 8
+strip = true
