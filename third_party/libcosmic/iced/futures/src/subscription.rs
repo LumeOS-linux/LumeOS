@@ -32,6 +32,27 @@ pub enum Event {
     SystemThemeChanged(theme::Mode),
 }
 
+thread_local! {
+    static UNCHANGED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// lume: what the program subscribes to is the same after the message being
+/// handled as it was before it.
+///
+/// It is asked for again after a message that does not say so, and that is a
+/// list to build and to compare, often every frame of something that moves.
+/// Said where it is not so, what should begin or end with the message only
+/// does with the next one.
+pub fn unchanged() {
+    UNCHANGED.set(true);
+}
+
+/// Whether the last message said it left the subscriptions [`unchanged`].
+pub fn take_unchanged() -> bool {
+    UNCHANGED.take()
+}
+
 /// A stream of runtime events.
 ///
 /// It is the input of a [`Subscription`].

@@ -2223,10 +2223,13 @@ where
 
     let mut actions = Vec::new();
     let mut changed = (!messages.is_empty()).then(Vec::new);
+    let mut subscribed_as_before = !messages.is_empty();
 
     for message in messages.drain(..) {
         let _ = runtime::window::take_changed();
+        let _ = subscription::take_unchanged();
         let task = runtime.enter(|| program.update(message));
+        subscribed_as_before &= subscription::take_unchanged();
         match (runtime::window::take_changed(), &mut changed) {
             (Some(ids), Some(changed)) => changed.extend(ids),
             _ => changed = None,
@@ -2254,10 +2257,13 @@ where
         }
     }
 
-    let subscription = runtime.enter(|| program.subscription());
-    let recipes = subscription::into_recipes(subscription.map(Action::Output));
+    if !subscribed_as_before {
+        let subscription = runtime.enter(|| program.subscription());
+        let recipes =
+            subscription::into_recipes(subscription.map(Action::Output));
 
-    runtime.track(recipes);
+        runtime.track(recipes);
+    }
 
     (actions, changed)
 }

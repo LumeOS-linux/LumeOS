@@ -597,6 +597,12 @@ pub mod executor {
     pub use iced_futures::backend::default::Executor as Default;
 }
 
+pub mod subscription {
+    //! Listen to what happens outside of a user interface.
+    pub use iced_futures::Subscription;
+    pub use iced_futures::subscription::unchanged;
+}
+
 pub mod font {
     //! Load and use fonts.
     pub use crate::core::font::*;
