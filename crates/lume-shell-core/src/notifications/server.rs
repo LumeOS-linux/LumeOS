@@ -593,19 +593,61 @@ fn parse_pixels(v: &Value<'_>) -> Option<Image> {
     pixels_to_rgba(*w, *h, *stride, *has_alpha, *bits, *channels, &bytes)
 }
 
-/// Notification avatars render at 34 px (51 px at 1.5x); capping the longest
-/// side at 128 px keeps crisp HiDPI detail while bounding history memory to
-/// <= 64 KiB per notification.
+/// Notification avatars render in a 34×34 square (`ICON_SIZE`) with
+/// `ContentFit::Cover` and are only shown when `min(width, height) >= 34`.
+/// Capping the centered square to 128 px preserves the exact visible crop and
+/// visibility rule for any aspect ratio (with >2× HiDPI headroom) while
+/// bounding stored RGBA memory to <= 64 KiB per notification.
 const MAX_PIXEL_SIDE: u32 = 128;
 
-fn scaled_pixel_size(w: u32, h: u32, max_side: u32) -> (u32, u32) {
-    let long = w.max(h);
-    if long <= max_side {
-        return (w, h);
+/// Returns `(crop_x, crop_y, crop_w, crop_h, dst_w, dst_h)` for an image of
+/// size `(w, h)`. Images already within `max_side × max_side` stay untouched;
+/// larger ones are center-cropped to `min(w, h) × min(w, h)` (matching
+/// `ContentFit::Cover` on a square avatar) and scaled only when `min(w, h)`
+/// exceeds `max_side`, so the shorter side never drops below `min(w, h).min(max_side)`.
+fn fitted_pixel_region(w: u32, h: u32, max_side: u32) -> (usize, usize, usize, usize, u32, u32) {
+    if w <= max_side && h <= max_side {
+        return (0, 0, w as usize, h as usize, w, h);
     }
-    let dst_w = ((w as u64 * max_side as u64 + long as u64 / 2) / long as u64).clamp(1, max_side as u64) as u32;
-    let dst_h = ((h as u64 * max_side as u64 + long as u64 / 2) / long as u64).clamp(1, max_side as u64) as u32;
-    (dst_w, dst_h)
+    let side = w.min(h);
+    let crop_x = ((w - side) / 2) as usize;
+    let crop_y = ((h - side) / 2) as usize;
+    let dst = side.min(max_side);
+    (crop_x, crop_y, side as usize, side as usize, dst, dst)
+}
+
+fn copy_pixel_region(
+    data: &[u8],
+    stride: usize,
+    ch: usize,
+    has_alpha: bool,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+) -> Vec<u8> {
+    let row_bytes = crop_w * ch;
+    let x_off = crop_x * ch;
+    let mut rgba = Vec::with_capacity(crop_w * crop_h * 4);
+    for y in 0..crop_h {
+        let start = (crop_y + y) * stride + x_off;
+        let row = &data[start..start + row_bytes];
+        match (ch, has_alpha) {
+            (4, true) => rgba.extend_from_slice(row),
+            (4, false) => {
+                for px in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            (3, false) => {
+                for px in row.chunks_exact(3) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    rgba
 }
 
 fn reduce_pixel_row(row: &[u8], ch: usize, has_alpha: bool, src_w: u64, dst_w: u64, out: &mut [[u64; 4]]) {
@@ -646,23 +688,27 @@ fn reduce_pixel_row(row: &[u8], ch: usize, has_alpha: bool, src_w: u64, dst_w: u
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn downscale_pixels_to_rgba(
     data: &[u8],
-    w: usize,
-    h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
     stride: usize,
-    row_bytes: usize,
     ch: usize,
     has_alpha: bool,
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    let src_w = w as u64;
-    let src_h = h as u64;
+    let src_w = crop_w as u64;
+    let src_h = crop_h as u64;
     let dw = dst_w as u64;
     let dh = dst_h as u64;
     let total = src_w * src_h;
     let half = total / 2;
+    let x_off = crop_x * ch;
+    let crop_row_bytes = crop_w * ch;
 
     let mut hrow = vec![[0u64; 4]; dst_w as usize];
     let mut vrow = vec![[0u64; 4]; dst_w as usize];
@@ -684,8 +730,8 @@ fn downscale_pixels_to_rgba(
             } else {
                 dh
             };
-            let start = sy * stride;
-            let row = &data[start..start + row_bytes];
+            let start = (crop_y + sy) * stride + x_off;
+            let row = &data[start..start + crop_row_bytes];
             reduce_pixel_row(row, ch, has_alpha, src_w, dw, &mut hrow);
             for (v, h_px) in vrow.iter_mut().zip(hrow.iter()) {
                 v[0] += h_px[0] * wy;
@@ -749,32 +795,14 @@ fn pixels_to_rgba(
     if data.len() < min_len {
         return None;
     }
-    let (dst_w, dst_h) = scaled_pixel_size(width as u32, height as u32, MAX_PIXEL_SIDE);
-    if dst_w != width as u32 || dst_h != height as u32 {
-        let rgba = downscale_pixels_to_rgba(data, w, h, stride, row_bytes, ch, has_alpha, dst_w, dst_h);
-        return Some(Image::Pixels { width: dst_w, height: dst_h, rgba: Arc::new(rgba) });
-    }
-    let out_len = w.checked_mul(h)?.checked_mul(4)?;
-    let mut rgba = Vec::with_capacity(out_len);
-    for y in 0..h {
-        let start = y * stride;
-        let row = &data[start..start + row_bytes];
-        match (ch, has_alpha) {
-            (4, true) => rgba.extend_from_slice(row),
-            (4, false) => {
-                for px in row.chunks_exact(4) {
-                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-                }
-            }
-            (3, false) => {
-                for px in row.chunks_exact(3) {
-                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-    Some(Image::Pixels { width: width as u32, height: height as u32, rgba: Arc::new(rgba) })
+    let (crop_x, crop_y, crop_w, crop_h, dst_w, dst_h) =
+        fitted_pixel_region(width as u32, height as u32, MAX_PIXEL_SIDE);
+    let rgba = if dst_w as usize == crop_w && dst_h as usize == crop_h {
+        copy_pixel_region(data, stride, ch, has_alpha, crop_x, crop_y, crop_w, crop_h)
+    } else {
+        downscale_pixels_to_rgba(data, crop_x, crop_y, crop_w, crop_h, stride, ch, has_alpha, dst_w, dst_h)
+    };
+    Some(Image::Pixels { width: dst_w, height: dst_h, rgba: Arc::new(rgba) })
 }
 
 fn parse_image_path(v: &Value<'_>) -> Option<Image> {
@@ -929,29 +957,98 @@ mod tests {
     }
 
     #[test]
-    fn pixels_downscale_large_images_preserving_aspect_and_alpha() {
-        // 1920x1080 RGB with 4 bytes of rowstride padding (last row unpadded).
-        let (w, h, stride) = (1920usize, 1080usize, 1920 * 3 + 4);
-        let mut rgb = vec![0u8; (h - 1) * stride + w * 3];
+    fn pixels_downscale_large_images_preserving_avatar_visibility_and_center_crop() {
+        const AVATAR_MIN: u32 = 34;
+
+        // Wide banner 1920x400 RGB (4-byte rowstride padding, last row unpadded):
+        // margins are dark, centered 400x400 square is cyan -> must remain >= 34 px
+        // (128x128) and keep the centered ContentFit::Cover crop.
+        let (w, h, stride) = (1920usize, 400usize, 1920 * 3 + 4);
+        let mut wide = vec![10u8; (h - 1) * stride + w * 3];
+        let x0 = (w - h) / 2;
         for y in 0..h {
-            let row = &mut rgb[y * stride..y * stride + w * 3];
-            for px in row.chunks_exact_mut(3) {
-                px[0] = 20;
-                px[1] = 140;
-                px[2] = 220;
+            let row = &mut wide[y * stride..y * stride + w * 3];
+            for x in x0..x0 + h {
+                let o = x * 3;
+                row[o] = 20;
+                row[o + 1] = 140;
+                row[o + 2] = 220;
             }
         }
         let Some(Image::Pixels { width, height, rgba }) =
-            pixels_to_rgba(w as i32, h as i32, stride as i32, false, 8, 3, &rgb)
+            pixels_to_rgba(w as i32, h as i32, stride as i32, false, 8, 3, &wide)
         else {
-            panic!("expected downscaled pixels");
+            panic!("expected cropped/downscaled wide banner");
         };
-        assert_eq!((width, height), (128, 72));
-        assert_eq!(rgba.len(), 128 * 72 * 4);
+        assert_eq!((width, height), (128, 128));
+        assert!(width.min(height) >= AVATAR_MIN);
+        assert_eq!(rgba.len(), 128 * 128 * 4);
         assert_eq!(&rgba[0..4], &[20, 140, 220, 255]);
         assert_eq!(&rgba[rgba.len() - 4..], &[20, 140, 220, 255]);
 
-        // 256x512 RGBA with 1/4 opaque red and 3/4 transparent -> 64x128 without dark fringe.
+        // Tall banner 400x1920 RGBA: margins dark, centered 400x400 orange -> 128x128.
+        let (tw, th) = (400usize, 1920usize);
+        let mut tall = vec![0u8; tw * th * 4];
+        let y0 = (th - tw) / 2;
+        for y in y0..y0 + tw {
+            for x in 0..tw {
+                let o = (y * tw + x) * 4;
+                tall[o..o + 4].copy_from_slice(&[210, 80, 40, 255]);
+            }
+        }
+        let Some(Image::Pixels { width, height, rgba }) =
+            pixels_to_rgba(tw as i32, th as i32, (tw * 4) as i32, true, 8, 4, &tall)
+        else {
+            panic!("expected cropped/downscaled tall banner");
+        };
+        assert_eq!((width, height), (128, 128));
+        assert!(width.min(height) >= AVATAR_MIN);
+        assert_eq!(rgba.len(), 128 * 128 * 4);
+        assert_eq!(&rgba[0..4], &[210, 80, 40, 255]);
+        assert_eq!(&rgba[rgba.len() - 4..], &[210, 80, 40, 255]);
+
+        // Wide banner whose shorter side is between 34 and 128 (1920x40): keeps 40x40
+        // center crop (never shrinks below 34, never upscales, memory bounded).
+        let (bw, bh) = (1920usize, 40usize);
+        let mut mid = vec![0u8; bw * bh * 3];
+        let bx0 = (bw - bh) / 2;
+        for y in 0..bh {
+            for x in bx0..bx0 + bh {
+                let o = (y * bw + x) * 3;
+                mid[o..o + 3].copy_from_slice(&[50, 200, 90]);
+            }
+        }
+        let Some(Image::Pixels { width, height, rgba }) =
+            pixels_to_rgba(bw as i32, bh as i32, (bw * 3) as i32, false, 8, 3, &mid)
+        else {
+            panic!("expected 40x40 center crop");
+        };
+        assert_eq!((width, height), (40, 40));
+        assert!(width.min(height) >= AVATAR_MIN);
+        assert_eq!(&rgba[0..4], &[50, 200, 90, 255]);
+        assert_eq!(&rgba[rgba.len() - 4..], &[50, 200, 90, 255]);
+
+        // Shorter side already < 34 stays < 34 so avatar() continues to skip it.
+        let sub_wide = vec![99u8; 1920 * 24 * 4];
+        let Some(Image::Pixels { width, height, rgba }) =
+            pixels_to_rgba(1920, 24, 1920 * 4, true, 8, 4, &sub_wide)
+        else {
+            panic!("expected sub-threshold wide image");
+        };
+        assert_eq!((width, height), (24, 24));
+        assert!(width.min(height) < AVATAR_MIN);
+        assert_eq!(rgba.len(), 24 * 24 * 4);
+
+        let sub_small = vec![99u8; 24 * 24 * 4];
+        let Some(Image::Pixels { width, height, .. }) =
+            pixels_to_rgba(24, 24, 24 * 4, true, 8, 4, &sub_small)
+        else {
+            panic!("expected unchanged sub-threshold small image");
+        };
+        assert_eq!((width, height), (24, 24));
+        assert!(width.min(height) < AVATAR_MIN);
+
+        // 256x512 RGBA with 1/4 opaque red and 3/4 transparent -> 128x128 without dark fringe.
         let (aw, ah) = (256usize, 512usize);
         let mut alpha = vec![0u8; aw * ah * 4];
         for y in (0..ah).step_by(2) {
@@ -965,20 +1062,11 @@ mod tests {
         else {
             panic!("expected downscaled alpha pixels");
         };
-        assert_eq!((width, height), (64, 128));
-        assert_eq!(rgba.len(), 64 * 128 * 4);
+        assert_eq!((width, height), (128, 128));
+        assert_eq!(rgba.len(), 128 * 128 * 4);
         assert_eq!(&rgba[0..4], &[255, 0, 0, 64]);
 
-        // Extreme aspect ratio never collapses to zero height.
-        let strip = vec![255u8; 512 * 4];
-        let Some(Image::Pixels { width, height, .. }) =
-            pixels_to_rgba(512, 1, 512 * 4, true, 8, 4, &strip)
-        else {
-            panic!("expected downscaled strip");
-        };
-        assert_eq!((width, height), (128, 1));
-
-        // Images already within 128 px keep their exact dimensions.
+        // Images already within 128x128 keep their exact dimensions.
         let small = vec![12u8; 128 * 96 * 4];
         let Some(Image::Pixels { width, height, .. }) =
             pixels_to_rgba(128, 96, 128 * 4, true, 8, 4, &small)
