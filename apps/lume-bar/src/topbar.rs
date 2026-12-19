@@ -866,6 +866,16 @@ impl Topbar {
         Some(handle)
     }
 
+    /// Drops cached raster handles for tray items no longer present in `state`.
+    pub fn prune_tray_cache(&self, state: &tray::State) {
+        let mut cache = self.tray_cache.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
+        let live: HashSet<String> = state.items.iter().map(tray_cache_key).collect();
+        cache.retain(|k, _| live.contains(k));
+    }
+
     /// The icons of the windows' classes, looked up once each.
     /// Native/core LumeOS apps resolve to our bespoke squircle SVG family first.
     /// The rest off the UI thread: a class seen for the first time walks the
@@ -3465,5 +3475,40 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Reveal<'_, M> {
         if let Some(child_layout) = layout.children().next() {
             self.content.as_widget().drag_destinations(&state.children[0], child_layout, renderer, dnd_rectangles);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tray_item(service: &str, path: &str) -> tray::Item {
+        tray::Item {
+            service: service.into(),
+            path: path.into(),
+            key: service.to_ascii_lowercase(),
+            title: service.into(),
+            icon: tray::Icon::Pixels { width: 2, height: 2, rgba: vec![255; 16] },
+            monochrome: false,
+            status: "Active".into(),
+            only_menu: false,
+            menu: String::new(),
+        }
+    }
+
+    #[test]
+    fn prune_tray_cache_keeps_live_items_and_drops_gone_ones() {
+        let tb = Topbar::new(Look::new(true, Color::WHITE, 0.85));
+        let live = tray_item(":1.10", "/StatusNotifierItem");
+        let gone = tray_item(":1.20", "/StatusNotifierItem");
+        assert!(tb.tray_raster(&live, None, [255, 255, 255, 255]).is_some());
+        assert!(tb.tray_raster(&gone, None, [255, 255, 255, 255]).is_some());
+        assert_eq!(tb.tray_cache.borrow().len(), 2);
+
+        tb.prune_tray_cache(&tray::State { items: vec![live.clone()] });
+        let cache = tb.tray_cache.borrow();
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&tray_cache_key(&live)));
+        assert!(!cache.contains_key(&tray_cache_key(&gone)));
     }
 }

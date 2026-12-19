@@ -831,6 +831,10 @@ impl Application for Bar {
                 use services::Update;
                 let icons = match &update {
                     Update::hypr(state) => self.topbar.sync_icons(state),
+                    Update::tray(state) => {
+                        self.topbar.prune_tray_cache(state);
+                        Task::none()
+                    }
                     _ => Task::none(),
                 };
                 // The battery and speaker glyphs, and the cards showing them.
