@@ -78,6 +78,16 @@ struct ActiveLlmRun {
     handle: tokio::task::JoinHandle<()>,
 }
 
+/// Aborts the wrapped task whenever this guard drops (including on cancellation
+/// of the owning task via `JoinHandle::abort`).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct ListeningHandles {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -1102,58 +1112,15 @@ impl DaemonState {
                 mcp_enabled,
             };
 
-            let (chunk_tx, mut chunk_rx) = mpsc::channel::<LlmChunk>(128);
-            let stream_task = tokio::spawn(llm::stream_completion(client, req, secrets, chunk_tx));
-
-            let mut terminal_sent = false;
-            while let Some(chunk) = chunk_rx.recv().await {
-                match chunk {
-                    LlmChunk::Delta(delta) => {
-                        if daemon_tx
-                            .send(DaemonMsg::LlmDelta {
-                                run_id,
-                                turn_id: assistant_turn_id,
-                                delta,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    LlmChunk::Done => {
-                        terminal_sent = true;
-                        let _ = daemon_tx
-                            .send(DaemonMsg::LlmDone {
-                                run_id,
-                                turn_id: assistant_turn_id,
-                            })
-                            .await;
-                        break;
-                    }
-                    LlmChunk::Error(message) => {
-                        terminal_sent = true;
-                        let _ = daemon_tx
-                            .send(DaemonMsg::LlmError {
-                                run_id,
-                                turn_id: assistant_turn_id,
-                                message,
-                            })
-                            .await;
-                        break;
-                    }
-                }
-            }
-
-            stream_task.abort();
-            if !terminal_sent {
-                let _ = daemon_tx
-                    .send(DaemonMsg::LlmDone {
-                        run_id,
-                        turn_id: assistant_turn_id,
-                    })
-                    .await;
-            }
+            run_prompt_stream(
+                client,
+                req,
+                secrets,
+                daemon_tx,
+                run_id,
+                assistant_turn_id,
+            )
+            .await;
         });
 
         self.active_llm = Some(ActiveLlmRun {
@@ -2080,6 +2047,72 @@ async fn main() {
     let _ = std::fs::remove_file(&sock_path);
 }
 
+/// Runs a single prompt's LLM stream and forwards chunks to the daemon loop,
+/// aborting the inner `stream_completion` task if this task is cancelled.
+async fn run_prompt_stream(
+    client: reqwest::Client,
+    req: LlmRequest,
+    secrets: ResolvedSecrets,
+    daemon_tx: mpsc::Sender<DaemonMsg>,
+    run_id: u64,
+    assistant_turn_id: u64,
+) {
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<LlmChunk>(128);
+    let stream_task = AbortOnDrop(tokio::spawn(llm::stream_completion(
+        client, req, secrets, chunk_tx,
+    )));
+
+    let mut terminal_sent = false;
+    while let Some(chunk) = chunk_rx.recv().await {
+        match chunk {
+            LlmChunk::Delta(delta) => {
+                if daemon_tx
+                    .send(DaemonMsg::LlmDelta {
+                        run_id,
+                        turn_id: assistant_turn_id,
+                        delta,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            LlmChunk::Done => {
+                terminal_sent = true;
+                let _ = daemon_tx
+                    .send(DaemonMsg::LlmDone {
+                        run_id,
+                        turn_id: assistant_turn_id,
+                    })
+                    .await;
+                break;
+            }
+            LlmChunk::Error(message) => {
+                terminal_sent = true;
+                let _ = daemon_tx
+                    .send(DaemonMsg::LlmError {
+                        run_id,
+                        turn_id: assistant_turn_id,
+                        message,
+                    })
+                    .await;
+                break;
+            }
+        }
+    }
+
+    drop(stream_task);
+    if !terminal_sent {
+        let _ = daemon_tx
+            .send(DaemonMsg::LlmDone {
+                run_id,
+                turn_id: assistant_turn_id,
+            })
+            .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2221,5 +2254,124 @@ mod tests {
 
         let only_music = vec![apps[0].clone(), apps[1].clone()];
         assert!(find_meeting_app(&only_music, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn aborting_prompt_stream_closes_silent_sse_connection() {
+        use plume_core::types::{LlmProvider, ReasoningEffort};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (sse_open_tx, mut sse_open_rx) = tokio::sync::watch::channel(false);
+        let (sse_closed_tx, mut sse_closed_rx) = tokio::sync::watch::channel(false);
+
+        let server = tokio::spawn(async move {
+            // 1. Accept POST .../chat and return a session id.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = s1.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let content_len = String::from_utf8_lossy(&buf[..header_end])
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = s1.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = r#"{"sessionId":"s1","dir":"proj"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s1.write_all(resp.as_bytes()).await.unwrap();
+            let _ = s1.shutdown().await;
+
+            // 2. Accept GET .../chat/events, open silent SSE stream, wait for client EOF.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut hbuf = Vec::new();
+            loop {
+                let n = s2.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                hbuf.extend_from_slice(&tmp[..n]);
+                if hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n: keepalive\n\n",
+            )
+            .await
+            .unwrap();
+            let _ = s2.flush().await;
+            let _ = sse_open_tx.send(true);
+
+            // Detect immediate disconnect when stream_task is aborted.
+            let mut drain = [0u8; 64];
+            let _ = s2.read(&mut drain).await;
+            let _ = sse_closed_tx.send(true);
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let req = LlmRequest {
+            provider: LlmProvider::PyxisAnthropicProxy,
+            model: "claude-sonnet-4-6".to_string(),
+            effort: ReasoningEffort::Low,
+            system_prompt: "test".to_string(),
+            messages: vec![LlmMessage {
+                role: ChatRole::User,
+                text: "hello".to_string(),
+                image: None,
+            }],
+            pyxis_hub_url: format!("http://{addr}"),
+            mcp_enabled: true,
+        };
+        let (daemon_tx, _daemon_rx) = mpsc::channel(16);
+
+        let handle = tokio::spawn(run_prompt_stream(
+            client,
+            req,
+            ResolvedSecrets::default(),
+            daemon_tx,
+            1,
+            2,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), sse_open_rx.wait_for(|&open| open))
+            .await
+            .expect("mock SSE endpoint never opened")
+            .unwrap();
+
+        // Simulate abort_active_llm (Stop / ClearChat / SendQueuedNow).
+        handle.abort();
+        let _ = handle.await;
+
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            sse_closed_rx.wait_for(|&closed| closed),
+        )
+        .await
+        .expect("aborting prompt stream must close the inner SSE connection immediately")
+        .unwrap();
+
+        server.abort();
     }
 }
