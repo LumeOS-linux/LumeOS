@@ -772,6 +772,8 @@ impl Application for Bar {
             || self.surfaces.is_open("procs")
             || self.surfaces.fps_active();
         lume_shell_core::system::set_detailed_load(detailed_load);
+        static IS_LUME_COMP: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp);
         Subscription::batch([
             self.sv.subscription().map(Message::Service),
             Subscription::run(media_stream),
@@ -783,7 +785,7 @@ impl Application for Bar {
             },
             Subscription::run(settings_stream),
             Subscription::run(wallpaper_stream),
-            if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+            if *IS_LUME_COMP {
                 Subscription::run(touch_gesture_stream)
             } else {
                 Subscription::none()

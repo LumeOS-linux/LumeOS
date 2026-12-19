@@ -2386,5 +2386,15 @@ mod popover_tests {
         // Idle services rebuild nothing.
         assert!(!bar_reads_service("lidswitch"));
         assert!(!bar_reads_service("decorations"));
+        assert!(!bar_reads_service("alerts"));
+        // Parked/idle overlays never request redraws on service updates.
+        assert!(!reg.overlays.dock.overlay.view_affected_by("hypr"));
+        assert!(!reg.overlays.volume_osd.overlay.view_affected_by("audio"));
+        assert!(!reg.overlays.brightness_osd.overlay.view_affected_by("backlight"));
+        assert!(!reg.overlays.clip_toast.overlay.view_affected_by("media"));
+        assert!(!reg.overlays.clip_toast.overlay.view_affected_by("buds"));
+        assert!(!reg.overlays.fps.overlay.view_affected_by("sys"));
+        assert!(!reg.overlays.display_identify.overlay.view_affected_by("hypr"));
+        assert!(!reg.overlays.selector.overlay.view_affected_by("hypr"));
     }
 }

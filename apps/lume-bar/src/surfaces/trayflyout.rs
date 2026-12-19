@@ -87,7 +87,6 @@ impl Surface for TrayFlyout {
     const NAMESPACE: &'static str = "lume_tray_flyout";
     const WIDTH: f32 = CARD_W;
     const MAX_HEIGHT: f32 = 400.0;
-    const SERVICES: &'static [&'static str] = &["tray"];
 
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
         match msg {

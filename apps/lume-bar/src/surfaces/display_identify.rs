@@ -116,6 +116,10 @@ impl Overlay for DisplayIdentify {
     const LAYER: Layer = Layer::Overlay;
     const SERVICES: &'static [&'static str] = &["hypr"];
 
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        self.visible && changed == "hypr"
+    }
+
     fn outputs(&self) -> Vec<String> {
         if !self.visible {
             return Vec::new();
