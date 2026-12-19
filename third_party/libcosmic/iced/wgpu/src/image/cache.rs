@@ -890,6 +890,18 @@ mod worker {
     use std::sync::mpsc;
     use std::thread;
 
+    /// Threshold above which the worker uses a one-shot `StagingBelt` dropped
+    /// right after `device.poll(Wait)`, so multi-megabyte uploads (screenshots)
+    /// do not leave tens of MiB pinned in `StagingBelt::free_chunks`.
+    const BELT_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+
+    pub(super) fn uses_one_shot_belt(width: u32, height: u32) -> bool {
+        let padded_row = (4u64 * (u64::from(width) + 2))
+            .next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+        let staging_bytes = padded_row * (u64::from(height) + 2);
+        staging_bytes > BELT_CHUNK_SIZE
+    }
+
     struct WorkerConfig {
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -949,7 +961,7 @@ mod worker {
                     shell: config.shell.clone(),
                     belt: wgpu::util::StagingBelt::new(
                         config.device.clone(),
-                        4 * 1024 * 1024,
+                        BELT_CHUNK_SIZE,
                     ),
                     jobs: jobs_receiver,
                     output: work_sender,
@@ -1145,10 +1157,22 @@ mod worker {
                 width.max(height),
             );
 
+            let mut one_shot = uses_one_shot_belt(width, height).then(|| {
+                // Smaller chunk size keeps residual edge tiles (e.g. 2048x112
+                // + 1792x112 on 4K) compact, while fragments > 2 MiB allocate
+                // exact-size buffers that are freed immediately after Wait.
+                wgpu::util::StagingBelt::new(
+                    self.device.clone(),
+                    2 * 1024 * 1024,
+                )
+            });
+
+            let belt = one_shot.as_mut().unwrap_or(&mut self.belt);
+
             let Some(entry) = atlas.upload(
                 &self.device,
                 &mut encoder,
-                &mut self.belt,
+                belt,
                 width,
                 height,
                 &rgba,
@@ -1159,9 +1183,11 @@ mod worker {
             let output = self.output.clone();
             let shell = self.shell.clone();
 
-            self.belt.finish();
+            belt.finish();
             let submission = self.queue.submit([encoder.finish()]);
-            self.belt.recall();
+            if one_shot.is_none() {
+                self.belt.recall();
+            }
 
             let bind_group = atlas.bind_group().clone();
             let cancelled_cb = cancelled.clone();
@@ -1185,6 +1211,62 @@ mod worker {
                 submission_index: Some(submission),
                 timeout: None,
             });
+
+            // Drop the one-shot staging belt after Wait so wgpu destroys its
+            // staging buffers immediately instead of caching them forever.
+            drop(one_shot);
+        }
+
+        #[cfg(test)]
+        pub(super) fn new_for_test(
+            device: wgpu::Device,
+            queue: wgpu::Queue,
+            backend: wgpu::Backend,
+            texture_layout: wgpu::BindGroupLayout,
+        ) -> (Self, mpsc::Receiver<Work>) {
+            let (_jobs_tx, jobs_rx) = mpsc::sync_channel(1);
+            let (out_tx, out_rx) = mpsc::sync_channel(8);
+            let (_quit_tx, quit_rx) = mpsc::sync_channel(1);
+
+            let instance = Self {
+                belt: wgpu::util::StagingBelt::new(
+                    device.clone(),
+                    BELT_CHUNK_SIZE,
+                ),
+                device,
+                queue,
+                backend,
+                texture_layout,
+                shell: Shell::headless(),
+                jobs: jobs_rx,
+                output: out_tx,
+                quit: quit_rx,
+            };
+            (instance, out_rx)
+        }
+
+        #[cfg(test)]
+        pub(super) fn upload_for_test(
+            &mut self,
+            handle: image::Handle,
+            width: u32,
+            height: u32,
+            rgba: Bytes,
+        ) {
+            self.upload(
+                handle,
+                width,
+                height,
+                rgba,
+                Shell::request_redraw,
+                Arc::new(AtomicBool::new(false)),
+            );
+        }
+
+        #[cfg(test)]
+        pub(super) fn recall_and_debug_belt(&mut self) -> String {
+            self.belt.recall();
+            format!("{:?}", self.belt)
         }
     }
 }
@@ -1290,7 +1372,9 @@ mod tests {
     }
 
     #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
-    fn headless_test_cache() -> Option<(wgpu::Device, wgpu::Queue, Cache)> {
+    fn headless_test_device()
+    -> Option<(wgpu::Device, wgpu::Queue, wgpu::Backend, wgpu::BindGroupLayout)>
+    {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             flags: wgpu::InstanceFlags::empty(),
@@ -1345,6 +1429,12 @@ mod tests {
                     count: None,
                 }],
             });
+        Some((device, queue, backend, layout))
+    }
+
+    #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+    fn headless_test_cache() -> Option<(wgpu::Device, wgpu::Queue, Cache)> {
+        let (device, queue, backend, layout) = headless_test_device()?;
         let cache =
             Cache::new(&device, &queue, backend, layout, &Shell::headless());
         Some((device, queue, cache))
@@ -1523,5 +1613,61 @@ mod tests {
         assert!(!cache.raster.cache.contains(&handle));
         assert!(cache.raster.resampled.is_empty());
         assert_eq!(cache.raster.sizes.stand_in(handle.id(), (34, 34), 2), None);
+    }
+
+    #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+    #[test]
+    fn large_worker_upload_uses_one_shot_staging_belt() {
+        assert!(worker::uses_one_shot_belt(3840, 2160));
+        assert!(worker::uses_one_shot_belt(1920, 1200));
+        assert!(worker::uses_one_shot_belt(1280, 800));
+        assert!(!worker::uses_one_shot_belt(800, 600));
+
+        let Some((device, queue, backend, layout)) = headless_test_device()
+        else {
+            return;
+        };
+
+        let (mut instance, rx) =
+            worker::Instance::new_for_test(device.clone(), queue, backend, layout);
+
+        let handle = core::image::Handle::from_rgba(
+            3840,
+            2160,
+            vec![0x42u8; 3840 * 2160 * 4],
+        );
+        let rgba = match &handle {
+            core::image::Handle::Rgba { pixels, .. } => pixels.clone(),
+            _ => unreachable!(),
+        };
+        instance.upload_for_test(handle, 3840, 2160, rgba);
+        assert!(rx.try_recv().is_ok(), "upload should produce Work::Upload");
+
+        let debug = instance.recall_and_debug_belt();
+        assert!(
+            debug.contains("active_chunks: 0")
+                && debug.contains("closed_chunks: 0")
+                && debug.contains("free_chunks: 0"),
+            "large (> 4 MiB) upload must not retain chunks in worker's persistent StagingBelt: {debug}"
+        );
+
+        // Smaller upload (<= 4 MiB) still reuses the persistent belt.
+        let small = core::image::Handle::from_rgba(
+            800,
+            600,
+            vec![0x11u8; 800 * 600 * 4],
+        );
+        let small_rgba = match &small {
+            core::image::Handle::Rgba { pixels, .. } => pixels.clone(),
+            _ => unreachable!(),
+        };
+        instance.upload_for_test(small, 800, 600, small_rgba);
+        assert!(rx.try_recv().is_ok());
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let small_debug = instance.recall_and_debug_belt();
+        assert!(
+            small_debug.contains("free_chunks: 1"),
+            "small upload should reuse worker's persistent belt: {small_debug}"
+        );
     }
 }
