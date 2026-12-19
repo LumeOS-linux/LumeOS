@@ -46,7 +46,7 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
                 bind("Super + U", "Toggle window tabs (stack)", false),
                 bind("Super + Alt + J / L", "Previous / next tab in stack", false),
                 bind("Super + I / J / K / L", "Focus window (up / left / down / right)", false),
-                bind("Super + Shift + I / J / K / L", "Move window (up / left / down / right)", true),
+                bind("Super + Shift + I / J / K / L", "Move window (up / left / down / right), past the edge to the next display", true),
                 bind("Super + O / P", "Resize window vertically (- / +)", true),
                 bind("Super + Shift + O / P", "Resize window horizontally (- / +)", true),
                 bind("Alt + Space", "Open window actions menu", false),

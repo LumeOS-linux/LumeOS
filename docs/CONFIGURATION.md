@@ -141,11 +141,10 @@ LumeOS maps directional focus to the right-hand home cluster (`I`/`J`/`K`/`L` â€
 | Shortcut | Action |
 | :--- | :--- |
 | `Super + I / J / K / L` | Focus Up / Left / Down / Right (and raise floating windows) |
-| `Super + Shift + I / J / K / L` | Move window Up / Left / Down / Right |
+| `Super + Shift + I / J / K / L` (or arrows) | Move window Up / Left / Down / Right, past the edge to the monitor there |
 | `Super + O` / `Super + P` | Resize window height (`Shift` for width) |
 | `Super + Ctrl + I / J / K / L` | Swap current workspace with adjacent monitor |
 | `Super + Up` / `Super + Down` | Move current workspace to previous / next monitor |
-| `Super + Shift + Left` / `Right` | Swap current workspace order with neighbor |
 | `Super + Ctrl + Shift + Left` / `Right` | Move active window to neighbor workspace |
 
 ### Media & Hardware Keys
