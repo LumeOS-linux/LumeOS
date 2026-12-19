@@ -13,13 +13,13 @@ use crate::hypr::publish;
 pub struct State {
     /// There is a battery at all.
     pub present: bool,
-    /// 0 to 1.
+    /// 0 to 1, in whole percents.
     pub level: f64,
     pub charging: bool,
     /// On AC power (charging or full).
     pub plugged: bool,
     pub full: bool,
-    /// Seconds, 0 when unknown.
+    /// Seconds in whole minutes, 0 when unknown.
     pub time_to_empty: i64,
     pub time_to_full: i64,
     /// power-profiles-daemon: the active profile and the ones offered.
@@ -68,6 +68,21 @@ pub async fn set_profile(profile: &str) {
 
 const DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 
+/// UPower's estimates move with every poll of the battery. They are kept as
+/// fine as they are shown (a percent, a minute), so that a reading which shows
+/// the same is the same state and redraws nothing.
+fn shown_level(percentage: f64) -> f64 {
+    (percentage.round() / 100.0).clamp(0.0, 1.0)
+}
+
+fn shown_time(seconds: i64) -> i64 {
+    if seconds <= 0 {
+        return 0;
+    }
+    // Under half a minute is still a known time.
+    ((seconds + 30) / 60 * 60).max(1)
+}
+
 async fn read(conn: &zbus::Connection) -> zbus::Result<State> {
     let dev = zbus::fdo::PropertiesProxy::builder(conn)
         .destination("org.freedesktop.UPower")?
@@ -97,12 +112,12 @@ async fn read(conn: &zbus::Connection) -> zbus::Result<State> {
     let (profile, profiles) = read_profiles(conn).await;
     Ok(State {
         present: b(get("IsPresent")),
-        level: (f(get("Percentage")) / 100.0).clamp(0.0, 1.0),
+        level: shown_level(f(get("Percentage"))),
         charging: state == 1,
         plugged: !on_battery,
         full: state == 4,
-        time_to_empty: i(get("TimeToEmpty")),
-        time_to_full: i(get("TimeToFull")),
+        time_to_empty: shown_time(i(get("TimeToEmpty"))),
+        time_to_full: shown_time(i(get("TimeToFull"))),
         profile,
         profiles,
     })
@@ -213,5 +228,27 @@ pub async fn act(action: PowerAction) {
         .await
     {
         log::warn!("power {method}: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readings_are_as_fine_as_shown() {
+        assert_eq!(shown_level(56.4), shown_level(55.6));
+        assert_eq!((shown_level(56.4) * 100.0).round(), 56.0);
+        assert_ne!(shown_level(56.4), shown_level(56.6));
+        assert_eq!(shown_level(0.0), 0.0);
+        assert_eq!(shown_level(100.0), 1.0);
+        // The popover shows hours and minutes: 1:30.
+        assert_eq!(shown_time(5400), 5400);
+        assert_eq!(shown_time(5371), 5400);
+        assert_eq!(shown_time(5429), 5400);
+        assert_eq!(shown_time(5430), 5460);
+        assert_eq!(shown_time(0), 0, "unknown stays unknown");
+        assert_eq!(shown_time(-5), 0);
+        assert_eq!(shown_time(12), 1, "known, however short");
     }
 }
