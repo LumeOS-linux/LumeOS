@@ -52,6 +52,8 @@ struct State {
     files: RwLock<files::Files>,
     building: AtomicBool,
     recents_running: AtomicBool,
+    trim_running: AtomicBool,
+    trim_again: AtomicBool,
     /// Queries answered since the start (what `stats` reports).
     queries: AtomicU64,
     /// The theme the icons are resolved under (the shell's; "" = not known,
@@ -71,6 +73,8 @@ impl State {
             files: RwLock::new(files::Files::new(files::Files::default_index())),
             building: AtomicBool::new(false),
             recents_running: AtomicBool::new(false),
+            trim_running: AtomicBool::new(false),
+            trim_again: AtomicBool::new(false),
             queries: AtomicU64::new(0),
             icon_theme: Mutex::new(icons::theme_from_env()),
             icons_running: AtomicBool::new(false),
@@ -133,7 +137,7 @@ impl State {
         match mode {
             "running" => json!({ "rows": windows::results(q), "parent": null }),
             "files" => {
-                if self.files.read().unwrap().index_changed() && self.files.write().unwrap().reload_if_changed() {
+                if self.files.read().unwrap().index_changed() && self.reload_files_if_changed() {
                     self.refresh_recents(true);
                 }
                 let mut usage = self.usage.lock().unwrap();
@@ -197,11 +201,64 @@ impl State {
                     .stdin(std::process::Stdio::null())
                     .status();
             }
-            if st.files.write().unwrap().reload_if_changed() {
+            if st.reload_files_if_changed() {
                 st.refresh_recents(true);
             }
             st.building.store(false, Ordering::SeqCst);
         });
+    }
+
+    /// Reloads the file index when its mtime changed, doing disk I/O, dropping
+    /// the previous index, and running `malloc_trim(0)` outside `self.files.write()`.
+    fn reload_files_if_changed(self: &Arc<Self>) -> bool {
+        let (path, prev_mtime) = {
+            let f = self.files.read().unwrap();
+            (f.index_path().to_path_buf(), f.index_mtime())
+        };
+        let next_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if next_mtime == prev_mtime {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.files.write().unwrap().set_index_mtime(next_mtime);
+            return false;
+        };
+        let next = files::PathIndex::from_bytes(bytes);
+        let old = {
+            let mut f = self.files.write().unwrap();
+            if f.index_mtime() == next_mtime {
+                return false;
+            }
+            f.swap_index(next, next_mtime)
+        };
+        drop(old);
+        self.trim_heap();
+        true
+    }
+
+    /// Calls `malloc_trim(0)` on its own thread after an index swap so queries
+    /// never wait on arena trimming.
+    fn trim_heap(self: &Arc<Self>) {
+        if self.trim_running.swap(true, Ordering::SeqCst) {
+            self.trim_again.store(true, Ordering::SeqCst);
+            return;
+        }
+        let st = self.clone();
+        let spawned = std::thread::Builder::new().name("lume-trim".into()).spawn(move || {
+            loop {
+                files::trim_heap_now();
+                if !st.trim_again.swap(false, Ordering::SeqCst) {
+                    break;
+                }
+            }
+            st.trim_running.store(false, Ordering::SeqCst);
+            if st.trim_again.swap(false, Ordering::SeqCst) {
+                st.trim_heap();
+            }
+        });
+        if spawned.is_err() {
+            self.trim_running.store(false, Ordering::SeqCst);
+        }
     }
 
     fn handle(self: &Arc<Self>, req: &Value) -> Value {
@@ -475,5 +532,88 @@ fn main() {
             eprintln!("usage: lume-launcherd serve [--socket PATH] | query MODE [TEXT] [--json] | fuzzy TEXT | bench MODE TEXT [N] | icons [--render]");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(index: PathBuf, usage: PathBuf) -> Arc<State> {
+        Arc::new(State {
+            apps: Mutex::new(apps::Apps::new()),
+            usage: Mutex::new(usage::Usage::open(usage)),
+            files: RwLock::new(files::Files::new(index)),
+            building: AtomicBool::new(false),
+            recents_running: AtomicBool::new(false),
+            trim_running: AtomicBool::new(false),
+            trim_again: AtomicBool::new(false),
+            queries: AtomicU64::new(0),
+            icon_theme: Mutex::new(String::new()),
+            icons_running: AtomicBool::new(false),
+            icons_again: AtomicBool::new(false),
+            icons_done: Mutex::new(None),
+        })
+    }
+
+    fn pss_anon_kb() -> u64 {
+        std::fs::read_to_string("/proc/self/smaps_rollup")
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("Pss_Anon:"))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn reloading_132k_file_index_20_times_keeps_rss_bounded() {
+        let dir = std::env::temp_dir().join(format!("lume-n1-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("launcher-files");
+        files::tests::write_synthetic_132k_index(&idx);
+
+        let st = test_state(idx.clone(), dir.join("usage.json"));
+        assert_eq!(st.files.read().unwrap().len(), 132_281);
+        let base_pss_kb = pss_anon_kb();
+
+        for r in 1..=20usize {
+            let tmp = dir.join(format!("launcher-files.tmp.{r}"));
+            std::fs::copy(&idx, &tmp).unwrap();
+            let t = std::time::SystemTime::now() + Duration::from_secs(r as u64);
+            std::fs::File::options().write(true).open(&tmp).unwrap().set_modified(t).unwrap();
+            std::fs::rename(&tmp, &idx).unwrap();
+
+            let st_c = st.clone();
+            std::thread::spawn(move || {
+                assert!(st_c.reload_files_if_changed());
+            })
+            .join()
+            .unwrap();
+
+            // Wait for the background trim thread to finish before the next check.
+            let wait_start = Instant::now();
+            while st.trim_running.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!st.trim_running.load(Ordering::SeqCst), "trim thread did not complete");
+        }
+
+        // Verify queries still work right after the 20 reloads.
+        assert!(!st.files.read().unwrap().fuzzy_top("component_item_042").is_empty());
+
+        let after_pss_kb = pss_anon_kb();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Before the single-buffer + malloc_trim fix, 20 reloads grew Pss_Anon by
+        // ~48 MB (from ~16 MB to ~64 MB). With a single buffer and async trim it
+        // stays within a few MB of the initial load.
+        assert!(
+            after_pss_kb <= base_pss_kb + 16 * 1024,
+            "Pss_Anon grew too much across 20 reloads: base={} KB, after={} KB (delta={} KB)",
+            base_pss_kb,
+            after_pss_kb,
+            after_pss_kb.saturating_sub(base_pss_kb),
+        );
     }
 }

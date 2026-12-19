@@ -251,10 +251,130 @@ fn list_dir(dir: &str) -> Option<Vec<Entry>> {
     Some(names.into_iter().map(|(name, is_dir)| Entry { folded: fold(&name), name, is_dir }).collect())
 }
 
+/// All indexed paths packed in one UTF-8 buffer with `u32` byte offsets.
+///
+/// Avoids ~132k individual `String` heap allocations across glibc thread
+/// arenas during reloads while preserving byte-for-byte identical paths.
+#[derive(Default)]
+pub struct PathIndex {
+    buf: String,
+    /// Start byte offset of each entry in `buf`, plus `buf.len()` as a trailing
+    /// sentinel when non-empty (`offsets.len() == count + 1`, or `0` when
+    /// empty). Entries from the zero-copy UTF-8 fast path may end with NUL
+    /// delimiters from the source file; `slice_bounds()` strips them in O(1).
+    offsets: Vec<u32>,
+}
+
+impl PathIndex {
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        if bytes.len() <= u32::MAX as usize {
+            match String::from_utf8(bytes) {
+                Ok(buf) => {
+                    let raw = buf.as_bytes();
+                    let mut offsets = Vec::with_capacity(raw.len() / 64 + 2);
+                    let mut i = 0;
+                    while i < raw.len() {
+                        while i < raw.len() && raw[i] == 0 {
+                            i += 1;
+                        }
+                        if i >= raw.len() {
+                            break;
+                        }
+                        let start = i;
+                        while i < raw.len() && raw[i] != 0 {
+                            i += 1;
+                        }
+                        offsets.push(start as u32);
+                    }
+                    if offsets.is_empty() {
+                        return Self::default();
+                    }
+                    offsets.push(raw.len() as u32);
+                    offsets.shrink_to_fit();
+                    return Self { buf, offsets };
+                }
+                Err(e) => return Self::from_lossy_bytes(&e.into_bytes()),
+            }
+        }
+        Self::from_lossy_bytes(&bytes)
+    }
+
+    fn from_lossy_bytes(raw: &[u8]) -> Self {
+        let mut buf = String::with_capacity(raw.len().min(u32::MAX as usize));
+        let mut offsets = Vec::with_capacity((raw.len() / 64).min(1 << 20) + 2);
+        for seg in raw.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+            let lossy = String::from_utf8_lossy(seg);
+            if buf.len().saturating_add(lossy.len()) > u32::MAX as usize {
+                break;
+            }
+            offsets.push(buf.len() as u32);
+            buf.push_str(&lossy);
+        }
+        if offsets.is_empty() {
+            return Self::default();
+        }
+        offsets.push(buf.len() as u32);
+        buf.shrink_to_fit();
+        offsets.shrink_to_fit();
+        Self { buf, offsets }
+    }
+
+    #[cfg(test)]
+    pub fn from_strs(items: &[&str]) -> Self {
+        let total: usize = items.iter().map(|s| s.len()).sum();
+        let mut buf = String::with_capacity(total);
+        let mut offsets = Vec::with_capacity(items.len() + 1);
+        for &s in items {
+            offsets.push(buf.len() as u32);
+            buf.push_str(s);
+        }
+        if offsets.is_empty() {
+            return Self::default();
+        }
+        offsets.push(buf.len() as u32);
+        Self { buf, offsets }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn trim_end(raw: &[u8], start: usize, mut end: usize) -> usize {
+        while end > start && raw[end - 1] == 0 {
+            end -= 1;
+        }
+        end
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> &str {
+        let start = self.offsets[i] as usize;
+        let end = Self::trim_end(self.buf.as_bytes(), start, self.offsets[i + 1] as usize);
+        &self.buf[start..end]
+    }
+}
+
+/// Releases freed glibc arena pages back to the OS after a large index swap.
+pub fn trim_heap_now() {
+    #[cfg(target_env = "gnu")]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and only releases
+        // unused free heap pages back to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
 pub struct Files {
     home: String,
     index_path: PathBuf,
-    paths: Arc<Vec<String>>,
+    paths: Arc<PathIndex>,
     index_mtime: Option<SystemTime>,
     recents: Vec<String>,
     recents_at: Option<Instant>,
@@ -280,7 +400,7 @@ impl Files {
         let mut f = Files {
             home: home(),
             index_path,
-            paths: Arc::new(Vec::new()),
+            paths: Arc::new(PathIndex::default()),
             index_mtime: None,
             recents: Vec::new(),
             recents_at: None,
@@ -295,6 +415,19 @@ impl Files {
 
     pub fn index_path(&self) -> &Path {
         &self.index_path
+    }
+
+    pub fn index_mtime(&self) -> Option<SystemTime> {
+        self.index_mtime
+    }
+
+    pub fn set_index_mtime(&mut self, mtime: Option<SystemTime>) {
+        self.index_mtime = mtime;
+    }
+
+    pub fn swap_index(&mut self, next: PathIndex, mtime: Option<SystemTime>) -> Arc<PathIndex> {
+        self.index_mtime = mtime;
+        std::mem::replace(&mut self.paths, Arc::new(next))
     }
 
     pub fn len(&self) -> usize {
@@ -319,12 +452,7 @@ impl Files {
             self.index_mtime = m;
             return false;
         };
-        let paths: Vec<String> = bytes
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| String::from_utf8_lossy(p).into_owned())
-            .collect();
-        self.paths = Arc::new(paths);
+        self.paths = Arc::new(PathIndex::from_bytes(bytes));
         self.index_mtime = m;
         true
     }
@@ -344,7 +472,7 @@ impl Files {
         let paths = &self.paths;
         let query = fzf::Query::parse(q);
         if query.is_empty() {
-            return paths.iter().take(TOP).cloned().collect();
+            return (0..paths.len().min(TOP)).map(|i| paths.get(i).to_string()).collect();
         }
         // Small blocks handed out by a shared counter: a busy core takes
         // fewer of them instead of holding back a fixed sixth of the index.
@@ -366,11 +494,14 @@ impl Files {
                                 break;
                             }
                             let end = (start + BLOCK).min(paths.len());
-                            for (i, p) in paths[start..end].iter().enumerate() {
-                                if !fzf::may_match(query, p) {
+                            let raw = paths.buf.as_bytes();
+                            for (i, pair) in paths.offsets[start..=end].windows(2).enumerate() {
+                                let a = pair[0] as usize;
+                                let b = PathIndex::trim_end(raw, a, pair[1] as usize);
+                                if !fzf::may_match_bytes(query, &raw[a..b]) {
                                     continue;
                                 }
-                                if let Some(r) = fzf::rank(query, p, &mut slab) {
+                                if let Some(r) = fzf::rank(query, &paths.buf[a..b], &mut slab) {
                                     out.push((r, (start + i) as u32));
                                 }
                             }
@@ -390,7 +521,7 @@ impl Files {
             hits.truncate(TOP);
         }
         hits.sort_unstable();
-        hits.into_iter().map(|(_, i)| paths[i as usize].clone()).collect()
+        hits.into_iter().map(|(_, i)| paths.get(i as usize).to_string()).collect()
     }
 
     /// A query of two characters or more: the fuzzy answer re-ranked by
@@ -536,7 +667,7 @@ impl Files {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const HOME: &str = "/home/u";
@@ -600,12 +731,149 @@ mod tests {
     #[test]
     fn fuzzy_prefers_the_file_name() {
         let mut f = Files::new(PathBuf::from("/nonexistent"));
-        f.paths = Arc::new(
-            ["keybinds/readme.md", ".config/hypr/config/keybinds.lua", "notes/keys-and-binds.txt"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        );
+        f.paths = Arc::new(PathIndex::from_strs(&[
+            "keybinds/readme.md",
+            ".config/hypr/config/keybinds.lua",
+            "notes/keys-and-binds.txt",
+        ]));
         assert_eq!(f.fuzzy_top("keybinds")[0], ".config/hypr/config/keybinds.lua");
+    }
+
+    /// Reference implementation of the previous `Vec<String>` index parser and
+    /// matcher, kept in tests to prove identical results and tie-break order.
+    fn legacy_parse(bytes: &[u8]) -> Vec<String> {
+        bytes
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect()
+    }
+
+    fn legacy_fuzzy_top(paths: &[String], q: &str) -> Vec<String> {
+        let query = fzf::Query::parse(q);
+        if query.is_empty() {
+            return paths.iter().take(TOP).cloned().collect();
+        }
+        let mut slab = fzf::Slab::default();
+        let mut hits: Vec<(fzf::Rank, u32)> = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            if !fzf::may_match(&query, p) {
+                continue;
+            }
+            if let Some(r) = fzf::rank(&query, p, &mut slab) {
+                hits.push((r, i as u32));
+            }
+        }
+        if hits.len() > TOP {
+            hits.select_nth_unstable(TOP - 1);
+            hits.truncate(TOP);
+        }
+        hits.sort_unstable();
+        hits.into_iter().map(|(_, i)| paths[i as usize].clone()).collect()
+    }
+
+    #[test]
+    fn path_index_handles_delimiters_and_invalid_utf8_identically() {
+        for raw in [
+            b"".as_slice(),
+            b"\0\0\0",
+            b"solo",
+            b"\0\0a\0b\0\0c\0",
+            b"Docs/Relat\xc3\xb3rio.pdf\0folder/\0",
+            b"a\xc3\0\xa9b",
+            b"\0good\0bad/\xff/item.txt\0\0Docs/Relat\xc3\xb3rio.pdf\0tail",
+        ] {
+            let expected = legacy_parse(raw);
+            let idx = PathIndex::from_bytes(raw.to_vec());
+            assert_eq!(idx.len(), expected.len());
+            let actual: Vec<String> = (0..idx.len()).map(|i| idx.get(i).to_string()).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn path_index_search_order_matches_legacy_vec_string() {
+        let mut raw = Vec::new();
+        // Mix of ASCII, accented UTF-8, directories, duplicate stems (for
+        // index-order tie-breaking across >1024-entry worker blocks), and
+        // repeated/leading NULs.
+        raw.extend_from_slice(b"\0\0");
+        let fixed = [
+            "keybinds/readme.md",
+            ".config/hypr/config/keybinds.lua",
+            "notes/keys-and-binds.txt",
+            "Documents/Relatório.pdf",
+            "Documents/relatorio.pdf",
+            "src/admin/omni.ts",
+            "frota/OMNI-1241/omni/",
+            "Docs/Exact Word/file.toml",
+            "Docs/ExactWord/file.toml",
+        ];
+        for p in fixed {
+            raw.extend_from_slice(p.as_bytes());
+            raw.extend_from_slice(b"\0\0");
+        }
+        for i in 0..4500usize {
+            let line = format!("work/dir_{:02}/sub_{:02}/item_{:04}.{}", i % 19, i % 37, i, if i % 2 == 0 { "rs" } else { "md" });
+            raw.extend_from_slice(line.as_bytes());
+            raw.push(0);
+        }
+        // Append one invalid UTF-8 variant as a separate check too.
+        let mut raw_lossy = raw.clone();
+        raw_lossy.extend_from_slice(b"broken/\xff/keybinds.lua\0");
+
+        let queries = [
+            "",
+            "a",
+            "keybinds",
+            "relatorio pdf",
+            "Relatório",
+            "relatório",
+            "omni",
+            "'exact",
+            "'word'",
+            "^docs",
+            ".toml$",
+            "item rs !sub_05",
+            "lua | toml",
+            "dir_03 item",
+        ];
+        for blob in [raw, raw_lossy] {
+            let legacy = legacy_parse(&blob);
+            let mut f = Files::new(PathBuf::from("/nonexistent"));
+            f.paths = Arc::new(PathIndex::from_bytes(blob));
+            assert_eq!(f.len(), legacy.len());
+            for q in queries {
+                assert_eq!(f.fuzzy_top(q), legacy_fuzzy_top(&legacy, q), "mismatch for query {q:?}");
+            }
+        }
+    }
+
+    pub(crate) fn write_synthetic_132k_index(path: &Path) {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let roots = [
+            "Development/github/workspace-alpha",
+            "Development/github/lumeos-project",
+            "Documents/2026/Relatórios-Trimestrais",
+            "Downloads/archives-backup/2026-12",
+            ".local/share/applications/flatpak-exports",
+            "Projects/backend-services/crates/engine",
+            "Notes/obsidian-vault/engineering/architecture",
+            "Pictures/screenshots/2026-12-monitors",
+        ];
+        let exts = ["rs", "ts", "md", "pdf", "json", "toml", "lua", "png", "txt", "py"];
+        for i in 0..132_281usize {
+            let root = roots[i % roots.len()];
+            let sub = (i / roots.len()) % 97;
+            let grp = (i / (roots.len() * 97)) % 53;
+            if i % 15 == 0 {
+                write!(f, "{root}/module_{grp:02}/subdir_{sub:02}/folder_{i:06}/\0").unwrap();
+            } else {
+                let ext = exts[i % exts.len()];
+                write!(f, "{root}/module_{grp:02}/subdir_{sub:02}/component_item_{i:06}.{ext}\0").unwrap();
+            }
+        }
+        f.flush().unwrap();
     }
 }
