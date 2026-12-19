@@ -15,9 +15,9 @@ use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
-use crate::hypr::publish;
-
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
+/// [`PREFIX`] as a match rule's namespace.
+const NAMESPACE: &str = "org.mpris.MediaPlayer2";
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 const ART_CACHE_MAX: usize = 20;
@@ -141,6 +141,21 @@ impl State {
     pub fn current(&self) -> Option<&Player> {
         self.active.and_then(|i| self.players.get(i))
     }
+}
+
+/// How far the shown clock may be off before a new reading of it counts.
+const POSITION_SLACK_US: u64 = 500_000;
+
+/// Whether `next` shows nothing `shown` does not: a player's position is read
+/// again with every signal, and the one on screen already runs on its own
+/// ([`Player::position_now`]); only a jump (a seek, a stall) is news.
+fn shows_the_same(shown: &State, next: &State) -> bool {
+    shown.active == next.active
+        && shown.players.len() == next.players.len()
+        && shown.players.iter().zip(&next.players).all(|(a, b)| {
+            a.position_now().abs_diff(b.position_now()) <= POSITION_SLACK_US
+                && *b == Player { position_us: b.position_us, position_at: b.position_at, ..a.clone() }
+        })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -385,6 +400,9 @@ pub fn spawn() -> Handle {
                 .msg_type(zbus::message::Type::Signal)
                 .sender("org.freedesktop.DBus")
                 .and_then(|r| r.member("NameOwnerChanged"))
+                // Players only: every program connecting to the bus changes an
+                // owner, and each change read all the players again.
+                .and_then(|r| r.arg0ns(NAMESPACE))
                 .map(|r| r.build());
             let (Ok(rule), Ok(owners)) = (rule, owners) else { return };
             let (Ok(a), Ok(b)) = (
@@ -404,7 +422,14 @@ pub fn spawn() -> Handle {
                             players.push(p);
                         }
                     }
-                    publish(&tx, follow.settle(players, Instant::now()));
+                    let next = follow.settle(players, Instant::now());
+                    tx.send_if_modified(|shown| {
+                        let news = !shows_the_same(shown, &next);
+                        if news {
+                            *shown = next;
+                        }
+                        news
+                    });
                     refresh = false;
                 }
                 let grace = follow.deadline();
@@ -651,6 +676,27 @@ mod tests {
 
     fn followed(s: &State) -> Option<(&str, &str)> {
         s.current().map(|p| (p.bus.as_str(), p.title.as_str()))
+    }
+
+    #[test]
+    fn only_a_jump_of_the_clock_is_news() {
+        let at = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        let playing = |position_us: i64, position_at: Instant| State {
+            players: vec![Player { position_us, position_at, length_us: 200_000_000, ..player("a", "Playing", "A") }],
+            active: Some(0),
+        };
+        // Read at 5 s ten seconds ago: 15 s now.
+        let shown = playing(5_000_000, at);
+        let now = Instant::now();
+        assert!(shows_the_same(&shown, &playing(15_200_000, now)), "the same clock, read again");
+        assert!(!shows_the_same(&shown, &playing(60_000_000, now)), "a seek");
+        let mut paused = playing(15_000_000, now);
+        paused.players[0].playing = false;
+        assert!(!shows_the_same(&shown, &paused));
+        let mut renamed = playing(15_000_000, now);
+        renamed.players[0].title = "B".into();
+        assert!(!shows_the_same(&shown, &renamed));
+        assert!(!shows_the_same(&shown, &State::default()));
     }
 
     #[test]

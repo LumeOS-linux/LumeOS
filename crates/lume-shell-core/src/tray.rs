@@ -595,10 +595,8 @@ pub fn spawn() -> watch::Receiver<State> {
                             }
                         }
                     }
-                    _ = retry.tick() => {
-                        if !tx.borrow().watcher {
-                            publish(&tx, read_current(&conn, hosted_state.as_ref()).await);
-                        }
+                    _ = retry.tick(), if !tx.borrow().watcher => {
+                        publish(&tx, read_current(&conn, hosted_state.as_ref()).await);
                     }
                     _ = flatpaks.changed() => {
                         // An instance directory comes with a few files.

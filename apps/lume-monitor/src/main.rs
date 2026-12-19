@@ -109,15 +109,29 @@ fn main() -> cosmic::iced::Result {
     };
 
     let settings = Settings::default().no_main_window(true).exit_on_close(false);
-    let flags = Flags { listener, lock, hidden: matches!(verb, Verb::Warm | Verb::Ping) };
+    let start = match verb {
+        Verb::Ping => Start::Hidden,
+        Verb::Warm => Start::Warm,
+        _ => Start::Shown,
+    };
+    let flags = Flags { listener, lock, start };
     cosmic::app::run::<App>(lume_ui::settings(settings), flags)
+}
+
+/// How the process comes up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Shown,
+    /// prewarm: resident, no window and no sampler. Nobody is about to look.
+    Hidden,
+    /// warm (the pointer on the bar's pill): no window, one reading.
+    Warm,
 }
 
 struct Flags {
     listener: UnixListener,
     lock: File,
-    /// Started by prewarm or warm: no window, one warm sample.
-    hidden: bool,
+    start: Start,
 }
 
 /// A cloneable handle, so a started sampler can travel back in a message.
@@ -205,7 +219,11 @@ impl cosmic::Application for App {
             listener: Arc::new(Mutex::new(Some(flags.listener))),
             _lock: flags.lock,
         };
-        let task = if flags.hidden { app.warm() } else { app.show() };
+        let task = match flags.start {
+            Start::Shown => app.show(),
+            Start::Hidden => Task::none(),
+            Start::Warm => app.warm(),
+        };
         (app, task)
     }
 

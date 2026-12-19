@@ -2897,14 +2897,18 @@ fn compute_top_margin(screen_h: f64) -> i32 {
     (ideal_top.min(max_top) - BLEED_TOP as f64) as i32
 }
 
+/// Starts `args` on its own. `setsid -f` itself ends at once, and is waited for:
+/// a child never reaped stays a zombie for as long as this process, the session.
 fn spawn(args: &[&str]) {
-    let _ = std::process::Command::new("setsid")
-        .arg("-f")
+    let mut cmd = std::process::Command::new("setsid");
+    cmd.arg("-f")
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    std::thread::spawn(move || {
+        let _ = cmd.status();
+    });
 }
 
 fn dispatch_wm_action_async(lume_action: lume_wm::WmAction, hypr_args: String) {

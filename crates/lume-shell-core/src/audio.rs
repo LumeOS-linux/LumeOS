@@ -6,9 +6,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
 use tokio::process::Command;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::hypr::publish;
 
@@ -128,6 +129,20 @@ pub async fn toggle_stream_mute(index: u32) {
     let _ = pactl(&["set-sink-input-mute", &index.to_string(), "toggle"]).await;
 }
 
+/// Reads away the rest of a burst: each line left in the queue would cost one
+/// more [`read`] (three processes) and have the shown volume trail the drag.
+/// Ends 15 ms after the last line, or 40 ms in, so a long drag still shows.
+async fn settle<R: AsyncBufRead + Unpin>(lines: &mut Lines<R>) {
+    let end = Instant::now() + Duration::from_millis(40);
+    loop {
+        let quiet = (Instant::now() + Duration::from_millis(15)).min(end);
+        // Cancel-safe: a line cut short by the timeout stays for the next read.
+        if !matches!(tokio::time::timeout_at(quiet, lines.next_line()).await, Ok(Ok(Some(_)))) {
+            return;
+        }
+    }
+}
+
 pub fn spawn() -> watch::Receiver<State> {
     let (tx, rx) = watch::channel(State::default());
     tokio::spawn(async move {
@@ -159,7 +174,7 @@ pub fn spawn() -> watch::Receiver<State> {
                 // "Event 'change' on sink #57", "... on sink-input #12", "... on server"
                 if line.contains(" sink") || line.contains("server") {
                     // A volume drag sends a burst: read once it settles.
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    settle(&mut lines).await;
                     if let Some(s) = read().await {
                         publish(&tx, s);
                     }
@@ -173,4 +188,29 @@ pub fn spawn() -> watch::Receiver<State> {
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_burst_is_read_away_and_the_next_event_is_not() {
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let mut lines = BufReader::new(rx).lines();
+        tx.write_all(b"Event 'change' on sink #57\n".repeat(30).as_slice()).await.unwrap();
+        settle(&mut lines).await;
+        tx.write_all(b"Event 'change' on server\n").await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("Event 'change' on server"));
+        // Ends by itself while the events keep coming.
+        let drag = tokio::spawn(async move {
+            while tx.write_all(b"Event 'change' on sink #57\n").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), settle(&mut lines)).await.expect("ends mid-drag");
+        drop(lines);
+        drag.await.unwrap();
+    }
 }

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use tokio::time::Instant;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 pub type Props = HashMap<String, OwnedValue>;
@@ -64,25 +65,45 @@ pub fn paths(p: &Props, k: &str) -> Vec<String> {
 
 /// Waits for the next signal `sender` emits, then for the burst to settle
 /// (`quiet`): one re-read per burst. None when the bus is gone.
+///
+/// Cancel-safe: a burst already under way survives the future being dropped
+/// (the losing branch of a `select!`), so the next call still reports it.
 pub struct Changes {
     stream: zbus::MessageStream,
     quiet: Duration,
+    /// When the burst under way counts as settled; None while waiting for one.
+    settle_at: Option<Instant>,
 }
 
 impl Changes {
     pub async fn new(conn: &zbus::Connection, sender: &'static str, quiet: Duration) -> Option<Changes> {
         let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(sender).ok()?.build();
         let stream = zbus::MessageStream::for_match_rule(rule, conn, Some(64)).await.ok()?;
-        Some(Changes { stream, quiet })
+        Some(Changes { stream, quiet, settle_at: None })
     }
 
     pub async fn next(&mut self) -> Option<()> {
-        self.stream.next().await?.ok()?;
+        self.next_where(|_| true).await
+    }
+
+    /// Like [`next`](Self::next), but a signal `relevant` turns down neither
+    /// starts a burst nor holds one open.
+    pub async fn next_where(&mut self, relevant: impl Fn(&zbus::Message) -> bool) -> Option<()> {
         loop {
-            match tokio::time::timeout(self.quiet, self.stream.next()).await {
-                Ok(Some(_)) => continue,
-                Ok(None) => return None,
-                Err(_) => return Some(()),
+            let msg = match self.settle_at {
+                None => self.stream.next().await?.ok()?,
+                Some(at) => match tokio::time::timeout_at(at, self.stream.next()).await {
+                    Ok(Some(Ok(msg))) => msg,
+                    Ok(Some(Err(_))) => continue,
+                    Ok(None) => return None,
+                    Err(_) => {
+                        self.settle_at = None;
+                        return Some(());
+                    }
+                },
+            };
+            if relevant(&msg) {
+                self.settle_at = Some(Instant::now() + self.quiet);
             }
         }
     }

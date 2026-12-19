@@ -95,7 +95,7 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 pub fn spawn() -> watch::Receiver<State> {
     if hypr::is_lume_comp() {
         let (tx, rx) = watch::channel(State::default());
-        let mut wm_rx = lume_wm::lume_comp::subscribe();
+        let mut wm_rx = hypr::wm_states();
         tokio::spawn(async move {
             let mut state = State::default();
             let settle = tokio::time::sleep(Duration::from_secs(3600));
@@ -151,8 +151,7 @@ pub fn spawn() -> watch::Receiver<State> {
                         if res.is_err() {
                             return;
                         }
-                        let wm = wm_rx.borrow_and_update().clone();
-                        apply_wm(&wm, &mut state, &mut settle, &mut waiting);
+                        apply_wm(&wm_rx.borrow_and_update(), &mut state, &mut settle, &mut waiting);
                         hypr::publish(&tx, state.clone());
                     }
                     () = &mut settle, if waiting => {
