@@ -241,8 +241,8 @@ impl SctkEventLoop {
                                     *e = FrameStatus::Ready;
                                 }
                             }
-                            crate::platform_specific::Action::Dropped(id) => {
-                                _ = state.destroyed.remove(&id.inner());
+                            crate::platform_specific::Action::Dropped(id, surface) => {
+                                state.surface_dropped(id.inner(), &surface);
                             }
                             crate::platform_specific::Action::SetImeAllowed(allowed) => {
                                 if let Some(text_input) = state.text_input.as_ref() {
@@ -415,7 +415,6 @@ impl SctkEventLoop {
                         inhibited: false,
                         _cursor_surface: None,
                         _multipool: None,
-                        outputs: Vec::new(),
                         seats: Vec::new(),
                         windows: Vec::new(),
                         blur_surfaces: HashMap::new(),
@@ -435,7 +434,6 @@ impl SctkEventLoop {
                         events_sender: winit_event_sender,
                         proxy,
                         id_map: Default::default(),
-                        to_commit: HashMap::new(),
                         destroyed: HashSet::new(),
                         pending_popup: Default::default(),
                         activation_token_ctr: 0,

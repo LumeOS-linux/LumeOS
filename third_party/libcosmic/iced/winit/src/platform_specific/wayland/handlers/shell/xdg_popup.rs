@@ -4,8 +4,7 @@ use crate::platform_specific::wayland::{
     sctk_event::{PopupEventVariant, SctkEvent},
 };
 use cctk::sctk::{
-    delegate_xdg_popup, reexports::client::Proxy,
-    shell::xdg::popup::PopupHandler,
+    delegate_xdg_popup, shell::xdg::popup::PopupHandler,
 };
 use winit::dpi::LogicalSize;
 
@@ -54,20 +53,16 @@ impl PopupHandler for SctkState {
         _qh: &cctk::sctk::reexports::client::QueueHandle<Self>,
         popup: &cctk::sctk::shell::xdg::popup::Popup,
     ) {
-        let Some(to_destroy) = self.popmgr.remove(popup.wl_surface()) else {
+        let Some(to_destroy) = self
+            .popmgr
+            .remove(popup.wl_surface())
+            .map(Iterator::collect::<Vec<_>>)
+        else {
             return;
         };
 
         for popup in to_destroy {
-            if let Some(id) = self.id_map.remove(&popup.popup.wl_surface().id())
-            {
-                if let Some(blurred) = self.blur_surfaces.remove(&id) {
-                    blurred.destroy();
-                }
-                _ = self.corner_radii.remove(&id);
-
-                _ = self.destroyed.insert(id);
-            }
+            self.forget_surface(popup.data.id, popup.popup.wl_surface());
 
             self.sctk_events.push(SctkEvent::PopupEvent {
                 variant: PopupEventVariant::Done,

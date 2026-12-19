@@ -2341,8 +2341,12 @@ where
                 }
                 let proxy = clipboard.proxy();
                 #[cfg(wayland_platform)]
-                platform_specific
-                    .send_wayland(platform_specific::Action::RemoveWindow(id));
+                {
+                    platform_specific.send_wayland(
+                        platform_specific::Action::RemoveWindow(id),
+                    );
+                    platform_specific.window_closed(id);
+                }
                 if let Some(window) = window_manager.remove(id) {
                     clipboard.register_dnd_destination(
                         DndSurface(Arc::new(Box::new(window.raw.clone()))),

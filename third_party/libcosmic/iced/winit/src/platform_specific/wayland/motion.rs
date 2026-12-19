@@ -4,6 +4,7 @@
 //! the commit they belong to: a motion that comes with a frame reaches the
 //! compositor together with that frame, never one commit early.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cctk::sctk::reexports::client::{
@@ -11,7 +12,7 @@ use cctk::sctk::reexports::client::{
     protocol::wl_surface::WlSurface,
 };
 use iced_futures::futures::channel::oneshot;
-use iced_runtime::core::Size;
+use iced_runtime::core::{Size, window};
 use iced_runtime::platform_specific::wayland::motion::{
     Curve, Look, Motion, Start,
 };
@@ -226,6 +227,20 @@ impl Motions {
     }
 }
 
+/// Lets go of the motion of a window that closed before it was shown. The
+/// compositor never heard of it, and who waits for its end is told so.
+///
+/// One the compositor knows is left for after the window is gone: without it
+/// the surface would be back as it was, at once.
+pub(crate) fn window_closed(
+    motions: &mut HashMap<window::Id, Motions>,
+    id: window::Id,
+) {
+    if motions.get(&id).is_some_and(Motions::is_early) {
+        _ = motions.remove(&id);
+    }
+}
+
 /// What was asked for and not sent yet: first the motions that apply at once
 /// (more than one only before the window exists), then the one that goes with
 /// a frame.
@@ -331,6 +346,27 @@ mod tests {
         let (motion, _) = queue.take_with_frame(OPEN).expect("the entrance");
         assert_eq!(motion.to.opacity, Some(1.0));
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn a_window_closed_before_it_is_shown_leaves_no_motion() {
+        let (closed, coming) = (window::Id::unique(), window::Id::unique());
+        let mut motions = HashMap::new();
+        let mut enter = |id| {
+            let (sender, receiver) = oneshot::channel();
+            let motions: &mut Motions = motions.entry(id).or_default();
+            assert!(!motions.push(Motion::to(SHOWN).with_frame(), sender));
+            receiver
+        };
+        let mut never = enter(closed);
+        let mut later = enter(coming);
+
+        window_closed(&mut motions, closed);
+
+        assert!(!motions.contains_key(&closed));
+        assert!(never.try_recv().is_err(), "who waits is told");
+        assert!(motions[&coming].is_early(), "its window is still to come");
+        assert_eq!(later.try_recv(), Ok(None));
     }
 
     #[test]

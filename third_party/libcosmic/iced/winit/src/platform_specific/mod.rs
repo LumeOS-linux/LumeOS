@@ -143,6 +143,12 @@ impl PlatformSpecific {
         false
     }
 
+    /// lume: a window is closed. Popups and layer surfaces tell it themselves.
+    #[cfg(wayland_platform)]
+    pub(crate) fn window_closed(&mut self, id: window::Id) {
+        wayland::motion::window_closed(&mut self.wayland.motions, id);
+    }
+
     /// lume: what is to reach the compositor together with the frame about to
     /// be committed.
     pub(crate) fn before_frame(
