@@ -546,10 +546,14 @@ impl Resources {
             self.warm_icons();
         }
         // Keep `last_snap` fresh if the sampler advanced before the host called `on_snapshot`.
-        let live = handle.snapshot();
-        if (live.ready && self.last_sample_seq != Some(live.sample_seq))
-            || live.ending != self.last_snap.ending
-        {
+        // Most messages (a hover, a scroll) find it fresh: look before copying the
+        // whole process list.
+        let advanced = {
+            let live = handle.rx.borrow();
+            ((live.ready && self.last_sample_seq != Some(live.sample_seq)) || live.ending != self.last_snap.ending)
+                .then(|| live.clone())
+        };
+        if let Some(live) = advanced {
             self.on_snapshot(&live);
         }
 
