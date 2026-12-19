@@ -16,10 +16,11 @@
 //!   inside the same rounded card whenever the notification has 1+ real actions,
 //!   Screenshot (`Abrir / Pasta / Lixeira`), or Color Picker (`HEX / RGB / HSL`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
@@ -1125,13 +1126,33 @@ fn avatar(n: &Notification) -> Option<widget::Image<'static, widget::image::Hand
     }
     match &n.image {
         Image::Pixels { width, height, rgba } if (*width).min(*height) as f32 >= ICON_SIZE => {
-            Some(widget::image(widget::image::Handle::from_rgba(*width, *height, rgba.as_ref().clone())))
+            Some(widget::image(pixels_handle(*width, *height, rgba)))
         }
         Image::File(p) if image_size(p).is_some_and(|(w, h)| w.min(h) as f32 >= ICON_SIZE) => {
             Some(widget::image(widget::image::Handle::from_path(p)))
         }
         _ => None,
     }
+}
+
+/// A sender's pixels as one handle for as long as the notification lives:
+/// `from_rgba` gives a new id each time, and a view that made its own sent the
+/// picture to the GPU again on every redraw.
+fn pixels_handle(width: u32, height: u32, rgba: &Arc<Vec<u8>>) -> widget::image::Handle {
+    thread_local! {
+        static MADE: RefCell<Vec<(Weak<Vec<u8>>, widget::image::Handle)>> = const { RefCell::new(Vec::new()) };
+    }
+    MADE.with_borrow_mut(|made| {
+        if let Some((_, handle)) = made.iter().find(|(of, _)| of.as_ptr() == Arc::as_ptr(rgba)) {
+            return handle.clone();
+        }
+        // The address of one still held here cannot be given to another; the
+        // dead go when a new one comes.
+        made.retain(|(of, _)| of.strong_count() > 0);
+        let handle = widget::image::Handle::from_rgba(width, height, rgba.as_ref().clone());
+        made.push((Arc::downgrade(rgba), handle.clone()));
+        handle
+    })
 }
 
 fn image_size(p: &Path) -> Option<(u32, u32)> {

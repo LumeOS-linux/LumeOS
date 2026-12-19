@@ -9,7 +9,7 @@ use std::time::Duration;
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Subscription};
+use cosmic::iced::{Alignment, Border, Color, Length, Padding, Subscription};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::{tailscale, vpn};
 use lume_ui::palette;
@@ -473,30 +473,12 @@ impl Vpn {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        let (fg, hover, pressed) = (look.fg, look.card.row_hover, look.card.row_pressed);
-        let veil = move |bg: Option<Color>| {
-            let mut s = widget::button::Style::new();
-            s.background = bg.map(Background::Color);
-            s.border_radius = 10.0.into();
-            s.text_color = Some(fg);
-            s.icon_color = Some(fg);
-            s
-        };
-
-        container(
-            widget::button::custom(container(content).padding([0, 8]).height(VPN_ROW_H).align_y(Alignment::Center))
-                .width(Length::Fill)
-                .padding(0)
-                .class(cosmic::style::Button::Custom {
-                    active: Box::new(move |_, _| veil(None)),
-                    disabled: Box::new(move |_| veil(None)),
-                    hovered: Box::new(move |_, _| veil(Some(hover))),
-                    pressed: Box::new(move |_, _| veil(Some(pressed))),
-                })
-                .on_press(Msg::ToggleVpn(uuid_row)),
-        )
-        .padding([0, 6])
-        .into()
+        let button = widget::button::custom(container(content).padding([0, 8]).height(VPN_ROW_H).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding(0)
+            .class(kit::bare_button(look.fg, 10.0))
+            .on_press(Msg::ToggleVpn(uuid_row));
+        container(kit::row_veil(look, button, 10.0)).padding([0, 6]).into()
     }
 
     fn push_tailscale(&self, col: &mut Vec<Element<'static, Msg>>, look: &Look, animations: bool, ts: &tailscale::Status) {
@@ -797,36 +779,19 @@ fn ts_menu_row(
         row_items.push(widget::row::with_children(tail_items).spacing(6).align_y(Alignment::Center).into());
     }
 
-    let (hover, pressed) = (look.card.row_hover, look.card.row_pressed);
-    let veil = move |bg: Option<Color>| {
-        let mut s = widget::button::Style::new();
-        s.background = bg.map(Background::Color);
-        s.border_radius = 8.0.into();
-        s.text_color = Some(fg);
-        s.icon_color = Some(fg);
-        s
-    };
-
     // Outer container adds 6 px side margins; inner padding aligns icon at PAD + 6 + indent.
     let inner = container(widget::row::with_children(row_items).align_y(Alignment::Center))
         .padding(Padding { top: 0.0, right: PAD - 6.0, bottom: 0.0, left: PAD + indent })
         .height(TS_ROW_H)
         .align_y(Alignment::Center);
 
-    container(
-        widget::button::custom(inner)
-            .width(Length::Fill)
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| veil(None)),
-                disabled: Box::new(move |_| veil(None)),
-                hovered: Box::new(move |_, _| veil(Some(hover))),
-                pressed: Box::new(move |_, _| veil(Some(pressed))),
-            })
-            .on_press_maybe(on_press),
-    )
-    .padding([0, 6])
-    .into()
+    let enabled = on_press.is_some();
+    let button = widget::button::custom(inner)
+        .width(Length::Fill)
+        .padding(0)
+        .class(kit::bare_button(fg, 8.0))
+        .on_press_maybe(on_press);
+    container(kit::row_veil(look, button, 8.0).enabled(enabled)).padding([0, 6]).into()
 }
 
 fn quiet_sub_line(look: &Look, msg: &'static str) -> Element<'static, Msg> {

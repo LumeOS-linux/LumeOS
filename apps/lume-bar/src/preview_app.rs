@@ -212,6 +212,7 @@ impl Application for Preview {
             surfaces,
             topbar: None,
         };
+        crate::hover::set_animated(preview.animations);
         if preview.flags.name == "bar" {
             preview.topbar = Some(crate::topbar::Topbar::new(preview.look));
         }
@@ -237,9 +238,10 @@ impl Application for Preview {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Service(update) => {
-                if let (Some(bar), services::Update::hypr(state)) = (&mut self.topbar, &update) {
-                    bar.sync_icons(state);
-                }
+                let icons = match (&mut self.topbar, &update) {
+                    (Some(bar), services::Update::hypr(state)) => bar.sync_icons(state),
+                    _ => Task::none(),
+                };
                 let changed = update.name();
                 self.sv.apply(update);
                 self.rebuild_bar();
@@ -250,7 +252,7 @@ impl Application for Preview {
                     sv: &self.sv,
                     media: &self.media,
                 };
-                return self.surfaces.preview_event(surfaces::Event::Services(changed), &shared);
+                return Task::batch([icons, self.surfaces.preview_event(surfaces::Event::Services(changed), &shared)]);
             }
             Message::Media(state) => {
                 self.media = state;
@@ -272,10 +274,10 @@ impl Application for Preview {
                 self.look = look;
                 self.rebuild_bar();
             }
-            // Only what the pointer shows (hover); a click acts on nothing.
+            // Only what the pointer shows (hover) and the icons; a click acts on nothing.
             Message::Topbar(m) => {
                 use crate::topbar::Msg;
-                if matches!(m, Msg::Hover(_) | Msg::HoverExit(_) | Msg::WsHover(..) | Msg::PointerLeft)
+                if matches!(m, Msg::Hover(_) | Msg::HoverExit(_) | Msg::WsHover(..) | Msg::PointerLeft | Msg::Icons(_))
                     && let Some(mut bar) = self.topbar.take()
                 {
                     let _ = bar.update(m, &self.ctx());

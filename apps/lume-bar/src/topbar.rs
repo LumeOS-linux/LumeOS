@@ -6,8 +6,8 @@
 //! not opened or closed here either: that goes back to main as a message
 //! (`Message::Press` for the popover segments, `Message::ClosePopup`).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use cosmic::iced::{Alignment, Border, Color, Event, Length, Padding, Point, Rect
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::Element;
 use lume_settings_core::store;
-use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, shell, tray};
+use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, tray};
 use lume_ui::anim;
 
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
@@ -435,9 +435,10 @@ impl Default for TopbarConfig {
 
 impl TopbarConfig {
     pub fn read() -> Self {
-        let Some(v) = shell::settings() else {
+        let v = crate::settings::current();
+        if v.is_null() {
             return Self::default();
-        };
+        }
         let flag = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
         let num = |k: &str, d: f32, lo: f32, hi: f32| {
             v.get(k)
@@ -603,8 +604,10 @@ pub enum Msg {
     DragMove(Point),
     /// The left button released anywhere.
     DragEnd,
-    /// The pointer over a workspace pill (the drop target).
+    /// The pointer over a workspace pill (the drop target), during a drag.
     WsHover(i32, bool),
+    /// Windows' icons, drawn off the UI thread.
+    Icons(Vec<(String, Option<AppIcon>)>),
     /// Right click on a pill: its desktop to the next monitor.
     WsToMonitor(i32),
     /// Right click on an app icon: its windows, all minimized or not.
@@ -658,6 +661,13 @@ pub enum Msg {
     IslandAbsorb,
 }
 
+/// The window previews over the bar's workspaces and icons: off, at the
+/// user's request (a click goes straight there). While off nothing opens the
+/// preview, so neither the probes that would feed it nor the presses it would
+/// hold its input for are sent: each was a message, and a message rebuilds
+/// every window's view.
+pub(crate) const HOVER_PREVIEWS: bool = false;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PreviewTarget {
@@ -666,8 +676,16 @@ enum PreviewTarget {
 }
 
 pub struct Topbar {
+    /// The hovered segment, of those the bar acts on (the island, which wakes;
+    /// the usage pill, which warms the Monitor). The veil under the others is
+    /// the widget's own (hover.rs).
     pub hover: Option<Seg>,
+    /// What main must do within the same update (`Bar::update`).
+    pub forward: Option<Message>,
+    /// The windows' icons by class; None inside: the class has none.
     pub icons: HashMap<String, Option<AppIcon>>,
+    /// Classes whose icon is being made off the UI thread.
+    icons_pending: HashSet<String>,
     /// The tray's raster icons by item, with the hash of their picture
     /// (`tray_raster`).
     tray_cache: RefCell<HashMap<String, (u64, image::Handle)>>,
@@ -732,6 +750,9 @@ pub struct Topbar {
     orb_drag_layout: Option<OrbLayout>,
     /// Start timestamp of the liquid swallow pulse when a popup is absorbed by the island.
     island_absorb_at: Option<Instant>,
+    /// Whether the island was last drawn as the dormant handle, the only look
+    /// the wake spring moves.
+    island_dormant: Cell<bool>,
     /// Smoothly animated wake progress for the dormant frosted idle island (`0.0` = 48×7 handle, `1.0` = 88×23 "Open Hub").
     island_idle_hover: f32,
     /// Velocity for the 2nd-order spring waking/sleeping the idle handle.
@@ -744,7 +765,9 @@ impl Topbar {
     pub fn new(look: Look) -> Topbar {
         let mut t = Topbar {
             hover: None,
+            forward: None,
             icons: HashMap::new(),
+            icons_pending: HashSet::new(),
             tray_cache: RefCell::new(HashMap::new()),
             speaker: glyphs::speaker(0.5, look.fg),
             battery: glyphs::battery(1.0, false, true, look.fg, look.pill),
@@ -784,6 +807,7 @@ impl Topbar {
             island_bounds: None,
             orb_drag_layout: None,
             island_absorb_at: None,
+            island_dormant: Cell::new(false),
             island_idle_hover: 0.0,
             island_idle_vel: 0.0,
             island_idle_anim_at: None,
@@ -794,7 +818,7 @@ impl Topbar {
 
     /// The pills' switches the QML settings keep.
     pub fn read_settings(&mut self) {
-        let v = shell::settings().unwrap_or_default();
+        let v = crate::settings::current();
         let flag = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
         self.group_saved = v
             .get("bar_group_order")
@@ -857,20 +881,46 @@ impl Topbar {
 
     /// The icons of the windows' classes, looked up once each.
     /// Native/core LumeOS apps resolve to our bespoke squircle SVG family first.
-    pub fn sync_icons(&mut self, state: &hypr::State) {
+    /// The rest off the UI thread: a class seen for the first time walks the
+    /// icon themes and draws an SVG (the very first one reads every .desktop
+    /// file too), and an app opening must not stop the bar for that.
+    pub fn sync_icons(&mut self, state: &hypr::State) -> Task<Message> {
+        let mut wanted = Vec::new();
         for c in &state.clients {
-            if self.icons.contains_key(&c.class) {
+            if self.icons.contains_key(&c.class) || self.icons_pending.contains(&c.class) {
                 continue;
             }
-            let icon = lume_ui::lume_icons::svg_for_class(&c.class)
-                .map(|bytes| AppIcon::Svg(svg::Handle::from_memory(bytes)))
-                .or_else(|| {
-                    icons::for_class(&c.class).and_then(|p: PathBuf| {
-                        crate::surfaces::dock::draw_icon(&p, 36).map(AppIcon::Raster)
-                    })
-                });
-            self.icons.insert(c.class.clone(), icon);
+            if let Some(bytes) = lume_ui::lume_icons::svg_for_class(&c.class) {
+                self.icons.insert(c.class.clone(), Some(AppIcon::Svg(svg::Handle::from_memory(bytes))));
+                continue;
+            }
+            self.icons_pending.insert(c.class.clone());
+            wanted.push(c.class.clone());
         }
+        if wanted.is_empty() {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let classes = wanted.clone();
+            let made = tokio::task::spawn_blocking(move || {
+                let icon = |class: &str| {
+                    icons::for_class(class).and_then(|p: PathBuf| crate::surfaces::dock::draw_icon(&p, 36).map(AppIcon::Raster))
+                };
+                classes
+                    .into_iter()
+                    .map(|class| {
+                        let icon = icon(&class);
+                        (class, icon)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!("window icons not drawn: {e}");
+                wanted.into_iter().map(|class| (class, None)).collect()
+            });
+            Message::Topbar(Msg::Icons(made))
+        })
     }
 
     /// LumeOS Dynamic Island (iOS Obsidian default / Frosted): minimalist idle
@@ -881,6 +931,7 @@ impl Topbar {
     fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         use lume_ui::text::{self as ui_text, Style as TextStyle};
 
+        self.island_dormant.set(false);
         if !s.config.island_enabled {
             return widget::Space::new().width(0).height(0).into();
         }
@@ -1193,6 +1244,7 @@ impl Topbar {
             })
             .unwrap_or(0.0);
 
+        self.island_dormant.set(is_idle && !s.island_open);
         let idle_h = if s.island_open { 0.0 } else { self.island_idle_hover.clamp(0.0, 1.0) };
         let inner: Element<'a, Msg> = if is_idle {
             if idle_h >= 0.35 {
@@ -1619,10 +1671,19 @@ impl Topbar {
             },
             event::listen_with(|event, _, _| match event {
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::Topbar(Msg::DragEnd)),
-                Event::Mouse(mouse::Event::ButtonReleased(_)) => Some(Message::Topbar(Msg::PointerUp)),
-                Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Topbar(Msg::PointerLeft)),
+                Event::Mouse(mouse::Event::ButtonReleased(_)) if HOVER_PREVIEWS => Some(Message::Topbar(Msg::PointerUp)),
                 _ => None,
             }),
+            // Leaving ANY of the process's windows (a toast, the dock) says
+            // this: worth a message only with a hover here to end.
+            if self.hover.is_some() || self.ws_hover.is_some() {
+                event::listen_with(|event, _, _| match event {
+                    Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Topbar(Msg::PointerLeft)),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
             if self.drag.is_some() {
                 event::listen_with(|event, _, _| match event {
                     Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::Topbar(Msg::DragMove(position))),
@@ -1821,6 +1882,8 @@ impl Topbar {
             Msg::DragEndInner => {
                 let Some(d) = self.drag.take() else { return Task::none() };
                 let over = self.group_over.take();
+                // The pills tell of the pointer only while a drag runs.
+                let target = self.ws_hover.take();
                 self.group_slots.clear();
                 self.group_slides.clear();
                 if !d.active {
@@ -1828,7 +1891,7 @@ impl Topbar {
                     return match d.what {
                         Dragged::Orb(kind) => {
                             if kind == OrbKind::Buds {
-                                Task::done(cosmic::Action::App(Message::Press(Seg::Devices)))
+                                self.update(Msg::Press(Seg::Devices), s)
                             } else {
                                 surface_ipc("island", &format!("tab\t{}", kind.tab()))
                             }
@@ -1836,7 +1899,7 @@ impl Topbar {
                         Dragged::Group(seg) => self.update(Msg::Press(seg), s),
                         Dragged::Desk(id) => {
                             if id == s.sv.hypr.active {
-                                Task::done(cosmic::Action::App(Message::Press(Seg::WsActive)))
+                                self.update(Msg::Press(Seg::WsActive), s)
                             } else {
                                 self.update(Msg::FocusWorkspace(id), s)
                             }
@@ -1887,6 +1950,7 @@ impl Topbar {
                     if let Some(next) = self.orb_drag_layout.take() && next != s.config.island_orbs {
                         return run(async move {
                             next.save();
+                            crate::settings::reload();
                         })
                         .chain(Task::done(cosmic::Action::App(Message::SettingsChanged)));
                     }
@@ -1901,7 +1965,7 @@ impl Topbar {
                     }
                     return Task::none();
                 }
-                let Some(target) = self.ws_hover else { return Task::none() };
+                let Some(target) = target else { return Task::none() };
                 let state = s.sv.hypr.clone();
                 match d.what {
                     Dragged::Desk(src) if src != target && target != left::SPECIAL_WS => {
@@ -1920,6 +1984,12 @@ impl Topbar {
                         });
                     }
                     _ => {}
+                }
+            }
+            Msg::Icons(made) => {
+                for (class, icon) in made {
+                    self.icons_pending.remove(&class);
+                    self.icons.insert(class, icon);
                 }
             }
             Msg::WsHover(id, inside) => {
@@ -2000,7 +2070,8 @@ impl Topbar {
             Msg::Press(seg) => {
                 // The popovers are main's.
                 if seg.popup().is_some() {
-                    return Task::done(cosmic::Action::App(Message::Press(seg)));
+                    self.forward = Some(Message::Press(seg));
+                    return Task::none();
                 }
                 // Overflowing tray: the chevron toggles the flyout (SysTray.qml); a
                 // tray folded by the user unfolds instead (Collapse).
@@ -2008,8 +2079,15 @@ impl Topbar {
                     return surfaces::trayflyout::toggle_task(self.tray_entries(s), seg.id());
                 }
                 let then = match seg {
-                    Seg::Bell => return request(surfaces::Request::Toggle("notifications", Some(seg.id()))),
-                    Seg::Search => return Task::done(cosmic::Action::App(Message::Press(Seg::Search))),
+                    Seg::Bell => {
+                        let open = surfaces::Request::Toggle("notifications", Some(seg.id()));
+                        self.forward = Some(Message::Surfaces(surfaces::Event::Request(open)));
+                        return Task::none();
+                    }
+                    Seg::Search => {
+                        self.forward = Some(Message::Press(Seg::Search));
+                        return Task::none();
+                    }
                     Seg::Ram => {
                         self.ram_hover_gen = self.ram_hover_gen.wrapping_add(1);
                         run(monitor_send("toggle", "toggle"))
@@ -2213,7 +2291,9 @@ impl Topbar {
 
     fn sync_island_idle_hover(&mut self) {
         let target = if self.hover == Some(Seg::Island) { 1.0 } else { 0.0 };
-        if !self.animations {
+        // Only the dormant handle shows the spring: over a live pill it ran
+        // some 400 ms of frames, every window's, that changed nothing.
+        if !self.animations || !self.island_dormant.get() {
             self.island_idle_hover = target;
             self.island_idle_vel = 0.0;
             self.island_idle_anim_at = None;
@@ -2494,6 +2574,17 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for BarHit<'_, M> {
     }
 }
 
+/// The hover veil of a bare bar item: 7 px corners, right on the bar
+/// (docs/topbar-tahoe.html `.bi`).
+pub(crate) fn item_veil<'a>(look: &Look, item: impl Into<Element<'a, Msg>>) -> crate::hover::Veil<'a, Msg> {
+    let tint = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.08)
+    };
+    crate::hover::veil(item, tint, 7.0)
+}
+
 /// Whatever popover is open closes (main owns them).
 fn close_popup() -> Task<Message> {
     Task::done(cosmic::Action::App(Message::ClosePopup))
@@ -2545,6 +2636,9 @@ pub(crate) async fn screenrec_stop() {
 }
 
 fn preview_msg(msg: surfaces::preview::Msg) -> Task<Message> {
+    if !HOVER_PREVIEWS {
+        return Task::none();
+    }
     Task::done(cosmic::Action::App(Message::Surfaces(surfaces::Event::Overlay(surfaces::OverlayMsg::preview(msg)))))
 }
 

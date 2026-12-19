@@ -8,7 +8,7 @@ use std::time::Duration;
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, Padding, Subscription};
+use cosmic::iced::{Alignment, Border, Color, ContentFit, Length, Padding, Subscription};
 use cosmic::widget::{self, container, text};
 use lume_shell_core::clipsync;
 use lume_ui::palette;
@@ -505,26 +505,12 @@ fn history_row(
         .align_y(Alignment::Center);
 
     let body: Element<'static, Msg> = if clickable {
-        let (hover, pressed) = (look.card.row_hover, look.card.row_pressed);
-        let veil = move |bg: Option<Color>| {
-            let mut s = widget::button::Style::new();
-            s.background = bg.map(Background::Color);
-            s.border_radius = 8.0.into();
-            s.text_color = Some(fg);
-            s.icon_color = Some(fg);
-            s
-        };
-        widget::button::custom(inner)
+        let button = widget::button::custom(inner)
             .width(Length::Fill)
             .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| veil(None)),
-                disabled: Box::new(move |_| veil(None)),
-                hovered: Box::new(move |_, _| veil(Some(hover))),
-                pressed: Box::new(move |_, _| veil(Some(pressed))),
-            })
-            .on_press(Msg::Recopy(item.id))
-            .into()
+            .class(kit::bare_button(fg, 8.0))
+            .on_press(Msg::Recopy(item.id));
+        kit::row_veil(look, button, 8.0).into()
     } else {
         inner.into()
     };

@@ -357,30 +357,12 @@ fn switch_row<'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let (fg, hover, pressed) = (look.fg, look.card.row_hover, look.card.row_pressed);
-    let veil = move |bg: Option<Color>| {
-        let mut s = widget::button::Style::new();
-        s.background = bg.map(Background::Color);
-        s.border_radius = 8.0.into();
-        s.text_color = Some(fg);
-        s.icon_color = Some(fg);
-        s
-    };
-
-    container(
-        widget::button::custom(container(content).padding([0, 8]).height(height).align_y(Alignment::Center))
-            .width(Length::Fill)
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| veil(None)),
-                disabled: Box::new(move |_| veil(None)),
-                hovered: Box::new(move |_, _| veil(Some(hover))),
-                pressed: Box::new(move |_, _| veil(Some(pressed))),
-            })
-            .on_press_maybe((!busy).then_some(on_toggle)),
-    )
-    .padding([0, 6])
-    .into()
+    let button = widget::button::custom(container(content).padding([0, 8]).height(height).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .padding(0)
+        .class(kit::bare_button(look.fg, 8.0))
+        .on_press_maybe((!busy).then_some(on_toggle));
+    container(kit::row_veil(look, button, 8.0).enabled(!busy)).padding([0, 6]).into()
 }
 
 fn bt_row<'a>(

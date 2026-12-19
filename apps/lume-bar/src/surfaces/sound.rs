@@ -474,7 +474,7 @@ fn app_icon<M: 'static>(look: &Look, g: &Group) -> Element<'static, M> {
     let fade = if g.muted { 0.4_f32 } else { 1.0 };
     g.icon
         .as_deref()
-        .and_then(icons::lookup)
+        .and_then(crate::icon_cache::lookup)
         .or_else(|| g.binary.as_deref().and_then(icons::for_class))
         .map(|p| -> Element<'static, M> {
             if p.extension().is_some_and(|e| e == "svg") {

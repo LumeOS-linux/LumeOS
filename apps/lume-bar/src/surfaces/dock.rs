@@ -29,8 +29,8 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::advanced::layout::{self, Layout as WidgetLayout};
 use cosmic::iced::advanced::renderer;
-use cosmic::iced::advanced::widget::{Tree, Widget};
-use cosmic::iced::advanced::{Clipboard, Shell, mouse};
+use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
+use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, Layer};
 use cosmic::iced::widget::{image, pin, stack, svg};
 use cosmic::iced::{Border, Color, ContentFit, Event, Length, Point, Rectangle, Shadow, Size, Vector, touch};
@@ -1746,19 +1746,17 @@ impl Overlay for Dock {
             return Element::new(DockEdgeWake {
                 content: strip.into(),
                 output: output.to_string(),
+                waiting: self.dwell.as_ref().is_some_and(|(o, _)| o == output),
             });
         };
         let content: Element<'a, Msg> = self.view_up(up, shared);
-        let at = output.to_string();
-        let at_enter = output.to_string();
-        mouse_area(content)
-            .on_enter(Msg::Enter(at_enter))
+        let area = mouse_area(content)
+            .on_enter(Msg::Enter(output.to_string()))
             .on_exit(Msg::Leave(output.to_string()))
-            .on_move(move |p| Msg::Move(at.clone(), p))
             .on_press(Msg::Press)
             .on_release(Msg::Release)
-            .on_right_press(Msg::Menu)
-            .into()
+            .on_right_press(Msg::Menu);
+        Element::new(PacedMove { content: area.into(), output: output.to_string() })
     }
 }
 
@@ -2701,6 +2699,132 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     })
 }
 
+/// Tells the pointer's motion over the dock once a frame: the latest position,
+/// with the frame that will draw it. A mouse reports its motion several times
+/// per refresh, and a message per report rebuilt and redrew every window of
+/// the process for positions no frame ever showed.
+struct PacedMove<'a> {
+    content: Element<'a, Msg>,
+    output: String,
+}
+
+impl PacedMove<'_> {
+    /// The position to tell now, given what waits (`pending`) and where the
+    /// pointer is. Motion waits for the frame; anything else (the frame, but a
+    /// press or a release too) finds the position told first, so a click acts
+    /// on the icon it was made on. A pointer that left has nothing to tell.
+    fn due(pending: &mut Option<Point>, event: &Event, at: Option<Point>) -> Option<Point> {
+        match event {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) | Event::Touch(touch::Event::FingerMoved { .. }) => {
+                *pending = at;
+                None
+            }
+            Event::Mouse(mouse::Event::CursorLeft) | Event::Touch(touch::Event::FingerLost { .. }) => {
+                *pending = None;
+                None
+            }
+            _ => pending.take(),
+        }
+    }
+}
+
+impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for PacedMove<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Option<Point>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(None::<Point>)
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: WidgetLayout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Msg>,
+        viewport: &Rectangle,
+    ) {
+        let pending = tree.state.downcast_mut::<Option<Point>>();
+        if let Some(p) = Self::due(pending, event, cursor.position_in(layout.bounds())) {
+            shell.publish(Msg::Move(self.output.clone(), p));
+        } else if pending.is_some() {
+            shell.request_redraw();
+        }
+        self.content
+            .as_widget_mut()
+            .update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: WidgetLayout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Msg, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
 /// Bottom-edge auto-hide sensor widget: catches `CursorEntered`, `CursorMoved`,
 /// and touch press directly on the `lume_dock` strip without `mouse_area`'s
 /// strict `is_over(bounds)` edge-pixel check (which drops hits on `y == STRIP`
@@ -2708,6 +2832,9 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
 struct DockEdgeWake<'a> {
     content: Element<'a, Msg>,
     output: String,
+    /// The pointer's rest is already being counted here: more motion along the
+    /// strip says nothing new, and each message would redraw every window.
+    waiting: bool,
 }
 
 impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
@@ -2747,7 +2874,9 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
         match event {
             Event::Mouse(mouse::Event::CursorEntered | mouse::Event::CursorMoved { .. })
             | Event::Touch(touch::Event::FingerPressed { .. } | touch::Event::FingerMoved { .. }) => {
-                shell.publish(Msg::Enter(self.output.clone()));
+                if !self.waiting {
+                    shell.publish(Msg::Enter(self.output.clone()));
+                }
             }
             Event::Mouse(mouse::Event::CursorLeft) | Event::Touch(touch::Event::FingerLost { .. }) => {
                 shell.publish(Msg::Leave(self.output.clone()));
@@ -2769,5 +2898,31 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
         if let Some(child) = layout.children().next() {
             self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child, cursor, viewport);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_is_told_once_a_frame_and_before_a_press() {
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: Point::ORIGIN });
+        let frame = Event::Window(cosmic::iced::window::Event::RedrawRequested(Instant::now()));
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let (a, b) = (Point::new(1.0, 2.0), Point::new(3.0, 4.0));
+        let mut pending = None;
+        // Two reports between frames: the last one, once.
+        assert_eq!(PacedMove::due(&mut pending, &moved, Some(a)), None);
+        assert_eq!(PacedMove::due(&mut pending, &moved, Some(b)), None);
+        assert_eq!(PacedMove::due(&mut pending, &frame, Some(b)), Some(b));
+        assert_eq!(PacedMove::due(&mut pending, &frame, Some(b)), None);
+        // A press finds the pointer where it is.
+        assert_eq!(PacedMove::due(&mut pending, &moved, Some(a)), None);
+        assert_eq!(PacedMove::due(&mut pending, &press, Some(a)), Some(a));
+        // Out of the dock, whatever waited is gone.
+        assert_eq!(PacedMove::due(&mut pending, &moved, Some(a)), None);
+        assert_eq!(PacedMove::due(&mut pending, &moved, None), None);
+        assert_eq!(PacedMove::due(&mut pending, &frame, None), None);
     }
 }

@@ -30,6 +30,8 @@ const GAP: f32 = 8.0;
 const BLEED: f32 = 32.0;
 const LAYER_H: u32 = 460;
 const DEFAULT_LIFE: Duration = Duration::from_millis(7000);
+/// When a banner's exit is over, counted from its start.
+const EXIT_DONE: Duration = Duration::from_millis(anim::EXIT + 20);
 
 const BASE_CARD_H: f32 = 76.0;
 const ACTIONS_ROW_H: f32 = 36.0;
@@ -237,13 +239,8 @@ impl Overlay for IslandToasts {
 
     fn subscription(&self) -> Subscription<Msg> {
         let state = Subscription::run(state_stream);
-        let tick = if self.banners.values().any(|b| b.exit_at.is_some()) || self.animating() {
-            cosmic::iced::time::every(Duration::from_millis(30)).map(|_| Msg::Tick)
-        } else if !self.banners.is_empty() {
-            cosmic::iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick)
-        } else {
-            Subscription::none()
-        };
+        // As the toasts': the host's frames draw the motion, this ends it.
+        let tick = super::toasts::wake_at(self.next_due()).map(|()| Msg::Tick);
         Subscription::batch([state, tick])
     }
 
@@ -565,6 +562,11 @@ fn action_btn<'a>(
 }
 
 impl IslandToasts {
+    /// The next moment `reap` has something to do (toasts.rs).
+    fn next_due(&self) -> Option<Instant> {
+        self.banners.values().filter_map(|b| b.exit_at.map(|at| at + EXIT_DONE).or(b.deadline)).min()
+    }
+
     fn banner_width(&self) -> f32 {
         if self.card_w > 0.0 {
             self.card_w
@@ -678,11 +680,10 @@ impl IslandToasts {
         for k in expired {
             self.start_exit(&k, now);
         }
-        let done = Duration::from_millis(anim::EXIT + 20);
         let finished: Vec<String> = self
             .banners
             .iter()
-            .filter(|(_, b)| b.exit_at.is_some_and(|at| now.duration_since(at) >= done))
+            .filter(|(_, b)| b.exit_at.is_some_and(|at| now.duration_since(at) >= EXIT_DONE))
             .map(|(k, _)| k.clone())
             .collect();
         for k in finished {
@@ -809,10 +810,12 @@ mod tests {
         assert!(!t.banners.contains_key("sys"));
         assert!(t.banners.contains_key("whatsapp"));
         assert!(t.banners["whatsapp"].deadline.is_some());
+        assert_eq!(t.next_due(), Some(now + DEFAULT_LIFE));
 
         // Typing a reply holds the banner open (clears deadline).
         t.banners.get_mut("whatsapp").unwrap().draft = "On my way!".into();
         t.sync(now + Duration::from_secs(1));
         assert!(t.banners["whatsapp"].deadline.is_none());
+        assert_eq!(t.next_due(), None);
     }
 }
