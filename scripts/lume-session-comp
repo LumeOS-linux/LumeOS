@@ -60,6 +60,99 @@ export PATH="$HOME/.local/bin:$PATH"
 LOGDIR="${XDG_RUNTIME_DIR:-/tmp}/lume-session"
 mkdir -p "$LOGDIR"
 
+SETPRIV="$(command -v setpriv 2>/dev/null || true)"
+if [[ -z "$SETPRIV" && -x /usr/bin/setpriv ]]; then
+    SETPRIV=/usr/bin/setpriv
+fi
+
+SESSION_PIDS=()
+_CLEANING=0
+
+_is_live_own_child() {
+    local pid=$1 ppid="" state="" key val _
+    {
+        while IFS=$' \t' read -r key val _; do
+            case "$key" in
+                State:) state=$val ;;
+                PPid:)  ppid=$val ;;
+            esac
+        done < "/proc/$pid/status"
+    } 2>/dev/null
+    [[ "$ppid" == "$$" && "$state" != "Z" ]]
+}
+
+_cleanup() {
+    (( _CLEANING )) && return 0
+    _CLEANING=1
+
+    (( ${#SESSION_PIDS[@]} == 0 )) && return 0
+
+    local pid
+    local live=()
+    for pid in "${SESSION_PIDS[@]}"; do
+        if _is_live_own_child "$pid"; then
+            live+=("$pid")
+        fi
+    done
+    (( ${#live[@]} == 0 )) && return 0
+
+    kill -TERM "${live[@]}" 2>/dev/null || true
+
+    local i
+    local still_alive=("${live[@]}")
+    for (( i = 0; i < 10; i++ )); do
+        local next=()
+        for pid in "${still_alive[@]}"; do
+            if _is_live_own_child "$pid"; then
+                next+=("$pid")
+            fi
+        done
+        still_alive=("${next[@]}")
+        (( ${#still_alive[@]} == 0 )) && break
+        sleep 0.05 || true
+    done
+
+    if (( ${#still_alive[@]} > 0 )); then
+        local final=()
+        for pid in "${still_alive[@]}"; do
+            if _is_live_own_child "$pid"; then
+                final+=("$pid")
+            fi
+        done
+        if (( ${#final[@]} > 0 )); then
+            kill -KILL "${final[@]}" 2>/dev/null || true
+        fi
+    fi
+
+    wait "${live[@]}" 2>/dev/null || true
+}
+
+_on_signal() {
+    local code=$1
+    trap '' TERM HUP INT
+    _cleanup
+    exit "$code"
+}
+
+trap '_cleanup' EXIT
+trap '_on_signal 143' TERM
+trap '_on_signal 129' HUP
+trap '_on_signal 130' INT
+
+# Spawn a session child tied to this shell: PR_SET_PDEATHSIG=SIGKILL ensures
+# direct children die even when lume-comp exits via child.kill() (SIGKILL),
+# without propagating to user apps launched later by bar or launcher.
+_spawn() {
+    local log=$1
+    shift
+    if [[ -n "$SETPRIV" ]]; then
+        "$SETPRIV" --pdeathsig=KILL -- "$@" >"$log" 2>&1 &
+    else
+        "$@" >"$log" 2>&1 &
+    fi
+    SESSION_PIDS+=("$!")
+}
+
 # Export live session variables to systemd --user and D-Bus
 dbus-update-activation-environment --systemd \
     WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
@@ -67,9 +160,18 @@ dbus-update-activation-environment --systemd \
     QS_ICON_THEME XCURSOR_THEME XCURSOR_SIZE PATH 2>/dev/null || true
 
 # 1. Polkit authentication agent (standard Wayland/Qt — works without Hyprland)
-for pa in /usr/lib/hyprpolkitagent/hyprpolkitagent /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 /usr/lib/polkit-kde-authentication-agent-1; do
-    if [[ -x "$pa" ]]; then
-        "$pa" >"$LOGDIR/polkit.log" 2>&1 &
+if [[ -n "${LUME_POLKIT_AGENT+x}" ]]; then
+    _polkit_candidates=("$LUME_POLKIT_AGENT")
+else
+    _polkit_candidates=(
+        /usr/lib/hyprpolkitagent/hyprpolkitagent
+        /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1
+        /usr/lib/polkit-kde-authentication-agent-1
+    )
+fi
+for pa in "${_polkit_candidates[@]}"; do
+    if [[ -n "$pa" && -x "$pa" ]]; then
+        _spawn "$LOGDIR/polkit.log" "$pa"
         break
     fi
 done
@@ -124,30 +226,36 @@ case "${FIT_MODE:-cover}" in
 esac
 if [[ -n "$WALL" && -f "$WALL" ]]; then
     if command -v swaybg >/dev/null 2>&1; then
-        swaybg -c 000000 -m "$SWAYBG_MODE" -i "$WALL" >"$LOGDIR/wallpaper.log" 2>&1 &
+        _spawn "$LOGDIR/wallpaper.log" swaybg -c 000000 -m "$SWAYBG_MODE" -i "$WALL"
     elif command -v cosmic-bg >/dev/null 2>&1; then
-        cosmic-bg >"$LOGDIR/wallpaper.log" 2>&1 &
+        _spawn "$LOGDIR/wallpaper.log" cosmic-bg
     fi
 elif command -v cosmic-bg >/dev/null 2>&1; then
-    cosmic-bg >"$LOGDIR/wallpaper.log" 2>&1 &
+    _spawn "$LOGDIR/wallpaper.log" cosmic-bg
 fi
 
 # 3. Idle / suspend daemon (standard Wayland ext-idle-notify-v1)
 if command -v hypridle >/dev/null 2>&1; then
-    hypridle >"$LOGDIR/idle.log" 2>&1 &
+    _spawn "$LOGDIR/idle.log" hypridle
 elif command -v swayidle >/dev/null 2>&1; then
-    swayidle -w timeout 600 'loginctl lock-session' >"$LOGDIR/idle.log" 2>&1 &
+    _spawn "$LOGDIR/idle.log" swayidle -w timeout 600 'loginctl lock-session'
 fi
 
 # 4. Core LumeOS daemons & shell
 if command -v lume-launcherd >/dev/null 2>&1; then
-    lume-launcherd serve >"$LOGDIR/launcherd.log" 2>&1 &
+    _spawn "$LOGDIR/launcherd.log" lume-launcherd serve
 fi
 if command -v lume-launcher-ui >/dev/null 2>&1; then
-    lume-launcher-ui >"$LOGDIR/launcher-ui.log" 2>&1 &
+    _spawn "$LOGDIR/launcher-ui.log" lume-launcher-ui
 fi
 if command -v lume-bar >/dev/null 2>&1; then
-    lume-bar >"$LOGDIR/bar.log" 2>&1 &
+    _spawn "$LOGDIR/bar.log" lume-bar
+fi
+
+# 5. Clipboard history watchers (Super+V via cliphist)
+if command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1; then
+    _spawn "$LOGDIR/cliphist-text.log" wl-paste --type text --watch cliphist store
+    _spawn "$LOGDIR/cliphist-image.log" wl-paste --type image --watch cliphist store
 fi
 
 # Keep session child alive while compositor runs

@@ -36,7 +36,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::{hypr, monitors, notifications};
+use crate::{detached, hypr, monitors, notifications};
 
 /// Monotonic session counter for unique runtime session directories.
 static SESSION_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -294,6 +294,17 @@ fn flashshot_path() -> PathBuf {
 pub fn cleanup_dir(dir: &Path) {
     if !dir.as_os_str().is_empty() {
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Removes `.ppm` frame captures in `dir` once `crop.png` has been written.
+fn remove_ppms(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("ppm") {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -1239,16 +1250,28 @@ pub async fn take_ocr(req: TakeRequest, config: Config) {
     }
 }
 
-/// Stage-E2a annotate bridge: crops the PPM to a PNG in the session dir, runs
-/// `$HOME/.local/bin/flashshot -i <png> --silent -o <save_dir>`, removes the
-/// session dir when done, and reports the printed PNG path as an image.
+/// Stage-E2a annotate bridge: crops the PPM to a PNG in the session dir, drops
+/// the `.ppm` captures immediately, runs
+/// `$HOME/.local/bin/flashshot -i <png> --silent -o <save_dir>` via
+/// `detached::run` (so an inherited `wl-copy` cannot hold completion), removes
+/// the session dir when done, and reports the printed PNG path as an image.
 pub async fn take_annotate(req: TakeRequest, config: Config) {
+    take_annotate_with(req, config, &flashshot_path()).await;
+}
+
+async fn take_annotate_with(req: TakeRequest, config: Config, flashshot: &Path) {
     let crop_png = req.session_dir.join("crop.png");
     let ppm = req.ppm_path.clone();
     let phys = req.phys;
     let out_crop = crop_png.clone();
+    let ppm_dir = req.session_dir.clone();
 
-    let encoded = tokio::task::spawn_blocking(move || crop_ppm_to_png(&ppm, phys, &out_crop)).await;
+    let encoded = tokio::task::spawn_blocking(move || {
+        crop_ppm_to_png(&ppm, phys, &out_crop)?;
+        remove_ppms(&ppm_dir);
+        Ok::<(), String>(())
+    })
+    .await;
     if !matches!(encoded, Ok(Ok(()))) {
         if let Ok(Err(err)) = encoded {
             log::warn!("shot: annotate crop failed: {err}");
@@ -1259,24 +1282,21 @@ pub async fn take_annotate(req: TakeRequest, config: Config) {
     }
 
     let _ = fs::create_dir_all(&config.save_dir);
-    let out = Command::new(flashshot_path())
-        .arg("-i")
-        .arg(&crop_png)
-        .arg("--silent")
-        .arg("-o")
-        .arg(&config.save_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .output()
-        .await;
+    let program_str = flashshot.to_string_lossy();
+    let crop_str = crop_png.to_string_lossy();
+    let save_dir_str = config.save_dir.to_string_lossy();
+    let out = detached::run(
+        &program_str,
+        &["-i", &crop_str, "--silent", "-o", &save_dir_str],
+        b"",
+    )
+    .await;
 
     let rm_dir = req.session_dir.clone();
     let _ = tokio::task::spawn_blocking(move || cleanup_dir(&rm_dir)).await;
 
     let stdout = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) if o.status.success() => o.stdout,
         Ok(_) => return,
         Err(err) => {
             log::warn!("shot: failed to run flashshot: {err}");
@@ -1651,5 +1671,92 @@ mod tests {
         assert_eq!(g2.len(), 16);
         assert_eq!(g2[0], 0);
         assert_eq!(g2[3], 255);
+    }
+
+    #[tokio::test]
+    async fn take_annotate_drops_ppms_before_editor_and_does_not_wait_for_wl_copy_child() {
+        struct Cleanup {
+            root: PathBuf,
+            bg_pid_file: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(text) = fs::read_to_string(&self.bg_pid_file)
+                    && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("lume-shot-annotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let session_dir = root.join("s-1");
+        let save_dir = root.join("save");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::create_dir_all(&save_dir).unwrap();
+
+        let bg_pid_file = root.join("bg.pid");
+        let state_file = root.join("editor-saw.txt");
+        let _cleanup = Cleanup { root: root.clone(), bg_pid_file: bg_pid_file.clone() };
+
+        // Two monitor PPMs as produced by freeze(): both must vanish once crop.png exists.
+        let ppm_a = session_dir.join("eDP-1.ppm");
+        let ppm_b = session_dir.join("HDMI-A-1.ppm");
+        let rgb = vec![42u8; 4 * 4 * 3];
+        fs::write(&ppm_a, sample_ppm(4, 4, &rgb)).unwrap();
+        fs::write(&ppm_b, sample_ppm(4, 4, &rgb)).unwrap();
+
+        let saved_png = save_dir.join("annotated.png");
+        let mock_flashshot = root.join("flashshot");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ -f '{crop}' ] && [ ! -e '{ppm_a}' ] && [ ! -e '{ppm_b}' ]; then\n\
+                 echo ok > '{state}'\n\
+             else\n\
+                 echo bad > '{state}'\n\
+             fi\n\
+             cp '{crop}' '{saved}'\n\
+             sleep 20 </dev/null &\n\
+             echo $! > '{pid}'\n\
+             echo '{saved}'\n\
+             exit 0\n",
+            crop = session_dir.join("crop.png").display(),
+            ppm_a = ppm_a.display(),
+            ppm_b = ppm_b.display(),
+            state = state_file.display(),
+            saved = saved_png.display(),
+            pid = bg_pid_file.display(),
+        );
+        fs::write(&mock_flashshot, script).unwrap();
+        fs::set_permissions(&mock_flashshot, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = TakeRequest {
+            session_dir: session_dir.clone(),
+            ppm_path: ppm_a,
+            phys: PhysRect { x: 0, y: 0, w: 2, h: 2 },
+            k: 1.0,
+            tag: "region".to_string(),
+        };
+        let cfg = Config { save_dir, preview: false, ..Config::default() };
+
+        tokio::time::timeout(Duration::from_secs(5), take_annotate_with(req, cfg, &mock_flashshot))
+            .await
+            .expect("take_annotate must not block on child left behind by flashshot");
+
+        assert_eq!(
+            fs::read_to_string(&state_file).unwrap().trim(),
+            "ok",
+            "crop.png must exist and all .ppm files must be deleted before flashshot opens"
+        );
+        assert!(!session_dir.exists(), "session_dir must be removed as soon as flashshot exits");
+        let bg_pid = fs::read_to_string(&bg_pid_file).unwrap().trim().to_string();
+        assert!(
+            Path::new(&format!("/proc/{bg_pid}")).exists(),
+            "background wl-copy child ({bg_pid}) must remain alive"
+        );
     }
 }

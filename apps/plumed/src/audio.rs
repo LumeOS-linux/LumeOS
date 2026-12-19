@@ -109,15 +109,13 @@ impl StreamEvents {
 
     async fn line(&mut self) -> Option<String> {
         if self.0.is_none() {
-            let mut child = Command::new("pactl")
-                .arg("subscribe")
+            let mut cmd = Command::new("pactl");
+            cmd.arg("subscribe")
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .ok()?;
+                .stderr(Stdio::null());
+            let mut child = lume_shell_core::tied::spawn(cmd).ok()?;
             let lines = BufReader::new(child.stdout.take()?).lines();
             self.0 = Some((child, lines));
         }
@@ -755,5 +753,88 @@ mod tests {
                 .status();
         }
         assert!(!still_alive, "timed-out child {pid} survived timeout");
+    }
+
+    const STREAM_EVENTS_PARENT_ENV: &str = "PLUMED_TIED_STREAM_EVENTS_PARENT";
+
+    #[test]
+    fn stream_events_parent() {
+        if std::env::var_os(STREAM_EVENTS_PARENT_ENV).is_none() {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut events = StreamEvents::default();
+            let _ = events.line().await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+    }
+
+    #[test]
+    fn stream_events_child_dies_when_parent_is_sigkilled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir()
+            .join(format!("plumed-stream-events-tied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let pid_file = dir.join("pactl.pid");
+        let pactl = bin_dir.join("pactl");
+        let script = format!(
+            "#!/bin/sh\necho $$ >'{}'\necho \"Event 'new' on sink-input #1\"\nexec /bin/sleep 60\n",
+            pid_file.display()
+        );
+        std::fs::write(&pactl, script).unwrap();
+        std::fs::set_permissions(&pactl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "audio::tests::stream_events_parent"])
+            .env(STREAM_EVENTS_PARENT_ENV, "1")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let start = Instant::now();
+        let child_pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+                && pid_alive(pid)
+            {
+                break pid;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = parent.kill();
+                let _ = parent.wait();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("fake pactl did not start in time");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(pid_alive(child_pid), "pactl child must stay alive while parent lives");
+
+        parent.kill().unwrap(); // SIGKILL
+        parent.wait().unwrap();
+
+        let kill_start = Instant::now();
+        while pid_alive(child_pid) && kill_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let still_alive = pid_alive(child_pid);
+        if still_alive {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", &child_pid.to_string()])
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !still_alive,
+            "StreamEvents pactl child {child_pid} survived parent SIGKILL"
+        );
     }
 }
