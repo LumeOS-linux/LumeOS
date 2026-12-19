@@ -18,12 +18,12 @@
 #   One host per line, pipe-separated, comments start with #:
 #     name|ssh_command|remote_base|jobs|pull_release
 #   Example:
-#     magalu|ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 lume-build-magalu|/var/tmp/lume-remote|auto|1
+#     magalu|ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 lume-build|/home/ubuntu/lume|8|1
 #
 # Environment overrides for `magalu` (used when not in hosts.conf):
-#   LUME_MAGALU_SSH   SSH target or full ssh command (default: "ssh -o ConnectTimeout=10 lume-build-magalu")
-#   LUME_MAGALU_BASE  Remote work directory (default: "/var/tmp/lume-remote")
-#   LUME_MAGALU_JOBS  CARGO_BUILD_JOBS value or "auto" (default: "auto")
+#   LUME_MAGALU_SSH   SSH target or full ssh command (default: "lume-build")
+#   LUME_MAGALU_BASE  Remote work directory (default: "/home/ubuntu/lume")
+#   LUME_MAGALU_JOBS  CARGO_BUILD_JOBS value or "auto" (default: "8")
 #
 # Global environment overrides:
 #   LUME_REMOTE_LOCK_DIR   Directory for per-host lock files (default: /tmp)
@@ -98,14 +98,14 @@ resolve_host() {
       return 0
       ;;
     magalu)
-      local ssh_spec="${LUME_MAGALU_SSH:-lume-build-magalu}"
+      local ssh_spec="${LUME_MAGALU_SSH:-lume-build}"
       if [[ "$ssh_spec" == ssh\ * ]]; then
         HOST_RUN_CMD="$ssh_spec"
       else
         HOST_RUN_CMD="ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 -o BatchMode=yes $ssh_spec"
       fi
-      HOST_BASE="${LUME_MAGALU_BASE:-/var/tmp/lume-remote}"
-      HOST_JOBS="${LUME_MAGALU_JOBS:-auto}"
+      HOST_BASE="${LUME_MAGALU_BASE:-/home/ubuntu/lume}"
+      HOST_JOBS="${LUME_MAGALU_JOBS:-8}"
       HOST_PULL=1
       HOST_SOURCE="builtin/env"
       return 0
@@ -252,18 +252,37 @@ export CARGO_TERM_COLOR=never
 export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/lib/pkgconfig
 [ "$REPO" = "lume-comp" ] && export CARGO_PROFILE_RELEASE_LTO=thin
 cd "$HOST_BASE/$REPO-$NAME"
-# Cargo treats different worktrees as the same package in this shared target dir and checks mtime:
-# touch every file whose content differs from the last build here.
+# Todas as frentes dividem esta pasta de build e o Cargo só olha a data do arquivo. O tar traz a data
+# da máquina de origem, que pode ser mais velha que o binário de outra frente. Aqui cada arquivo fica com a
+# data em que o conteúdo atual chegou nesta máquina: igual ao último envio mantém, diferente ganha a de agora.
 mkdir -p "\$CARGO_TARGET_DIR"
-M="\$CARGO_TARGET_DIR/.lume-fontes"
-LC_ALL=C find . -type f -not -path './target/*' -not -name job.sh -not -name files -print0 \
-  | LC_ALL=C sort -z | xargs -0 md5sum > "\$M.novo"
-if [ -f "\$M" ]; then
-  LC_ALL=C comm -13 <(LC_ALL=C sort "\$M") <(LC_ALL=C sort "\$M.novo") | cut -c35- | xargs -r -d '\n' touch -c
-else
-  cut -c35- "\$M.novo" | xargs -r -d '\n' touch -c
-fi
-mv "\$M.novo" "\$M"
+python3 - "\$CARGO_TARGET_DIR/.lume-fontes" <<'PY' || { echo "lume-remote: não consegui datar os arquivos" > "$HOST_BASE/$ID.log"; echo 97 > "$HOST_BASE/$ID.rc"; exit 97; }
+import hashlib, os, sys, time
+m, velho = sys.argv[1], {}
+try:
+    for l in open(m, encoding="utf-8", errors="surrogateescape"):
+        t, h, p = l.rstrip("\n").split(" ", 2)
+        velho[p] = (h, int(t))
+except (OSError, ValueError):
+    velho = {}
+agora, linhas = time.time_ns(), []
+for d, ds, fs in os.walk("."):
+    if d == ".":
+        ds[:] = [x for x in ds if x != "target"]
+    for f in fs:
+        p = os.path.join(d, f)
+        if os.path.islink(p) or p in ("./job.sh", "./files"):
+            continue
+        with open(p, "rb") as a:
+            h = hashlib.md5(a.read()).hexdigest()
+        o = velho.get(p)
+        t = o[1] if o and o[0] == h else agora
+        os.utime(p, ns=(t, t))
+        linhas.append(f"{t} {h} {p}\n")
+with open(m + ".novo", "w", encoding="utf-8", errors="surrogateescape") as a:
+    a.writelines(linhas)
+os.replace(m + ".novo", m)
+PY
 cargo $ARGS > "$HOST_BASE/$ID.log" 2>&1
 echo \$? > "$HOST_BASE/$ID.rc"
 J
