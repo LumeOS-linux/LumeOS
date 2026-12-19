@@ -119,6 +119,8 @@ pub struct Overview {
     hover_win: Option<String>,
     capturer: Option<Option<Capturer>>,
     capturer_starting: bool,
+    /// Whether the overview is currently open (guards late `CapturerReady`).
+    open: bool,
     /// Bumped on every open and close: a capture from before is dropped.
     epoch: u64,
     thumbs: HashMap<String, Thumb>,
@@ -198,6 +200,9 @@ impl Overview {
 
     /// Captures the windows in a box that have none, or one of another size.
     fn capture(&mut self, st: &hypr::State) -> Task<Msg> {
+        if !self.open {
+            return Task::none();
+        }
         let capturer = match &self.capturer {
             Some(Some(c)) => c.clone(),
             Some(None) => return Task::none(),
@@ -322,6 +327,7 @@ impl Surface for Overview {
     }
 
     fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
+        self.open = true;
         self.screen = screen.name.clone();
         self.avail = avail(screen);
         self.inner_w.set(0.0);
@@ -339,6 +345,7 @@ impl Surface for Overview {
     fn on_close(&mut self) {
         // Release all thumbnails immediately; keep the lazy capture handle (asleep
         // at rest with 0% CPU and 0 B SHM) so reopening does not pay thread/socket init.
+        self.open = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.thumbs.clear();
         self.pending.clear();
@@ -373,12 +380,16 @@ impl Surface for Overview {
                     self.picked = Some(ov::cell_id(&grid.cells[to]));
                 }
             }
-            Msg::Tick => return self.capture(&st),
+            Msg::Tick => {
+                if self.open {
+                    return self.capture(&st);
+                }
+            }
             Msg::CapturerReady(cap) => {
                 self.capturer_starting = false;
                 let available = cap.is_some();
                 self.capturer = Some(cap);
-                if available {
+                if available && self.open {
                     return self.capture(&st);
                 }
             }
@@ -916,4 +927,59 @@ fn desk_now() -> Desk {
         Ok(out)
     };
     read().map(|raw| ov::parse_desk(&raw)).unwrap_or_else(|_| ov::parse_desk("null"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_overview_skips_late_capture_and_collects_evict_ids() {
+        let st = hypr::State {
+            monitors: vec![hypr::Monitor {
+                id: 0,
+                name: "DP-1".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                focused: true,
+                ..Default::default()
+            }],
+            clients: vec![hypr::Client {
+                address: "0x1".into(),
+                class: "foot".into(),
+                mapped: true,
+                monitor: 0,
+                workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+                size: [800, 600],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut ov = Overview::default();
+        ov.open = true;
+        ov.screen = "DP-1".into();
+        ov.avail = (1800.0, 960.0);
+
+        // While open, capture starts lazy capturer initialization.
+        let _ = ov.capture(&st);
+        assert!(ov.capturer_starting);
+
+        // Simulate a cached cut before closing.
+        let h = image::Handle::from_rgba(4, 4, vec![0; 64]);
+        let expected_id = h.id();
+        ov.cuts.borrow_mut().insert("0x1".into(), ([0, 0, 4, 4], h));
+
+        // Closing before CapturerReady clears open and queues eviction ids.
+        ov.on_close();
+        assert!(!ov.open);
+        assert_eq!(ov.evict_ids, vec![expected_id]);
+
+        // Late CapturerReady / capture after close must not start any capture.
+        ov.capturer_starting = false;
+        let _ = ov.capture(&st);
+        assert!(!ov.capturer_starting, "closed overview must not restart capture");
+        assert!(ov.pending.is_empty(), "closed overview must not enqueue captures");
+    }
 }
