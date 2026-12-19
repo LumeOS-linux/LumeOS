@@ -2,21 +2,26 @@
 //! macOS-style Launchpad folders:
 //! - Closed 3×3 miniature frosted-glass folder tile on the main grid
 //! - Open centered 4×3 frosted-glass modal with inline folder title editing,
-//!   mini pagination when a folder holds > 12 apps, and drag-out eject.
+//!   mini pagination when a folder holds > 12 apps, and drag-out eject. It
+//!   grows out of the tile and goes back into it ([`crate::stage::FolderStage`]).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::widget::{column, row, stack};
-use cosmic::iced::{Alignment, Border, Color, Length, Padding, Rectangle, Shadow, Vector, mouse};
+use cosmic::iced::widget::{column, row};
+use cosmic::iced::{Alignment, Border, Color, Length, Padding, Rectangle, Shadow, Size, Vector, mouse};
 use cosmic::widget::{self, container, image, mouse_area, svg};
 
 use crate::backend::AppRow;
 use crate::icons::{IconCache, bespoke_svg};
+use crate::motion::FolderMotion;
+use crate::stage::{FolderStage, Plate, StagePaint, StagePiece};
+use crate::tile::{ICON_RADIUS, Role, Tile, TileGeometry};
 use crate::{Look, Message};
 
 /// Number of apps shown per mini-page inside an open folder modal (4×3).
@@ -42,12 +47,18 @@ pub struct OpenFolder {
     pub name_draft: String,
     /// True for synthetic `Categories` view folders (disables rename/eject).
     pub read_only: bool,
-    /// Hovered app index inside the active folder mini-page.
-    pub hovered: Option<usize>,
+    /// Where the card is between the folder's tile and the center.
+    pub motion: Rc<FolderMotion>,
 }
 
 impl OpenFolder {
-    pub fn new(folder_id: String, name: String, apps: Vec<String>, read_only: bool) -> Self {
+    pub fn new(
+        folder_id: String,
+        name: String,
+        apps: Vec<String>,
+        read_only: bool,
+        motion: Rc<FolderMotion>,
+    ) -> Self {
         Self {
             folder_id,
             name_draft: name.clone(),
@@ -56,7 +67,7 @@ impl OpenFolder {
             page: 0,
             editing_name: false,
             read_only,
-            hovered: None,
+            motion,
         }
     }
 
@@ -78,6 +89,41 @@ impl OpenFolder {
         }
         let end = (start + FOLDER_PAGE_CAP).min(self.apps.len());
         &self.apps[start..end]
+    }
+}
+
+/// How a closed folder's tile lays out its 3×3 miniatures.
+#[derive(Debug, Clone, Copy)]
+struct MiniGrid {
+    pad: f32,
+    gap: f32,
+    side: f32,
+}
+
+impl MiniGrid {
+    fn of(icon_sz: f32) -> Self {
+        let pad = (icon_sz * 0.11).round().max(5.0);
+        let gap = (icon_sz * 0.055).round().max(3.0);
+        let inner = (icon_sz - 2.0 * pad - 2.0 * gap).max(12.0);
+        Self { pad, gap, side: (inner / 3.0).floor().max(8.0) }
+    }
+}
+
+/// How many of a folder's apps its closed tile shows.
+pub const MINI_CAP: usize = 9;
+
+/// Where the `n`-th app of a folder is in its closed tile, drawn at `tile`
+/// (`icon_sz` wide at rest). The ones past the ninth wait in the middle.
+pub fn mini_slot(n: usize, icon_sz: f32, tile: Rectangle) -> Rectangle {
+    let grid = MiniGrid::of(icon_sz);
+    let k = tile.width / icon_sz.max(1.0);
+    let (side, step) = (grid.side * k, (grid.side + grid.gap) * k);
+    let (col, row) = if n < MINI_CAP { ((n % 3) as f32 - 1.0, (n / 3) as f32 - 1.0) } else { (0.0, 0.0) };
+    Rectangle {
+        x: tile.center_x() + col * step - side / 2.0,
+        y: tile.center_y() + row * step - side / 2.0,
+        width: side,
+        height: side,
     }
 }
 
@@ -148,16 +194,12 @@ pub fn mini_app_icon<'a>(
 pub fn closed_folder_icon<'a>(
     apps: &'a [String],
     icon_sz: f32,
-    merge_highlight: bool,
     by_id: &'a HashMap<String, AppRow>,
     icons: &'a IconCache,
     look: Look,
 ) -> Element<'a, Message> {
-    let pad = (icon_sz * 0.11).round().max(5.0);
-    let gap = (icon_sz * 0.055).round().max(3.0);
-    let inner = (icon_sz - 2.0 * pad - 2.0 * gap).max(12.0);
-    let mini = (inner / 3.0).floor().max(8.0);
-    let radius = (icon_sz * 0.235).round();
+    let MiniGrid { pad, gap, side: mini } = MiniGrid::of(icon_sz);
+    let radius = (icon_sz * ICON_RADIUS).round();
 
     let mut rows_col = column![].spacing(gap).align_x(Alignment::Center);
     for r in 0..3 {
@@ -174,18 +216,7 @@ pub fn closed_folder_icon<'a>(
         rows_col = rows_col.push(r_row);
     }
 
-    let bg = if merge_highlight {
-        Color { a: (look.folder_tile_bg.a + 0.16).min(0.95), ..look.accent }
-    } else {
-        look.folder_tile_bg
-    };
-    let border_col = if merge_highlight {
-        Color { a: 0.90, ..Color::WHITE }
-    } else {
-        look.folder_tile_edge
-    };
-    let border_w = if merge_highlight { 2.0 } else { 1.0 };
-    let sh = look.icon_shadow;
+    let Plate { fill, edge, shadow } = closed_plate(look);
 
     container(rows_col)
         .width(icon_sz)
@@ -194,27 +225,32 @@ pub fn closed_folder_icon<'a>(
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(bg.into()),
-            border: Border {
-                radius: radius.into(),
-                width: border_w,
-                color: border_col,
-            },
-            shadow: Shadow {
-                color: sh,
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 10.0,
-            },
+            background: Some(fill.into()),
+            border: Border { radius: radius.into(), width: 1.0, color: edge },
+            shadow,
             ..Default::default()
         })))
         .into()
 }
 
+/// The closed tile's glass: what the open card starts as and ends as.
+fn closed_plate(look: Look) -> Plate {
+    Plate {
+        fill: look.folder_tile_bg,
+        edge: look.folder_tile_edge,
+        shadow: Shadow { color: look.icon_shadow, offset: Vector::new(0.0, 4.0), blur_radius: 10.0 },
+    }
+}
+
 /// Renders the centered open 4×3 frosted-glass folder modal overlay.
+/// `tile_icon` is the size of the folder's icon on the grid.
+#[allow(clippy::too_many_arguments)]
 pub fn open_folder_modal<'a>(
     folder: &'a OpenFolder,
     screen_w: f32,
     screen_h: f32,
+    tile_icon: f32,
+    animate: bool,
     by_id: &'a HashMap<String, AppRow>,
     icons: &'a IconCache,
     look: Look,
@@ -280,9 +316,6 @@ pub fn open_folder_modal<'a>(
             if let Some(app_id) = visible.get(slot_idx) {
                 let app = by_id.get(app_id);
                 let label_text = app.map(|a| a.name.as_str()).unwrap_or(app_id.as_str());
-                let hovered = folder.hovered == Some(slot_idx);
-                let hover_bg = if hovered { Some(look.tile_hover) } else { None };
-
                 let icon = mini_app_icon(app, app_id, icon_sz, icons, look);
                 let label = lume_ui::text::callout(label_text)
                     .class(cosmic::style::Text::Color(look.fg))
@@ -290,42 +323,23 @@ pub fn open_folder_modal<'a>(
                     .wrapping(Wrapping::WordOrGlyph)
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
                     .width(Length::Fixed((cell_w - 10.0).max(40.0)));
-
-                let tile = container(
-                    column![icon, label]
-                        .spacing(7.0)
-                        .align_x(Alignment::Center),
+                let in_folder = (!folder.read_only).then(|| folder.folder_id.clone());
+                let tile = Tile::new(
+                    icon,
+                    label,
+                    TileGeometry { cell: Size::new(cell_w, cell_h), inset: 0.0, radius: 16.0, gap: 7.0 },
+                    look.tile_paint(true),
+                    Message::FolderTilePress { folder_id: folder.folder_id.clone(), app_id: app_id.clone() },
+                    Message::OpenAppContextMenu { app_id: app_id.clone(), in_folder },
                 )
-                .width(cell_w)
-                .height(cell_h)
-                .padding([8.0, 4.0])
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: hover_bg.map(Into::into),
-                    border: Border { radius: 16.0.into(), ..Default::default() },
-                    ..Default::default()
-                })));
+                .animate(animate)
+                .role(Role::Inside {
+                    motion: Rc::clone(&folder.motion),
+                    index: folder.page * FOLDER_PAGE_CAP + slot_idx,
+                    tile_icon,
+                });
 
-                let id_for_press = app_id.clone();
-                let id_for_right = app_id.clone();
-                let folder_id_for_right = folder.folder_id.clone();
-                let read_only = folder.read_only;
-
-                let interactive = mouse_area(tile)
-                    .interaction(mouse::Interaction::Pointer)
-                    .on_enter(Message::FolderHover(Some(slot_idx)))
-                    .on_exit(Message::FolderHoverExit(slot_idx))
-                    .on_press(Message::FolderTilePress {
-                        folder_id: folder.folder_id.clone(),
-                        app_id: id_for_press,
-                    })
-                    .on_right_press(Message::OpenAppContextMenu {
-                        app_id: id_for_right,
-                        in_folder: if read_only { None } else { Some(folder_id_for_right) },
-                    });
-
-                r_row = r_row.push(interactive);
+                r_row = r_row.push(tile);
             } else {
                 r_row = r_row.push(widget::Space::new().width(cell_w).height(cell_h));
             }
@@ -372,70 +386,68 @@ pub fn open_folder_modal<'a>(
         widget::Space::new().height(12.0).into()
     };
 
-    let card_bg = look.folder_modal_bg;
-    let card_edge = look.folder_modal_edge;
-    let card_shadow = look.modal_shadow;
-
-    let card = mouse_area(
-        container(
-            column![
-                container(title_el)
-                    .width(Length::Fill)
-                    .padding(Padding { top: 20.0, right: 20.0, bottom: 8.0, left: 20.0 })
-                    .align_x(Alignment::Center),
-                container(rows_col)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding([0.0, pad_x])
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-                dots,
-                widget::Space::new().height(10.0),
-            ]
-            .align_x(Alignment::Center),
-        )
-        .width(modal_w)
-        .height(modal_h)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(card_bg.into()),
-            border: Border { radius: 30.0.into(), width: 1.0, color: card_edge },
-            shadow: Shadow { color: card_shadow, offset: Vector::new(0.0, 22.0), blur_radius: 48.0 },
-            ..Default::default()
-        }))),
+    // The title and the dots keep their size and fade in with the card; the
+    // glass itself and the veil are the stage's.
+    let piece = |content: Element<'a, Message>| StagePiece::new(content, Rc::clone(&folder.motion));
+    let content = container(
+        column![
+            container(piece(title_el))
+                .width(Length::Fill)
+                .padding(Padding { top: 20.0, right: 20.0, bottom: 8.0, left: 20.0 })
+                .align_x(Alignment::Center),
+            container(rows_col)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([0.0, pad_x])
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            piece(dots),
+            widget::Space::new().height(10.0),
+        ]
+        .align_x(Alignment::Center),
     )
-    .on_press(Message::Nop)
-    .on_scroll(Message::FolderScroll);
+    .width(modal_w)
+    .height(modal_h);
 
-    let backdrop_color = if look.dark {
-        Color::from_rgba(0.0, 0.0, 0.0, 0.36)
-    } else {
-        Color::from_rgba(0.04, 0.06, 0.10, 0.22)
+    let paint = StagePaint {
+        veil: if look.dark {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.36)
+        } else {
+            Color::from_rgba(0.04, 0.06, 0.10, 0.22)
+        },
+        tile: closed_plate(look),
+        card: Plate {
+            fill: look.folder_modal_bg,
+            edge: look.folder_modal_edge,
+            shadow: Shadow { color: look.modal_shadow, offset: Vector::new(0.0, 22.0), blur_radius: 48.0 },
+        },
+        card_radius: 30.0,
     };
-
-    let backdrop = mouse_area(
-        container(widget::Space::new())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(backdrop_color.into()),
-                ..Default::default()
-            }))),
-    )
-    .on_press(Message::CloseFolder);
-
-    let centered = container(card)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-
-    stack![backdrop, centered]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    FolderStage::new(content, Rc::clone(&folder.motion), bounds, paint).into()
 }
 
 /// Helper returning the dwell duration for folder drag-out ejection.
 pub const fn eject_dwell() -> Duration {
     Duration::from_millis(FOLDER_EJECT_DWELL_MS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_miniatures_sit_where_the_tile_draws_them() {
+        let tile = Rectangle { x: 200.0, y: 100.0, width: 85.0, height: 85.0 };
+        let grid = MiniGrid::of(85.0);
+        let start = (85.0 - 3.0 * grid.side - 2.0 * grid.gap) / 2.0;
+        let first = mini_slot(0, 85.0, tile);
+        assert!((first.x - (200.0 + start)).abs() < 1e-3 && (first.y - (100.0 + start)).abs() < 1e-3);
+        assert_eq!(first.width, grid.side);
+        let last = mini_slot(8, 85.0, tile);
+        assert!((last.x + last.width + start - 285.0).abs() < 1e-3);
+        assert_eq!(mini_slot(4, 85.0, tile), mini_slot(11, 85.0, tile), "the hidden ones wait in the middle");
+        // A hovered (bigger) tile holds them bigger.
+        let lit = Rectangle { x: 198.5, y: 98.5, width: 88.0, height: 88.0 };
+        assert!(mini_slot(0, 85.0, lit).width > grid.side);
+    }
 }
