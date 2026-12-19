@@ -284,6 +284,19 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
         &self.parser
     }
 
+    /// Total text bytes stored in the undo/redo command history.
+    pub fn undo_history_bytes(&self) -> usize {
+        self.commands
+            .iter()
+            .map(|item| match item {
+                cosmic_undo_2::CommandItem::Command(change) => {
+                    change.items.iter().map(|c| c.text.len()).sum()
+                }
+                cosmic_undo_2::CommandItem::Undo(_) => 0,
+            })
+            .sum()
+    }
+
     /// Redo a change
     pub fn redo(&mut self) {
         log::debug!("Redo");

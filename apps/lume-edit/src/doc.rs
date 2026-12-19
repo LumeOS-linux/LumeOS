@@ -267,4 +267,122 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn reload_pushes_only_changed_middle_and_undoes_redoes_grow_and_shrink() {
+        cosmic_edit::init();
+        let config = Config::default();
+
+        // Build a ~100 KB base file (2000 lines of 50 bytes each).
+        let mut base_lines: Vec<String> = (0..2000)
+            .map(|i| format!("line-{i:04}-0123456789abcdefghijklmnopqrstuvwxyz\n"))
+            .collect();
+        let base_text: String = base_lines.concat();
+        let base_len = base_text.len();
+        assert!(base_len >= 90_000);
+
+        let (dir, path) = temp_file("reload-diff", &base_text);
+        let mut doc = Doc::open(&config, path.clone());
+        let mut versions = vec![base_text];
+
+        let mut apply_version = |doc: &mut Doc, lines: &[String]| {
+            let next: String = lines.concat();
+            std::fs::write(&path, &next).unwrap();
+            doc.reload();
+            doc.refresh();
+            assert_eq!(doc.text(), next);
+            assert!(!doc.dirty);
+            versions.push(next);
+        };
+
+        // 1-5: growing tail (appended log lines)
+        for step in 0..5 {
+            base_lines.push(format!("appended-log-entry-{step}\n"));
+            apply_version(&mut doc, &base_lines);
+        }
+        // 6: prepend at start
+        base_lines.insert(0, "header-line-added\n".to_string());
+        apply_version(&mut doc, &base_lines);
+        // 7: insert in middle with multi-byte UTF-8
+        base_lines.insert(1000, "meio-ação-🚀\n".to_string());
+        apply_version(&mut doc, &base_lines);
+        // 8: replace 2 lines in the middle with 1 shorter line
+        base_lines.splice(1000..1002, ["replaced-middle\n".to_string()]);
+        apply_version(&mut doc, &base_lines);
+        // 9: shrink from the end (truncate 4 lines)
+        let new_len = base_lines.len() - 4;
+        base_lines.truncate(new_len);
+        apply_version(&mut doc, &base_lines);
+        // 10: shrink from the start (remove 2 lines)
+        base_lines.drain(0..2);
+        apply_version(&mut doc, &base_lines);
+        // 11: edit only the last line
+        *base_lines.last_mut().unwrap() = "tail-edited-final\n".to_string();
+        apply_version(&mut doc, &base_lines);
+        // 12: insert an interior blank line and switch one line to CRLF
+        base_lines.insert(500, "\n".to_string());
+        base_lines[501] = "crlf-line\r\n".to_string();
+        apply_version(&mut doc, &base_lines);
+        // 13: remove the interior blank line and restore LF
+        base_lines.remove(500);
+        base_lines[500] = "lf-line\n".to_string();
+        apply_version(&mut doc, &base_lines);
+
+        // Without middle-only diffing, 13 reloads of a ~100 KB file would push
+        // ~2.6 MB into the undo stack; with diffing, it stays well under 4 KB.
+        let history_bytes = doc.tab.editor.lock().unwrap().undo_history_bytes();
+        assert!(
+            history_bytes < 4_096,
+            "expected small diff-only undo history, got {history_bytes} bytes (file size {base_len})"
+        );
+
+        // Undo every reload back to the original version.
+        for expected in versions.iter().rev().skip(1) {
+            doc.tab.editor.lock().unwrap().undo();
+            doc.refresh();
+            assert_eq!(doc.text(), *expected);
+            assert!(doc.dirty, "every undone reload must remain dirty vs disk");
+        }
+
+        // Redo every reload back to the latest version on disk.
+        let last_idx = versions.len() - 1;
+        for (i, expected) in versions.iter().enumerate().skip(1) {
+            doc.tab.editor.lock().unwrap().redo();
+            doc.refresh();
+            assert_eq!(doc.text(), *expected);
+            assert_eq!(doc.dirty, i != last_idx);
+        }
+
+        // Also test shrinking all the way to empty and growing back from empty.
+        let non_empty_before_clear = doc.text();
+        std::fs::write(&path, "").unwrap();
+        doc.reload();
+        doc.refresh();
+        assert_eq!(doc.text(), "");
+        assert!(!doc.dirty);
+
+        std::fs::write(&path, "reborn\nline2\n").unwrap();
+        doc.reload();
+        doc.refresh();
+        assert_eq!(doc.text(), "reborn\nline2\n");
+        assert!(!doc.dirty);
+
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert_eq!(doc.text(), "");
+        assert!(doc.dirty);
+
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert_eq!(doc.text(), non_empty_before_clear);
+        assert!(doc.dirty);
+
+        doc.tab.editor.lock().unwrap().redo();
+        doc.tab.editor.lock().unwrap().redo();
+        doc.refresh();
+        assert_eq!(doc.text(), "reborn\nline2\n");
+        assert!(!doc.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -2,7 +2,10 @@
 
 use cosmic::{iced::advanced::graphics::text::font_system, widget::icon};
 use cosmic_files::mime_icon::{FALLBACK_MIME_ICON, mime_for_path, mime_icon};
-use cosmic_text::{Attrs, Buffer, Cursor, Edit, Selection, Shaping, SyntaxEditor, ViEditor, Wrap};
+use cosmic_text::{
+    Attrs, Buffer, Cursor, Edit, LineEnding, LineIter, Selection, Shaping, SyntaxEditor, ViEditor,
+    Wrap,
+};
 use regex::Regex;
 use std::{
     fs,
@@ -167,33 +170,24 @@ impl EditorTab {
                 Ok(file_content) => {
                     log::info!("reloaded {:?}", path);
 
-                    //TODO: compare using line iterator to prevent allocations
-                    if file_content == editor_text(&editor) {
+                    let shown = shown_text(&file_content);
+                    let Some((del_start, del_end, insert_text)) =
+                        editor.with_buffer(|buffer| diff_reload(buffer, shown))
+                    else {
                         log::info!("text not changed");
                         editor.save_point();
                         return;
-                    }
+                    };
 
-                    // Store the entire operation as a single change for undo
+                    // Store only the changed middle as a single change for undo
                     editor.start_change();
 
-                    // Grab everything in the buffer
-                    let cursor_start: Cursor = cosmic_text::Cursor::new(0, 0);
-                    let cursor_end = editor.with_buffer(|buffer| {
-                        let last_line = buffer.lines.len().saturating_sub(1);
-                        cosmic_text::Cursor::new(
-                            last_line,
-                            buffer
-                                .lines
-                                .get(last_line)
-                                .map(|line| line.text().len())
-                                .unwrap_or(0),
-                        )
-                    });
-
-                    // Replace everything in the buffer with the content from disk
-                    editor.delete_range(cursor_start, cursor_end);
-                    editor.insert_at(cursor_start, shown_text(&file_content), None);
+                    if del_start != del_end {
+                        editor.delete_range(del_start, del_end);
+                    }
+                    if !insert_text.is_empty() {
+                        editor.insert_at(del_start, &insert_text, None);
+                    }
 
                     // Adjust cursor to closest position
                     let mut cursor = editor.cursor();
@@ -500,4 +494,107 @@ fn title_with_parent(path: &std::path::Path, file_name: &str) -> String {
         Some(parent) => [parent, "/", file_name].concat(),
         None => file_name.to_string(),
     }
+}
+
+fn parse_lines(text: &str) -> Vec<(&str, LineEnding)> {
+    let mut lines: Vec<(&str, LineEnding)> = LineIter::new(text)
+        .map(|(range, ending)| (&text[range], ending))
+        .collect();
+    if lines
+        .last()
+        .map_or(LineEnding::default(), |&(_, ending)| ending)
+        != LineEnding::None
+    {
+        lines.push(("", LineEnding::None));
+    }
+    lines
+}
+
+fn concat_lines(lines: &[(&str, LineEnding)]) -> String {
+    let cap: usize = lines
+        .iter()
+        .map(|(text, ending)| text.len() + ending.as_str().len())
+        .sum();
+    let mut out = String::with_capacity(cap);
+    for &(text, ending) in lines {
+        out.push_str(text);
+        out.push_str(ending.as_str());
+    }
+    out
+}
+
+/// Computes the minimal `(delete_start, delete_end, insert_text)` edit that
+/// turns `buffer` into `new_text` by skipping identical leading and trailing
+/// lines. Returns `None` when the buffer already matches `new_text`.
+fn diff_reload(buffer: &Buffer, new_text: &str) -> Option<(Cursor, Cursor, String)> {
+    let old = &buffer.lines;
+    let new = parse_lines(new_text);
+    let old_len = old.len();
+    let new_len = new.len();
+
+    if old_len == 0 {
+        return Some((Cursor::new(0, 0), Cursor::new(0, 0), new_text.to_string()));
+    }
+
+    let mut prefix = 0;
+    while prefix < old_len
+        && prefix < new_len
+        && old[prefix].text() == new[prefix].0
+        && old[prefix].ending() == new[prefix].1
+    {
+        prefix += 1;
+    }
+    if prefix == old_len && prefix == new_len {
+        return None;
+    }
+
+    let max_suffix = (old_len - prefix).min(new_len - prefix);
+    let mut suffix = 0;
+    while suffix < max_suffix {
+        let oi = old_len - 1 - suffix;
+        let ni = new_len - 1 - suffix;
+        if old[oi].text() == new[ni].0 && old[oi].ending() == new[ni].1 {
+            suffix += 1;
+        } else {
+            break;
+        }
+    }
+
+    let old_end = old_len - suffix;
+    let new_end = new_len - suffix;
+
+    if suffix > 0 {
+        // Every changed line lies strictly before `old[old_end] == new[new_end]`,
+        // so both deleted and inserted slices end with a line terminator.
+        let start = Cursor::new(prefix, 0);
+        let end = Cursor::new(old_end, 0);
+        let insert = concat_lines(&new[prefix..new_end]);
+        return Some((start, end, insert));
+    }
+
+    if prefix == old_len || prefix == new_len {
+        prefix = prefix.saturating_sub(1);
+    }
+
+    // Pure append at the end (e.g. a growing log): `old[prefix]` is the final
+    // line and its text still matches `new[prefix]`.
+    if prefix + 1 == old_len && old[prefix].text() == new[prefix].0 {
+        let start = Cursor::new(prefix, old[prefix].text().len());
+        let mut insert = String::from(new[prefix].1.as_str());
+        insert.push_str(&concat_lines(&new[prefix + 1..new_len]));
+        return Some((start, start, insert));
+    }
+
+    // Pure truncation at the end: `new[prefix]` is the new final line and its
+    // text matches `old[prefix]`.
+    if prefix + 1 == new_len && old[prefix].text() == new[prefix].0 {
+        let start = Cursor::new(prefix, old[prefix].text().len());
+        let end = Cursor::new(old_len - 1, old[old_len - 1].text().len());
+        return Some((start, end, String::new()));
+    }
+
+    let start = Cursor::new(prefix, 0);
+    let end = Cursor::new(old_len - 1, old[old_len - 1].text().len());
+    let insert = concat_lines(&new[prefix..new_len]);
+    Some((start, end, insert))
 }
