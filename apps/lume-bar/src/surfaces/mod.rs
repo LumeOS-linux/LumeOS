@@ -983,6 +983,8 @@ const SCRIM_GRACE: Duration = Duration::from_millis(2000);
 
 /// Sentinel target name in [`Reach::Only`] representing the topbar window.
 const BAR_TARGET: &str = "bar";
+/// Sentinel target name in [`Reach::Only`] representing click-outside scrim windows.
+const SCRIM_TARGET: &str = "scrim";
 
 /// Services whose updates change what the topbar window draws.
 fn bar_reads_service(changed: &str) -> bool {
@@ -1076,6 +1078,9 @@ impl Registry {
         }
         for (_, o) in OVERLAY_NAMES.iter().zip(self.overlays.slots()).filter(|(n, _)| names.contains(n)) {
             ids.extend(o.windows().iter().map(|w| w.id));
+        }
+        if names.contains(&SCRIM_TARGET) {
+            ids.extend(self.scrims.iter().map(|s| s.id));
         }
         // The bar's pill shows what the island knows, and the topbar itself
         // shows services marked with `BAR_TARGET`.
@@ -1207,8 +1212,12 @@ impl Registry {
             }
             Event::Msg(msg) => {
                 let (name, task, fx) = self.dispatch(msg, shared);
-                if !fx.close && !fx.open {
-                    self.reach = Reach::Only(vec![name]);
+                if !fx.open {
+                    self.reach = if fx.close {
+                        Reach::Only(vec![name, SCRIM_TARGET, BAR_TARGET])
+                    } else {
+                        Reach::Only(vec![name])
+                    };
                 }
                 let close = match (fx.close, fx.snap) {
                     (true, true) => self.snap_close(name),
@@ -1243,6 +1252,7 @@ impl Registry {
             }
             Event::Placed(gen_id, name, seg, bar, under) => {
                 if gen_id != self.place_gen {
+                    self.reach = Reach::Nothing;
                     return Task::none();
                 }
                 self.open(name, seg, bar, under, shared, env)
@@ -1343,27 +1353,39 @@ impl Registry {
                 return self.close_all();
             }
             Request::Close(n) => {
+                let n = norm(n);
                 self.place_gen = self.place_gen.wrapping_add(1);
-                return self.close(norm(n));
+                self.reach = Reach::Only(vec![n, SCRIM_TARGET, BAR_TARGET]);
+                return self.close(n);
             }
             Request::Toggle(n, _) if self.is_open(norm(n)) => {
+                let n = norm(n);
                 self.place_gen = self.place_gen.wrapping_add(1);
-                if norm(n) == "island" {
-                    // Back into its pill, as with a click outside.
+                if n == "island" {
+                    // Back into its pill, as with a click outside: no state
+                    // changes here; `Msg::Close` drives the morph and reach.
+                    self.reach = Reach::Nothing;
                     let close = Event::Msg(SurfaceMsg::island(island::Msg::Close));
                     return Task::done(cosmic::Action::App(Message::Surfaces(close)));
                 }
-                return self.close(norm(n));
+                self.reach = Reach::Only(vec![n, SCRIM_TARGET, BAR_TARGET]);
+                return self.close(n);
             }
-            Request::Open(n, _) if self.is_open(norm(n)) => return Task::none(),
+            Request::Open(n, _) if self.is_open(norm(n)) => {
+                self.reach = Reach::Nothing;
+                return Task::none();
+            }
             Request::Toggle(n, w) | Request::Open(n, w) => (norm(n), w),
         };
         if let Some(piece) = self.slot(name).and_then(|s| s.piece()).filter(|p| !self.pieces.owns(p)) {
             log::info!("lume-bar: {name} is the QML shell's (piece {piece} is not in settings.json rust_owns)");
+            self.reach = Reach::Nothing;
             return Task::none();
         }
         // Measured first: where the widget is, and the panel's width, strictly
         // scoped to the bar's own window so open popups cannot corrupt bounds.
+        // No window changed yet; `Event::Placed` handles the open.
+        self.reach = Reach::Nothing;
         self.place_gen = self.place_gen.wrapping_add(1);
         let gen_id = self.place_gen;
         let widget = if name == "island" && widget.is_none() {
