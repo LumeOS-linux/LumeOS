@@ -11,7 +11,8 @@
 //!   bus (this machine's logind ignores the lid, a drop-in; UPower reports
 //!   it anyway);
 //! - the outputs: Hyprland's socket2 (`monitoradded`, `monitorremoved`),
-//!   then `j/monitors all` on its request socket once per burst;
+//!   then `j/monitors all` on its request socket once per burst; on
+//!   `lume-comp`, its live state, when the outputs in it changed;
 //! - settings.json `turn_off_internal_on_lid` (inotify on its folder);
 //! - the Settings app's "the user set the panel by hand" (`OVERRIDE_FLAG`).
 //!
@@ -31,6 +32,7 @@ use std::time::Duration;
 
 use lume_settings_core::store::{self, Store};
 use lume_settings_core::watch as file_watch;
+use lume_wm::{WmOutput, WmState};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::{mpsc, watch};
@@ -363,8 +365,34 @@ async fn follow_lid(tx: &mpsc::UnboundedSender<Input>) -> zbus::Result<()> {
     }
 }
 
+/// Outputs coming, going or being set up anew, from `lume-comp`'s live state.
+async fn watch_wm_outputs(tx: mpsc::UnboundedSender<Input>, mut wm: watch::Receiver<WmState>) {
+    let mut last: Option<Vec<WmOutput>> = None;
+    loop {
+        let outputs = layout(&wm.borrow_and_update().outputs);
+        if last.as_ref() != Some(&outputs) {
+            last = Some(outputs);
+            if tx.send(Input::Outputs).is_err() {
+                return;
+            }
+        }
+        if wm.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The outputs without what moves as they are used: the focus and the desktop
+/// each one shows.
+fn layout(outputs: &[WmOutput]) -> Vec<WmOutput> {
+    outputs.iter().map(|o| WmOutput { focused: false, active_workspace: 0, ..o.clone() }).collect()
+}
+
 /// Outputs coming and going on Hyprland's socket2. Reconnects.
 async fn watch_outputs(tx: mpsc::UnboundedSender<Input>) {
+    if crate::hypr::is_lume_comp() {
+        return watch_wm_outputs(tx, crate::hypr::wm_states()).await;
+    }
     loop {
         if tx.send(Input::Outputs).is_err() {
             return;
@@ -413,6 +441,29 @@ mod tests {
 
     fn names_off(specs: &[Spec]) -> Vec<(String, bool, Option<String>)> {
         specs.iter().map(|s| (s.name.clone(), s.disabled, s.mirror.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn lume_comp_outputs_count_only_when_their_layout_changes() {
+        let out = |name: &str, x: i32| WmOutput { name: name.into(), x, width: 1920, height: 1080, ..Default::default() };
+        let mut state = WmState { outputs: vec![out("eDP-1", 0)], ..Default::default() };
+        let (wm_tx, wm_rx) = watch::channel(state.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(watch_wm_outputs(tx, wm_rx));
+        assert!(matches!(rx.recv().await, Some(Input::Outputs)), "the outputs there are to begin with");
+        // Focus and desktops move all day long.
+        state.outputs[0].focused = true;
+        state.outputs[0].active_workspace = 7;
+        wm_tx.send_replace(state.clone());
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv()).await.is_err());
+        state.outputs.push(out("HDMI-A-1", 1920));
+        wm_tx.send_replace(state.clone());
+        assert!(matches!(rx.recv().await, Some(Input::Outputs)));
+        state.outputs[1].x = 0;
+        wm_tx.send_replace(state);
+        assert!(matches!(rx.recv().await, Some(Input::Outputs)));
+        drop(wm_tx);
+        assert!(rx.recv().await.is_none(), "ends with the subscription");
     }
 
     #[test]

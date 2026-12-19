@@ -6,6 +6,7 @@
 //! No hyprctl processes: both sockets are read directly.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use lume_wm::{CompositorKind, WmAction, WmState};
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 pub fn is_lume_comp() -> bool {
     lume_wm::detect_compositor() == CompositorKind::LumeComp
@@ -859,32 +861,143 @@ async fn read_state() -> std::io::Result<State> {
     })
 }
 
+/// `lume-comp`'s live state, one subscription for the whole process: every
+/// service reading it shares the same socket and the same decoded messages.
+pub(crate) fn wm_states() -> watch::Receiver<WmState> {
+    static SHARED: Mutex<Option<watch::Receiver<WmState>>> = Mutex::new(None);
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    // An error means its task is gone (with the runtime that had it).
+    if let Some(rx) = shared.as_ref().filter(|rx| rx.has_changed().is_ok()) {
+        return rx.clone();
+    }
+    let rx = lume_wm::lume_comp::subscribe();
+    *shared = Some(rx.clone());
+    rx
+}
+
+/// How a state differs from the one on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    None,
+    /// Only where windows are, how big, or what they are titled.
+    Quiet,
+    Now,
+}
+
+/// `lume-comp` sends its state once per frame while a window is dragged or
+/// resized, and for every title a terminal's spinner sets. Each state
+/// published redraws every window of the bar, which shows neither at rest (the
+/// overview, previews and switcher read them when open).
+fn change(shown: &State, next: &State) -> Change {
+    if shown == next {
+        return Change::None;
+    }
+    let State { monitors, workspaces, specials, clients, active, homes } = next;
+    let same_but_clients = *monitors == shown.monitors
+        && *workspaces == shown.workspaces
+        && *specials == shown.specials
+        && *active == shown.active
+        && *homes == shown.homes
+        && clients.len() == shown.clients.len();
+    if same_but_clients && clients.iter().zip(&shown.clients).all(|(a, b)| same_but_place(a, b)) {
+        Change::Quiet
+    } else {
+        Change::Now
+    }
+}
+
+fn same_but_place(a: &Client, b: &Client) -> bool {
+    let Client {
+        address,
+        class,
+        title,
+        workspace,
+        at: _,
+        size: _,
+        floating,
+        pinned,
+        monitor,
+        mapped,
+        hidden,
+        focus_history_id,
+    } = a;
+    *address == b.address
+        && *class == b.class
+        // A window without a class goes by its title in the bar.
+        && (!class.trim().is_empty() || *title == b.title)
+        && *workspace == b.workspace
+        && *floating == b.floating
+        && *pinned == b.pinned
+        && *monitor == b.monitor
+        && *mapped == b.mapped
+        && *hidden == b.hidden
+        && *focus_history_id == b.focus_history_id
+}
+
+/// A quiet change is published once no other came for this long...
+const QUIET: Duration = Duration::from_millis(150);
+/// ...or this long after the first one held back.
+const QUIET_MAX: Duration = Duration::from_secs(2);
+
+struct Held {
+    state: State,
+    since: Instant,
+    last: Instant,
+}
+
+impl Held {
+    fn due(&self) -> Instant {
+        (self.last + QUIET).min(self.since + QUIET_MAX)
+    }
+}
+
+async fn follow_lume_comp(tx: watch::Sender<State>, mut wm: watch::Receiver<WmState>) {
+    let mut held: Option<Held> = None;
+    let mut first = true;
+    loop {
+        if !std::mem::take(&mut first) {
+            let due = held.as_ref().map(Held::due);
+            tokio::select! {
+                () = tx.closed() => return,
+                res = wm.changed() => if res.is_err() { return },
+                () = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
+                    if let Some(h) = held.take() {
+                        publish(&tx, h.state);
+                    }
+                    continue;
+                }
+            }
+        }
+        let next = {
+            let wm = wm.borrow_and_update();
+            if wm.compositor.is_empty() && wm.outputs.is_empty() {
+                // Nothing heard from the compositor yet.
+                continue;
+            }
+            state_from_wm(&wm)
+        };
+        let change = change(&tx.borrow(), &next);
+        match change {
+            Change::None => held = None,
+            Change::Now => {
+                held = None;
+                publish(&tx, next);
+            }
+            Change::Quiet => {
+                let now = Instant::now();
+                let since = held.as_ref().map_or(now, |h| h.since);
+                held = Some(Held { state: next, since, last: now });
+            }
+        }
+    }
+}
+
 /// Starts the watcher: the state now, then again after every burst of
 /// events (coalesced over 12 ms). Reconnects when the compositor goes away.
 pub fn spawn() -> watch::Receiver<State> {
     if is_lume_comp() {
         let (tx, rx) = watch::channel(State::default());
-        let mut wm_rx = lume_wm::lume_comp::subscribe();
-        tokio::spawn(async move {
-            {
-                let initial = wm_rx.borrow().clone();
-                if !initial.compositor.is_empty() || !initial.outputs.is_empty() {
-                    publish(&tx, state_from_wm(&initial));
-                }
-            }
-            loop {
-                tokio::select! {
-                    _ = tx.closed() => break,
-                    res = wm_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                        let wm = wm_rx.borrow_and_update().clone();
-                        publish(&tx, state_from_wm(&wm));
-                    }
-                }
-            }
-        });
+        tokio::spawn(follow_lume_comp(tx, wm_states()));
         return rx;
     }
 
@@ -1118,5 +1231,77 @@ mod null_id_tests {
         assert_eq!(normalize_lume_comp_id("0X42"), "42");
         assert_eq!(normalize_lume_comp_id("0x0"), "");
         assert_eq!(normalize_lume_comp_id("  "), "");
+    }
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::*;
+
+    fn wm(windows: &[(&str, &str, &str, i32)]) -> WmState {
+        WmState {
+            compositor: "lume-comp".into(),
+            outputs: vec![lume_wm::WmOutput { id: 1, name: "eDP-1".into(), focused: true, ..Default::default() }],
+            windows: windows
+                .iter()
+                .map(|&(id, app_id, title, x)| lume_wm::WmWindow {
+                    id: id.into(),
+                    app_id: app_id.into(),
+                    title: title.into(),
+                    workspace_id: 1,
+                    output: "eDP-1".into(),
+                    x,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_places_and_titles_are_quiet() {
+        let shown = state_from_wm(&wm(&[("win-1", "kitty", "a", 0), ("win-2", "", "b", 0)]));
+        let to = |windows: &[(&str, &str, &str, i32)]| change(&shown, &state_from_wm(&wm(windows)));
+        assert_eq!(to(&[("win-1", "kitty", "a", 0), ("win-2", "", "b", 0)]), Change::None);
+        assert_eq!(to(&[("win-1", "kitty", "a", 9), ("win-2", "", "b", 0)]), Change::Quiet);
+        assert_eq!(to(&[("win-1", "kitty", "z", 0), ("win-2", "", "b", 5)]), Change::Quiet);
+        // The title stands in for the name of a window without a class.
+        assert_eq!(to(&[("win-1", "kitty", "a", 0), ("win-2", "", "z", 0)]), Change::Now);
+        assert_eq!(to(&[("win-1", "kitty", "a", 9)]), Change::Now);
+        let mut focused = wm(&[("win-1", "kitty", "a", 0), ("win-2", "", "b", 0)]);
+        focused.focused_window = Some("win-2".into());
+        assert_eq!(change(&shown, &state_from_wm(&focused)), Change::Now);
+        focused.focused_window = None;
+        focused.windows[1].minimized = true;
+        assert_eq!(change(&shown, &state_from_wm(&focused)), Change::Now);
+    }
+
+    #[test]
+    fn a_held_change_waits_for_quiet_but_not_for_ever() {
+        let start = Instant::now();
+        let mut held = Held { state: State::default(), since: start, last: start };
+        assert_eq!(held.due(), start + QUIET);
+        held.last = start + Duration::from_secs(1);
+        assert_eq!(held.due(), start + Duration::from_secs(1) + QUIET);
+        held.last = start + QUIET_MAX;
+        assert_eq!(held.due(), start + QUIET_MAX);
+    }
+
+    #[tokio::test]
+    async fn a_held_change_arrives_alone_or_with_the_next_real_one() {
+        let (wm_tx, wm_rx) = watch::channel(WmState::default());
+        let (tx, mut rx) = watch::channel(State::default());
+        tokio::spawn(follow_lume_comp(tx, wm_rx));
+        let shown = async |rx: &mut watch::Receiver<State>| {
+            tokio::time::timeout(Duration::from_secs(5), rx.changed()).await.expect("published").expect("running");
+            rx.borrow_and_update().clients.iter().map(|c| c.at[0]).collect::<Vec<_>>()
+        };
+        wm_tx.send_replace(wm(&[("win-1", "kitty", "a", 0)]));
+        assert_eq!(shown(&mut rx).await, [0]);
+        wm_tx.send_replace(wm(&[("win-1", "kitty", "a", 40)]));
+        assert_eq!(shown(&mut rx).await, [40]);
+        wm_tx.send_replace(wm(&[("win-1", "kitty", "a", 80)]));
+        wm_tx.send_replace(wm(&[("win-1", "kitty", "a", 80), ("win-2", "firefox", "b", 5)]));
+        assert_eq!(shown(&mut rx).await, [80, 5]);
     }
 }
