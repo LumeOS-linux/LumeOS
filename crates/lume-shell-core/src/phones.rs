@@ -15,7 +15,6 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::hypr::publish;
 use crate::shell;
 
 /// Which Android device a call addresses.
@@ -215,6 +214,24 @@ impl Phone {
         }
     }
 
+    /// This state without what only the device's own page shows, and which
+    /// differs on every read: see [`mutate_and_publish`].
+    fn at_rest(&self) -> Phone {
+        Phone {
+            in_flight: false,
+            updated_at: 0,
+            temperature: -1.0,
+            rssi: 0,
+            cell_level: -1,
+            cell_type: String::new(),
+            tailscale: self
+                .tailscale
+                .as_ref()
+                .map(|t| Tailscale { cur_addr: String::new(), last_seen: String::new(), ..t.clone() }),
+            ..self.clone()
+        }
+    }
+
     pub fn can_send(&self) -> bool {
         self.enabled
             && (self.reachable || (self.taildrop && self.tailscale.as_ref().is_some_and(|t| t.online)))
@@ -263,7 +280,15 @@ struct Bus {
     tablet_rx: Mutex<Option<mpsc::UnboundedReceiver<DevCmd>>>,
     state: Arc<Mutex<State>>,
     watch_tx: watch::Sender<State>,
+    /// The device's page is on screen (phone, tablet).
+    watched: [AtomicBool; 2],
     started: AtomicBool,
+}
+
+impl Bus {
+    fn watched(&self, which: Which) -> &AtomicBool {
+        &self.watched[which as usize]
+    }
 }
 
 static BUS: LazyLock<Bus> = LazyLock::new(|| {
@@ -277,6 +302,7 @@ static BUS: LazyLock<Bus> = LazyLock::new(|| {
         tablet_rx: Mutex::new(Some(tablet_rx)),
         state: Arc::new(Mutex::new(State::default())),
         watch_tx,
+        watched: [AtomicBool::new(false), AtomicBool::new(false)],
         started: AtomicBool::new(false),
     }
 });
@@ -442,13 +468,36 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Changes `which`'s state and publishes it when it shows. Each state published
+/// redraws every window of the bar, and a status read alone would make two a
+/// minute per device (in flight, then a new time, signal and temperature) that
+/// nobody sees while its page is closed: those wait for the next real change,
+/// or for the page to open.
 fn mutate_and_publish(which: Which, f: impl FnOnce(&mut Phone)) {
     let snapshot = {
         let Ok(mut guard) = BUS.state.lock() else { return };
         f(guard.get_mut(which));
         guard.clone()
     };
-    publish(&BUS.watch_tx, snapshot);
+    let watched = [Which::Phone, Which::Tablet].map(|w| (w, BUS.watched(w).load(Ordering::Relaxed)));
+    BUS.watch_tx.send_if_modified(|shown| {
+        let news = watched.iter().any(|&(w, watched)| differs(shown.get(w), snapshot.get(w), watched));
+        if news {
+            *shown = snapshot;
+        }
+        news
+    });
+}
+
+fn differs(shown: &Phone, next: &Phone, watched: bool) -> bool {
+    shown != next && (watched || shown.at_rest() != next.at_rest())
+}
+
+/// How long until the next status read while the page is closed. A device that
+/// does not answer (away, off) is asked ever less often, up to 4 min: each
+/// try is a process and an SSH timeout. Opening its page asks at once.
+fn idle_cadence(misses: u32) -> Duration {
+    Duration::from_secs(60 << misses.saturating_sub(1).min(2))
 }
 
 fn read_phone(which: Which) -> Phone {
@@ -740,6 +789,8 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
     sync_config_to_state(which, &cfg);
 
     let mut watching = false;
+    // Status reads in a row the device did not answer.
+    let mut misses = 0u32;
     let mut pending_set: Option<(Switch, bool)> = None;
     let mut status_task: Option<BoxFut<Option<String>>> = None;
     let mut status_next: Option<Instant> = Some(Instant::now());
@@ -881,6 +932,11 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                     DevCmd::SetWatching(on) => {
                         let changed = watching != on;
                         watching = on;
+                        if changed {
+                            BUS.watched(which).store(on, Ordering::Relaxed);
+                            // What was held back while nobody looked.
+                            mutate_and_publish(which, |_| {});
+                        }
                         if on && changed {
                             start_status(&mut cfg, &mut status_task, &mut pending_set);
                             if cfg.enabled() && !cfg.bt_cmd.is_empty() {
@@ -890,9 +946,9 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                             status_next = Some(Instant::now() + Duration::from_secs(30));
                         } else if !on {
                             bt_next = None;
-                            // Step back to the 60 s idle cadence immediately when closing.
+                            // Step back to the idle cadence immediately when closing.
                             if status_task.is_none() {
-                                status_next = Some(Instant::now() + Duration::from_secs(60));
+                                status_next = Some(Instant::now() + idle_cadence(misses));
                             }
                         }
                     }
@@ -969,7 +1025,8 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                         apply_optimistic_switch(p, sw, on);
                     }
                 });
-                let cadence = if watching { Duration::from_secs(30) } else { Duration::from_secs(60) };
+                misses = if read_phone(which).reachable { 0 } else { misses.saturating_add(1) };
+                let cadence = if watching { Duration::from_secs(30) } else { idle_cadence(misses) };
                 status_next = Some(Instant::now() + cadence);
                 if pending_set.is_some() {
                     start_status(&mut cfg, &mut status_task, &mut pending_set);
@@ -977,7 +1034,7 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
             }
 
             () = sleep_opt(status_next), if status_task.is_none() && status_next.is_some() => {
-                status_next = Some(Instant::now() + if watching { Duration::from_secs(30) } else { Duration::from_secs(60) });
+                status_next = Some(Instant::now() + if watching { Duration::from_secs(30) } else { idle_cadence(misses) });
                 start_status(&mut cfg, &mut status_task, &mut pending_set);
             }
 
@@ -1066,5 +1123,36 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                 start_next_send(&cfg, &mut send_task, &mut send_queue);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_read_is_news_only_when_it_shows() {
+        let shown = Phone { enabled: true, known: true, reachable: true, battery: 80, updated_at: 1, ..Default::default() };
+        let reading = Phone { in_flight: true, ..shown.clone() };
+        assert!(!differs(&shown, &reading, false));
+        assert!(differs(&shown, &reading, true), "its page has a spinner");
+        let again = Phone { updated_at: 2, temperature: 31.5, rssi: -60, cell_level: 3, ..shown.clone() };
+        assert!(!differs(&shown, &again, false));
+        assert!(differs(&shown, &again, true));
+        for news in [
+            Phone { battery: 79, ..shown.clone() },
+            Phone { charging: true, ..shown.clone() },
+            Phone { reachable: false, error: "offline".into(), ..shown.clone() },
+            Phone { sending: true, ..shown.clone() },
+        ] {
+            assert!(differs(&shown, &news, false), "{news:?}");
+        }
+        assert!(!differs(&shown, &shown.clone(), true));
+    }
+
+    #[test]
+    fn a_device_that_is_away_is_asked_less_often() {
+        let secs = |misses| idle_cadence(misses).as_secs();
+        assert_eq!([0, 1, 2, 3, 4, 99].map(secs), [60, 60, 120, 240, 240, 240]);
     }
 }
