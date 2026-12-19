@@ -123,10 +123,14 @@ impl Overlay for Toasts {
     /// Same corner as the centre and the CC, which list them anyway.
     const HIDE_UNDER: &'static [&'static str] = &["notifications", "cc"];
 
-    /// Mapped on every monitor for good (a map swallowed an entrance's first
-    /// frames in the QML); an empty layer with no input costs nothing.
+    /// Map only on monitors that currently have visible toasts so idle sessions
+    /// keep zero 85%-height swapchains allocated across monitors.
     fn outputs(&self) -> Vec<String> {
-        self.monitors.clone()
+        self.monitors
+            .iter()
+            .filter(|m| !self.keys_on(m).is_empty())
+            .cloned()
+            .collect()
     }
 
     /// Card-sized and FIXED: the stack's height animates, and a layer
@@ -477,8 +481,8 @@ impl Overlay for Toasts {
 
     fn subscription(&self) -> Subscription<Msg> {
         let state = Subscription::run(state_stream);
-        let tick = if self.toasts.values().any(|t| t.exit_at.is_some()) || self.animating() {
-            cosmic::iced::time::every(Duration::from_millis(12)).map(|_| Msg::Tick)
+        let tick = if self.toasts.values().any(|t| t.exit_at.is_some()) {
+            cosmic::iced::time::every(Duration::from_millis(16)).map(|_| Msg::Tick)
         } else if !self.toasts.is_empty() {
             cosmic::iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick)
         } else {

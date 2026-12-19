@@ -81,7 +81,11 @@ impl Overlay for IslandToasts {
     const HIDE_UNDER: &'static [&'static str] = &["notifications", "cc", "island"];
 
     fn outputs(&self) -> Vec<String> {
-        self.monitors.clone()
+        self.monitors
+            .iter()
+            .filter(|m| !self.keys_on(m).is_empty())
+            .cloned()
+            .collect()
     }
 
     fn geometry(&self, screen: &Screen) -> Geometry {

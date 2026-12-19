@@ -91,7 +91,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            antialiasing: true,
+            antialiasing: false,
             #[cfg(wayland_platform)]
             autosize: false,
             no_main_window: false,

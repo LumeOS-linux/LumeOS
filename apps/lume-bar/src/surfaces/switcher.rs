@@ -59,8 +59,14 @@ const AFTER_CARD: Duration = Duration::from_millis(40);
 /// events have caught up by then (focus.rs settles in 250 ms).
 const CATCH_UP: Duration = Duration::from_secs(1);
 
-/// Between two captures: the compositor renders one window at a time.
-const THUMB_STEP: Duration = Duration::from_millis(32);
+/// Between two captures on Hyprland (which repaints the monitor per frame);
+/// `lume-comp` captures toplevels offscreen so it steps immediately (0 ms).
+const THUMB_STEP_HYPR: Duration = Duration::from_millis(16);
+/// Reuse recently captured thumbnails across rapid Alt+Tab bursts without
+/// re-capturing every window from scratch.
+const THUMB_FRESH: Duration = Duration::from_secs(4);
+/// Maximum physical capture longest side for switcher thumbnails.
+const CAPTURE_MAX_PX: u32 = 512;
 /// The captures are let go this long after the card closed.
 const THUMB_RELEASE: Duration = Duration::from_secs(60);
 /// A window whose capture fails this often keeps its icon (this pass).
@@ -167,14 +173,14 @@ struct Thumb {
     height: f32,
     /// When its first one landed, for the fade (None: no fade).
     since: Option<Instant>,
+    /// When this thumbnail was captured, to skip redundant recaptures on rapid Alt+Tab.
+    captured_at: Instant,
 }
 
 /// The capture thread, made on the first capture and kept (asleep at rest).
-/// None on `lume-comp` or where Hyprland's export protocol is missing.
+/// Works on both Hyprland (`hyprland-toplevel-export-v1`) and `lume-comp`
+/// (`ext-image-copy-capture-v1`), returning `None` if neither is available.
 async fn capturer() -> Option<Capturer> {
-    if hypr::is_lume_comp() {
-        return None;
-    }
     static CAPTURER: tokio::sync::OnceCell<Option<Capturer>> = tokio::sync::OnceCell::const_new();
     CAPTURER
         .get_or_init(|| async { tokio::task::spawn_blocking(Capturer::new).await.ok().flatten() })
@@ -927,7 +933,7 @@ impl Switcher {
             SwitcherStyle::SpotlightList => self.spotlight_geo().preview_w,
             SwitcherStyle::CoverStrip => self.cover_geo().hero_w,
         };
-        (logical * self.scale).ceil().max(160.0) as u32
+        ((logical * self.scale).ceil() as u32).clamp(160, CAPTURE_MAX_PX)
     }
 
     /// The workspace shown on the focused monitor, that monitor's id, and its name.
@@ -1067,7 +1073,7 @@ impl Switcher {
         cx.open();
         let epoch = self.epoch;
         let fresh = cosmic::task::future(async move { Msg::Fresh(epoch, hypr::clients().await) });
-        if self.active_style() == SwitcherStyle::MacosIcons || hypr::is_lume_comp() {
+        if self.active_style() == SwitcherStyle::MacosIcons {
             fresh
         } else {
             let entrance_ms = if cx.shared.animations { self.profile.effective_entrance_ms() } else { 0 };
@@ -1080,10 +1086,13 @@ impl Switcher {
     }
 
     fn grab_after(&self, wait: Duration) -> Task<Msg> {
-        if self.active_style() == SwitcherStyle::MacosIcons || hypr::is_lume_comp() {
+        if self.active_style() == SwitcherStyle::MacosIcons {
             return Task::none();
         }
         let epoch = self.epoch;
+        if wait.is_zero() {
+            return Task::done(cosmic::Action::App(Msg::Grab(epoch)));
+        }
         cosmic::task::future(async move {
             tokio::time::sleep(wait).await;
             Msg::Grab(epoch)
@@ -1091,6 +1100,7 @@ impl Switcher {
     }
 
     /// The next window to capture: the selected one, then outward; failures last.
+    /// Skips windows whose cached thumbnail is still fresh (`< THUMB_FRESH`).
     fn next_grab(&self) -> Option<String> {
         if self.active_style() == SwitcherStyle::MacosIcons {
             return None;
@@ -1098,10 +1108,15 @@ impl Switcher {
         self.entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| match self.grabbed.get(&e.address) {
-                None => Some((0, i.abs_diff(self.selected), e)),
-                Some(Grab::Failed(n)) if *n < THUMB_TRIES => Some((*n, i.abs_diff(self.selected), e)),
-                _ => None,
+            .filter_map(|(i, e)| {
+                if self.thumbs.get(&e.address).is_some_and(|t| t.captured_at.elapsed() < THUMB_FRESH) {
+                    return None;
+                }
+                match self.grabbed.get(&e.address) {
+                    None => Some((0, i.abs_diff(self.selected), e)),
+                    Some(Grab::Failed(n)) if *n < THUMB_TRIES => Some((*n, i.abs_diff(self.selected), e)),
+                    _ => None,
+                }
             })
             .min_by_key(|(tries, far, _)| (*tries, *far))
             .map(|(_, _, e)| e.address.clone())
@@ -1263,14 +1278,8 @@ impl Switcher {
     fn handle(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         match msg {
             Msg::Cycle(slot, d) => {
-                let cfg = SwitcherConfig::read();
-                if slot == SwitcherSlot::SuperTab && cfg.super_tab_action == SuperTabAction::Overview {
-                    if self.active {
-                        self.stop(cx, false);
-                    }
-                    cx.toggle_other("overview");
-                    return Task::none();
-                }
+                // Fast path: already cycling in this slot — avoid re-reading
+                // `settings.json` from disk on every Tab press.
                 if self.active && self.mode == Mode::Window && self.slot == slot {
                     self.holding = true;
                     self.step(d as i64);
@@ -1280,6 +1289,14 @@ impl Switcher {
                     if !self.shown {
                         return self.show(cx);
                     }
+                    return Task::none();
+                }
+                let cfg = SwitcherConfig::read();
+                if slot == SwitcherSlot::SuperTab && cfg.super_tab_action == SuperTabAction::Overview {
+                    if self.active {
+                        self.stop(cx, false);
+                    }
+                    cx.toggle_other("overview");
                     return Task::none();
                 }
                 let was_active = self.active;
@@ -1354,6 +1371,12 @@ impl Switcher {
                     return Task::none();
                 }
                 let Some(address) = self.next_grab() else { return Task::none() };
+                let (class, title) = self
+                    .entries
+                    .iter()
+                    .find(|e| e.address == address)
+                    .map(|e| (e.class.clone(), e.title.clone()))
+                    .unwrap_or_default();
                 let max = self.capture_width();
                 if max == 0 {
                     return Task::none();
@@ -1362,7 +1385,7 @@ impl Switcher {
                     let Some(c) = capturer().await else {
                         return Msg::Nop;
                     };
-                    let frame = c.grab(&address, max).await;
+                    let frame = c.grab_window(&address, &class, &title, max).await;
                     Msg::Captured { epoch, address, frame }
                 })
             }
@@ -1373,15 +1396,17 @@ impl Switcher {
                 match frame {
                     Some(f) => {
                         let bytes = Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone());
+                        let now = Instant::now();
                         let since = match self.thumbs.get(&address) {
                             Some(old) => old.since,
-                            None => (cx.shared.animations && self.profile.anim_enabled).then(Instant::now),
+                            None => (cx.shared.animations && self.profile.anim_enabled).then_some(now),
                         };
                         let thumb = Thumb {
                             handle: image::Handle::from_rgba(f.width, f.height, bytes),
                             width: f.width as f32,
                             height: f.height as f32,
                             since,
+                            captured_at: now,
                         };
                         self.thumbs.insert(address.clone(), thumb);
                         self.grabbed.insert(address, Grab::Done);
@@ -1394,7 +1419,8 @@ impl Switcher {
                         self.grabbed.insert(address, Grab::Failed(n));
                     }
                 }
-                self.grab_after(THUMB_STEP)
+                let step = if hypr::is_lume_comp() { Duration::ZERO } else { THUMB_STEP_HYPR };
+                self.grab_after(step)
             }
             Msg::Release => {
                 if !self.active {

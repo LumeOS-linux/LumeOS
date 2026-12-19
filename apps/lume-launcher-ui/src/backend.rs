@@ -136,8 +136,37 @@ pub fn worker() -> impl Stream<Item = Message> {
             loop {
                 tokio::select! {
                     req = rx.recv() => {
-                        let Some(req) = req else { return };
-                        if w.write_all(format!("{req}\n").as_bytes()).await.is_err() {
+                        let Some(first) = req else { return };
+                        // Coalesce burst typing: if newer queries are already
+                        // queued, skip superseded query lines while preserving
+                        // non-query control messages (opened, prewarm, etc.).
+                        let mut pending = Vec::new();
+                        let mut latest_query = if is_query_json(&first) {
+                            Some(first)
+                        } else {
+                            pending.push(first);
+                            None
+                        };
+                        while let Ok(next) = rx.try_recv() {
+                            if is_query_json(&next) {
+                                latest_query = Some(next);
+                            } else {
+                                pending.push(next);
+                            }
+                        }
+                        if let Some(q) = latest_query {
+                            pending.push(q);
+                        }
+                        let mut failed = false;
+                        for msg in pending {
+                            if w.write_all(msg.as_bytes()).await.is_err()
+                                || w.write_all(b"\n").await.is_err()
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
                             break;
                         }
                     }
@@ -158,6 +187,10 @@ pub fn worker() -> impl Stream<Item = Message> {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     })
+}
+
+fn is_query_json(msg: &str) -> bool {
+    msg.contains("\"op\":\"query\"")
 }
 
 fn start_launcherd() {

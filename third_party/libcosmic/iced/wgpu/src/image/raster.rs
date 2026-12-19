@@ -2,8 +2,9 @@ use crate::core::Size;
 use crate::core::image;
 use crate::graphics;
 use crate::image::atlas::{self, Atlas};
+use crate::image::cache::{Stamp, TrimGate};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::sync::{Arc, Weak};
 
 pub type Image = graphics::image::Buffer;
@@ -50,25 +51,38 @@ impl Memory {
     }
 }
 
+#[derive(Debug)]
+struct Entry {
+    memory: Memory,
+    last_used: Stamp,
+}
+
 #[derive(Debug, Default)]
 pub struct Cache {
-    map: FxHashMap<image::Id, Memory>,
-    hits: FxHashSet<image::Id>,
-    should_trim: bool,
+    map: FxHashMap<image::Id, Entry>,
+    trim_gate: TrimGate,
 }
 
 impl Cache {
-    pub fn get_mut(&mut self, handle: &image::Handle) -> Option<&mut Memory> {
-        let _ = self.hits.insert(handle.id());
-
-        self.map.get_mut(&handle.id())
+    pub fn get_mut(
+        &mut self,
+        handle: &image::Handle,
+        now: Stamp,
+    ) -> Option<&mut Memory> {
+        let entry = self.map.get_mut(&handle.id())?;
+        entry.last_used = now;
+        Some(&mut entry.memory)
     }
 
-    pub fn insert(&mut self, handle: &image::Handle, memory: Memory) {
-        let _ = self.map.insert(handle.id(), memory);
-        let _ = self.hits.insert(handle.id());
-
-        self.should_trim = true;
+    pub fn insert(&mut self, handle: &image::Handle, memory: Memory, now: Stamp) {
+        let _ = self.map.insert(
+            handle.id(),
+            Entry {
+                memory,
+                last_used: now,
+            },
+        );
+        self.trim_gate.mark_inserted(now);
     }
 
     pub fn contains(&self, handle: &image::Handle) -> bool {
@@ -78,18 +92,16 @@ impl Cache {
     pub fn trim(
         &mut self,
         atlas: &mut Atlas,
+        now: Stamp,
         on_drop: impl Fn(Arc<wgpu::BindGroup>),
     ) {
-        // Only trim if new entries have landed in the `Cache`
-        if !self.should_trim {
+        if !self.trim_gate.should_sweep(now) {
             return;
         }
 
-        let hits = &self.hits;
-
-        self.map.retain(|id, memory| {
+        self.map.retain(|id, entry| {
             // Retain active allocations
-            if let Memory::Device { allocation, .. } = memory
+            if let Memory::Device { allocation, .. } = &entry.memory
                 && allocation
                     .as_ref()
                     .is_some_and(|allocation| allocation.strong_count() > 0)
@@ -97,14 +109,14 @@ impl Cache {
                 return true;
             }
 
-            let retain = hits.contains(id);
+            let retain = !entry.last_used.is_expired(now);
 
             if !retain {
                 log::debug!("Dropping image allocation: {id:?}");
 
                 if let Memory::Device {
                     entry, bind_group, ..
-                } = memory
+                } = &mut entry.memory
                 {
                     if let Some(bind_group) = bind_group.take() {
                         on_drop(bind_group);
@@ -116,8 +128,5 @@ impl Cache {
 
             retain
         });
-
-        self.hits.clear();
-        self.should_trim = false;
     }
 }

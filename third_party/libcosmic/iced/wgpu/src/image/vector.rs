@@ -1,10 +1,11 @@
 use crate::core::svg;
 use crate::core::{Color, Size};
 use crate::image::atlas::{self, Atlas};
+use crate::image::cache::{Stamp, TrimGate};
 
 use resvg::tiny_skia;
 use resvg::usvg;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::fs;
 use std::panic;
 use std::sync::{Arc, LazyLock};
@@ -31,23 +32,35 @@ impl Svg {
     }
 }
 
+#[derive(Debug)]
+struct SvgEntry {
+    svg: Svg,
+    last_used: Stamp,
+}
+
+#[derive(Debug)]
+struct RasterizedEntry {
+    entry: atlas::Entry,
+    last_used: Stamp,
+}
+
 /// Caches svg vector and raster data
 #[derive(Debug, Default)]
 pub struct Cache {
-    svgs: FxHashMap<u64, Svg>,
-    rasterized: FxHashMap<(u64, u32, u32, ColorFilter), atlas::Entry>,
-    svg_hits: FxHashSet<u64>,
-    rasterized_hits: FxHashSet<(u64, u32, u32, ColorFilter)>,
-    should_trim: bool,
+    svgs: FxHashMap<u64, SvgEntry>,
+    rasterized: FxHashMap<(u64, u32, u32, ColorFilter), RasterizedEntry>,
+    trim_gate: TrimGate,
 }
 
 type ColorFilter = Option<[u8; 4]>;
 
 impl Cache {
     /// Load svg
-    pub fn load(&mut self, handle: &svg::Handle) -> &Svg {
+    pub fn load(&mut self, handle: &svg::Handle, now: Stamp) -> &Svg {
         if self.svgs.contains_key(&handle.id()) {
-            return self.svgs.get(&handle.id()).unwrap();
+            let entry = self.svgs.get_mut(&handle.id()).unwrap();
+            entry.last_used = now;
+            return &entry.svg;
         }
 
         let svg = match handle.data() {
@@ -70,10 +83,16 @@ impl Cache {
             }
         };
 
-        self.should_trim = true;
+        self.trim_gate.mark_inserted(now);
 
-        let _ = self.svgs.insert(handle.id(), svg);
-        self.svgs.get(&handle.id()).unwrap()
+        let _ = self.svgs.insert(
+            handle.id(),
+            SvgEntry {
+                svg,
+                last_used: now,
+            },
+        );
+        &self.svgs.get(&handle.id()).unwrap().svg
     }
 
     /// Load svg and upload raster data
@@ -87,6 +106,7 @@ impl Cache {
         size: Size,
         scale: f32,
         atlas: &mut Atlas,
+        now: Stamp,
     ) -> Option<&atlas::Entry> {
         let id = handle.id();
 
@@ -103,13 +123,17 @@ impl Cache {
         // as heck. A GPU rasterizer like `pathfinder` may perform better.
         // It would be cool to be able to smooth resize the `svg` example.
         if self.rasterized.contains_key(&key) {
-            let _ = self.svg_hits.insert(id);
-            let _ = self.rasterized_hits.insert(key);
+            if let Some(svg_entry) = self.svgs.get_mut(&id) {
+                svg_entry.last_used = now;
+            }
 
-            return self.rasterized.get(&key);
+            let entry = self.rasterized.get_mut(&key).unwrap();
+            entry.last_used = now;
+
+            return Some(&entry.entry);
         }
 
-        match self.load(handle) {
+        match self.load(handle, now) {
             Svg::Loaded(tree) => {
                 if width == 0 || height == 0 {
                     return None;
@@ -161,39 +185,37 @@ impl Cache {
 
                 log::debug!("allocating {id} {width}x{height}");
 
-                let _ = self.svg_hits.insert(id);
-                let _ = self.rasterized_hits.insert(key);
-                let _ = self.rasterized.insert(key, allocation);
-                self.should_trim = true;
+                let _ = self.rasterized.insert(
+                    key,
+                    RasterizedEntry {
+                        entry: allocation,
+                        last_used: now,
+                    },
+                );
+                self.trim_gate.mark_inserted(now);
 
-                self.rasterized.get(&key)
+                self.rasterized.get(&key).map(|entry| &entry.entry)
             }
             Svg::NotFound => None,
         }
     }
 
-    /// Load svg and upload raster data
-    pub fn trim(&mut self, atlas: &mut Atlas) {
-        if !self.should_trim {
+    /// Evict expired SVG and rasterized atlas entries
+    pub fn trim(&mut self, atlas: &mut Atlas, now: Stamp) {
+        if !self.trim_gate.should_sweep(now) {
             return;
         }
 
-        let svg_hits = &self.svg_hits;
-        let rasterized_hits = &self.rasterized_hits;
-
-        self.svgs.retain(|k, _| svg_hits.contains(k));
-        self.rasterized.retain(|k, entry| {
-            let retain = rasterized_hits.contains(k);
+        self.svgs.retain(|_, entry| !entry.last_used.is_expired(now));
+        self.rasterized.retain(|_, entry| {
+            let retain = !entry.last_used.is_expired(now);
 
             if !retain {
-                atlas.remove(entry);
+                atlas.remove(&entry.entry);
             }
 
             retain
         });
-        self.svg_hits.clear();
-        self.rasterized_hits.clear();
-        self.should_trim = false;
     }
 }
 

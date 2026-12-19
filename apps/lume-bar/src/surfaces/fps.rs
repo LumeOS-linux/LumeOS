@@ -65,6 +65,10 @@ pub struct Fps {
 }
 
 impl Fps {
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
     fn refresh(&mut self, shared: &Shared) {
         self.outputs =
             if self.on { shared.sv.hypr.monitors.iter().map(|m| m.name.clone()).collect() } else { Vec::new() };

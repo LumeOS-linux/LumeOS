@@ -718,21 +718,40 @@ impl Application for Bar {
             tokio::time::sleep(surfaces::WARM_AFTER).await;
             Message::Surfaces(surfaces::Event::Warm)
         });
-        // The Monitor app started hidden once, as shell.qml did: the
-        // pill's first click then only shows it.
-        let monitor = run(topbar::monitor_launch("prewarm"));
-        // The Settings app too (lume-settings prewarm: hidden, its pages
-        // built and read), a while after boot: it reads every page once and
-        // should not compete with the session coming up.
-        let settings = run(async {
-            tokio::time::sleep(SETTINGS_PREWARM_AFTER).await;
-            lume_shell_core::shell::open_settings("prewarm");
-        });
+        // Prewarm Monitor and Settings only on machines with > 8 GiB RAM so
+        // 4–8 GiB laptops keep ~100 MB RAM + ~60 MB VRAM free until opened.
+        let high_ram = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("MemTotal:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .is_some_and(|kb| kb > 8 * 1024 * 1024);
+        let monitor = if high_ram {
+            run(topbar::monitor_launch("prewarm"))
+        } else {
+            Task::none()
+        };
+        let settings = if high_ram {
+            run(async {
+                tokio::time::sleep(SETTINGS_PREWARM_AFTER).await;
+                lume_shell_core::shell::open_settings("prewarm");
+            })
+        } else {
+            Task::none()
+        };
         let sample_wall = bar.sample_wallpaper();
         (bar, Task::batch([place, warm, monitor, settings, sample_wall]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let detailed_load = self.topbar.load_expanded
+            || self.surfaces.is_open("notifications")
+            || self.surfaces.is_open("procs")
+            || self.surfaces.fps_active();
+        lume_shell_core::system::set_detailed_load(detailed_load);
         Subscription::batch([
             self.sv.subscription().map(Message::Service),
             Subscription::run(media_stream),

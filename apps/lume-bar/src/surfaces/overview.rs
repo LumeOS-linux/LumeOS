@@ -48,9 +48,9 @@ const BAR_H: f32 = 38.0;
 /// A window thumbnail's own corners (thumb.frag `radius`).
 const WIN_RADIUS: f32 = 12.0;
 /// How often an open overview looks for resized or new windows.
-const TICK: Duration = Duration::from_millis(600);
-/// A capture as sharp as the screen: the box size times this.
-const CAPTURE_DENSITY: f32 = 2.0;
+const TICK: Duration = Duration::from_millis(1000);
+/// Maximum physical capture longest side for overview window thumbnails.
+const CAPTURE_MAX_PX: u32 = 512;
 /// After a go with the pointer left where it is, the keyboard follows once
 /// the card has gone (Hypr.qml `stillTimer`).
 const STILL_AFTER: Duration = Duration::from_millis(300);
@@ -67,6 +67,7 @@ pub enum Cmd {
 pub enum Msg {
     Key(Cmd),
     Tick,
+    CapturerReady(Option<Capturer>),
     /// A capture came back: its generation, the window and the size it had.
     Captured(u64, String, [i32; 2], Option<Frame>),
     Desk(Desk),
@@ -110,7 +111,8 @@ pub struct Overview {
     picked: Option<String>,
     hover_cell: Option<String>,
     hover_win: Option<String>,
-    capturer: Option<Capturer>,
+    capturer: Option<Option<Capturer>>,
+    capturer_starting: bool,
     /// Bumped on every open and close: a capture from before is dropped.
     epoch: u64,
     thumbs: HashMap<String, Thumb>,
@@ -186,8 +188,25 @@ impl Overview {
 
     /// Captures the windows in a box that have none, or one of another size.
     fn capture(&mut self, st: &hypr::State) -> Task<Msg> {
+        let capturer = match &self.capturer {
+            Some(Some(c)) => c.clone(),
+            Some(None) => return Task::none(),
+            None => {
+                if self.capturer_starting {
+                    return Task::none();
+                }
+                self.capturer_starting = true;
+                return cosmic::task::future(async move {
+                    Msg::CapturerReady(tokio::task::spawn_blocking(Capturer::new).await.ok().flatten())
+                });
+            }
+        };
         let grid = self.grid(st);
-        let Some(capturer) = self.capturer.clone() else { return Task::none() };
+        let density = st
+            .monitors
+            .iter()
+            .find(|m| m.name == self.screen)
+            .map_or(1.0, |m| (m.scale as f32).clamp(1.0, 1.5));
         let mut tasks = Vec::new();
         for c in &st.clients {
             if !c.mapped || self.pending.contains(&c.address) {
@@ -197,11 +216,18 @@ impl Overview {
             if self.thumbs.get(&c.address).is_some_and(|t| same_size(t.size, c.size)) {
                 continue;
             }
-            let max = (cell.rect.w.max(cell.rect.h) * CAPTURE_DENSITY).ceil() as u32;
-            let (epoch, address, size, capturer) = (self.epoch, c.address.clone(), c.size, capturer.clone());
+            let max = ((cell.rect.w.max(cell.rect.h) * density).ceil() as u32).clamp(128, CAPTURE_MAX_PX);
+            let (epoch, address, class, title, size, capturer) = (
+                self.epoch,
+                c.address.clone(),
+                c.class.clone(),
+                c.title.clone(),
+                c.size,
+                capturer.clone(),
+            );
             self.pending.push(address.clone());
             tasks.push(cosmic::task::future(async move {
-                let frame = capturer.grab(&address, max).await;
+                let frame = capturer.grab_window(&address, &class, &title, max).await;
                 Msg::Captured(epoch, address, size, frame)
             }));
         }
@@ -294,16 +320,13 @@ impl Surface for Overview {
         self.hover_win = None;
         self.epoch = self.epoch.wrapping_add(1);
         self.pending.clear();
-        if self.capturer.is_none() {
-            self.capturer = Capturer::new();
-        }
         self.capture(&shared.hypr)
     }
 
     fn on_close(&mut self) {
-        // Nothing stays: the capture thread ends with its last handle.
+        // Release all thumbnails immediately; keep the lazy capture handle (asleep
+        // at rest with 0% CPU and 0 B SHM) so reopening does not pay thread/socket init.
         self.epoch = self.epoch.wrapping_add(1);
-        self.capturer = None;
         self.thumbs.clear();
         self.pending.clear();
         self.cuts.borrow_mut().clear();
@@ -337,6 +360,14 @@ impl Surface for Overview {
                 }
             }
             Msg::Tick => return self.capture(&st),
+            Msg::CapturerReady(cap) => {
+                self.capturer_starting = false;
+                let available = cap.is_some();
+                self.capturer = Some(cap);
+                if available {
+                    return self.capture(&st);
+                }
+            }
             Msg::Captured(epoch, address, size, frame) => {
                 self.pending.retain(|a| *a != address);
                 if epoch == self.epoch
@@ -609,10 +640,12 @@ impl Surface for Overview {
         if !open {
             return Subscription::none();
         }
-        Subscription::batch([
-            event::listen_with(decode_key).map(Msg::Key),
-            cosmic::iced::time::every(TICK).map(|_| Msg::Tick),
-        ])
+        let keys = event::listen_with(decode_key).map(Msg::Key);
+        if self.capturer.as_ref().is_some_and(Option::is_some) {
+            Subscription::batch([keys, cosmic::iced::time::every(TICK).map(|_| Msg::Tick)])
+        } else {
+            keys
+        }
     }
 }
 

@@ -63,9 +63,9 @@ const WARM_PERIOD: Duration = Duration::from_millis(700);
 const HOLD_FRAMES: Duration = Duration::from_millis(4500);
 const KEEP_MAPPED: Duration = Duration::from_millis(30_000);
 /// Refresh interval while open on a visible workspace: long enough to avoid
-/// hammering Hyprland with full-monitor screencopy repaints (which stall pointer/UI).
-const PREVIEW_REFRESH: Duration = Duration::from_millis(1200);
-const PREVIEW_REFRESH_GROUP: Duration = Duration::from_millis(2000);
+/// hammering the compositor with repeated screencopy captures while hovering.
+const PREVIEW_REFRESH: Duration = Duration::from_millis(2500);
+const PREVIEW_REFRESH_GROUP: Duration = Duration::from_millis(3500);
 const RETRY_DELAY: Duration = Duration::from_millis(800);
 
 const TIP_SHOW: Duration = Duration::from_millis(280);
@@ -177,6 +177,7 @@ pub enum Msg {
     TipHide(u64),
 
     // One-shot capture results
+    CapturerReady(Option<Capturer>),
     SlotCaptured { slot: usize, capture_gen: u64, member: usize, frame: Option<Frame> },
     TipCaptured { gen_id: u64, address: String, frame: Option<Frame> },
 }
@@ -240,6 +241,7 @@ impl Member {
 
 struct ThumbSlot {
     key: String,
+    class: String,
     app_name: String,
     icon: Option<AppIcon>,
     /// One window, or the app's group side by side.
@@ -455,6 +457,7 @@ impl SizeMorph {
 pub struct Preview {
     /// Lazily initialized capture thread: `None` = not tried yet, `Some(None)` = unavailable.
     capturer: Option<Option<Capturer>>,
+    capturer_starting: bool,
 
     // Bar screen metadata (kept synced from `shared.sv.hypr.monitors`)
     bar_output: Option<String>,
@@ -532,6 +535,7 @@ impl Default for Preview {
     fn default() -> Self {
         Self {
             capturer: None,
+            capturer_starting: false,
             bar_output: None,
             screen_w: 1920.0,
             bar_scale: 1.0,
@@ -694,8 +698,20 @@ impl Preview {
         }
     }
 
-    fn ensure_capturer(&mut self) -> Option<Capturer> {
-        self.capturer.get_or_insert_with(Capturer::new).clone()
+    fn request_capturer(&mut self) -> Result<Capturer, Task<Msg>> {
+        match &self.capturer {
+            Some(Some(c)) => Ok(c.clone()),
+            Some(None) => Err(Task::none()),
+            None => {
+                if self.capturer_starting {
+                    return Err(Task::none());
+                }
+                self.capturer_starting = true;
+                Err(cosmic::task::future(async move {
+                    Msg::CapturerReady(tokio::task::spawn_blocking(Capturer::new).await.ok().flatten())
+                }))
+            }
+        }
     }
 
     fn set_anchor(&mut self, x: f32, glide: bool, now: Instant) {
@@ -871,7 +887,15 @@ impl Preview {
             .collect();
         let capture_gen = self.next_capture_gen;
         self.next_capture_gen = self.next_capture_gen.wrapping_add(1);
-        ThumbSlot { key: p.key.clone(), app_name: desktop_name(&p.class), icon: p.icon.clone(), members, capture_gen, restarts: 0 }
+        ThumbSlot {
+            key: p.key.clone(),
+            class: p.class.clone(),
+            app_name: desktop_name(&p.class),
+            icon: p.icon.clone(),
+            members,
+            capture_gen,
+            restarts: 0,
+        }
     }
 
     /// Captures the slot's windows (`only`: those, else all), each by itself.
@@ -880,11 +904,15 @@ impl Preview {
     }
 
     fn capture_members(&mut self, slot_idx: usize, only: Option<&[usize]>) -> Task<Msg> {
-        let Some(capturer) = self.ensure_capturer() else { return Task::none() };
+        let capturer = match self.request_capturer() {
+            Ok(c) => c,
+            Err(task) => return task,
+        };
         let is_group = self.slots[slot_idx].as_ref().is_some_and(ThumbSlot::group);
         let max = self.capture_max_for(is_group);
         let Some(slot) = self.slots[slot_idx].as_mut() else { return Task::none() };
         let capture_gen = slot.capture_gen;
+        let class = slot.class.clone();
         let tasks: Vec<Task<Msg>> = slot
             .members
             .iter_mut()
@@ -893,9 +921,11 @@ impl Preview {
             .map(|(member, m)| {
                 m.capturing = true;
                 let address = m.address.clone();
+                let title = m.title.clone();
+                let class = class.clone();
                 let capturer = capturer.clone();
                 cosmic::task::future(async move {
-                    let frame = capturer.grab(&address, max).await;
+                    let frame = capturer.grab_window(&address, &class, &title, max).await;
                     Msg::SlotCaptured { slot: slot_idx, capture_gen, member, frame }
                 })
             })
@@ -1170,7 +1200,10 @@ impl Preview {
         }
 
         // Capture each mapped non-minimized window of this workspace ONCE on open.
-        let Some(capturer) = self.ensure_capturer() else { return Task::none() };
+        let capturer = match self.request_capturer() {
+            Ok(c) => c,
+            Err(task) => return task,
+        };
         let gen_id = self.tip_capture_gen;
         let scale = self.bar_scale.clamp(1.0, 2.0);
         let tasks: Vec<Task<Msg>> = cx
@@ -1182,12 +1215,14 @@ impl Preview {
             .filter(|c| c.mapped && c.workspace.id == h.ws)
             .map(|c| {
                 let addr = c.address.clone();
+                let class = c.class.clone();
+                let title = c.title.clone();
                 let w = c.size[0].max(1) as f32 * layout.sc;
                 let h = c.size[1].max(1) as f32 * layout.sc;
                 let max = ((w.max(h) * scale).ceil() as u32).clamp(64, (MAX_W * scale).round() as u32);
                 let cap = capturer.clone();
                 cosmic::task::future(async move {
-                    let frame = cap.grab(&addr, max).await;
+                    let frame = cap.grab_window(&addr, &class, &title, max).await;
                     Msg::TipCaptured { gen_id, address: addr, frame }
                 })
             })
@@ -1441,6 +1476,11 @@ impl Overlay for Preview {
             return self.card_rect();
         }
         self.card_input()
+    }
+
+    fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
+        // Preview cards are flat and opaque; never run compositor blur on this surface.
+        Some(Vec::new())
     }
     fn frame(&mut self) {
         if self.drawn.replace(false)
@@ -1882,13 +1922,55 @@ impl Overlay for Preview {
                 Task::none()
             }
 
+            Msg::CapturerReady(cap) => {
+                self.capturer_starting = false;
+                let available = cap.is_some();
+                self.capturer = Some(cap);
+                if !available {
+                    return Task::none();
+                }
+                let mut tasks = Vec::new();
+                if self.win_open || self.loading {
+                    if self.slots[self.front].as_ref().is_some_and(|s| !s.ready() && !s.capturing()) {
+                        tasks.push(self.capture_slot(self.front));
+                    }
+                    let back = 1 - self.front;
+                    if self.slots[back].as_ref().is_some_and(|s| !s.ready() && !s.capturing()) {
+                        tasks.push(self.capture_slot(back));
+                    }
+                } else if self.tip_open
+                    && let Some(ws) = self.tip_ws
+                    && let Some(capturer) = self.capturer.as_ref().and_then(Option::as_ref).cloned()
+                {
+                    let layout = workspace_layout(&cx.shared.sv.hypr, ws, self.bar_output.as_deref());
+                    let gen_id = self.tip_capture_gen;
+                    let scale = self.bar_scale.clamp(1.0, 2.0);
+                    for c in cx.shared.sv.hypr.clients.iter().filter(|c| c.mapped && c.workspace.id == ws) {
+                        if self.tip_frames.contains_key(&c.address) {
+                            continue;
+                        }
+                        let addr = c.address.clone();
+                        let class = c.class.clone();
+                        let title = c.title.clone();
+                        let w = c.size[0].max(1) as f32 * layout.sc;
+                        let h = c.size[1].max(1) as f32 * layout.sc;
+                        let max = ((w.max(h) * scale).ceil() as u32).clamp(64, (MAX_W * scale).round() as u32);
+                        let cap = capturer.clone();
+                        tasks.push(cosmic::task::future(async move {
+                            let frame = cap.grab_window(&addr, &class, &title, max).await;
+                            Msg::TipCaptured { gen_id, address: addr, frame }
+                        }));
+                    }
+                }
+                Task::batch(tasks)
+            }
+
             Msg::SlotCaptured { slot: slot_idx, capture_gen, member, frame } => {
                 let matches = self.slots[slot_idx].as_ref().is_some_and(|s| s.capture_gen == capture_gen && member < s.members.len());
                 if !matches {
                     return Task::none();
                 }
                 let failed_refresh = frame.is_none();
-                let on_screen = slot_idx == self.front && self.win_open;
                 let live = self.win_open || self.loading;
                 if let Some(slot) = self.slots[slot_idx].as_mut() {
                     let m = &mut slot.members[member];
@@ -1906,8 +1988,9 @@ impl Overlay for Preview {
                     if slot.ready() {
                         slot.restarts = 0;
                     } else {
-                        // Some window never pictured: those again, a little later.
-                        if live && (on_screen || slot.restarts < 2) {
+                        // Retry at most twice so an uncapturable window never
+                        // spins in an infinite 800 ms retry loop while hovered.
+                        if live && slot.restarts < 2 {
                             slot.restarts = slot.restarts.saturating_add(1);
                             self.gen_retry = self.gen_retry.wrapping_add(1);
                             let retry_gen = self.gen_retry;
@@ -2856,7 +2939,7 @@ mod tests {
             .enumerate()
             .map(|(i, &logical_size)| Member { address: i.to_string(), title: String::new(), logical_size, frame: None, capturing: false })
             .collect();
-        ThumbSlot { key: String::new(), app_name: String::new(), icon: None, members, capture_gen: 0, restarts: 0 }
+        ThumbSlot { key: String::new(), class: String::new(), app_name: String::new(), icon: None, members, capture_gen: 0, restarts: 0 }
     }
 
     #[test]

@@ -85,10 +85,10 @@ const PEEK_RADIUS: f32 = 18.0;
 const THUMB_RADIUS: f32 = 8.5;
 /// From the card to the plate: over it, an icon at its largest.
 const PEEK_AIR: f32 = 24.0;
-/// Minimum / maximum capture longest side in physical pixels (crisp for preview
-/// tiles without over-capturing 4K windows).
-const CAPTURE_MIN: u32 = 320;
-const CAPTURE_LIMIT: u32 = 560;
+/// Minimum / maximum capture longest side in physical pixels (crisp 1:1 for
+/// preview tiles without over-capturing 4K windows).
+const CAPTURE_MIN: u32 = 240;
+const CAPTURE_LIMIT: u32 = 480;
 /// Reuse cached dock thumbnails across hides for this long before recapturing.
 const THUMB_TTL: Duration = Duration::from_secs(15);
 /// The pointer rests this long on an icon before its windows show.
@@ -146,6 +146,8 @@ pub enum Msg {
     CapturedOne(u64, String, Option<Frame>),
     /// Reusable background capturer initialized lazily.
     CapturerReady(Option<Capturer>),
+    /// Releases expired thumbnail handles from RAM/GPU atlas while idle.
+    EvictThumbs(u64),
     /// Icons by class, drawn for a scale.
     Icons(f32, Vec<(String, Option<image::Handle>)>),
     /// From the socket: show (true), hide (false) or toggle, on the focused
@@ -322,10 +324,15 @@ pub struct Dock {
     ups: u64,
     /// Cached thumbnails by window address: `(captured_at, handle)` — None while in flight.
     thumbs: HashMap<String, (Instant, Option<image::Handle>)>,
-    /// Lazy persistent capture worker (avoids spawning a thread + Wayland conn per hover).
-    capturer: Option<Capturer>,
+    /// Generation for idle thumbnail eviction after `THUMB_TTL`.
+    thumb_evict_gen: u64,
+    /// Lazy persistent capture worker: `None` = not tried, `Some(None)` = unavailable,
+    /// `Some(Some(c))` = ready. Prevents infinite respawn loops on compositors without capture.
+    capturer: Option<Option<Capturer>>,
     capturer_starting: bool,
     pending_capture: Option<String>,
+    /// Last published `lume-dock-targets.tsv` payload to avoid redundant disk writes.
+    last_targets_tsv: String,
     /// Live Dock settings from `settings.json`.
     cfg: core::DockConfig,
     /// Last evaluated auto-hide state for the active monitor/workspace.
@@ -527,7 +534,7 @@ impl Dock {
     }
 
     fn capture_max(&self) -> u32 {
-        let px = (self.thumb_max() * self.scale.max(1.0) * 1.5).ceil() as u32;
+        let px = (self.thumb_max() * self.scale.max(1.0)).ceil() as u32;
         px.clamp(CAPTURE_MIN, CAPTURE_LIMIT)
     }
 
@@ -674,7 +681,7 @@ impl Dock {
     /// Publishes each app's exact Dock icon `(x, y)` in monitor-local logical coords
     /// to `$XDG_RUNTIME_DIR/lume-dock-targets.tsv` so `lume-winanim`'s Genie minimize
     /// funnels each window directly into its own icon on the Dock.
-    fn publish_dock_targets(&self, st: &hypr::State) {
+    fn publish_dock_targets(&mut self, st: &hypr::State) {
         let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return };
         let pinned = self.apps.iter().filter(|a| a.pinned).count();
         let edge_off = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
@@ -712,10 +719,14 @@ impl Dock {
                 }
             }
         }
+        if buf == self.last_targets_tsv {
+            return;
+        }
         let path = format!("{runtime}/lume-dock-targets.tsv");
         let tmp = format!("{path}.tmp");
-        if std::fs::write(&tmp, buf).is_ok() {
+        if std::fs::write(&tmp, &buf).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
+            self.last_targets_tsv = buf;
         }
     }
 
@@ -916,42 +927,54 @@ impl Dock {
     /// streaming each thumbnail individually as soon as it lands.
     fn capture(&mut self, key: &str) -> Task<Msg> {
         let now = Instant::now();
-        let wanted: Vec<String> = self
+        let visible_cap = self
+            .up
+            .as_ref()
+            .and_then(|up| self.peek(up))
+            .map_or(usize::MAX, |(_, widths, _, _)| widths.len());
+        let wanted: Vec<(String, String, String)> = self
             .app(key)
             .map(|a| {
                 a.windows
                     .iter()
-                    .map(|w| w.address.clone())
-                    .filter(|addr| {
-                        self.thumbs.get(addr).is_none_or(|(at, h)| h.is_some() && at.elapsed() >= THUMB_TTL)
+                    .take(visible_cap)
+                    .filter(|w| {
+                        self.thumbs
+                            .get(&w.address)
+                            .is_none_or(|(at, h)| h.is_some() && at.elapsed() >= THUMB_TTL)
                     })
+                    .map(|w| (w.address.clone(), w.class.clone(), w.title.clone()))
                     .collect()
             })
             .unwrap_or_default();
         if wanted.is_empty() {
             return Task::none();
         }
-        let Some(capturer) = self.capturer.clone() else {
-            self.pending_capture = Some(key.to_string());
-            if self.capturer_starting {
-                return Task::none();
+        let capturer = match &self.capturer {
+            Some(Some(c)) => c.clone(),
+            Some(None) => return Task::none(),
+            None => {
+                self.pending_capture = Some(key.to_string());
+                if self.capturer_starting {
+                    return Task::none();
+                }
+                self.capturer_starting = true;
+                return cosmic::task::future(async move {
+                    Msg::CapturerReady(tokio::task::spawn_blocking(Capturer::new).await.ok().flatten())
+                });
             }
-            self.capturer_starting = true;
-            return cosmic::task::future(async move {
-                Msg::CapturerReady(tokio::task::spawn_blocking(Capturer::new).await.ok().flatten())
-            });
         };
-        for addr in &wanted {
+        for (addr, _, _) in &wanted {
             self.thumbs.entry(addr.clone()).and_modify(|(at, _)| *at = now).or_insert((now, None));
         }
         let up = self.ups;
         let capture_max = self.capture_max();
         let tasks: Vec<Task<Msg>> = wanted
             .into_iter()
-            .map(|address| {
+            .map(|(address, class, title)| {
                 let c = capturer.clone();
                 cosmic::task::future(async move {
-                    let frame = c.grab(&address, capture_max).await;
+                    let frame = c.grab_window(&address, &class, &title, capture_max).await;
                     Msg::CapturedOne(up, address, frame)
                 })
             })
@@ -1171,10 +1194,11 @@ impl Overlay for Dock {
             }
         };
         let mut rects = super::overlay::rounded_blur_rects(plate, PLATE_RADIUS);
-        // Drop the peek card's blur region the instant dismissal starts (and while
-        // still fading in below 0.35) so a ghost blur box never lingers behind the
-        // disappearing preview card.
+        // Drop the peek card's blur region while dismissing, fading in, or
+        // gliding horizontally between icons so we never spam 60Hz Wayland blur
+        // region updates or leave a ghost blur box behind a disappearing card.
         if up.peek_closing.is_none()
+            && !up.peek_axis.running()
             && up.peek_anim.value() > 0.35
             && let Some((_, _, _, card)) = self.peek(up)
         {
@@ -1239,7 +1263,9 @@ impl Overlay for Dock {
             let st = &cx.shared.sv.hypr;
             self.thumbs.retain(|addr, _| st.clients.iter().any(|c| c.address == *addr));
             if self.up.is_none() {
-                self.favorites = core::favorites();
+                if self.favorites.is_empty() && self.apps.is_empty() {
+                    self.favorites = core::favorites();
+                }
                 self.build_apps(st);
                 self.publish_dock_targets(st);
                 if self.icons.is_empty() && !self.apps.is_empty() {
@@ -1383,6 +1409,16 @@ impl Overlay for Dock {
                 if epoch == self.epoch {
                     self.up = None;
                     self.thumbs.retain(|_, (at, _)| at.elapsed() < THUMB_TTL);
+                    if !self.thumbs.is_empty() {
+                        self.thumb_evict_gen = self.thumb_evict_gen.wrapping_add(1);
+                        let evict_gen = self.thumb_evict_gen;
+                        return after(THUMB_TTL + Duration::from_secs(1), Msg::EvictThumbs(evict_gen));
+                    }
+                }
+            }
+            Msg::EvictThumbs(evict_gen) => {
+                if evict_gen == self.thumb_evict_gen && self.up.is_none() {
+                    self.thumbs.retain(|_, (at, _)| at.elapsed() < THUMB_TTL);
                 }
             }
             Msg::Check(epoch) => {
@@ -1426,8 +1462,10 @@ impl Overlay for Dock {
             }
             Msg::CapturerReady(cap) => {
                 self.capturer_starting = false;
-                self.capturer = cap;
+                let available = cap.is_some();
+                self.capturer = Some(cap);
                 if let Some(key) = self.pending_capture.take()
+                    && available
                     && self.up.is_some()
                 {
                     return self.capture(&key);
@@ -1628,6 +1666,7 @@ impl Overlay for Dock {
                     self.focused_output =
                         self.hypr_monitors.iter().find(|m| m.focused).map(|m| m.name.clone());
                 }
+                self.favorites = core::favorites();
                 if !self.cfg.enabled {
                     self.monitors.clear();
                     self.up = None;

@@ -1830,6 +1830,10 @@ impl Registry {
         self.view_of(id, shared).or_else(|| self.overlays.view(id, shared))
     }
 
+    pub fn fps_active(&self) -> bool {
+        self.overlays.fps.overlay.is_on()
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let moving = self.slots().iter().any(|s| s.host().moving()) || self.overlays.slots().iter().any(|o| o.animating());
         Subscription::batch([

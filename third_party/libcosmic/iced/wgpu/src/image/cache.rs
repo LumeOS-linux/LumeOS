@@ -6,11 +6,103 @@ use crate::image::atlas::{self, Atlas};
 use worker::Worker;
 
 #[cfg(feature = "image")]
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 #[cfg(feature = "image")]
 use std::collections::HashMap;
 
 use std::sync::Arc;
+
+#[cfg(not(target_arch = "wasm32"))]
+const EVICT_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(not(target_arch = "wasm32"))]
+const MIN_SWEEP_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
+#[cfg(target_arch = "wasm32")]
+const EVICT_AFTER_TRIMS: u64 = 60;
+#[cfg(target_arch = "wasm32")]
+const MIN_SWEEP_TRIMS: u64 = 10;
+
+/// Monotonic timestamp (or trim-epoch tick on Wasm) used to age out unused
+/// entries from the shared `image::Cache` without cross-window thrashing.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Stamp {
+    #[cfg(not(target_arch = "wasm32"))]
+    at: std::time::Instant,
+    #[cfg(target_arch = "wasm32")]
+    tick: u64,
+}
+
+impl Stamp {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn now() -> Self {
+        Self {
+            at: std::time::Instant::now(),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn from_tick(tick: u64) -> Self {
+        Self { tick }
+    }
+
+    pub(super) fn is_expired(self, now: Stamp) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            now.at.saturating_duration_since(self.at) >= EVICT_AFTER
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            now.tick.saturating_sub(self.tick) >= EVICT_AFTER_TRIMS
+        }
+    }
+
+    fn sweep_interval_elapsed(self, now: Stamp) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            now.at.saturating_duration_since(self.at) >= MIN_SWEEP_INTERVAL
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            now.tick.saturating_sub(self.tick) >= MIN_SWEEP_TRIMS
+        }
+    }
+}
+
+/// Throttles cache sweeps and keeps sweeping after insertions until the grace
+/// window has elapsed, so transient entries are reclaimed while concurrent
+/// windows/surfaces never evict each other's active icons.
+#[derive(Debug, Default)]
+pub(super) struct TrimGate {
+    last_insert: Option<Stamp>,
+    last_sweep: Option<Stamp>,
+}
+
+impl TrimGate {
+    pub(super) fn mark_inserted(&mut self, now: Stamp) {
+        self.last_insert = Some(now);
+    }
+
+    pub(super) fn should_sweep(&mut self, now: Stamp) -> bool {
+        let Some(last_insert) = self.last_insert else {
+            return false;
+        };
+
+        if let Some(last_sweep) = self.last_sweep
+            && !last_sweep.sweep_interval_elapsed(now)
+        {
+            return false;
+        }
+
+        self.last_sweep = Some(now);
+
+        if last_insert.is_expired(now) {
+            self.last_insert = None;
+        }
+
+        true
+    }
+}
 
 pub struct Cache {
     atlas: Atlas,
@@ -20,6 +112,8 @@ pub struct Cache {
     vector: crate::image::vector::Cache,
     #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
     worker: Worker,
+    #[cfg(target_arch = "wasm32")]
+    trim_tick: u64,
 }
 
 impl Cache {
@@ -41,8 +135,7 @@ impl Cache {
                 cache: crate::image::raster::Cache::default(),
                 pending: HashMap::new(),
                 resampled: FxHashMap::default(),
-                resampled_hits: FxHashSet::default(),
-                should_trim: false,
+                resampled_trim: TrimGate::default(),
                 belt: wgpu::util::StagingBelt::new(
                     device.clone(),
                     2 * 1024 * 1024,
@@ -52,6 +145,19 @@ impl Cache {
             vector: crate::image::vector::Cache::default(),
             #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
             worker,
+            #[cfg(target_arch = "wasm32")]
+            trim_tick: 0,
+        }
+    }
+
+    fn now(&self) -> Stamp {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Stamp::now()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Stamp::from_tick(self.trim_tick)
         }
     }
 
@@ -65,6 +171,7 @@ impl Cache {
     ) {
         use crate::image::raster::Memory;
 
+        let now = self.now();
         let callback = Box::new(callback);
 
         if let Some(callbacks) = self.raster.pending.get_mut(&handle.id()) {
@@ -74,7 +181,7 @@ impl Cache {
 
         if let Some(Memory::Device {
             allocation, entry, ..
-        }) = self.raster.cache.get_mut(handle)
+        }) = self.raster.cache.get_mut(handle, now)
         {
             if let Some(allocation) = allocation
                 .as_ref()
@@ -107,11 +214,13 @@ impl Cache {
     ) -> Result<core::image::Allocation, core::image::Error> {
         use crate::image::raster::Memory;
 
+        let now = self.now();
+
         if !self.raster.cache.contains(handle) {
-            self.raster.cache.insert(handle, Memory::load(handle));
+            self.raster.cache.insert(handle, Memory::load(handle), now);
         }
 
-        match self.raster.cache.get_mut(handle).unwrap() {
+        match self.raster.cache.get_mut(handle, now).unwrap() {
             Memory::Host(image) => {
                 let mut encoder = device.create_command_encoder(
                     &wgpu::CommandEncoderDescriptor {
@@ -156,6 +265,7 @@ impl Cache {
                         bind_group: None,
                         allocation: Some(allocation.downgrade()),
                     },
+                    now,
                 );
 
                 Ok(allocation)
@@ -187,15 +297,17 @@ impl Cache {
         &mut self,
         handle: &core::image::Handle,
     ) -> Option<Size<u32>> {
-        self.receive();
+        let now = self.now();
+        self.receive(now);
 
         let image = load_image(
             &mut self.raster.cache,
             &mut self.raster.pending,
             #[cfg(not(target_arch = "wasm32"))]
-            &self.worker,
+            &mut self.worker,
             handle,
             None,
+            now,
         )?;
 
         Some(image.dimensions())
@@ -204,7 +316,8 @@ impl Cache {
     #[cfg(feature = "svg")]
     pub fn measure_svg(&mut self, handle: &core::svg::Handle) -> Size<u32> {
         // TODO: Concurrency
-        self.vector.load(handle).viewport_dimensions()
+        let now = self.now();
+        self.vector.load(handle, now).viewport_dimensions()
     }
 
     #[cfg(feature = "image")]
@@ -219,15 +332,17 @@ impl Cache {
         use crate::graphics::image::{downsample, downsample_target, load};
         use crate::image::raster::Memory;
 
-        self.receive();
+        let now = self.now();
+        self.receive(now);
 
         let memory = load_image(
             &mut self.raster.cache,
             &mut self.raster.pending,
             #[cfg(not(target_arch = "wasm32"))]
-            &self.worker,
+            &mut self.worker,
             handle,
             None,
+            now,
         )?;
 
         if let Some(target) = downsample_target(memory.dimensions(), bounds) {
@@ -246,14 +361,20 @@ impl Cache {
                     &image,
                 )?;
 
-                let _ = self.raster.resampled.insert(key, entry);
-                self.raster.should_trim = true;
+                let _ = self.raster.resampled.insert(
+                    key,
+                    ResampledEntry {
+                        entry,
+                        last_used: now,
+                    },
+                );
+                self.raster.resampled_trim.mark_inserted(now);
+            } else if let Some(resampled) = self.raster.resampled.get_mut(&key) {
+                resampled.last_used = now;
             }
 
-            let _ = self.raster.resampled_hits.insert(key);
-
             return Some((
-                self.raster.resampled.get(&key)?,
+                &self.raster.resampled.get(&key)?.entry,
                 self.atlas.bind_group(),
             ));
         }
@@ -264,7 +385,9 @@ impl Cache {
         {
             return Some((
                 entry,
-                bind_group.as_ref().unwrap_or(self.atlas.bind_group()),
+                bind_group
+                    .as_ref()
+                    .unwrap_or_else(|| self.atlas.bind_group()),
             ));
         }
 
@@ -316,6 +439,7 @@ impl Cache {
         scale: f32,
     ) -> Option<(&atlas::Entry, &Arc<wgpu::BindGroup>)> {
         // TODO: Concurrency
+        let now = self.now();
         self.vector
             .upload(
                 device,
@@ -326,43 +450,50 @@ impl Cache {
                 size,
                 scale,
                 &mut self.atlas,
+                now,
             )
             .map(|entry| (entry, self.atlas.bind_group()))
     }
 
     pub fn trim(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.trim_tick = self.trim_tick.wrapping_add(1);
+        }
+
+        let now = self.now();
+
         #[cfg(feature = "image")]
         {
-            self.receive();
-            self.raster.cache.trim(&mut self.atlas, |_bind_group| {
+            self.receive(now);
+            self.raster.cache.trim(&mut self.atlas, now, |_bind_group| {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.worker.drop(_bind_group);
             });
 
-            if self.raster.should_trim {
-                let hits = &self.raster.resampled_hits;
+            if self.raster.resampled_trim.should_sweep(now) {
                 let atlas = &mut self.atlas;
 
-                self.raster.resampled.retain(|key, entry| {
-                    let retain = hits.contains(key);
+                self.raster.resampled.retain(|_, resampled| {
+                    let retain = !resampled.last_used.is_expired(now);
 
                     if !retain {
-                        atlas.remove(entry);
+                        atlas.remove(&resampled.entry);
                     }
 
                     retain
                 });
-                self.raster.resampled_hits.clear();
-                self.raster.should_trim = false;
             }
         }
 
         #[cfg(feature = "svg")]
-        self.vector.trim(&mut self.atlas); // TODO: Concurrency
+        self.vector.trim(&mut self.atlas, now); // TODO: Concurrency
+
+        self.atlas.shrink_if_empty();
     }
 
     #[cfg(feature = "image")]
-    fn receive(&mut self) {
+    fn receive(&mut self, now: Stamp) {
         #[cfg(not(target_arch = "wasm32"))]
         while let Ok(work) = self.worker.try_recv() {
             use crate::image::raster::Memory;
@@ -399,6 +530,7 @@ impl Cache {
                             bind_group: Some(bind_group),
                             allocation,
                         },
+                        now,
                     );
                 }
                 worker::Work::Error { handle, error } => {
@@ -410,7 +542,7 @@ impl Cache {
                         }
                     }
 
-                    self.raster.cache.insert(&handle, Memory::Error(error));
+                    self.raster.cache.insert(&handle, Memory::Error(error), now);
                 }
             }
         }
@@ -425,12 +557,17 @@ impl Drop for Cache {
 }
 
 #[cfg(feature = "image")]
+struct ResampledEntry {
+    entry: atlas::Entry,
+    last_used: Stamp,
+}
+
+#[cfg(feature = "image")]
 struct Raster {
     cache: crate::image::raster::Cache,
     pending: HashMap<core::image::Id, Vec<Callback>>,
-    resampled: FxHashMap<(core::image::Id, u32, u32), atlas::Entry>,
-    resampled_hits: FxHashSet<(core::image::Id, u32, u32)>,
-    should_trim: bool,
+    resampled: FxHashMap<(core::image::Id, u32, u32), ResampledEntry>,
+    resampled_trim: TrimGate,
     belt: wgpu::util::StagingBelt,
 }
 
@@ -442,19 +579,20 @@ type Callback =
 fn load_image<'a>(
     cache: &'a mut crate::image::raster::Cache,
     pending: &mut HashMap<core::image::Id, Vec<Callback>>,
-    #[cfg(not(target_arch = "wasm32"))] worker: &Worker,
+    #[cfg(not(target_arch = "wasm32"))] worker: &mut Worker,
     handle: &core::image::Handle,
     callback: Option<Callback>,
+    now: Stamp,
 ) -> Option<&'a mut crate::image::raster::Memory> {
     use crate::image::raster::Memory;
 
     if !cache.contains(handle) {
         if cfg!(target_arch = "wasm32") {
             // TODO: Concurrent support for Wasm
-            cache.insert(handle, Memory::load(handle));
+            cache.insert(handle, Memory::load(handle), now);
         } else if let core::image::Handle::Rgba { .. } = handle {
             // Load RGBA handles synchronously, since it's very cheap
-            cache.insert(handle, Memory::load(handle));
+            cache.insert(handle, Memory::load(handle), now);
         } else if !pending.contains_key(&handle.id()) {
             if callback.is_some() {
                 let _ = pending.insert(handle.id(), Vec::from_iter(callback));
@@ -464,12 +602,12 @@ fn load_image<'a>(
             } else {
                 // Synchronous fallback when no callback is provided,
                 // needed for one-shot renders like drag icon screenshots
-                cache.insert(handle, Memory::load(handle));
+                cache.insert(handle, Memory::load(handle), now);
             }
         }
     }
 
-    cache.get_mut(handle)
+    cache.get_mut(handle, now)
 }
 
 #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
@@ -484,11 +622,24 @@ mod worker {
     use std::sync::mpsc;
     use std::thread;
 
-    pub struct Worker {
+    struct WorkerConfig {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        backend: wgpu::Backend,
+        texture_layout: wgpu::BindGroupLayout,
+        shell: Shell,
+    }
+
+    struct RunningWorker {
         jobs: mpsc::SyncSender<Job>,
         quit: mpsc::SyncSender<()>,
         work: mpsc::Receiver<Work>,
         handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    pub struct Worker {
+        config: WorkerConfig,
+        running: Option<RunningWorker>,
     }
 
     impl Worker {
@@ -499,41 +650,61 @@ mod worker {
             texture_layout: wgpu::BindGroupLayout,
             shell: &Shell,
         ) -> Self {
-            let (jobs_sender, jobs_receiver) = mpsc::sync_channel(1_000);
-            let (quit_sender, quit_receiver) = mpsc::sync_channel(1);
-            let (work_sender, work_receiver) = mpsc::sync_channel(1_000);
-
-            let instance = Instance {
-                device: device.clone(),
-                queue: queue.clone(),
-                backend,
-                texture_layout,
-                shell: shell.clone(),
-                belt: wgpu::util::StagingBelt::new(
-                    device.clone(),
-                    4 * 1024 * 1024,
-                ),
-                jobs: jobs_receiver,
-                output: work_sender,
-                quit: quit_receiver,
-            };
-
-            let handle = thread::spawn(move || instance.run());
-
+            // Lazily spawn the OS thread and 4 MB staging belt on first async
+            // image load/upload, so apps that only render SVGs/small icons/text
+            // never pay for an idle worker thread.
             Self {
-                jobs: jobs_sender,
-                quit: quit_sender,
-                work: work_receiver,
-                handle: Some(handle),
+                config: WorkerConfig {
+                    device: device.clone(),
+                    queue: queue.clone(),
+                    backend,
+                    texture_layout,
+                    shell: shell.clone(),
+                },
+                running: None,
             }
         }
 
-        pub fn load(&self, handle: &image::Handle) {
-            let _ = self.jobs.send(Job::Load(handle.clone()));
+        fn ensure_running(&mut self) -> &RunningWorker {
+            let config = &self.config;
+
+            self.running.get_or_insert_with(|| {
+                let (jobs_sender, jobs_receiver) = mpsc::sync_channel(1_000);
+                let (quit_sender, quit_receiver) = mpsc::sync_channel(1);
+                let (work_sender, work_receiver) = mpsc::sync_channel(1_000);
+
+                let instance = Instance {
+                    device: config.device.clone(),
+                    queue: config.queue.clone(),
+                    backend: config.backend,
+                    texture_layout: config.texture_layout.clone(),
+                    shell: config.shell.clone(),
+                    belt: wgpu::util::StagingBelt::new(
+                        config.device.clone(),
+                        4 * 1024 * 1024,
+                    ),
+                    jobs: jobs_receiver,
+                    output: work_sender,
+                    quit: quit_receiver,
+                };
+
+                let handle = thread::spawn(move || instance.run());
+
+                RunningWorker {
+                    jobs: jobs_sender,
+                    quit: quit_sender,
+                    work: work_receiver,
+                    handle: Some(handle),
+                }
+            })
         }
 
-        pub fn upload(&self, handle: &image::Handle, image: raster::Image) {
-            let _ = self.jobs.send(Job::Upload {
+        pub fn load(&mut self, handle: &image::Handle) {
+            let _ = self.ensure_running().jobs.send(Job::Load(handle.clone()));
+        }
+
+        pub fn upload(&mut self, handle: &image::Handle, image: raster::Image) {
+            let _ = self.ensure_running().jobs.send(Job::Upload {
                 handle: handle.clone(),
                 width: image.width(),
                 height: image.height(),
@@ -542,17 +713,24 @@ mod worker {
         }
 
         pub fn drop(&self, bind_group: Arc<wgpu::BindGroup>) {
-            let _ = self.jobs.send(Job::Drop(bind_group));
+            if let Some(running) = &self.running {
+                let _ = running.jobs.send(Job::Drop(bind_group));
+            }
         }
 
         pub fn try_recv(&self) -> Result<Work, mpsc::TryRecvError> {
-            self.work.try_recv()
+            match &self.running {
+                Some(running) => running.work.try_recv(),
+                None => Err(mpsc::TryRecvError::Empty),
+            }
         }
 
         pub fn quit(&mut self) {
-            let _ = self.quit.try_send(());
-            let _ = self.jobs.send(Job::Quit);
-            let _ = self.handle.take().map(thread::JoinHandle::join);
+            if let Some(mut running) = self.running.take() {
+                let _ = running.quit.try_send(());
+                let _ = running.jobs.send(Job::Quit);
+                let _ = running.handle.take().map(thread::JoinHandle::join);
+            }
         }
     }
 
@@ -699,5 +877,53 @@ mod worker {
                 timeout: None,
             });
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn trim_gate_prevents_cross_window_thrashing_and_reclaims_after_grace() {
+        let t0 = Instant::now();
+        let stamp = |secs: u64| Stamp {
+            at: t0 + Duration::from_secs(secs),
+        };
+
+        let mut gate = TrimGate::default();
+        assert!(!gate.should_sweep(stamp(0)));
+
+        // Window A inserts icon A at t=0, Window B inserts icon B at t=1.
+        let icon_a = stamp(0);
+        gate.mark_inserted(icon_a);
+        // First sweep at t=0 runs, but icon A is not expired.
+        assert!(gate.should_sweep(stamp(0)));
+        assert!(!icon_a.is_expired(stamp(0)));
+
+        // Window B inserts at t=1: throttled (< MIN_SWEEP_INTERVAL) and icon A is still fresh.
+        let icon_b = stamp(1);
+        gate.mark_inserted(icon_b);
+        assert!(!gate.should_sweep(stamp(1)));
+        assert!(!icon_a.is_expired(stamp(1)));
+
+        // At t=3: sweep runs again, neither icon is expired yet.
+        assert!(gate.should_sweep(stamp(3)));
+        assert!(!icon_a.is_expired(stamp(3)));
+        assert!(!icon_b.is_expired(stamp(3)));
+
+        // At t=10: icon A (unused since t=0) is expired; icon B (t=1) is not yet.
+        assert!(gate.should_sweep(stamp(10)));
+        assert!(icon_a.is_expired(stamp(10)));
+        assert!(!icon_b.is_expired(stamp(10)));
+
+        // At t=12: both expired; since last_insert (t=1) is now >= EVICT_AFTER old,
+        // gate clears back to idle.
+        assert!(gate.should_sweep(stamp(12)));
+        assert!(icon_b.is_expired(stamp(12)));
+
+        // Steady state: no further sweeps until a new insert arrives.
+        assert!(!gate.should_sweep(stamp(20)));
     }
 }
