@@ -235,6 +235,30 @@ pub fn send_test_clip() -> Result<String, String> {
     }
 }
 
+fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(data)
+    {
+        drop(stdin);
+        let _ = child.wait();
+        return Err(format!("{program} write: {e}"));
+    }
+    let out = child.wait_with_output().map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() { format!("{program} exited with {}", out.status) } else { stderr })
+    }
+}
+
 pub fn copy_token_to_clipboard() -> Result<(), String> {
     let token_path = lume_token_path();
     let token = std::fs::read_to_string(&token_path)
@@ -243,24 +267,7 @@ pub fn copy_token_to_clipboard() -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("lume-connect token file is empty".into());
     }
-    let mut child = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("wl-copy: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(trimmed.as_bytes())
-            .map_err(|e| format!("wl-copy write: {e}"))?;
-    }
-    let out = child.wait_with_output().map_err(|e| format!("wl-copy: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if stderr.is_empty() { format!("wl-copy exited with {}", out.status) } else { stderr })
-    }
+    pipe_to_command("wl-copy", &[], trimmed.as_bytes())
 }
 
 pub fn open_syncthing_ui() -> Result<(), String> {
@@ -1036,15 +1043,26 @@ fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
-fn spawn_xdg_open(target: &str) -> Result<(), String> {
-    Command::new("xdg-open")
-        .arg(target)
+fn spawn_reaped(program: &str, args: &[&str]) -> Result<u32, String> {
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("xdg-open: {e}"))
+        .map_err(|e| format!("{program}: {e}"))?;
+    let pid = child.id();
+    // Reaped when it exits: lume-settings is resident (exit_on_close=false).
+    let _ = std::thread::Builder::new()
+        .name("xdg-open-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
+}
+
+fn spawn_xdg_open(target: &str) -> Result<(), String> {
+    spawn_reaped("xdg-open", &[target]).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1145,5 +1163,50 @@ mod tests {
         assert_eq!(st, "Up to date");
         assert_eq!(pct, 100);
         assert_eq!(summary, "1.4 GB · 2,840 files");
+    }
+
+    fn is_own_child(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(rest) = stat.rsplit(") ").next() else {
+            return false;
+        };
+        let mut fields = rest.split_whitespace();
+        let _state = fields.next();
+        let ppid: Option<u32> = fields.next().and_then(|s| s.parse().ok());
+        ppid == Some(std::process::id())
+    }
+
+    #[test]
+    fn spawn_reaped_reaps_child_and_reports_missing_binary() {
+        let pid = spawn_reaped("/bin/true", &[]).unwrap();
+        let start = std::time::Instant::now();
+        while is_own_child(pid) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!is_own_child(pid), "child {pid} must be reaped, not left as a zombie");
+
+        let err = spawn_reaped("/nonexistent-lume-xdg-open", &["https://example.invalid"])
+            .expect_err("missing binary error must still be returned");
+        assert!(err.contains("nonexistent-lume-xdg-open"));
+    }
+
+    #[test]
+    fn pipe_to_command_reaps_child_when_stdin_write_fails() {
+        let pid_file = std::env::temp_dir().join(format!("lume-devices-pipe-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let cmd = format!("echo $$ >'{}'; exec <&-; exit 1", pid_file.display());
+        let payload = vec![b'x'; 256 * 1024];
+        let err = pipe_to_command("/bin/sh", &["-c", &cmd], &payload)
+            .expect_err("closed stdin should fail");
+        assert!(err.contains("write:"), "expected stdin write error, got: {err}");
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("child wrote pid")
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(!is_own_child(pid), "child {pid} must be reaped after error ({err})");
     }
 }

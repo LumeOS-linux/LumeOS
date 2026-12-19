@@ -157,9 +157,13 @@ impl RequestQueue {
     }
 
     fn close(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.closed = true;
+        let drained = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            std::mem::take(&mut guard.items)
+        };
         self.wake.notify_all();
+        drop(drained);
     }
 
     /// Blocks until a request arrives, `timeout` elapses (when `Some`), or the
@@ -267,6 +271,23 @@ impl Capturer {
         }
     }
 
+    #[cfg(test)]
+    fn new_with_conn(conn: Connection) -> Option<Capturer> {
+        let queue = RequestQueue::new();
+        let worker_queue = Arc::clone(&queue);
+        let (init_tx, init_rx) = std_mpsc::sync_channel::<bool>(1);
+
+        thread::Builder::new()
+            .name("lume-capture-test".into())
+            .spawn(move || worker_main_with(conn, init_tx, &worker_queue))
+            .ok()?;
+
+        match init_rx.recv() {
+            Ok(true) => Some(Capturer { inner: Arc::new(CapturerInner { queue }) }),
+            _ => None,
+        }
+    }
+
     /// Captures one frame of the window at `address` (Hyprland's `"0x55d1..."`
     /// hex address, or an `ext-foreign-toplevel-list-v1` identifier).
     ///
@@ -352,11 +373,25 @@ enum BackendKind {
     ExtImageCopy,
 }
 
+struct CloseOnDrop<'a>(&'a RequestQueue);
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 fn worker_main(init_tx: std_mpsc::SyncSender<bool>, req_queue: Arc<RequestQueue>) {
+    let _close = CloseOnDrop(&req_queue);
     let Some(conn) = connect_wayland() else {
         let _ = init_tx.send(false);
         return;
     };
+    worker_main_with(conn, init_tx, &req_queue);
+}
+
+fn worker_main_with(conn: Connection, init_tx: std_mpsc::SyncSender<bool>, req_queue: &RequestQueue) {
+    let _close = CloseOnDrop(req_queue);
 
     let mut queue: EventQueue<WaylandState> = conn.new_event_queue();
     let qh = queue.handle();
@@ -469,6 +504,7 @@ fn worker_main(init_tx: std_mpsc::SyncSender<bool>, req_queue: Arc<RequestQueue>
             }
             Err(CaptureError::Connection(err)) => {
                 log::warn!("wayland capture connection lost: {err}");
+                req_queue.close();
                 let _ = req.reply.send(None);
                 break;
             }
@@ -2125,5 +2161,131 @@ mod tests {
             match_ext_toplevel_idx(entries.iter().copied(), "win-7", "asterly-pyxis", "Old Title"),
             Some(2)
         );
+    }
+
+    #[test]
+    fn queue_close_drops_pending_waiters_immediately() {
+        let queue = RequestQueue::new();
+        let (tx, mut rx) = oneshot::channel();
+        assert!(queue.push(CaptureRequest {
+            address: "0x1".into(),
+            app_id: String::new(),
+            title: String::new(),
+            max: 64,
+            deadline: Instant::now() + CAPTURE_TIMEOUT,
+            reply: tx,
+        }));
+        queue.close();
+        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(queue.state.lock().unwrap().items.is_empty());
+
+        let (tx2, _rx2) = oneshot::channel();
+        assert!(!queue.push(CaptureRequest {
+            address: "0x2".into(),
+            app_id: String::new(),
+            title: String::new(),
+            max: 64,
+            deadline: Instant::now() + CAPTURE_TIMEOUT,
+            reply: tx2,
+        }));
+        assert!(queue.state.lock().unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn connection_loss_closes_queue_and_returns_none_immediately() {
+        use std::io::{Read, Write};
+
+        fn push_u32(buf: &mut Vec<u8>, v: u32) {
+            buf.extend_from_slice(&v.to_ne_bytes());
+        }
+
+        fn encode_global(registry_id: u32, name: u32, iface: &str, version: u32) -> Vec<u8> {
+            let str_len = iface.len() + 1;
+            let padded = (str_len + 3) & !3;
+            let size = (8 + 4 + 4 + padded + 4) as u32;
+            let mut msg = Vec::with_capacity(size as usize);
+            push_u32(&mut msg, registry_id);
+            push_u32(&mut msg, size << 16); // opcode 0: wl_registry::global
+            push_u32(&mut msg, name);
+            push_u32(&mut msg, str_len as u32);
+            msg.extend_from_slice(iface.as_bytes());
+            msg.resize(msg.len() + (padded - iface.len()), 0);
+            push_u32(&mut msg, version);
+            msg
+        }
+
+        fn encode_callback_done(callback_id: u32) -> Vec<u8> {
+            let mut msg = Vec::with_capacity(12);
+            push_u32(&mut msg, callback_id);
+            push_u32(&mut msg, 12u32 << 16); // opcode 0: wl_callback::done
+            push_u32(&mut msg, 0);
+            msg
+        }
+
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+        let (drop_tx, drop_rx) = std_mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            // Read wl_display::get_registry (12 B) and wl_display::sync (12 B).
+            let mut raw = [0u8; 24];
+            server_sock.read_exact(&mut raw).unwrap();
+            let mut registry_id = 0u32;
+            let mut callback_id = 0u32;
+            for chunk in raw.chunks_exact(12) {
+                let op = u32::from_ne_bytes(chunk[4..8].try_into().unwrap()) & 0xffff;
+                let new_id = u32::from_ne_bytes(chunk[8..12].try_into().unwrap());
+                if op == 1 {
+                    registry_id = new_id;
+                } else if op == 0 {
+                    callback_id = new_id;
+                }
+            }
+            assert!(registry_id != 0 && callback_id != 0);
+            server_sock
+                .write_all(&encode_global(registry_id, 1, "wl_shm", 1))
+                .unwrap();
+            server_sock
+                .write_all(&encode_global(
+                    registry_id,
+                    2,
+                    "hyprland_toplevel_export_manager_v1",
+                    1,
+                ))
+                .unwrap();
+            server_sock.write_all(&encode_callback_done(callback_id)).unwrap();
+            let _ = drop_rx.recv();
+            drop(server_sock);
+        });
+
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let capturer = Capturer::new_with_conn(conn).expect("mock compositor handshake");
+        let _ = drop_tx.send(());
+        server.join().unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            // First grab hits the broken socket and terminates worker_main.
+            let first = tokio::time::timeout(
+                Duration::from_secs(2),
+                capturer.grab_window("0x1", "", "", 64),
+            )
+            .await
+            .expect("first grab must not hang");
+            assert!(first.is_none());
+
+            // Subsequent grabs after worker exit must return None immediately and never queue.
+            for i in 2..=6 {
+                let addr = format!("0x{i}");
+                let res = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    capturer.grab_window(&addr, "", "", 64),
+                )
+                .await
+                .expect("grab after connection loss must return immediately");
+                assert!(res.is_none());
+            }
+            let guard = capturer.inner.queue.state.lock().unwrap();
+            assert!(guard.closed, "queue must be closed after worker exit");
+            assert!(guard.items.is_empty(), "dead queue must not accumulate requests");
+        });
     }
 }

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +94,7 @@ impl Default for State {
 
 #[derive(Debug)]
 enum Cmd {
+    Subscribed,
     SetWatching(bool),
     SetNoise(i32),
     Locate,
@@ -146,17 +148,22 @@ pub fn bring_here() {
 
 /// Subscribes to published Buds states without spawning extra loops.
 pub fn subscribe() -> watch::Receiver<State> {
-    BUS.watch_tx.subscribe()
+    let rx = BUS.watch_tx.subscribe();
+    let _ = BUS.cmd_tx.send(Cmd::Subscribed);
+    rx
 }
 
 pub fn spawn() -> watch::Receiver<State> {
+    let rx = BUS.watch_tx.subscribe();
     if !BUS.started.swap(true, Ordering::SeqCst)
         && let Ok(mut guard) = BUS.cmd_rx.lock()
-        && let Some(rx) = guard.take()
+        && let Some(cmd_rx) = guard.take()
     {
-        tokio::spawn(service_loop(rx));
+        tokio::spawn(service_loop(cmd_rx));
+    } else {
+        let _ = BUS.cmd_tx.send(Cmd::Subscribed);
     }
-    BUS.watch_tx.subscribe()
+    rx
 }
 
 /// Reads volume (0..=1) and mute state of a specific PipeWire sink via `pactl`.
@@ -340,8 +347,7 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn spawn(mac: &str) -> Option<Self> {
-        let script = shell::script_path("buds-status.py");
+    fn spawn(script: &Path, mac: &str) -> Option<Self> {
         let mut watch = Command::new("python3");
         watch
             .arg(script)
@@ -372,8 +378,7 @@ struct Oneshot {
     fut: BoxFut<(bool, String)>,
 }
 
-fn spawn_oneshot(mac: &str, noise: Option<i32>) -> Option<Oneshot> {
-    let script = shell::script_path("buds-status.py");
+fn spawn_oneshot(script: &Path, mac: &str, noise: Option<i32>) -> Option<Oneshot> {
     let mut cmd = Command::new("python3");
     cmd.arg(script)
         .arg(mac)
@@ -493,10 +498,25 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
-    let (bz_tx, mut bz_rx) = mpsc::unbounded_channel();
-    tokio::spawn(bluez_watcher(bz_tx));
+/// Grace window after the last subscriber drops before stopping the live
+/// `--watch` RFCOMM process: lets any in-flight stdin command (`noise N`)
+/// reach the script and avoids tearing down RFCOMM on quick page hops.
+const IDLE_STOP_GRACE: Duration = Duration::from_secs(5);
 
+async fn service_loop(cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
+    let (bz_tx, bz_rx) = mpsc::unbounded_channel();
+    tokio::spawn(bluez_watcher(bz_tx));
+    run_service(cmd_rx, bz_rx, &BUS.watch_tx, Duration::from_secs(2), IDLE_STOP_GRACE, None).await;
+}
+
+async fn run_service(
+    mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
+    mut bz_rx: mpsc::UnboundedReceiver<BluezInfo>,
+    watch_tx: &watch::Sender<State>,
+    settle_delay: Duration,
+    idle_grace: Duration,
+    script_override: Option<PathBuf>,
+) {
     let mut state = State::default();
     let mut watching = false;
     let mut watch_fails: u32 = 0;
@@ -507,12 +527,20 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
     let mut locate_task: Option<BoxFut<Value>> = None;
     let mut bring_task: Option<BoxFut<Value>> = None;
 
+    let mut settle_until: Option<Instant> = None;
     let mut connect_delay: Option<Instant> = None;
     let mut watch_retry: Option<Instant> = None;
     let mut oneshot_next: Option<Instant> = None;
     let mut held_recheck: Option<Instant> = None;
+    let mut idle_stop: Option<Instant> = None;
 
-    let publish_state = |s: &State| publish(&BUS.watch_tx, s.clone());
+    let publish_state = |s: &State| publish(watch_tx, s.clone());
+    let has_listeners = || watch_tx.receiver_count() > 0;
+    let script_path = || {
+        script_override
+            .clone()
+            .unwrap_or_else(|| shell::script_path("buds-status.py"))
+    };
 
     let start_watch = |state: &mut State,
                        watcher: &mut Option<Watcher>,
@@ -521,7 +549,13 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                        watch_retry: &mut Option<Instant>,
                        oneshot_next: &mut Option<Instant>,
                        held_recheck: &mut Option<Instant>| {
-        if watcher.is_some() || oneshot.is_some() || !state.connected || state.mac.is_empty() || *watch_fails >= 3 {
+        if !has_listeners()
+            || watcher.is_some()
+            || oneshot.is_some()
+            || !state.connected
+            || state.mac.is_empty()
+            || *watch_fails >= 3
+        {
             return;
         }
         let pids = own_pids(watcher, oneshot);
@@ -535,7 +569,8 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
         }
         state.held_elsewhere = false;
         *held_recheck = None;
-        if let Some(w) = Watcher::spawn(&state.mac) {
+        let script = script_path();
+        if let Some(w) = Watcher::spawn(&script, &state.mac) {
             *watcher = Some(w);
             state.live = true;
             *oneshot_next = None;
@@ -560,23 +595,33 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                          oneshot_next: &mut Option<Instant>,
                          held_recheck: &mut Option<Instant>,
                          watching: bool| {
-        if oneshot.is_some() || watcher.is_some() || !state.connected || state.mac.is_empty() {
+        if (!has_listeners() && pending_noise.is_none())
+            || oneshot.is_some()
+            || watcher.is_some()
+            || !state.connected
+            || state.mac.is_empty()
+        {
             return;
         }
         let pids = own_pids(watcher, oneshot);
         if foreign_buds_process(&state.mac, &pids) {
             state.held_elsewhere = true;
             *oneshot_next = None;
-            *held_recheck = Some(Instant::now() + Duration::from_secs(300));
+            *held_recheck = has_listeners().then(|| Instant::now() + Duration::from_secs(300));
             publish_state(state);
             return;
         }
         state.held_elsewhere = false;
         *held_recheck = None;
         let noise = pending_noise.take();
-        *oneshot = spawn_oneshot(&state.mac, noise);
-        let cadence = if watching { Duration::from_secs(30) } else { Duration::from_secs(300) };
-        *oneshot_next = Some(Instant::now() + cadence);
+        let script = script_path();
+        *oneshot = spawn_oneshot(&script, &state.mac, noise);
+        if has_listeners() {
+            let cadence = if watching { Duration::from_secs(30) } else { Duration::from_secs(300) };
+            *oneshot_next = Some(Instant::now() + cadence);
+        } else {
+            *oneshot_next = None;
+        }
         publish_state(state);
     };
 
@@ -590,7 +635,48 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
     };
 
     loop {
+        let non_writing_oneshot = oneshot.as_ref().is_some_and(|o| !o.writing);
+        let has_idle_work = (watcher.is_some() && idle_stop.is_none())
+            || non_writing_oneshot
+            || connect_delay.is_some()
+            || watch_retry.is_some()
+            || oneshot_next.is_some()
+            || held_recheck.is_some();
+
         tokio::select! {
+            () = watch_tx.closed(), if has_idle_work => {
+                // Nobody is subscribed anymore (e.g. Settings left Devices or hid
+                // its window): clear background timers and drop read-only polls,
+                // let any in-flight noise write finish, and stop the live watcher
+                // after a short grace window while keeping State cached.
+                connect_delay = None;
+                watch_retry = None;
+                oneshot_next = None;
+                held_recheck = None;
+                if oneshot.as_ref().is_some_and(|o| !o.writing) {
+                    oneshot = None;
+                    if pending_noise.is_some() && state.connected {
+                        start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                    }
+                }
+                if watcher.is_some() && idle_stop.is_none() {
+                    idle_stop = Some(Instant::now() + idle_grace);
+                }
+            }
+
+            () = sleep_opt(idle_stop), if idle_stop.is_some() => {
+                idle_stop = None;
+                if !has_listeners() {
+                    if let Some(old) = watcher.take() {
+                        old.stop().await;
+                    }
+                    if state.live {
+                        state.live = false;
+                        publish_state(&state);
+                    }
+                }
+            }
+
             Some(info) = bz_rx.recv() => {
                 let was_connected = state.connected;
                 let mac_changed = state.mac != info.mac;
@@ -599,6 +685,7 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                 state.connected = info.connected;
 
                 if state.connected && (!was_connected || mac_changed) {
+                    idle_stop = None;
                     if let Some(old) = watcher.take() {
                         old.stop().await;
                     }
@@ -612,8 +699,12 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                     state.where_at = "pc".into();
                     state.bring_error.clear();
                     // Give BlueZ audio profiles 2 s to settle before opening RFCOMM.
-                    connect_delay = Some(Instant::now() + Duration::from_secs(2));
+                    let until = Instant::now() + settle_delay;
+                    settle_until = Some(until);
+                    connect_delay = has_listeners().then_some(until);
                 } else if !state.connected && was_connected {
+                    idle_stop = None;
+                    settle_until = None;
                     connect_delay = None;
                     watch_retry = None;
                     oneshot_next = None;
@@ -643,12 +734,50 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                 publish_state(&state);
             }
 
-            Some(cmd) = cmd_rx.recv() => {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else {
+                    if let Some(old) = watcher.take() {
+                        old.stop().await;
+                    }
+                    break;
+                };
                 match cmd {
+                    Cmd::Subscribed => {
+                        idle_stop = None;
+                        if has_listeners()
+                            && state.connected
+                            && watcher.is_none()
+                            && oneshot.is_none()
+                            && connect_delay.is_none()
+                        {
+                            if let Some(until) = settle_until
+                                && until > Instant::now()
+                            {
+                                connect_delay = Some(until);
+                            } else if state.held_elsewhere {
+                                let pids = own_pids(&watcher, &oneshot);
+                                if foreign_buds_process(&state.mac, &pids) {
+                                    held_recheck = Some(Instant::now() + Duration::from_secs(300));
+                                } else {
+                                    state.held_elsewhere = false;
+                                    held_recheck = None;
+                                    if watch_fails < 3 {
+                                        start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
+                                    } else {
+                                        start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                                    }
+                                }
+                            } else if watch_fails < 3 {
+                                start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
+                            } else {
+                                start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                            }
+                        }
+                    }
                     Cmd::SetWatching(on) => {
                         let turned_on = on && !watching;
                         watching = on;
-                        if turned_on && state.connected {
+                        if turned_on && state.connected && has_listeners() {
                             if state.held_elsewhere {
                                 let pids = own_pids(&watcher, &oneshot);
                                 if foreign_buds_process(&state.mac, &pids) {
@@ -680,11 +809,14 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                             let line = format!("noise {mode}\n");
                             let _ = w.stdin.write_all(line.as_bytes()).await;
                             let _ = w.stdin.flush().await;
+                            if idle_stop.is_some() {
+                                idle_stop = Some(Instant::now() + idle_grace);
+                            }
                         } else {
                             let pids = own_pids(&watcher, &oneshot);
                             if foreign_buds_process(&state.mac, &pids) {
                                 state.held_elsewhere = true;
-                                held_recheck = Some(Instant::now() + Duration::from_secs(300));
+                                held_recheck = has_listeners().then(|| Instant::now() + Duration::from_secs(300));
                                 publish_state(&state);
                                 continue;
                             }
@@ -738,12 +870,13 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                         }
                     }
                     None => {
+                        idle_stop = None;
                         if let Some(mut w) = watcher.take() {
                             let _ = w.child.wait().await;
                         }
                         state.live = false;
                         publish_state(&state);
-                        if state.connected {
+                        if state.connected && has_listeners() {
                             watch_fails += 1;
                             if watch_fails < 3 {
                                 let backoff = Duration::from_secs(1u64 << watch_fails);
@@ -771,17 +904,21 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
                 }
                 publish_state(&state);
                 if state.connected {
-                    if pending_noise.is_some() || (!ok && writing) {
+                    if pending_noise.is_some() {
                         start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
-                    } else if watch_fails < 3 && watcher.is_none() && watch_retry.is_none() && connect_delay.is_none() {
-                        start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
+                    } else if has_listeners() {
+                        if !ok && writing {
+                            start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                        } else if watch_fails < 3 && watcher.is_none() && watch_retry.is_none() && connect_delay.is_none() {
+                            start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
+                        }
                     }
                 }
             }
 
             () = sleep_opt(connect_delay), if connect_delay.is_some() => {
                 connect_delay = None;
-                if state.connected {
+                if state.connected && has_listeners() {
                     if watch_fails < 3 {
                         start_watch(&mut state, &mut watcher, &oneshot, &mut watch_fails, &mut watch_retry, &mut oneshot_next, &mut held_recheck);
                     } else {
@@ -792,7 +929,7 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
 
             () = sleep_opt(watch_retry), if watch_retry.is_some() => {
                 watch_retry = None;
-                if state.connected {
+                if state.connected && has_listeners() {
                     if watch_fails >= 3 {
                         watch_fails = 0;
                     }
@@ -801,12 +938,20 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
             }
 
             () = sleep_opt(oneshot_next), if oneshot_next.is_some() && state.connected && watcher.is_none() && !state.held_elsewhere => {
-                let cadence = if watching { Duration::from_secs(30) } else { Duration::from_secs(300) };
-                oneshot_next = Some(Instant::now() + cadence);
-                start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                if has_listeners() {
+                    let cadence = if watching { Duration::from_secs(30) } else { Duration::from_secs(300) };
+                    oneshot_next = Some(Instant::now() + cadence);
+                    start_oneshot(&mut state, &watcher, &mut oneshot, &mut pending_noise, &mut oneshot_next, &mut held_recheck, watching);
+                } else {
+                    oneshot_next = None;
+                }
             }
 
             () = sleep_opt(held_recheck), if held_recheck.is_some() && state.connected && state.held_elsewhere => {
+                if !has_listeners() {
+                    held_recheck = None;
+                    continue;
+                }
                 let pids = own_pids(&watcher, &oneshot);
                 if foreign_buds_process(&state.mac, &pids) {
                     held_recheck = Some(Instant::now() + Duration::from_secs(300));
@@ -852,7 +997,20 @@ async fn service_loop(mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_buds_3_pro;
+    use super::*;
+
+    fn pid_alive(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit(") ").next().is_some_and(|s| !s.starts_with('Z')))
+    }
+
+    fn read_pids(path: &Path) -> Vec<u32> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
 
     #[test]
     fn matches_buds_3_pro_variants() {
@@ -861,5 +1019,291 @@ mod tests {
         assert!(is_buds_3_pro("BUDS  3   PRO"));
         assert!(!is_buds_3_pro("Galaxy Buds 2 Pro"));
         assert!(!is_buds_3_pro("AirPods Pro"));
+    }
+
+    #[tokio::test]
+    async fn watcher_stops_without_listeners_keeps_state_and_does_not_respawn_idle() {
+        let dir = std::env::temp_dir().join(format!("lume-buds-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pids_file = dir.join("pids.log");
+        let script = dir.join("buds-status.py");
+        let script_body = [
+            "import json, os, time",
+            &format!("with open({:?}, 'a') as f:", pids_file.to_string_lossy()),
+            "    f.write(f'{os.getpid()}\\n')",
+            "print(json.dumps({'event': 'status', 'left': 85, 'right': 90, 'case': 70, 'noiseMode': 1}), flush=True)",
+            "time.sleep(60)",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&script, script_body).unwrap();
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (bz_tx, bz_rx) = mpsc::unbounded_channel();
+        let (watch_tx, mut rx) = watch::channel(State::default());
+        let watch_tx = std::sync::Arc::new(watch_tx);
+        let svc_tx = watch_tx.clone();
+        let svc = tokio::spawn(async move {
+            run_service(
+                cmd_rx,
+                bz_rx,
+                &svc_tx,
+                Duration::from_millis(20),
+                Duration::from_millis(80),
+                Some(script),
+            )
+            .await;
+        });
+
+        let connected = BluezInfo {
+            mac: "AA:BB:CC:DD:EE:01".into(),
+            name: "Galaxy Buds3 Pro".into(),
+            connected: true,
+        };
+        let disconnected = BluezInfo { connected: false, ..connected.clone() };
+
+        bz_tx.send(connected.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rx.borrow().live || rx.borrow().left != 85 {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("watcher should start and publish battery");
+
+        let first_pid = *read_pids(&pids_file).last().expect("watcher pid logged");
+        assert!(pid_alive(first_pid));
+
+        // Turning watching off while a subscriber remains (lume-bar) must keep the watcher alive.
+        cmd_tx.send(Cmd::SetWatching(false)).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(pid_alive(first_pid), "lume-bar subscriber keeps watcher alive when popover closes");
+
+        // Dropping the last subscriber (Settings leaving Devices or hiding window) must stop it.
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while pid_alive(first_pid) || watch_tx.borrow().live {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("watcher should stop when last subscriber drops");
+
+        // Cached state stays intact so reopening does not flicker.
+        assert_eq!(watch_tx.borrow().left, 85);
+        assert_eq!(watch_tx.borrow().right, 90);
+        assert!(watch_tx.borrow().connected);
+
+        // A disconnect + reconnect with no subscribers must not respawn python.
+        let count_before = read_pids(&pids_file).len();
+        bz_tx.send(disconnected).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        bz_tx.send(connected).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(read_pids(&pids_file).len(), count_before, "no watcher spawned without subscribers");
+
+        // Re-subscribing sees connected state immediately and restarts the watcher.
+        let mut rx2 = watch_tx.subscribe();
+        assert!(rx2.borrow().connected);
+        cmd_tx.send(Cmd::Subscribed).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rx2.borrow().live || rx2.borrow().left != 85 {
+                rx2.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("watcher should restart when a subscriber returns");
+        let second_pid = *read_pids(&pids_file).last().unwrap();
+        assert_ne!(second_pid, first_pid);
+        assert!(pid_alive(second_pid));
+
+        drop(rx2);
+        drop(cmd_tx);
+        svc.await.unwrap();
+        assert!(!pid_alive(second_pid));
+        drop(bz_tx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn set_noise_over_watcher_reaches_script_when_listener_drops_immediately() {
+        let dir = std::env::temp_dir().join(format!("lume-buds-watch-noise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pids_file = dir.join("pids.log");
+        let cmds_file = dir.join("cmds.log");
+        let script = dir.join("buds-status.py");
+        let script_body = [
+            "import json, os, sys, time",
+            &format!("with open({:?}, 'a') as f:", pids_file.to_string_lossy()),
+            "    f.write(f'{os.getpid()}\\n')",
+            "print(json.dumps({'event': 'status', 'left': 85, 'right': 90, 'case': 70, 'noiseMode': 1}), flush=True)",
+            "time.sleep(0.06)",
+            "for line in sys.stdin:",
+            "    line = line.strip()",
+            "    if line:",
+            &format!("        with open({:?}, 'a') as f:", cmds_file.to_string_lossy()),
+            "            f.write(line + '\\n')",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&script, script_body).unwrap();
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (bz_tx, bz_rx) = mpsc::unbounded_channel();
+        let (watch_tx, mut rx) = watch::channel(State::default());
+        let watch_tx = std::sync::Arc::new(watch_tx);
+        let svc_tx = watch_tx.clone();
+        let svc = tokio::spawn(async move {
+            run_service(
+                cmd_rx,
+                bz_rx,
+                &svc_tx,
+                Duration::from_millis(20),
+                Duration::from_millis(250),
+                Some(script),
+            )
+            .await;
+        });
+
+        bz_tx
+            .send(BluezInfo {
+                mac: "AA:BB:CC:DD:EE:02".into(),
+                name: "Galaxy Buds3 Pro".into(),
+                connected: true,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rx.borrow().live || rx.borrow().left != 85 {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("watcher should start");
+        let pid = *read_pids(&pids_file).last().unwrap();
+
+        // Issue a noise command and leave the page immediately.
+        cmd_tx.send(Cmd::SetNoise(2)).unwrap();
+        drop(rx);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if std::fs::read_to_string(&cmds_file)
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|l| l == "noise 2")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("noise command must reach watcher stdin before grace shutdown");
+
+        // After the grace window elapses, the idle watcher stops cleanly.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while pid_alive(pid) || watch_tx.borrow().live {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("watcher should stop after idle grace");
+
+        drop(cmd_tx);
+        svc.await.unwrap();
+        drop(bz_tx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn set_noise_oneshot_finishes_when_listener_drops_or_is_absent() {
+        let dir = std::env::temp_dir().join(format!("lume-buds-oneshot-noise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmds_file = dir.join("cmds.log");
+        let script = dir.join("buds-status.py");
+        let script_body = [
+            "import json, sys, time",
+            "mode = -1",
+            "if '--noise' in sys.argv:",
+            "    mode = int(sys.argv[sys.argv.index('--noise') + 1])",
+            "time.sleep(0.08)",
+            &format!("with open({:?}, 'a') as f:", cmds_file.to_string_lossy()),
+            "    f.write(f'oneshot {mode}\\n')",
+            "print(json.dumps({'left': 80, 'right': 80, 'case': 60, 'noiseMode': mode}), flush=True)",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&script, script_body).unwrap();
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (bz_tx, bz_rx) = mpsc::unbounded_channel();
+        let (watch_tx, mut rx) = watch::channel(State::default());
+        let watch_tx = std::sync::Arc::new(watch_tx);
+        let svc_tx = watch_tx.clone();
+        // Long settle delay keeps watcher == None so SetNoise takes the oneshot path.
+        let svc = tokio::spawn(async move {
+            run_service(
+                cmd_rx,
+                bz_rx,
+                &svc_tx,
+                Duration::from_secs(30),
+                Duration::from_millis(100),
+                Some(script),
+            )
+            .await;
+        });
+
+        bz_tx
+            .send(BluezInfo {
+                mac: "AA:BB:CC:DD:EE:03".into(),
+                name: "Galaxy Buds3 Pro".into(),
+                connected: true,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rx.borrow().connected {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("service should observe connection");
+
+        // (a) Click noise mode via oneshot and leave the page immediately.
+        cmd_tx.send(Cmd::SetNoise(1)).unwrap();
+        drop(rx);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let text = std::fs::read_to_string(&cmds_file).unwrap_or_default();
+                if text.lines().any(|l| l == "oneshot 1") && watch_tx.borrow().left == 80 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("in-flight writing oneshot must finish after listener drops");
+
+        // (b) SetNoise with zero listeners must also finish without being killed on the next loop turn.
+        cmd_tx.send(Cmd::SetNoise(2)).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let text = std::fs::read_to_string(&cmds_file).unwrap_or_default();
+                if text.lines().any(|l| l == "oneshot 2") && watch_tx.borrow().noise_mode == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("writing oneshot without listeners must complete");
+
+        drop(cmd_tx);
+        svc.await.unwrap();
+        drop(bz_tx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
