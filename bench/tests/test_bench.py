@@ -123,7 +123,6 @@ class LumeRemoteTests(unittest.TestCase):
                 os.environ,
                 LUME_REMOTE_LOCK_DIR=td,
                 LUME_REMOTE_HOSTS_CONF=os.path.join(td, "no-hosts.conf"),
-                LUME_MAGALU_SSH="magalu-build-host",
             )
             c = subprocess.run([lr, "--dry-run", "colab", str(BENCH_DIR.parent), "check"], capture_output=True, text=True, env=env)
             m = subprocess.run([lr, "--dry-run", "magalu", str(BENCH_DIR.parent), "check"], capture_output=True, text=True, env=env)
@@ -131,7 +130,9 @@ class LumeRemoteTests(unittest.TestCase):
             self.assertEqual(m.returncode, 0, m.stderr)
             self.assertIn(f"lock={td}/lume-remote-colab.lock", c.stdout)
             self.assertIn(f"lock={td}/lume-remote-magalu.lock", m.stdout)
-            self.assertIn("magalu-build-host", m.stdout)
+            self.assertIn("lume-build", m.stdout)
+            self.assertIn("remote_dir=/home/ubuntu/lume/", m.stdout)
+            self.assertIn("jobs=8", m.stdout)
 
             # 3. Holding colab lock must show colab=busy and magalu=idle in --list.
             fd = os.open(f"{td}/lume-remote-colab.lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -145,6 +146,86 @@ class LumeRemoteTests(unittest.TestCase):
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
+
+    def test_shared_target_mtime_across_worktrees(self):
+        """Regression test: A builds Y; B sends and builds only X; B sends again and MUST rebuild Y."""
+        lr = str(BENCH_DIR / "lume-remote")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            remote_base = td_p / "remote"
+            fake_home = td_p / "home"
+            bin_dir = fake_home / ".cargo" / "bin"
+            bin_dir.mkdir(parents=True)
+
+            # Fake cargo that behaves like real Cargo's mtime fingerprint on CARGO_TARGET_DIR.
+            fake_cargo = bin_dir / "cargo"
+            fake_cargo.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys, time\n"
+                "from pathlib import Path\n"
+                "pkg = sys.argv[sys.argv.index('-p') + 1]\n"
+                "src = Path(f'{pkg}.rs')\n"
+                "stamp = Path(os.environ['CARGO_TARGET_DIR']) / f'stamp-{pkg}'\n"
+                "src_ns = src.stat().st_mtime_ns\n"
+                "if not stamp.exists() or src_ns > stamp.stat().st_mtime_ns:\n"
+                "    time.sleep(0.02)\n"
+                "    stamp.write_text(src.read_text())\n"
+                "    print(f'REBUILT {pkg}={src.read_text().strip()}')\n"
+                "else:\n"
+                "    print(f'CACHED {pkg}={stamp.read_text().strip()}')\n"
+            )
+            os.chmod(fake_cargo, 0o755)
+
+            # Configure a local test host that runs the remote script via `bash -c`.
+            hosts_conf = td_p / "hosts.conf"
+            hosts_conf.write_text(f"testbox|bash -c|{remote_base}|4|0\n")
+
+            # Create two git worktrees A and B with OLD source mtimes (2020-01-01) so tar carries old dates.
+            old_ts = 1577836800  # 2020-01-01T00:00:00Z
+            def make_wt(name: str, x_val: str, y_val: str) -> Path:
+                wt = td_p / name
+                wt.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=wt, check=True)
+                for fname, content in (("X.rs", x_val), ("Y.rs", y_val)):
+                    fp = wt / fname
+                    fp.write_text(content + "\n")
+                    os.utime(fp, (old_ts, old_ts))
+                return wt
+
+            wt_a = make_wt("wt-a", "x_a", "y_a")
+            wt_b = make_wt("wt-b", "x_b", "y_b")
+
+            env = dict(
+                os.environ,
+                HOME=str(fake_home),
+                LUME_REMOTE_LOCK_DIR=td,
+                LUME_REMOTE_HOSTS_CONF=str(hosts_conf),
+            )
+
+            # 1. Front A builds Y -> builds y_a into shared target dir.
+            r1 = subprocess.run([lr, "testbox", str(wt_a), "build", "-p", "Y"], capture_output=True, text=True, env=env)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("REBUILT Y=y_a", r1.stdout)
+
+            # 2. Front B sends its tree (with old tar mtimes!) and builds only X.
+            time.sleep(0.05)
+            r2 = subprocess.run([lr, "testbox", str(wt_b), "build", "-p", "X"], capture_output=True, text=True, env=env)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("REBUILT X=x_b", r2.stdout)
+
+            # 3. Front B sends again (tar again restores old 2020 mtime!) and builds Y.
+            #    Must NOT reuse A's cached Y=y_a; must rebuild Y=y_b.
+            time.sleep(0.05)
+            r3 = subprocess.run([lr, "testbox", str(wt_b), "build", "-p", "Y"], capture_output=True, text=True, env=env)
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIn("REBUILT Y=y_b", r3.stdout)
+            self.assertEqual((remote_base / "target-lumeos" / "stamp-Y").read_text().strip(), "y_b")
+
+            # 4. Front B sends Y unchanged once more -> now stamp-Y is newer than Y.rs arrival time, so cached.
+            time.sleep(0.05)
+            r4 = subprocess.run([lr, "testbox", str(wt_b), "build", "-p", "Y"], capture_output=True, text=True, env=env)
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            self.assertIn("CACHED Y=y_b", r4.stdout)
 
 
 class FreezeRecorderTests(unittest.TestCase):

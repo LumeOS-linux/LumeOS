@@ -45,4 +45,4 @@ bench/lume-remote --list
 bench/lume-remote [--dry-run] <colab|magalu|custom> <worktree> <cargo args...>
 ```
 
-Each machine has its own queue lock (`/tmp/lume-remote-<host>.lock`) so `colab` and `magalu` never block each other. `dummy` and local machines are permanently blocked. Configure `magalu` via `~/.config/lume-remote/hosts.conf` (`name|ssh_cmd|remote_base|jobs|pull_release`) or env vars (`LUME_MAGALU_SSH`, `LUME_MAGALU_BASE`, `LUME_MAGALU_JOBS`). Release binaries return to `<worktree>/.remote-out/`.
+Each machine has its own queue lock (`/tmp/lume-remote-<host>.lock`) so `colab` and `magalu` never block each other. `dummy` and local machines are permanently blocked. Built-in `magalu` defaults to `ssh lume-build`, `/home/ubuntu/lume`, and `CARGO_BUILD_JOBS=8` (overridable via `~/.config/lume-remote/hosts.conf` or `LUME_MAGALU_{SSH,BASE,JOBS}`). Release binaries return to `<worktree>/.remote-out/`.
