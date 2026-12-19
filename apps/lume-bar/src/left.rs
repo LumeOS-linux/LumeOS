@@ -200,15 +200,17 @@ impl Topbar {
                     let c = members[0].0;
                     let minimized = members.iter().all(|(_, m)| *m);
                     let addresses: Vec<String> = members.iter().map(|(w, _)| w.address.clone()).collect();
-                    let icon: Element<'a, Msg> = match self.icons.get(&c.class).cloned().flatten() {
-                        Some(AppIcon::Svg(h)) => svg(h).width(APP_ICON).height(APP_ICON).opacity(if minimized { 0.4_f32 } else { 1.0_f32 }).into(),
-                        Some(AppIcon::Raster(h)) => image(h)
+                    let icon: Element<'a, Msg> = match self.icons.get(&c.class) {
+                        Some(Some(AppIcon::Svg(h))) => svg(h.clone()).width(APP_ICON).height(APP_ICON).opacity(if minimized { 0.4_f32 } else { 1.0_f32 }).into(),
+                        Some(Some(AppIcon::Raster(h))) => image(h.clone())
                             .width(APP_ICON)
                             .height(APP_ICON)
                             .border_radius([4.0; 4])
                             .opacity(if minimized { 0.4_f32 } else { 1.0_f32 })
                             .into(),
-                        None => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), look.fg_subtle))
+                        // Still being drawn (Topbar::sync_icons): its place, no letter flashing by.
+                        None => widget::Space::new().width(APP_ICON).height(APP_ICON).into(),
+                        Some(None) => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), look.fg_subtle))
                             .center(APP_ICON)
                             .into(),
                     };
@@ -344,10 +346,12 @@ impl Topbar {
                 .map(|(i, members)| {
                     let c = members[0].0;
                     let addresses: Vec<String> = members.iter().map(|(w, _)| w.address.clone()).collect();
-                    let icon: Element<'a, Msg> = match self.icons.get(&c.class).cloned().flatten() {
-                        Some(AppIcon::Svg(h)) => svg(h).width(APP_ICON).height(APP_ICON).into(),
-                        Some(AppIcon::Raster(h)) => image(h).width(APP_ICON).height(APP_ICON).border_radius([4.0; 4]).into(),
-                        None => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), look.fg_subtle))
+                    let icon: Element<'a, Msg> = match self.icons.get(&c.class) {
+                        Some(Some(AppIcon::Svg(h))) => svg(h.clone()).width(APP_ICON).height(APP_ICON).into(),
+                        Some(Some(AppIcon::Raster(h))) => image(h.clone()).width(APP_ICON).height(APP_ICON).border_radius([4.0; 4]).into(),
+                        // Still being drawn (Topbar::sync_icons): its place, no letter flashing by.
+                        None => widget::Space::new().width(APP_ICON).height(APP_ICON).into(),
+                        Some(None) => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), look.fg_subtle))
                             .center(APP_ICON)
                             .into(),
                     };

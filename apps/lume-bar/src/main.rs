@@ -15,6 +15,7 @@
 mod glyphs;
 mod halo;
 mod hover;
+mod icon_cache;
 mod left;
 mod logging;
 mod preview_app;
@@ -822,9 +823,10 @@ impl Application for Bar {
         match message {
             Message::Service(update) => {
                 use services::Update;
-                if let Update::hypr(state) = &update {
-                    self.topbar.sync_icons(state);
-                }
+                let icons = match &update {
+                    Update::hypr(state) => self.topbar.sync_icons(state),
+                    _ => Task::none(),
+                };
                 // The battery and speaker glyphs, and the cards showing them.
                 let glyphs = matches!(update, Update::power(_) | Update::audio(_));
                 let changed = update.name();
@@ -837,7 +839,7 @@ impl Application for Bar {
                     return Task::batch([self.surfaces.remeasure(), overlays]);
                 }
                 self.sync_bar_glyphs();
-                return overlays;
+                return Task::batch([overlays, icons]);
             }
             Message::Minute => {
                 self.now = chrono::Local::now();

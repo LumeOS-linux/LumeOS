@@ -969,7 +969,7 @@ impl Topbar {
         use crate::surfaces::trayflyout::TrayIcon;
         let ov = trayglyphs::get(&item.key);
         let ov_path = ov.as_ref().and_then(|o| o.path.map(|p| (p, o.scale)));
-        let ov_icon = ov.as_ref().and_then(|o| o.icon).and_then(lume_shell_core::icons::lookup);
+        let ov_icon = ov.as_ref().and_then(|o| o.icon).and_then(crate::icon_cache::lookup);
         match (ov_path, ov_icon) {
             (Some((d, scale)), _) => {
                 let doc = format!(

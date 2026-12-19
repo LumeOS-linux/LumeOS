@@ -7,7 +7,7 @@
 //! (`Message::Press` for the popover segments, `Message::ClosePopup`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -606,6 +606,8 @@ pub enum Msg {
     DragEnd,
     /// The pointer over a workspace pill (the drop target), during a drag.
     WsHover(i32, bool),
+    /// Windows' icons, drawn off the UI thread.
+    Icons(Vec<(String, Option<AppIcon>)>),
     /// Right click on a pill: its desktop to the next monitor.
     WsToMonitor(i32),
     /// Right click on an app icon: its windows, all minimized or not.
@@ -682,6 +684,8 @@ pub struct Topbar {
     pub forward: Option<Message>,
     /// The windows' icons by class; None inside: the class has none.
     pub icons: HashMap<String, Option<AppIcon>>,
+    /// Classes whose icon is being made off the UI thread.
+    icons_pending: HashSet<String>,
     /// The tray's raster icons by item, with the hash of their picture
     /// (`tray_raster`).
     tray_cache: RefCell<HashMap<String, (u64, image::Handle)>>,
@@ -763,6 +767,7 @@ impl Topbar {
             hover: None,
             forward: None,
             icons: HashMap::new(),
+            icons_pending: HashSet::new(),
             tray_cache: RefCell::new(HashMap::new()),
             speaker: glyphs::speaker(0.5, look.fg),
             battery: glyphs::battery(1.0, false, true, look.fg, look.pill),
@@ -876,20 +881,46 @@ impl Topbar {
 
     /// The icons of the windows' classes, looked up once each.
     /// Native/core LumeOS apps resolve to our bespoke squircle SVG family first.
-    pub fn sync_icons(&mut self, state: &hypr::State) {
+    /// The rest off the UI thread: a class seen for the first time walks the
+    /// icon themes and draws an SVG (the very first one reads every .desktop
+    /// file too), and an app opening must not stop the bar for that.
+    pub fn sync_icons(&mut self, state: &hypr::State) -> Task<Message> {
+        let mut wanted = Vec::new();
         for c in &state.clients {
-            if self.icons.contains_key(&c.class) {
+            if self.icons.contains_key(&c.class) || self.icons_pending.contains(&c.class) {
                 continue;
             }
-            let icon = lume_ui::lume_icons::svg_for_class(&c.class)
-                .map(|bytes| AppIcon::Svg(svg::Handle::from_memory(bytes)))
-                .or_else(|| {
-                    icons::for_class(&c.class).and_then(|p: PathBuf| {
-                        crate::surfaces::dock::draw_icon(&p, 36).map(AppIcon::Raster)
-                    })
-                });
-            self.icons.insert(c.class.clone(), icon);
+            if let Some(bytes) = lume_ui::lume_icons::svg_for_class(&c.class) {
+                self.icons.insert(c.class.clone(), Some(AppIcon::Svg(svg::Handle::from_memory(bytes))));
+                continue;
+            }
+            self.icons_pending.insert(c.class.clone());
+            wanted.push(c.class.clone());
         }
+        if wanted.is_empty() {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let classes = wanted.clone();
+            let made = tokio::task::spawn_blocking(move || {
+                let icon = |class: &str| {
+                    icons::for_class(class).and_then(|p: PathBuf| crate::surfaces::dock::draw_icon(&p, 36).map(AppIcon::Raster))
+                };
+                classes
+                    .into_iter()
+                    .map(|class| {
+                        let icon = icon(&class);
+                        (class, icon)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!("window icons not drawn: {e}");
+                wanted.into_iter().map(|class| (class, None)).collect()
+            });
+            Message::Topbar(Msg::Icons(made))
+        })
     }
 
     /// LumeOS Dynamic Island (iOS Obsidian default / Frosted): minimalist idle
@@ -1953,6 +1984,12 @@ impl Topbar {
                         });
                     }
                     _ => {}
+                }
+            }
+            Msg::Icons(made) => {
+                for (class, icon) in made {
+                    self.icons_pending.remove(&class);
+                    self.icons.insert(class, icon);
                 }
             }
             Msg::WsHover(id, inside) => {
