@@ -144,8 +144,14 @@ fn toggle_theme(dark: bool) {
     }
 }
 
+/// Waited for on a thread of its own: this process stays for the session, and
+/// so would the zombie of a child never reaped.
 fn gsettings_set(key: &str, value: &str) {
-    let _ = Command::new("gsettings").args(["set", "org.gnome.desktop.interface", key, value]).spawn();
+    let mut cmd = Command::new("gsettings");
+    cmd.args(["set", "org.gnome.desktop.interface", key, value]);
+    std::thread::spawn(move || {
+        let _ = cmd.status();
+    });
 }
 
 /// "SF Pro Text 10" → "SF Pro Text".

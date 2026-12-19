@@ -403,7 +403,12 @@ impl Page {
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
                             .spawn()
-                            .map(|_| ())
+                            .map(|mut child| {
+                                // Reaped when it closes: this process outlives it.
+                                std::thread::spawn(move || {
+                                    let _ = child.wait();
+                                });
+                            })
                             .map_err(|e| e.to_string())
                     })
                     .await
@@ -757,7 +762,8 @@ impl Page {
     pub fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![Subscription::run(buds_stream)];
         if self.modal_animating() {
-            subs.push(cosmic::iced::time::every(Duration::from_millis(12)).map(|_| Msg::ModalTick));
+            // One step per frame drawn, none when the window is not.
+            subs.push(cosmic::iced::window::frames().map(|_| Msg::ModalTick));
         }
         Subscription::batch(subs)
     }

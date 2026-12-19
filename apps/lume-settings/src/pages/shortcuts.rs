@@ -806,7 +806,8 @@ impl Page {
             }));
         }
         if self.modal_animating() {
-            subs.push(cosmic::iced::time::every(Duration::from_millis(12)).map(|_| Msg::ModalTick));
+            // One step per frame drawn, none when the window is not.
+            subs.push(cosmic::iced::window::frames().map(|_| Msg::ModalTick));
         }
         Subscription::batch(subs)
     }
