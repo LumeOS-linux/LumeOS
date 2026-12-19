@@ -128,6 +128,13 @@ pub fn needs_thumbnail(item: &Item, target_px: u32) -> bool {
     }
 }
 
+/// Drops thumbnail request tracking for a closed tab and bumps `live_gen` so
+/// any queued thumbnail tasks for that tab bail out before decoding.
+pub fn forget(tab: &Tab) {
+    tab.live_gen.fetch_add(1, Ordering::Relaxed);
+    REQUESTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&tab.id);
+}
+
 /// Requests thumbnails for every visible, thumbnail-capable item in `tab` that
 /// has not been requested yet at `thumbnail_size_for(icon_px, scale)` or larger
 /// in the current scan generation.
@@ -276,5 +283,89 @@ mod tests {
         assert_eq!(thumbnail_size_for(256, 1.0), ThumbnailSize::Large);
         assert_eq!(thumbnail_size_for(192, 2.0), ThumbnailSize::XLarge);
         assert_eq!(thumbnail_size_for(256, 2.0), ThumbnailSize::XLarge);
+    }
+
+    #[test]
+    fn forget_clears_requested_map_and_cancels_live_gen_when_tabs_close() {
+        use cosmic_files::item::{DirSize, ItemState};
+        use cosmic_files::location::Location;
+
+        use crate::tab::Scan;
+        use crate::viewprefs::Columns;
+
+        let dir = std::env::temp_dir().join(format!("lume-files-thumbs-forget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("photo.png");
+        std::fs::write(&file, b"not-a-real-png").unwrap();
+
+        let base_id = 900_000u64;
+        let count = 50u64;
+        let mut tabs = Vec::with_capacity(count as usize);
+        let mut tracked = Vec::with_capacity(count as usize);
+
+        for offset in 0..count {
+            let id = base_id + offset;
+            let mut tab = Tab::new(id, Location::Path(dir.clone()), View::Grid);
+            let scan_gen = tab.scan_gen;
+            let icon = widget::icon::from_name("image-x-generic").handle();
+            let item = Item {
+                name: "photo.png".into(),
+                is_mount_point: false,
+                display_name: "photo.png".into(),
+                metadata: ItemMetadata::Path {
+                    metadata: std::fs::metadata(&file).unwrap(),
+                    children_opt: None,
+                },
+                hidden: false,
+                location_opt: Some(Location::Path(file.clone())),
+                mime: "image/png".parse().unwrap(),
+                image_dimensions: None,
+                icon_handle_grid: icon.clone(),
+                icon_handle_list: icon.clone(),
+                icon_handle_list_condensed: icon,
+                thumbnail_opt: None,
+                dir_size: DirSize::NotDirectory,
+                state: ItemState::default(),
+            };
+            tab.scanned(
+                Scan {
+                    tab: id,
+                    scan_gen,
+                    items: vec![item],
+                    modified: vec![String::new()],
+                    modified_full: vec![String::new()],
+                    free: None,
+                },
+                Columns::default(),
+            );
+            let _task = request_visible(&mut tab, &Layout::NAUTILUS, 800.0, 600.0, 1.0);
+            tracked.push((id, Arc::clone(&tab.live_gen), tab.scan_gen));
+            tabs.push(tab);
+        }
+
+        {
+            let requested = REQUESTED.lock().unwrap_or_else(|e| e.into_inner());
+            for &(id, _, _) in &tracked {
+                assert!(requested.contains_key(&id), "expected tab {id} in REQUESTED");
+            }
+        }
+
+        while !tabs.is_empty() {
+            crate::remove_tab(&mut tabs, 0);
+        }
+
+        {
+            let requested = REQUESTED.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, live_gen, scan_gen) in &tracked {
+                assert!(!requested.contains_key(id), "closed tab {id} leaked in REQUESTED");
+                assert_ne!(
+                    live_gen.load(Ordering::Relaxed),
+                    *scan_gen,
+                    "closed tab {id} did not bump live_gen to cancel queued work"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
