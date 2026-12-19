@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# bench/lume-remote: build LumeOS / lume-comp worktrees on a remote build machine.
+#
+# Usage:
+#   bench/lume-remote [--dry-run] <host> <worktree> <cargo args...>
+#   bench/lume-remote --list
+#
+# Built-in hosts:
+#   colab   Google Colab session (`colab ssh -s lume-build --`), lock /tmp/lume-remote-colab.lock
+#   magalu  Second build machine over SSH (configured via env or ~/.config/lume-remote/hosts.conf),
+#           independent queue lock /tmp/lume-remote-magalu.lock
+#   <name>  Any custom host defined in ~/.config/lume-remote/hosts.conf (or LUME_REMOTE_HOSTS_CONF)
+#
+# Safety rule:
+#   `dummy` is permanently blocked (Gabriel's rule: never compile on dummy).
+#
+# Configuration file (~/.config/lume-remote/hosts.conf, optional):
+#   One host per line, pipe-separated, comments start with #:
+#     name|ssh_command|remote_base|jobs|pull_release
+#   Example:
+#     magalu|ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 lume-build-magalu|/var/tmp/lume-remote|auto|1
+#
+# Environment overrides for `magalu` (used when not in hosts.conf):
+#   LUME_MAGALU_SSH   SSH target or full ssh command (default: "ssh -o ConnectTimeout=10 lume-build-magalu")
+#   LUME_MAGALU_BASE  Remote work directory (default: "/var/tmp/lume-remote")
+#   LUME_MAGALU_JOBS  CARGO_BUILD_JOBS value or "auto" (default: "auto")
+#
+# Global environment overrides:
+#   LUME_REMOTE_LOCK_DIR   Directory for per-host lock files (default: /tmp)
+#   LUME_REMOTE_HOSTS_CONF Path to hosts.conf (default: ~/.config/lume-remote/hosts.conf)
+#   LUME_TAIL              Lines of cargo log to print at the end (default: 60)
+
+set -euo pipefail
+
+LOCK_DIR="${LUME_REMOTE_LOCK_DIR:-/tmp}"
+HOSTS_CONF="${LUME_REMOTE_HOSTS_CONF:-$HOME/.config/lume-remote/hosts.conf}"
+
+die() {
+  echo "lume-remote: $*" >&2
+  exit 2
+}
+
+is_blocked_host() {
+  case "$1" in
+    dummy|p81-dummy|gr08|p81-gr08|pyxis-vps|vps-vpn-mgc|localhost|127.0.0.1)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Resolve host configuration into globals:
+#   HOST_RUN_CMD  (string, evaluated into array via read -r -a)
+#   HOST_BASE     (remote base path)
+#   HOST_JOBS     (integer or "auto")
+#   HOST_PULL     (1 or 0)
+#   HOST_SOURCE   (where config came from)
+resolve_host() {
+  local name="$1"
+  if [ "$name" = "dummy" ] || [ "$name" = "p81-dummy" ]; then
+    echo "Gabriel (19/12/2026): never compile on dummy. Use colab or magalu." >&2
+    exit 2
+  fi
+  if is_blocked_host "$name"; then
+    die "host '$name' is blocked for remote compilation."
+  fi
+
+  # 1. Check hosts.conf first so the user can override built-in defaults.
+  if [ -f "$HOSTS_CONF" ]; then
+    local line h_name h_cmd h_base h_jobs h_pull
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%%#*}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      [ -z "$line" ] && continue
+      IFS='|' read -r h_name h_cmd h_base h_jobs h_pull <<< "$line"
+      if [ "$h_name" = "$name" ]; then
+        HOST_RUN_CMD="$h_cmd"
+        HOST_BASE="${h_base:-/var/tmp/lume-remote}"
+        HOST_JOBS="${h_jobs:-auto}"
+        HOST_PULL="${h_pull:-1}"
+        HOST_SOURCE="config:$HOSTS_CONF"
+        return 0
+      fi
+    done < "$HOSTS_CONF"
+  fi
+
+  # 2. Built-in profiles.
+  case "$name" in
+    colab)
+      HOST_RUN_CMD="${LUME_COLAB_CMD:-colab ssh -s lume-build --}"
+      HOST_BASE="${LUME_COLAB_BASE:-/content}"
+      HOST_JOBS="${LUME_COLAB_JOBS:-8}"
+      HOST_PULL=1
+      HOST_SOURCE="builtin"
+      return 0
+      ;;
+    magalu)
+      local ssh_spec="${LUME_MAGALU_SSH:-lume-build-magalu}"
+      if [[ "$ssh_spec" == ssh\ * ]]; then
+        HOST_RUN_CMD="$ssh_spec"
+      else
+        HOST_RUN_CMD="ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 -o BatchMode=yes $ssh_spec"
+      fi
+      HOST_BASE="${LUME_MAGALU_BASE:-/var/tmp/lume-remote}"
+      HOST_JOBS="${LUME_MAGALU_JOBS:-auto}"
+      HOST_PULL=1
+      HOST_SOURCE="builtin/env"
+      return 0
+      ;;
+    *)
+      die "unknown host '$name'. Configure it in $HOSTS_CONF or use: colab, magalu."
+      ;;
+  esac
+}
+
+lock_state() {
+  local lf="$1"
+  if [ ! -e "$lf" ]; then
+    echo "idle"
+    return
+  fi
+  if flock -n "$lf" true 2>/dev/null; then
+    echo "idle"
+  else
+    echo "busy"
+  fi
+}
+
+list_hosts() {
+  local -a names=(colab magalu)
+  if [ -f "$HOSTS_CONF" ]; then
+    local line h_name
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%%#*}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      [ -z "$line" ] && continue
+      IFS='|' read -r h_name _ <<< "$line"
+      [ -z "$h_name" ] && continue
+      is_blocked_host "$h_name" && continue
+      local seen=0 n
+      for n in "${names[@]}"; do
+        [ "$n" = "$h_name" ] && seen=1 && break
+      done
+      [ "$seen" -eq 0 ] && names+=("$h_name")
+    done < "$HOSTS_CONF"
+  fi
+
+  printf "%-12s %-6s %-24s %-6s %s\n" "HOST" "QUEUE" "BASE" "JOBS" "COMMAND"
+  local h lf
+  for h in "${names[@]}"; do
+    resolve_host "$h"
+    lf="$LOCK_DIR/lume-remote-$h.lock"
+    printf "%-12s %-6s %-24s %-6s %s (%s)\n" "$h" "$(lock_state "$lf")" "$HOST_BASE" "$HOST_JOBS" "$HOST_RUN_CMD" "$HOST_SOURCE"
+  done
+}
+
+DRY_RUN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --list|list)
+      list_hosts
+      exit 0
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,28p' "$0"
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      die "unknown option: $1"
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+[ $# -ge 3 ] || die "usage: $0 [--dry-run] <host> <worktree> <cargo args...> | --list"
+
+HOST="$1"
+WT_RAW="$2"
+shift 2
+
+[[ "$HOST" =~ ^[a-zA-Z0-9._-]+$ ]] || die "invalid host name: $HOST"
+resolve_host "$HOST"
+
+[ -d "$WT_RAW" ] || die "worktree not found: $WT_RAW"
+WT="$(realpath "$WT_RAW")"
+NAME="$(basename "$WT")"
+case "$WT" in
+  */lume-comp*) REPO="lume-comp" ;;
+  *) REPO="lumeos" ;;
+esac
+
+LOCK_FILE="$LOCK_DIR/lume-remote-$HOST.lock"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "host=$HOST"
+  echo "source=$HOST_SOURCE"
+  echo "lock=$LOCK_FILE"
+  echo "repo=$REPO"
+  echo "worktree=$WT"
+  echo "remote_dir=$HOST_BASE/$REPO-$NAME"
+  echo "target_dir=$HOST_BASE/target-$REPO"
+  echo "jobs=$HOST_JOBS"
+  echo "pull_release=$HOST_PULL"
+  echo "run_cmd=$HOST_RUN_CMD"
+  echo "cargo_args=$*"
+  exit 0
+fi
+
+# One build at a time per remote machine (each machine has its own lock file).
+mkdir -p "$LOCK_DIR"
+exec 9>"$LOCK_FILE"
+flock 9
+
+read -r -a RUN_CMD <<< "$HOST_RUN_CMD"
+
+ARGS="$(printf '%q ' "$@")"
+ID="${NAME}-$$"
+
+cd "$WT"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+git ls-files -co --exclude-standard \
+  | /usr/bin/grep -v '^\.remote-out/' \
+  | while IFS= read -r f; do
+      [ -f "$f" ] || [ -L "$f" ] && printf '%s\n' "$f"
+    done > "$TMP/files" || true
+
+JOBS_EXPR="$HOST_JOBS"
+if [ "$HOST_JOBS" = "auto" ]; then
+  JOBS_EXPR='$(nproc 2>/dev/null || echo 8)'
+fi
+
+cat > "$TMP/job.sh" <<J
+export PATH="\$HOME/.cargo/bin:\$PATH"
+export CARGO_TARGET_DIR="$HOST_BASE/target-$REPO"
+export CARGO_BUILD_JOBS=$JOBS_EXPR
+export CARGO_TERM_COLOR=never
+export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/lib/pkgconfig
+[ "$REPO" = "lume-comp" ] && export CARGO_PROFILE_RELEASE_LTO=thin
+cd "$HOST_BASE/$REPO-$NAME"
+# Cargo treats different worktrees as the same package in this shared target dir and checks mtime:
+# touch every file whose content differs from the last build here.
+mkdir -p "\$CARGO_TARGET_DIR"
+M="\$CARGO_TARGET_DIR/.lume-fontes"
+LC_ALL=C find . -type f -not -path './target/*' -not -name job.sh -not -name files -print0 \
+  | LC_ALL=C sort -z | xargs -0 md5sum > "\$M.novo"
+if [ -f "\$M" ]; then
+  LC_ALL=C comm -13 <(LC_ALL=C sort "\$M") <(LC_ALL=C sort "\$M.novo") | cut -c35- | xargs -r -d '\n' touch -c
+else
+  cut -c35- "\$M.novo" | xargs -r -d '\n' touch -c
+fi
+mv "\$M.novo" "\$M"
+cargo $ARGS > "$HOST_BASE/$ID.log" 2>&1
+echo \$? > "$HOST_BASE/$ID.rc"
+J
+
+REMOTE_SCRIPT="mkdir -p '$HOST_BASE/$REPO-$NAME' && cd '$HOST_BASE/$REPO-$NAME' && zstd -dq | tar -xf - && \
+find . -type f -not -path './target/*' | sed 's#^\./##' | grep -vxFf files | grep -vx 'files\|job.sh' | xargs -r -d '\n' rm -f; \
+rm -f '$HOST_BASE/$ID.rc'; \
+(setsid nohup bash job.sh >/dev/null 2>&1 </dev/null &); \
+while [ ! -f '$HOST_BASE/$ID.rc' ]; do sleep 1; done; \
+tail -n ${LUME_TAIL:-60} '$HOST_BASE/$ID.log'; \
+echo \"rc=\$(cat '$HOST_BASE/$ID.rc')\""
+
+tar -cf - -T "$TMP/files" -C "$TMP" files job.sh \
+  | zstd -q -3 \
+  | "${RUN_CMD[@]}" "$REMOTE_SCRIPT" \
+  | tee "$TMP/out"
+
+RC="$(sed -n 's/^rc=//p' "$TMP/out" | tail -1)"
+
+if [ "$HOST_PULL" = "1" ] && [ "${RC:-1}" = "0" ] && [[ " $* " == *" --release "* ]]; then
+  mkdir -p .remote-out
+  prev=""
+  pulled=0
+  for a in "$@"; do
+    if [ "$prev" = "-p" ] || [ "$prev" = "--bin" ]; then
+      remote_bin="$HOST_BASE/target-$REPO/release/$a"
+      if "${RUN_CMD[@]}" "test -f '$remote_bin'"; then
+        "${RUN_CMD[@]}" "zstd -q -3 -c '$remote_bin'" | zstd -dq > ".remote-out/$a"
+        chmod +x ".remote-out/$a"
+        /bin/ls -la ".remote-out/$a"
+        pulled=1
+      fi
+    fi
+    prev="$a"
+  done
+  # For lume-comp releases built without -p/--bin, pull the default binary if present.
+  if [ "$pulled" -eq 0 ] && [ "$REPO" = "lume-comp" ]; then
+    for cand in lume-comp cosmic-comp; do
+      remote_bin="$HOST_BASE/target-$REPO/release/$cand"
+      if "${RUN_CMD[@]}" "test -f '$remote_bin'"; then
+        "${RUN_CMD[@]}" "zstd -q -3 -c '$remote_bin'" | zstd -dq > ".remote-out/$cand"
+        chmod +x ".remote-out/$cand"
+        /bin/ls -la ".remote-out/$cand"
+        break
+      fi
+    done
+  fi
+fi
+
+exit "${RC:-1}"
