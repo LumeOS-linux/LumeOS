@@ -513,11 +513,21 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+const COVER_CACHE_MAX: usize = 8;
+
 fn cache_cover(bytes: &[u8], hash: u64, ext: &str) -> Option<url::Url> {
     let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("lume-player");
+    cache_cover_in(&dir, bytes, hash, ext)
+}
+
+fn cache_cover_in(dir: &Path, bytes: &[u8], hash: u64, ext: &str) -> Option<url::Url> {
     let path = dir.join(format!("cover-{hash:016x}.{ext}"));
-    if !path.exists() {
-        if let Err(err) = std::fs::create_dir_all(&dir) {
+    if path.exists() {
+        if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+    } else {
+        if let Err(err) = std::fs::create_dir_all(dir) {
             log::warn!("failed to create cover cache dir {}: {err}", dir.display());
             return None;
         }
@@ -525,6 +535,106 @@ fn cache_cover(bytes: &[u8], hash: u64, ext: &str) -> Option<url::Url> {
             log::warn!("failed to write cover {}: {err}", path.display());
             return None;
         }
+        prune_cover_cache(dir, &path, COVER_CACHE_MAX);
     }
     url::Url::from_file_path(&path).ok()
+}
+
+fn prune_cover_cache(dir: &Path, keep: &Path, max: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.as_path() == keep {
+                return None;
+            }
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|n| n.starts_with("cover-")) {
+                return None;
+            }
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, path))
+        })
+        .collect();
+
+    let keep_others = max.saturating_sub(1);
+    if others.len() <= keep_others {
+        return;
+    }
+    others.sort_by(|(a_time, a_path), (b_time, b_path)| {
+        b_time.cmp(a_time).then_with(|| b_path.cmp(a_path))
+    });
+    for (_, stale) in others.into_iter().skip(keep_others) {
+        let _ = std::fs::remove_file(stale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    fn cover_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("cover-")))
+            .collect()
+    }
+
+    #[test]
+    fn cache_cover_keeps_at_most_eight_most_recent_files() {
+        let dir = std::env::temp_dir().join(format!("lume-player-covers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let unrelated = dir.join("unrelated.txt");
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        let base_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut paths = Vec::new();
+        for i in 0u64..25 {
+            let bytes = format!("cover-payload-{i}").into_bytes();
+            let hash = fnv1a_64(&bytes);
+            let url = cache_cover_in(&dir, &bytes, hash, "jpg").expect("cover url");
+            let path = url.to_file_path().unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(base_time + Duration::from_secs(i)).unwrap();
+            paths.push((bytes, hash, path));
+            assert!(
+                cover_files(&dir).len() <= COVER_CACHE_MAX,
+                "cover cache exceeded cap after writing item {i}"
+            );
+        }
+
+        let remaining = cover_files(&dir);
+        assert_eq!(remaining.len(), COVER_CACHE_MAX);
+        for (_, _, p) in &paths[25 - COVER_CACHE_MAX..] {
+            assert!(p.exists(), "recent cover {} should be kept", p.display());
+        }
+        for (_, _, p) in &paths[..25 - COVER_CACHE_MAX] {
+            assert!(!p.exists(), "older cover {} should have been pruned", p.display());
+        }
+        assert!(unrelated.exists(), "non-cover files must not be touched");
+
+        // Replaying the oldest surviving cover refreshes its mtime so the next write evicts the next-oldest.
+        let (reused_bytes, reused_hash, reused_path) = &paths[17];
+        cache_cover_in(&dir, reused_bytes, *reused_hash, "jpg").expect("reused url");
+        let extra = b"cover-payload-25";
+        let extra_url = cache_cover_in(&dir, extra, fnv1a_64(extra), "png").expect("extra url");
+        assert_eq!(cover_files(&dir).len(), COVER_CACHE_MAX);
+        assert!(reused_path.exists(), "replayed cover should stay after mtime refresh");
+        assert!(!paths[18].2.exists(), "oldest unplayed cover should be evicted");
+        assert!(extra_url.to_file_path().unwrap().exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
