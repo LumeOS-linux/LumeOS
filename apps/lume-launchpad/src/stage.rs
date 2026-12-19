@@ -29,8 +29,8 @@ use crate::tile::{ICON_RADIUS, faded, mix, moved};
 /// Which of the two layers an [`EntranceLayer`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerKind {
-    /// The wallpaper, edge to edge.
-    Wallpaper,
+    /// The veil over the blur, edge to edge.
+    Glass,
     /// Everything on it. The topmost, so it hears each frame first: it is
     /// the one that moves the clock.
     Content,
@@ -140,7 +140,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for EntranceLayer<'_> {
     ) {
         self.entrance.set_center(layout.bounds().center());
         let opacity = match self.kind {
-            LayerKind::Wallpaper => self.entrance.veil(),
+            LayerKind::Glass => self.entrance.veil(),
             LayerKind::Content => self.entrance.content(),
         };
         faded(renderer, opacity, |renderer| {

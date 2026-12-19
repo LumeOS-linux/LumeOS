@@ -32,6 +32,7 @@ use cosmic::iced::advanced::renderer;
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, Layer};
+use cosmic::iced::platform_specific::shell::commands::motion;
 use cosmic::iced::widget::{image, pin, stack, svg};
 use cosmic::iced::{Border, Color, ContentFit, Event, Length, Point, Rectangle, Shadow, Size, Vector, touch};
 use cosmic::widget::{self, container, mouse_area, text};
@@ -605,6 +606,27 @@ impl Dock {
         )
     }
 
+    /// Where lume-comp has to look for something to put glass behind. It finds
+    /// the shape by itself, so this only keeps it from the empty rest of the
+    /// layer, and stays the same while the plate slides and its icons grow.
+    fn glass_bounds(&self, up: &Up) -> Option<Vec<Rectangle>> {
+        if up.menu.is_some() || up.peek.is_some() {
+            return None;
+        }
+        let l = self.layout_now(up);
+        let (start, len) = glass_span(l.x, l.width);
+        let depth = BOTTOM + self.plate_h() + 1.0;
+        Some(vec![match self.position(&up.output) {
+            core::DockPosition::Bottom => {
+                Rectangle::new(Point::new(start, self.layer_h() - depth), Size::new(len, depth))
+            }
+            core::DockPosition::Left => Rectangle::new(Point::new(0.0, start), Size::new(depth, len)),
+            core::DockPosition::Right => {
+                Rectangle::new(Point::new(self.sidebar_layer_w(&up.output) - depth, start), Size::new(depth, len))
+            }
+        }])
+    }
+
     /// Where the glass is heading, icon by icon.
     fn glass_to(&self, up: &Up) -> Vec<f32> {
         let pinned = self.pinned();
@@ -1163,9 +1185,15 @@ impl Overlay for Dock {
     }
 
     fn blur_region(&self, output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
-        let Some(up) = self.up.as_ref().filter(|u| u.output == output && !u.hiding && u.slide.value() > 0.85) else {
+        let Some(up) = self.up.as_ref().filter(|u| u.output == output) else {
             return Some(Vec::new());
         };
+        if motion::is_supported() {
+            return self.glass_bounds(up);
+        }
+        if up.hiding || up.slide.value() <= 0.85 {
+            return Some(Vec::new());
+        }
         let l = self.layout_now(up);
         // Never round outward past the pill edges (outward ceil causes a visible
         // blur overhang on the left/right caps). Inset 1px inward so the blurred
@@ -2901,9 +2929,31 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
     }
 }
 
+/// The span of a plate in steps, so that it rarely changes while the plate grows.
+fn glass_span(start: f32, len: f32) -> (f32, f32) {
+    const STEP: f32 = 64.0;
+    let from = ((start - 1.0) / STEP).floor() * STEP;
+    let to = ((start + len + 1.0) / STEP).ceil() * STEP;
+    (from.max(0.0), to - from.max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_span_holds_the_plate_and_rarely_changes() {
+        let mut spans = Vec::new();
+        for grown in 0..60 {
+            let (start, len) = (500.0 - grown as f32 / 2.0, 900.0 + grown as f32);
+            let (from, width) = glass_span(start, len);
+            assert!(from < start && from + width > start + len, "{grown}");
+            spans.push((from, width));
+        }
+        spans.dedup();
+        assert!(spans.len() <= 3, "{spans:?}");
+        assert_eq!(glass_span(0.0, 63.0), (0.0, 64.0));
+    }
 
     #[test]
     fn motion_is_told_once_a_frame_and_before_a_press() {

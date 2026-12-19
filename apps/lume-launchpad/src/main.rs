@@ -17,7 +17,6 @@
 //!   lume-launchpad reload     reload settings, layout store, and live apps
 //!   lume-launchpad quit       terminate daemon
 
-mod backdrop;
 mod backend;
 mod folder;
 #[cfg(test)]
@@ -57,6 +56,7 @@ use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
     IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
 };
+use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_input_zone,
     set_keyboard_interactivity,
@@ -67,7 +67,7 @@ use cosmic::iced::platform_specific::shell::commands::motion::{
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{column, pin, row, stack};
 use cosmic::iced::{
-    self, Alignment, Background, Border, Color, ContentFit, Event, Gradient, Length, Limits,
+    self, Alignment, Background, Border, Color, Event, Gradient, Length, Limits,
     Padding, Point, Radians, Rectangle, Shadow, Size, Subscription, Vector, event, keyboard, mouse,
     window,
 };
@@ -80,7 +80,6 @@ use lume_shell_core::launchpad::{
 };
 use lume_ui::shell::menu_plate::MenuPlate;
 
-use backdrop::{BackdropCache, BackdropResult};
 use backend::{AppRow, BackendTx, MonitorGeometry, Response};
 use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
@@ -136,6 +135,8 @@ fn main() -> cosmic::iced::Result {
 pub struct Look {
     pub dark: bool,
     pub blur_active: bool,
+    /// How much the veil hides, from Settings' shell transparency.
+    pub veil_alpha: f32,
     pub accent: Color,
     pub fg: Color,
     pub sub: Color,
@@ -161,19 +162,50 @@ pub struct Look {
     pub danger: Color,
 }
 
+/// Larger than any surface: the compositor keeps what fits.
+const WHOLE_SURFACE: f32 = 16384.0;
+/// How much denser the veil is at the top and at the bottom.
+const VEIL_EDGE: f32 = 0.06;
+
+/// A whole screen of glass has no edges to tell it apart, so it lets more
+/// through than a popover at the same shell transparency. Enough stays for the
+/// labels to read on, whatever window is behind them.
+fn veil_alpha(shell_opacity: f32) -> f32 {
+    (1.0 - (1.0 - shell_opacity) * 2.5).clamp(0.50, 1.0)
+}
+
+fn mix(a: Color, b: Color) -> Color {
+    Color::from_rgb((a.r + b.r) / 2.0, (a.g + b.g) / 2.0, (a.b + b.b) / 2.0)
+}
+
 impl Look {
-    /// Opaque rich Tahoe gradient used when wallpaper is absent/loading or
-    /// Reduce Transparency (`!blur_active`) is enabled. Opaque alpha = 1.0
-    /// lets the compositor skip rendering occluded windows underneath.
-    fn fallback_bg(&self) -> Background {
-        let (top, bottom) = if self.dark {
-            (Color::from_rgb8(0x10, 0x13, 0x1B), Color::from_rgb8(0x1A, 0x20, 0x2E))
-        } else {
-            (Color::from_rgb8(0xE6, 0xEC, 0xF5), Color::from_rgb8(0xF3, 0xF5, 0xFA))
+    /// Whether anything behind Launchpad shows through.
+    fn is_glass(&self) -> bool {
+        self.blur_active && self.veil_alpha < 0.995
+    }
+
+    /// What lies over the blur. Opaque without it.
+    fn veil(&self) -> Background {
+        let (top, middle, bottom) = match (self.is_glass(), self.dark) {
+            (true, dark) => {
+                let tint = if dark { Color::from_rgb8(14, 17, 24) } else { Color::from_rgb8(235, 239, 247) };
+                // Denser towards the search field and the page dots.
+                let edge = Color { a: (self.veil_alpha + VEIL_EDGE).min(1.0), ..tint };
+                (edge, Color { a: self.veil_alpha, ..tint }, edge)
+            }
+            (false, true) => {
+                let (top, bottom) = (Color::from_rgb8(0x10, 0x13, 0x1B), Color::from_rgb8(0x1A, 0x20, 0x2E));
+                (top, mix(top, bottom), bottom)
+            }
+            (false, false) => {
+                let (top, bottom) = (Color::from_rgb8(0xE6, 0xEC, 0xF5), Color::from_rgb8(0xF3, 0xF5, 0xFA));
+                (top, mix(top, bottom), bottom)
+            }
         };
         Background::Gradient(Gradient::Linear(
             cosmic::iced::gradient::Linear::new(Radians(std::f32::consts::PI))
                 .add_stop(0.0, top)
+                .add_stop(0.5, middle)
                 .add_stop(1.0, bottom),
         ))
     }
@@ -195,6 +227,7 @@ impl Look {
         let dark = inputs.dark;
         let accent = inputs.accent;
         let blur_active = cfg.blur && inputs.blur_enabled;
+        let veil_alpha = veil_alpha(inputs.shell_opacity);
         let w = |a: f32| Color::from_rgba(1.0, 1.0, 1.0, a);
         let b = |a: f32| Color::from_rgba(0.0, 0.0, 0.0, a);
 
@@ -202,6 +235,7 @@ impl Look {
             Self {
                 dark: true,
                 blur_active,
+                veil_alpha,
                 accent,
                 fg: w(0.96),
                 sub: w(0.62),
@@ -231,6 +265,7 @@ impl Look {
             Self {
                 dark: false,
                 blur_active,
+                veil_alpha,
                 accent,
                 fg: ink,
                 sub: Color::from_rgba(0.078, 0.094, 0.129, 0.58),
@@ -299,7 +334,6 @@ pub enum Message {
     BackendConnected,
     AppsLoaded(Arc<Response>),
     IconsDecoded(Vec<(String, image::Handle)>),
-    BackdropReady(BackdropResult),
     SearchInput(String),
     ClearSearch,
     SetSort(LaunchpadSortMode),
@@ -373,7 +407,6 @@ struct Launchpad {
     metrics: GridMetrics,
     look: Look,
     icons: IconCache,
-    backdrop: BackdropCache,
     last_apps_sync: Option<Instant>,
     entrance: Rc<Entrance>,
 
@@ -419,7 +452,7 @@ impl Application for Launchpad {
         let look = Look::read(&config);
         let animations_enabled = lume_ui::anim::shell_animations();
 
-        let mut app = Self {
+        let app = Self {
             core,
             window: None,
             warm: None,
@@ -441,7 +474,6 @@ impl Application for Launchpad {
             metrics,
             look,
             icons: IconCache::default(),
-            backdrop: BackdropCache::default(),
             last_apps_sync: None,
             entrance: Entrance::open(animations_enabled),
             pager: Pager::default(),
@@ -459,8 +491,7 @@ impl Application for Launchpad {
             hide_epoch: 0,
             animations_enabled,
         };
-        let backdrop_task = app.refresh_backdrop();
-        (app, backdrop_task)
+        (app, Task::none())
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -515,7 +546,7 @@ impl Application for Launchpad {
         _new: &cosmic::cosmic_theme::Theme,
     ) -> Task<Message> {
         self.look = Look::read(&self.config);
-        self.refresh_backdrop()
+        self.refresh_glass()
     }
 
     fn system_theme_mode_update(
@@ -524,7 +555,7 @@ impl Application for Launchpad {
         _new: &cosmic::cosmic_theme::ThemeMode,
     ) -> Task<Message> {
         self.look = Look::read(&self.config);
-        self.refresh_backdrop()
+        self.refresh_glass()
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
@@ -609,11 +640,6 @@ impl Application for Launchpad {
 
             Message::IconsDecoded(batch) => {
                 self.icons.insert_batch(batch);
-                Task::none()
-            }
-
-            Message::BackdropReady(result) => {
-                self.backdrop.finish(result);
                 Task::none()
             }
 
@@ -1222,13 +1248,12 @@ impl Application for Launchpad {
                 self.animations_enabled = lume_ui::anim::shell_animations();
                 self.look = Look::read(&self.config);
                 self.recompute_grid();
-                self.refresh_backdrop()
+                self.refresh_glass()
             }
 
             Message::IdleExitCheck(epoch) => {
                 if self.window.is_none() && self.hide_epoch == epoch {
                     self.icons.clear();
-                    self.backdrop.clear();
                     return iced::exit();
                 }
                 Task::none()
@@ -1315,30 +1340,18 @@ impl Application for Launchpad {
         }
         let look = self.look;
 
-        // 1. Fullscreen opaque backdrop (pre-blurred wallpaper with baked Tahoe
-        //    vibrancy/frosted veil, or opaque Tahoe gradient fallback). Clicking
-        //    empty space dismisses Launchpad. Zero live 4K compositor blur!
-        let backdrop_content: Element<'_, Message> = if look.blur_active
-            && let Some(handle) = self.backdrop.handle()
-        {
-            image(handle.clone())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .content_fit(ContentFit::Cover)
-                .into()
-        } else {
-            let bg = look.fallback_bg();
-            container(widget::Space::new())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(bg),
-                    ..Default::default()
-                })))
-                .into()
-        };
+        // 1. The glass: a veil over what the compositor blurs behind the whole
+        //    surface. Clicking empty space dismisses Launchpad.
+        let veil = look.veil();
+        let glass = container(widget::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(veil),
+                ..Default::default()
+            })));
 
-        let backdrop = mouse_area(backdrop_content)
+        let backdrop = mouse_area(glass)
             .on_press(if self.context_menu.is_some() {
                 Message::CloseContextMenu
             } else if self.info_app_id.is_some() {
@@ -1449,9 +1462,9 @@ impl Application for Launchpad {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        // The wallpaper fades in edge to edge while the tiles spread into
+        // The veil fades in edge to edge while the tiles spread into
         // place over it. Both layers are pass-throughs at rest.
-        let bg_layer = EntranceLayer::new(backdrop, Rc::clone(&self.entrance), LayerKind::Wallpaper);
+        let bg_layer = EntranceLayer::new(backdrop, Rc::clone(&self.entrance), LayerKind::Glass);
         let fg_layer = EntranceLayer::new(fg_layers, Rc::clone(&self.entrance), LayerKind::Content);
 
         stack![bg_layer, fg_layer]
@@ -1537,12 +1550,11 @@ impl Launchpad {
         self.animations_enabled = lume_ui::anim::shell_animations();
         self.look = Look::read(&self.config);
         self.dock_favorites = dock::favorites();
-        self.backdrop.clear();
         self.last_apps_sync = None;
         self.cached_pages.clear();
         self.recompute_grid();
         self.request_all_apps();
-        self.refresh_backdrop()
+        self.refresh_glass()
     }
 
     fn request_all_apps(&mut self) {
@@ -1585,11 +1597,19 @@ impl Launchpad {
         cosmic::task::future(async move { Message::IconsDecoded(icons::decode_batch(missing).await) })
     }
 
-    fn refresh_backdrop(&mut self) -> Task<Message> {
-        let Some(key) = self.backdrop.prepare(self.look.dark, self.look.blur_active) else {
-            return Task::none();
-        };
-        cosmic::task::future(async move { Message::BackdropReady(backdrop::load_blurred(key).await) })
+    /// Asks for the blur again after Settings turned it on or off.
+    fn refresh_glass(&self) -> Task<Message> {
+        match self.window {
+            Some(id) => set_blur_region(id, self.glass_region()).discard(),
+            None => Task::none(),
+        }
+    }
+
+    /// What the compositor blurs: everything behind Launchpad, or nothing while
+    /// its veil is opaque, so that the windows below are not even drawn.
+    fn glass_region(&self) -> Option<Vec<Rectangle>> {
+        let whole = Rectangle::with_size(Size::new(WHOLE_SURFACE, WHOLE_SURFACE));
+        Some(if self.look.is_glass() { vec![whole] } else { Vec::new() })
     }
 
     fn show(&mut self) -> Task<Message> {
@@ -1676,8 +1696,6 @@ impl Launchpad {
             .max_width(16384.0)
             .max_height(16384.0);
 
-        // Intentionally omit `set_blur_region`: our pre-blurred wallpaper backdrop
-        // is opaque and requires zero 4K live compositor Kawase blur passes.
         let surface_task = get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Overlay,
@@ -1691,7 +1709,7 @@ impl Launchpad {
             size_limits: big,
             ..Default::default()
         });
-        let backdrop_task = self.refresh_backdrop();
+        let glass = set_blur_region(id, self.glass_region()).discard();
         let entrance = if by_compositor {
             let (shown, away) = self.surface_looks();
             let entrance = Motion::to(shown).from(away).over(Entrance::OPEN_TIME, Curve::Spring).with_frame();
@@ -1699,7 +1717,7 @@ impl Launchpad {
         } else {
             Task::none()
         };
-        Task::batch([entrance, prev_cleanup.chain(surface_task), backdrop_task])
+        Task::batch([entrance, prev_cleanup.chain(surface_task).chain(glass)])
     }
 
     /// The whole surface at rest, and where it comes from and goes to.

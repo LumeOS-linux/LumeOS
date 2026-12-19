@@ -5667,7 +5667,6 @@ version = "0.1.0"
 dependencies = [
  "image",
  "libcosmic",
- "lume-settings-core",
  "lume-shell-core",
  "lume-ui",
  "lume-wm",

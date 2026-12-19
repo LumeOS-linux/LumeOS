@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::Anchor;
+use cosmic::iced::platform_specific::shell::commands::motion;
 use cosmic::iced::{Alignment, Border, Length, Padding, Point, Rectangle, Size, Subscription, Vector};
 use cosmic::widget::{self, container, mouse_area};
 use lume_shell_core::notifications::{self, Command, Id, Notification, State};
@@ -183,6 +184,9 @@ impl Overlay for Toasts {
     }
 
     fn blur_region(&self, output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
+        if motion::is_supported() {
+            return Some(self.glass_bounds(output, Instant::now()));
+        }
         let now = Instant::now();
         let keys = self.keys_on(output);
         let mut y = self.top(output);
@@ -571,6 +575,27 @@ impl Toasts {
         let t = self.toasts.get(key)?;
         let p = self.state.popups.iter().find(|p| p.key == key)?;
         Some((t, p.members.first()?.as_ref()))
+    }
+
+    /// Where lume-comp has to look for something to put glass behind. It finds
+    /// the shape by itself, so this only keeps it from the empty rest of the
+    /// layer: down to the last card, in steps, so that it rarely changes.
+    fn glass_bounds(&self, output: &str, now: Instant) -> Vec<Rectangle> {
+        const STEP: f32 = 64.0;
+        let keys = self.keys_on(output);
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let cards: f32 = if keys.len() > 1 && !self.deck_expanded {
+            let latest = keys.first().and_then(|key| self.toast_of(key));
+            latest.map_or(0.0, |(_, latest)| pill::card_height(latest)) + pill::deck_peek_height(self.total_count(&keys))
+        } else {
+            let header = if keys.len() > 1 { 26.0 + 6.0 } else { 0.0 };
+            let body = |key: &String| self.toast_of(key).map_or(0.0, |(t, _)| self.body_h(key, t, now) + 2.0 + GAP);
+            header + keys.iter().map(body).sum::<f32>()
+        };
+        let bottom = ((self.top(output) + cards) / STEP).ceil() * STEP;
+        vec![Rectangle::new(Point::ORIGIN, Size::new(self.toast_width() + SIDE + BLEED, bottom))]
     }
 
     fn top(&self, _output: &str) -> f32 {

@@ -9,7 +9,6 @@ license = "GPL-3.0-or-later"
 libcosmic.workspace = true
 lume-ui.workspace = true
 lume-shell-core = { path = "../../crates/lume-shell-core" }
-lume-settings-core = { path = "../../crates/lume-settings-core" }
 lume-wm = { path = "../../crates/lume-wm" }
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
 serde = { version = "1", features = ["derive"] }

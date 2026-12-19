@@ -80,9 +80,10 @@ pub trait Overlay: Default + 'static {
     /// The parts of its layer on `output` that take the pointer.
     fn input(&self, output: &str) -> Vec<Rectangle>;
     /// Regions of this layer that request compositor blur (`ext-background-effect`).
-    /// `None` leaves the layer under Hyprland's layer rules; `Some(vec![])`
-    /// advertises an empty blur region so Hyprland skips live blur on an idle
-    /// keep-warm surface.
+    /// `None` leaves it to the compositor: lume-comp puts glass behind whatever
+    /// the layer draws opaquely enough, Hyprland follows its layer rules.
+    /// `Some(vec![])` asks for none, so that an idle keep-warm surface costs
+    /// nothing.
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
         None
     }

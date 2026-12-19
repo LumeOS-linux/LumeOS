@@ -307,7 +307,7 @@ impl Entrance {
         self.gone.replace(false)
     }
 
-    /// The wallpaper's opacity: it leads on the way in and lingers on the way
+    /// The veil's opacity: it leads on the way in and lingers on the way
     /// out, so the icons never float over the bare desktop.
     pub fn veil(&self) -> f32 {
         1.0 - (1.0 - self.glide.get().value()).powf(1.5)
@@ -624,7 +624,7 @@ mod tests {
         while e.tick(now) {
             now += FRAME;
             frames += 1;
-            assert!(e.veil() >= e.content(), "the wallpaper leads");
+            assert!(e.veil() >= e.content(), "the veil leads");
             assert!(frames < 200);
         }
         assert_eq!((e.veil(), e.content(), e.zoom()), (1.0, 1.0, 1.0));
