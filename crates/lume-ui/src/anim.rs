@@ -175,9 +175,11 @@ pub fn frames() -> Subscription<Instant> {
 /// 144 Hz.
 const SAME_FRAME: Duration = Duration::from_millis(5);
 
-/// How long the window that sets the pace may stay silent while another one is
-/// drawn: over two frames at 60 Hz.
-const SILENCE: Duration = Duration::from_millis(40);
+/// How long after its last frame the window that sets the pace may stay silent
+/// while another one is drawn: a frame and a half at 60 Hz. Only the windows
+/// that change are drawn, so what set the pace for one animation has nothing to
+/// say in the next.
+const SILENCE: Duration = Duration::from_millis(25);
 
 /// Whose frames are told: one window's, as a display refreshes evenly and two
 /// of them do not refresh together.
@@ -219,7 +221,8 @@ impl Pace {
     /// blanked display), it would never tick, and nothing else asks the others
     /// to be drawn again.
     fn patience(&self) -> Option<Instant> {
-        self.others.first().map(|(_, at)| *at + SILENCE)
+        let (_, other) = self.others.first()?;
+        Some(self.leader.map_or(*other, |(_, last)| (last + SILENCE).max(*other)))
     }
 
     /// The leader is gone: the next one drawn sets the pace.
@@ -420,9 +423,12 @@ mod tests {
         assert!(!pace.starts_frame(b, at(3)));
         // The message of the tick at 0 asked for this redraw, and nobody asks
         // for the next one before another tick.
-        assert_eq!(pace.patience(), Some(at(3) + SILENCE));
+        assert_eq!(pace.patience(), Some(at(0) + SILENCE));
         pace.give_up();
         assert!(pace.starts_frame(b, at(60)));
+        // Long silent: there is nothing to wait for.
+        assert!(!pace.starts_frame(a, at(500)));
+        assert_eq!(pace.patience(), Some(at(500)));
     }
 
     #[test]

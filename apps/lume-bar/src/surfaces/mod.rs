@@ -991,6 +991,16 @@ struct Scrim {
 }
 
 const SCRIM_GRACE: Duration = Duration::from_millis(2000);
+
+/// How far an event reaches: the windows that may show something else after it.
+#[derive(Default)]
+enum Reach {
+    #[default]
+    Everything,
+    Nothing,
+    /// These surfaces and overlays.
+    Only(Vec<&'static str>),
+}
 /// Startup data preload delay: warm slow popovers once off the UI thread so
 /// the first click opens immediately with cached data and 0% idle CPU.
 pub const WARM_AFTER: Duration = Duration::from_millis(1500);
@@ -1021,16 +1031,51 @@ impl Registry {
 
     pub fn handle(&mut self, event: Event, shared: &Shared, env: Env) -> Task<Message> {
         let screens = env.screens.clone();
-        let task = self.event(event, shared, env);
+        let bar = env.bar_window;
+        self.reach = Reach::Everything;
+        let mut task = self.event(event, shared, env);
         // With a button down the overlays keep their layers as they are
         // (the release syncs them): see `Press`.
-        if self.press.down {
-            return task;
+        if !self.press.down {
+            // Beside the task, never chained after it: an overlay's own may
+            // wait (a timer, a file). Its layers waited with it, and a sync
+            // could land after a newer one.
+            task = Task::batch([self.sync_overlays(&screens), task]);
         }
-        // Beside the task, never chained after it: an overlay's own may wait
-        // (a timer, a file). Its layers waited with it, and a sync could
-        // land after a newer one.
-        Task::batch([self.sync_overlays(&screens), task])
+        self.moving = self.in_motion();
+        match std::mem::take(&mut self.reach) {
+            Reach::Everything => {}
+            Reach::Nothing => window::changed(None),
+            Reach::Only(names) => window::changed(self.windows_of(&names, bar)),
+        }
+        task
+    }
+
+    /// What has frames to draw now.
+    fn in_motion(&self) -> Vec<&'static str> {
+        let surfaces = self.slots().into_iter().filter(|s| s.host().moving()).map(|s| s.name());
+        let overlays = OVERLAY_NAMES.iter().zip(self.overlays.slots()).filter(|(_, o)| o.animating()).map(|(n, _)| *n);
+        surfaces.chain(overlays).collect()
+    }
+
+    /// The windows that show any of `names`.
+    fn windows_of(&self, names: &[&'static str], bar: Option<window::Id>) -> Vec<window::Id> {
+        let mut ids = Vec::new();
+        for s in self.slots().into_iter().filter(|s| names.contains(&s.name())) {
+            ids.extend(s.host().window_ids());
+            // It darkens the screen behind it.
+            if s.dim() > 0.0 {
+                ids.extend(self.scrims.iter().map(|s| s.id));
+            }
+        }
+        for (_, o) in OVERLAY_NAMES.iter().zip(self.overlays.slots()).filter(|(n, _)| names.contains(n)) {
+            ids.extend(o.windows().iter().map(|w| w.id));
+        }
+        // The bar's pill shows what the island knows.
+        if names.contains(&"island") {
+            ids.extend(bar);
+        }
+        ids
     }
 
     /// The button is up again: what waited for it now happens, from the
@@ -1111,7 +1156,9 @@ impl Registry {
             }
             Event::Overlay(msg) => {
                 let open = self.open_names();
-                self.overlays.dispatch(msg, shared, open)
+                let (name, task) = self.overlays.dispatch(msg, shared, open);
+                self.reach = Reach::Only(vec![name]);
+                task
             }
             Event::Sync => Task::none(),
             Event::Services(changed) => {
@@ -1133,6 +1180,9 @@ impl Registry {
             }
             Event::Msg(msg) => {
                 let (name, task, fx) = self.dispatch(msg, shared);
+                if !fx.close && !fx.open {
+                    self.reach = Reach::Only(vec![name]);
+                }
                 let close = match (fx.close, fx.snap) {
                     (true, true) => self.snap_close(name),
                     (true, false) => self.close(name),
@@ -1171,6 +1221,7 @@ impl Registry {
                 self.open(name, seg, bar, under, shared, env)
             }
             Event::Measured(name, bounds) => {
+                self.reach = Reach::Only(vec![name]);
                 let Some(slot) = self.slot_mut(name) else { return Task::none() };
                 if let Some(b) = bounds {
                     slot.host_mut().card_h = b.height;
@@ -1203,6 +1254,7 @@ impl Registry {
             Event::ScrimIdle(epoch) => self.scrim_park(epoch),
             Event::Warm => self.warm(shared, env),
             Event::Button(true) => {
+                self.reach = Reach::Nothing;
                 self.press.down = true;
                 self.press.epoch += 1;
                 let epoch = self.press.epoch;
@@ -1211,6 +1263,7 @@ impl Registry {
             }
             Event::Button(false) => {
                 if !self.press.down {
+                    self.reach = Reach::Nothing;
                     return Task::none();
                 }
                 self.press.down = false;
@@ -1221,7 +1274,10 @@ impl Registry {
                 self.press.down = false;
                 self.settle()
             }
-            Event::PressTimeout(_) => Task::none(),
+            Event::PressTimeout(_) => {
+                self.reach = Reach::Nothing;
+                Task::none()
+            }
             Event::PopoverClosed(name, gen_id) => {
                 let finish = self
                     .slot(name)
@@ -1771,7 +1827,7 @@ impl Registry {
             }
             Event::Overlay(msg) => {
                 let open = self.open_names();
-                self.overlays.dispatch(msg, shared, open)
+                self.overlays.dispatch(msg, shared, open).1
             }
             Event::Services(changed) => {
                 let open = self.open_names();
@@ -1831,6 +1887,9 @@ impl Registry {
     /// A frame while something moves: overlays (including island absorption),
     /// closing surfaces, and topbar popover spring animations advance here.
     fn frame(&mut self) -> Task<Message> {
+        // What came to rest since the last frame has yet to be drawn there.
+        let mut moving = std::mem::take(&mut self.moving);
+        moving.extend(self.in_motion());
         let mut fire_absorb = false;
         for o in self.overlays.slots_mut() {
             o.frame();
@@ -1845,6 +1904,9 @@ impl Registry {
                 s.host_mut().reveal = None;
                 done.push(s.name());
             }
+        }
+        if done.is_empty() {
+            self.reach = Reach::Only(moving);
         }
         let mut tasks: Vec<Task<Message>> = done.into_iter().map(|n| self.unmap_when_up(n)).collect();
         if fire_absorb {
@@ -1993,6 +2055,10 @@ macro_rules! surfaces {
             /// `Event::Services("pieces")`.
             pieces: lume_shell_core::pieces::State,
             press: Press,
+            /// How far the event in hand reaches.
+            reach: Reach,
+            /// What had frames to draw after the last event.
+            moving: Vec<&'static str>,
             /// Bumped on every placement/close so rapid sequential clicks drop
             /// stale in-flight bounds measurements.
             place_gen: u64,
@@ -2007,6 +2073,8 @@ macro_rules! surfaces {
                     overlays: Overlays::default(),
                     pieces: Default::default(),
                     press: Press::default(),
+                    reach: Reach::default(),
+                    moving: Vec::new(),
                     place_gen: 0,
                 }
             }
@@ -2157,11 +2225,13 @@ macro_rules! overlays {
             }
 
             #[allow(unused_variables)]
-            fn dispatch(&mut self, msg: OverlayMsg, shared: &Shared, open: Vec<&'static str>) -> Task<Message> {
+            fn dispatch(&mut self, msg: OverlayMsg, shared: &Shared, open: Vec<&'static str>) -> (&'static str, Task<Message>) {
                 #[allow(unused_mut)]
                 let mut cx = OverlayCx { shared, open };
                 match msg {
-                    $(OverlayMsg::$name(m) => overlay::lift(self.$name.overlay.update(m, &mut cx), OverlayMsg::$name),)*
+                    $(OverlayMsg::$name(m) => {
+                        (stringify!($name), overlay::lift(self.$name.overlay.update(m, &mut cx), OverlayMsg::$name))
+                    })*
                 }
             }
 

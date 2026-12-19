@@ -146,7 +146,6 @@ impl<O: Overlay> Default for OSlot<O> {
 
 /// The host's side of an overlay slot.
 pub(super) trait AnyOverlay {
-    #[allow(dead_code)] // no reader yet
     fn windows(&self) -> &[OWin];
     fn animating(&self) -> bool;
     fn frame(&mut self);

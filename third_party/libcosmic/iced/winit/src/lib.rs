@@ -798,6 +798,10 @@ async fn run_instance<P>(
 
     let mut ui_caches = FxHashMap::default();
     let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
+    // lume: what is left of the interfaces of the windows no message has
+    // changed. They are built when there is something to do for them.
+    let mut asleep: FxHashMap<window::Id, user_interface::Cache> =
+        FxHashMap::default();
     let mut clipboard = Clipboard::unconnected();
     let mut cur_dnd_surface: Option<window::Id> = None;
 
@@ -868,6 +872,37 @@ async fn run_instance<P>(
         };
     }
 
+    macro_rules! wake {
+        ($id:expr, $window:expr) => {
+            if let Some(cache) = asleep.remove(&$id) {
+                let _ = user_interfaces.insert(
+                    $id,
+                    build_user_interface(
+                        &program,
+                        cache,
+                        &mut $window.renderer,
+                        $window.state.logical_size(),
+                        $id,
+                        $window.raw.clone(),
+                        $window.prev_dnd_destination_rectangles_count,
+                        &mut clipboard,
+                    ),
+                );
+            }
+        };
+    }
+
+    macro_rules! wake_all {
+        () => {
+            if !asleep.is_empty() {
+                for (id, window) in window_manager.iter_mut() {
+                    wake!(id, window);
+                }
+                asleep.clear();
+            }
+        };
+    }
+
     'next_event: loop {
         // Empty the queue if possible
         let event = if let Ok(event) = event_receiver.try_recv() {
@@ -879,6 +914,13 @@ async fn run_instance<P>(
         let Some(event) = event else {
             break;
         };
+
+        match &event {
+            // These know whom they need.
+            Event::Winit(..) | Event::AboutToWait | Event::NewEvents(_) => {}
+            Event::UserEvent(action) if !needs_interfaces(action) => {}
+            _ => wake_all!(),
+        }
 
         match event {
             Event::WindowCreated {
@@ -1053,6 +1095,7 @@ async fn run_instance<P>(
                     continue;
                 };
                 window.redraw_requested = false;
+                wake!(id, window);
 
                 if !window.state.is_ready() {
                     control_sender
@@ -1155,16 +1198,24 @@ async fn run_instance<P>(
                     redraw_count += 1;
 
                     if !messages.is_empty() {
-                        let caches: FxHashMap<_, _> =
+                        let mut caches: FxHashMap<_, _> =
                             ManuallyDrop::into_inner(user_interfaces)
                                 .into_iter()
                                 .map(|(id, interface)| {
                                     (id, interface.into_cache())
                                 })
                                 .collect();
+                        caches.extend(asleep.drain());
 
-                        let actions =
+                        let (actions, changed) =
                             update(&mut program, &mut runtime, &mut messages);
+                        // It is about to be drawn, whoever was changed.
+                        let is_changed = |window: window::Id| {
+                            window == id
+                                || changed
+                                    .as_ref()
+                                    .is_none_or(|ids| ids.contains(&window))
+                        };
 
                         user_interfaces =
                             ManuallyDrop::new(build_user_interfaces(
@@ -1172,6 +1223,8 @@ async fn run_instance<P>(
                                 &mut window_manager,
                                 caches,
                                 &mut clipboard,
+                                is_changed,
+                                &mut asleep,
                             ));
 
                         for action in actions {
@@ -1181,13 +1234,16 @@ async fn run_instance<P>(
                                 proxy.send_action(action);
                                 continue;
                             }
+                            if needs_interfaces(&action) {
+                                wake_all!();
+                            }
 
                             _ = run_action!(action);
                         }
 
                         for (window_id, window) in window_manager.iter_mut() {
                             // We are already redrawing this window
-                            if window_id == id {
+                            if window_id == id || !is_changed(window_id) {
                                 continue;
                             }
 
@@ -1452,6 +1508,12 @@ async fn run_instance<P>(
                     if skip && !window.resize_enabled {
                         continue;
                     }
+                    if asleep.contains_key(&id) {
+                        if !events.iter().any(|(to, _)| *to == Some(id)) {
+                            continue;
+                        }
+                        wake!(id, window);
+                    }
                     let interact_span = debug::interact(id);
                     let mut window_events = vec![];
 
@@ -1480,7 +1542,8 @@ async fn run_instance<P>(
                             &mut clipboard,
                             &mut messages,
                         );
-                    let mut needs_redraw = !messages.is_empty();
+                    // Whoever is changed by the messages is drawn after that.
+                    let mut needs_redraw = false;
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
@@ -1589,23 +1652,35 @@ async fn run_instance<P>(
                 }
 
                 if !messages.is_empty() || uis_stale {
-                    let cached_interfaces: FxHashMap<_, _> =
+                    let mut cached_interfaces: FxHashMap<_, _> =
                         ManuallyDrop::into_inner(user_interfaces)
                             .into_iter()
                             .map(|(id, ui)| (id, ui.into_cache()))
                             .collect();
+                    cached_interfaces.extend(asleep.drain());
 
-                    let actions =
+                    let (actions, changed) =
                         update(&mut program, &mut runtime, &mut messages);
+                    let changed = changed.filter(|_| !uis_stale);
+                    let is_changed = |window: window::Id| {
+                        changed
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&window))
+                    };
 
                     user_interfaces = ManuallyDrop::new(build_user_interfaces(
                         &program,
                         &mut window_manager,
                         cached_interfaces,
                         &mut clipboard,
+                        is_changed,
+                        &mut asleep,
                     ));
 
                     for action in actions {
+                        if needs_interfaces(&action) {
+                            wake_all!();
+                        }
                         let exited = run_action!(action);
                         if exited {
                             runtime.track(None.into_iter());
@@ -1617,8 +1692,10 @@ async fn run_instance<P>(
                             || dnd_surface_id == Some(id)
                     });
 
-                    for (_id, window) in window_manager.iter_mut() {
-                        window.raw.request_redraw();
+                    for (id, window) in window_manager.iter_mut() {
+                        if is_changed(id) {
+                            window.raw.request_redraw();
+                        }
                     }
                 }
 
@@ -2090,16 +2167,22 @@ fn update<P: Program, E: Executor>(
     program: &mut program::Instance<P>,
     runtime: &mut Runtime<E, Proxy<P::Message>, Action<P::Message>>,
     messages: &mut Vec<P::Message>,
-) -> Vec<Action<P::Message>>
+) -> (Vec<Action<P::Message>>, Option<Vec<window::Id>>)
 where
     P::Theme: theme::Base,
 {
     use futures::futures;
 
     let mut actions = Vec::new();
+    let mut changed = (!messages.is_empty()).then(Vec::new);
 
     for message in messages.drain(..) {
+        let _ = runtime::window::take_changed();
         let task = runtime.enter(|| program.update(message));
+        match (runtime::window::take_changed(), &mut changed) {
+            (Some(ids), Some(changed)) => changed.extend(ids),
+            _ => changed = None,
+        }
 
         if let Some(mut stream) = runtime::task::into_stream(task) {
             let waker = futures::task::noop_waker_ref();
@@ -2128,7 +2211,17 @@ where
 
     runtime.track(recipes);
 
-    actions
+    (actions, changed)
+}
+
+/// Whether the interfaces of all windows have to be there for an action.
+fn needs_interfaces<Message>(action: &Action<Message>) -> bool {
+    matches!(
+        action,
+        Action::Widget(_)
+            | Action::Reload
+            | Action::Window(runtime::window::Action::RelayoutAll)
+    )
 }
 
 fn run_action<'a, P, C>(
@@ -2726,13 +2819,17 @@ pub fn build_user_interfaces<'a, P: Program, C>(
     window_manager: &mut WindowManager<P, C>,
     mut cached_user_interfaces: FxHashMap<window::Id, user_interface::Cache>,
     clipboard: &mut Clipboard,
+    is_changed: impl Fn(window::Id) -> bool,
+    asleep: &mut FxHashMap<window::Id, user_interface::Cache>,
 ) -> FxHashMap<window::Id, UserInterface<'a, P::Message, P::Theme, P::Renderer>>
 where
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
     for (id, window) in window_manager.iter_mut() {
-        window.state.synchronize(program, id, window.raw.as_ref());
+        if is_changed(id) {
+            window.state.synchronize(program, id, window.raw.as_ref());
+        }
     }
 
     debug::theme_changed(|| {
@@ -2745,6 +2842,10 @@ where
         .iter_mut()
         .filter_map(|(id, window)| {
             let cache = cached_user_interfaces.remove(&id)?;
+            if !is_changed(id) {
+                let _ = asleep.insert(id, cache);
+                return None;
+            }
 
             Some((
                 id,

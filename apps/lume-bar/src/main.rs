@@ -890,8 +890,16 @@ impl Application for Bar {
                 // back as a message, a click waited for every window's view
                 // to be built once more before its popover was even asked for.
                 return match self.topbar.forward.take() {
-                    Some(next) => Task::batch([self.update(next), task]),
-                    None => task,
+                    Some(next) => {
+                        let next = self.update(next);
+                        // Whatever that was, the bar shows it too.
+                        let _ = window::take_changed();
+                        Task::batch([next, task])
+                    }
+                    None => {
+                        window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
+                        task
+                    }
                 };
             }
             Message::Output(name, output, added) => {

@@ -206,6 +206,28 @@ pub trait Window: HasWindowHandle + HasDisplayHandle {}
 
 impl<T> Window for T where T: HasWindowHandle + HasDisplayHandle {}
 
+thread_local! {
+    static CHANGED: std::cell::RefCell<Option<Vec<Id>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// lume: the message being handled changes nothing but what the windows `ids`
+/// show; nothing at all if there are none. To be called while updating, and
+/// again for more of them.
+///
+/// The views of all windows are built again after a message that says nothing.
+/// That is a lot to ask for something that moves in one of them, every frame.
+pub fn changed(ids: impl IntoIterator<Item = Id>) {
+    CHANGED.with_borrow_mut(|changed| {
+        changed.get_or_insert_default().extend(ids);
+    });
+}
+
+/// The windows the last message has [`changed`], `None` for all of them.
+pub fn take_changed() -> Option<Vec<Id>> {
+    CHANGED.take()
+}
+
 /// Subscribes to the frames of the window of the running application.
 ///
 /// The resulting [`Subscription`] will produce items at a rate equal to the
