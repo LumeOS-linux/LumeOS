@@ -701,7 +701,8 @@ impl Page {
             let dock = widget::container(widget::row::with_children(dots).spacing(if expanded { 6 } else { 4 }).align_y(Alignment::Center))
                 .width(Length::Fixed(dock_w))
                 .height(Length::Fixed(dock_h))
-                .center(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| {
                     cosmic::iced::widget::container::Style {
                         background: Some(Background::Color(bar_bg)),
@@ -716,7 +717,11 @@ impl Page {
             widget::column::with_children(vec![
                 topbar.into(),
                 widget::Space::new().height(Length::Fill).into(),
-                widget::container(dock).width(Length::Fill).center_x(Length::Fill).padding([0.0, 0.0, if expanded { 10.0 } else { 6.0 }, 0.0]).into(),
+                widget::container(dock)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .padding([0.0, 0.0, if expanded { 10.0 } else { 6.0 }, 0.0])
+                    .into(),
             ])
             .width(width)
             .height(Length::Fixed(height))
@@ -859,12 +864,22 @@ impl Page {
 
         let body: Element<'a, Msg> = if self.preview_expanded {
             let footer = widget::row::with_children(vec![
-                widget::column::with_children(vec![
-                    text::<Msg>(name, 13.5, look.fg, Weight::Semibold).wrapping(Wrapping::None).into(),
-                    text::<Msg>(sub, 11.5, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None).into(),
-                ])
-                .spacing(2)
+                widget::container(
+                    widget::column::with_children(vec![
+                        text::<Msg>(name, 13.5, look.fg, Weight::Semibold)
+                            .wrapping(Wrapping::WordOrGlyph)
+                            .width(Length::Fill)
+                            .into(),
+                        text::<Msg>(sub, 11.5, look.fg_subtle, Weight::Normal)
+                            .wrapping(Wrapping::WordOrGlyph)
+                            .width(Length::Fill)
+                            .into(),
+                    ])
+                    .spacing(2)
+                    .width(Length::Fill),
+                )
                 .width(Length::Fill)
+                .clip(true)
                 .into(),
                 segmented.into(),
                 expand_btn,
@@ -879,17 +894,27 @@ impl Page {
             .width(Length::Fill)
             .into()
         } else {
-            let meta = widget::column::with_children(vec![
-                text::<Msg>(name, 14.5, look.fg, Weight::Semibold).wrapping(Wrapping::None).into(),
-                text::<Msg>(sub, 12.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None).into(),
-                widget::Space::new().height(Length::Fixed(8.0)).into(),
-                widget::row::with_children(vec![segmented.into(), expand_btn])
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ])
-            .spacing(3)
-            .width(Length::Fill);
+            let meta = widget::container(
+                widget::column::with_children(vec![
+                    text::<Msg>(name, 14.5, look.fg, Weight::Semibold)
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .width(Length::Fill)
+                        .into(),
+                    text::<Msg>(sub, 12.0, look.fg_subtle, Weight::Normal)
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .width(Length::Fill)
+                        .into(),
+                    widget::Space::new().height(Length::Fixed(8.0)).into(),
+                    widget::row::with_children(vec![segmented.into(), expand_btn])
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                ])
+                .spacing(3)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .clip(true);
             widget::row::with_children(vec![
                 self.preview_canvas(Length::Fixed(PREVIEW_W), PREVIEW_H, false, look),
                 meta.into(),
