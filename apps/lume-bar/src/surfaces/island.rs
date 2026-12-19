@@ -337,7 +337,12 @@ impl Island {
             return Task::none();
         };
         let url = p.art_url.as_str();
-        if url.is_empty() || self.art_cache.contains_key(url) || self.art_inflight.as_deref() == Some(url) {
+        if !is_fetchable_art_url(url) || self.art_inflight.as_deref() == Some(url) {
+            return Task::none();
+        }
+        if let Some(cached) = self.art_cache.get(url)
+            && cached.as_ref().is_none_or(|path| path.exists())
+        {
             return Task::none();
         }
         let owned = url.to_string();
@@ -347,6 +352,16 @@ impl Island {
             async move { (key, media::art_file(&owned).await) },
             |(url, path)| cosmic::Action::App(Msg::ArtLoaded(url, path)),
         )
+    }
+
+    fn cache_art(&mut self, url: String, path: Option<PathBuf>) {
+        if !is_fetchable_art_url(&url) {
+            return;
+        }
+        if self.art_cache.len() > ART_CACHE_CAP && !self.art_cache.contains_key(&url) {
+            self.art_cache.clear();
+        }
+        self.art_cache.insert(url, path);
     }
 
     fn add_shelf_path(&mut self, raw: &str) -> bool {
@@ -2808,7 +2823,7 @@ impl Surface for Island {
                 if self.art_inflight.as_deref() == Some(url.as_str()) {
                     self.art_inflight = None;
                 }
-                self.art_cache.insert(url, path);
+                self.cache_art(url, path);
             }
             Msg::ToggleOutputMenu => {
                 self.out_menu_open = !self.out_menu_open;
@@ -3457,6 +3472,12 @@ fn find_media_client(p: &media::Player, clients: &[hypr::Client]) -> Option<(Str
     best.map(|(_, _, c)| (c.address.clone(), c.workspace.name.clone()))
 }
 
+const ART_CACHE_CAP: usize = 32;
+
+fn is_fetchable_art_url(url: &str) -> bool {
+    url.starts_with("file://") || url.starts_with("http://") || url.starts_with("https://")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3509,5 +3530,20 @@ mod tests {
         assert!(st.pomo_running);
         assert_eq!(st.pomo_secs, 900);
         assert_eq!(st.activity.as_ref().unwrap().title, "Build");
+    }
+
+    #[test]
+    fn art_cache_caps_entries_and_ignores_data_urls() {
+        let mut island = Island::default();
+        island.cache_art("data:image/png;base64,AAAA".into(), None);
+        assert!(island.art_cache.is_empty());
+
+        for i in 0..=ART_CACHE_CAP + 2 {
+            let url = format!("https://example.com/art/{i}.jpg");
+            island.cache_art(url, Some(PathBuf::from(format!("/tmp/art-{i}"))));
+        }
+        assert!(island.art_cache.len() <= ART_CACHE_CAP + 1);
+        let latest = format!("https://example.com/art/{}.jpg", ART_CACHE_CAP + 2);
+        assert!(island.art_cache.contains_key(&latest));
     }
 }

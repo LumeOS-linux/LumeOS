@@ -655,8 +655,11 @@ impl Toasts {
         let regular = |p: &&notifications::Popup| show_all || !p.members.first().is_some_and(|n| n.is_island_actionable());
         let keys: HashSet<&str> = self.state.popups.iter().filter(regular).map(|p| p.key.as_str()).collect();
         // Gone from the service (closed by the app, cleared) or promoted to the
-        // Dynamic Island banner: removed at once.
-        self.toasts.retain(|k, _| keys.contains(k.as_str()));
+        // Dynamic Island banner: release any holds still sent for them before
+        // dropping, or the next toast of that app stays pinned forever.
+        for (key, screen) in drop_unlisted(&mut self.toasts, &keys) {
+            notifications::send(Command::HoldPopup { key, screen, held: false });
+        }
         if self.toasts.len() <= 1 {
             self.deck_expanded = false;
         }
@@ -855,6 +858,23 @@ fn state_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     })
 }
 
+/// Removes toasts absent from `keep` and returns every `(key, screen)` hold
+/// they still had outstanding so the caller can release them.
+fn drop_unlisted(toasts: &mut HashMap<String, Toast>, keep: &HashSet<&str>) -> Vec<(String, String)> {
+    let mut released = Vec::new();
+    toasts.retain(|k, t| {
+        if keep.contains(k.as_str()) {
+            true
+        } else {
+            for output in &t.held_sent {
+                released.push((k.clone(), output.clone()));
+            }
+            false
+        }
+    });
+    released
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -957,6 +977,26 @@ mod tests {
         t.state.popups.clear();
         t.sync(now);
         assert!(t.toasts.is_empty());
+    }
+
+    #[test]
+    fn drop_unlisted_releases_outstanding_holds() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("a", 1, 1, 0), popup("b", 1, 1, 0)]);
+        t.sync(now);
+        t.toasts.get_mut("a").unwrap().held_sent =
+            HashSet::from(["DP-1".to_string(), "HDMI-1".to_string()]);
+        t.toasts.get_mut("b").unwrap().held_sent = HashSet::from(["DP-1".to_string()]);
+
+        let keep = HashSet::from(["b"]);
+        let mut released = drop_unlisted(&mut t.toasts, &keep);
+        released.sort();
+        assert_eq!(
+            released,
+            vec![("a".to_string(), "DP-1".to_string()), ("a".to_string(), "HDMI-1".to_string())]
+        );
+        assert!(!t.toasts.contains_key("a"));
+        assert_eq!(t.toasts["b"].held_sent, HashSet::from(["DP-1".to_string()]));
     }
 
     #[test]
