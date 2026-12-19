@@ -8,9 +8,12 @@ use std::path::Path;
 
 use inotify::{Inotify, WatchMask};
 
-/// How often a quiet [`watch_file_while`] asks whether anybody still listens
-/// (the file is not read for that: inotify still wakes it on a change).
+/// When a quiet [`watch_file_while`] asks whether anybody still listens (the
+/// file is not read for that: inotify still wakes it on a change): soon after
+/// a change, then half as often each time. All a late answer costs is a
+/// sleeping thread kept a little longer.
 const LIVE_CHECK_MS: libc::c_int = 1000;
+const LIVE_CHECK_MAX_MS: libc::c_int = 60_000;
 
 /// Blocks the calling thread and runs `changed` every time `path` is
 /// written or replaced. Returns only on an inotify error.
@@ -18,7 +21,7 @@ pub fn watch_file(path: &Path, changed: impl FnMut()) -> io::Result<()> {
     watch(path, None, changed)
 }
 
-/// [`watch_file`] while `live` holds: asked at least every second, so a
+/// [`watch_file`] while `live` holds: asked at least every minute, so a
 /// watch whose listener went (a subscription dropped) ends, and its thread
 /// and inotify go with it. Returns Ok when `live` fails.
 pub fn watch_file_while(path: &Path, live: impl Fn() -> bool, changed: impl FnMut()) -> io::Result<()> {
@@ -32,7 +35,7 @@ fn watch(path: &Path, live: Option<&dyn Fn() -> bool>, mut changed: impl FnMut()
     let mut inotify = Inotify::init()?;
     inotify.watches().add(dir, WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::CREATE | WatchMask::DELETE)?;
     let mut buffer = [0u8; 4096];
-    let timeout = if live.is_some() { LIVE_CHECK_MS } else { -1 };
+    let mut timeout = if live.is_some() { LIVE_CHECK_MS } else { -1 };
     loop {
         let mut pfd = libc::pollfd { fd: inotify.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one pollfd, on a descriptor this function owns.
@@ -48,7 +51,11 @@ fn watch(path: &Path, live: Option<&dyn Fn() -> bool>, mut changed: impl FnMut()
             return Ok(());
         }
         if ready == 0 {
+            timeout = (timeout * 2).min(LIVE_CHECK_MAX_MS);
             continue;
+        }
+        if live.is_some() {
+            timeout = LIVE_CHECK_MS;
         }
         // Inotify::init opens it non-blocking: a read with nothing is WouldBlock.
         let events = match inotify.read_events(&mut buffer) {
