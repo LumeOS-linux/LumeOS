@@ -45,7 +45,7 @@ type CompioJob = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub struct Affected {
     pub trash: bool,
     pub recents: bool,
-    pub dirs: Vec<PathBuf>,
+    pub dirs: std::collections::HashSet<PathBuf>,
 }
 
 impl Affected {
@@ -53,16 +53,16 @@ impl Affected {
         match location {
             Location::Trash => self.trash,
             Location::Recents => self.recents,
-            other => other
-                .path_opt()
-                .is_some_and(|dir| self.dirs.iter().any(|d| same_dir(d, dir))),
+            other => other.path_opt().is_some_and(|dir| self.contains_dir(dir)),
         }
     }
 
+    pub fn contains_dir(&self, dir: &Path) -> bool {
+        self.dirs.contains(&normalize_dir(dir))
+    }
+
     fn push_dir(&mut self, dir: PathBuf) {
-        if !self.dirs.iter().any(|d| same_dir(d, &dir)) {
-            self.dirs.push(dir);
-        }
+        self.dirs.insert(normalize_dir(&dir));
     }
 
     fn push_parent(&mut self, path: &Path) {
@@ -70,6 +70,10 @@ impl Affected {
             self.push_dir(parent.to_path_buf());
         }
     }
+}
+
+pub fn normalize_dir(path: &Path) -> PathBuf {
+    path.components().collect()
 }
 
 pub fn same_dir(a: &Path, b: &Path) -> bool {

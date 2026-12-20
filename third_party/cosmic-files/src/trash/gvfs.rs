@@ -314,7 +314,7 @@ impl TrashExt for Trash {
         item.file
             .move_(
                 &dest,
-                gio::FileCopyFlags::NONE,
+                gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
                 gio::Cancellable::NONE,
                 None,
             )

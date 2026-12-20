@@ -117,13 +117,40 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     use std::fs;
     use zip::result::ZipError;
 
+    fn ensure_no_symlink_components(
+        root: &Path,
+        rel_path: &Path,
+    ) -> Result<(), ZipError> {
+        let mut cur = root.to_path_buf();
+        for comp in rel_path.components() {
+            cur.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                return Err(ZipError::InvalidArchive(
+                    "Refusing to extract through symlink".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn make_writable_dir_all<T: AsRef<Path>>(
         outpath: T,
         target_dirs: &mut HashSet<PathBuf>,
     ) -> Result<(), ZipError> {
         let path = outpath.as_ref();
-        if !path.exists() {
-            fs::create_dir_all(path)?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ZipError::InvalidArchive(
+                    "Refusing to extract through symlink directory".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(path)?;
+            }
+            Err(err) => return Err(err.into()),
         }
         if !target_dirs.contains(path) {
             target_dirs.insert(path.to_path_buf());
@@ -168,9 +195,10 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
             .enclosed_name()
             .ok_or(ZipError::InvalidArchive("Invalid file path".into()))?;
 
-        let outpath = directory.as_ref().join(filepath);
+        ensure_no_symlink_components(directory.as_ref(), &filepath)?;
+        let outpath = directory.as_ref().join(&filepath);
 
-        if (file.is_dir() || file.is_symlink())
+        if file.is_dir()
             && let Some(last_modified) = file.last_modified()
         {
             files_by_last_modified.push((outpath.clone(), last_modified));
@@ -233,7 +261,10 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         }
 
         let total = file.size();
-        let mut outfile = fs::File::create(&outpath)?;
+        let mut outfile = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&outpath)?;
         let mut current = 0;
         loop {
             futures::executor::block_on(async {
