@@ -528,8 +528,23 @@ impl App {
             options.working_directory = inherited_dir;
         }
         let Some(tabs) = self.pane_model.panes.get_mut(pane) else { return Task::none() };
+        let initial_size = tabs.data::<Mutex<Terminal>>(tabs.active()).map(|t| {
+            let sz = t.lock().unwrap().size();
+            (sz.width, sz.height)
+        });
         let entity = tabs.insert().text(NEW_TAB_TITLE).closable().activate().id();
-        match Terminal::new(pane, entity, tx, self.term_config.clone(), options, &self.config, colors, None, None) {
+        match Terminal::new_with_size(
+            pane,
+            entity,
+            tx,
+            self.term_config.clone(),
+            options,
+            &self.config,
+            colors,
+            None,
+            None,
+            initial_size,
+        ) {
             Ok(mut terminal) => {
                 use cosmic::iced::advanced::graphics::text::cosmic_text::Color as TextColor;
                 let rgb = |(r, g, b): (u8, u8, u8)| TextColor::rgb(r, g, b);

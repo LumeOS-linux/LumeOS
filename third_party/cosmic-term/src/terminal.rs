@@ -256,6 +256,28 @@ impl Metadata {
     }
 }
 
+fn initial_terminal_size(
+    initial_size: Option<(u32, u32)>,
+    cell_width: f32,
+    cell_height: f32,
+) -> Size {
+    let min_width = cell_width.ceil().max(1.0) as u32;
+    let min_height = cell_height.ceil().max(1.0) as u32;
+    let (width, height) = match initial_size {
+        Some((w, h)) if w >= min_width && h >= min_height => (w, h),
+        _ => (
+            (80.0 * cell_width).ceil() as u32,
+            (24.0 * cell_height).ceil() as u32,
+        ),
+    };
+    Size {
+        width,
+        height,
+        cell_width,
+        cell_height,
+    }
+}
+
 fn scroll_term_if_needed<T: EventListener>(term: &mut Term<T>, scroll: TerminalScroll) -> bool {
     let old_offset = term.grid().display_offset();
     // Avoid emitting a spurious MouseCursorDirty wakeup when already at the
@@ -901,6 +923,33 @@ impl Terminal {
         profile_id_opt: Option<ProfileId>,
         tab_title_override: Option<String>,
     ) -> Result<Self, io::Error> {
+        Self::new_with_size(
+            pane,
+            entity,
+            event_tx,
+            config,
+            options,
+            app_config,
+            colors,
+            profile_id_opt,
+            tab_title_override,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_size(
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+        event_tx: mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, Event)>,
+        config: Config,
+        options: Options,
+        app_config: &AppConfig,
+        colors: Colors,
+        profile_id_opt: Option<ProfileId>,
+        tab_title_override: Option<String>,
+        initial_size: Option<(u32, u32)>,
+    ) -> Result<Self, io::Error> {
         let font_stretch = app_config.typed_font_stretch();
         let font_weight = app_config.font_weight;
         let dim_font_weight = app_config.dim_font_weight;
@@ -939,12 +988,8 @@ impl Terminal {
             (w, metrics.line_height)
         };
 
-        let size = Size {
-            width: (80.0 * cell_width).ceil() as u32,
-            height: (24.0 * cell_height).ceil() as u32,
-            cell_width,
-            cell_height,
-        };
+        let size = initial_terminal_size(initial_size, cell_width, cell_height);
+        buffer.set_size(Some(size.width as f32), Some(size.height as f32));
         let event_proxy = EventProxy(pane, entity, event_tx);
         let term = Arc::new(FairMutex::new(Term::new(
             config,
@@ -1892,6 +1937,22 @@ mod scroll_tests {
         // Fresh inserts after clearing continue to work normally.
         cache.insert(key.clone(), Vec::new());
         assert!(cache.get(&key).is_some());
+    }
+
+    #[test]
+    fn initial_terminal_size_uses_pane_dimensions_or_80x24_fallback() {
+        let pane_sz = initial_terminal_size(Some((117 * 8, 33 * 16)), 8.0, 16.0);
+        assert_eq!(pane_sz.columns(), 117);
+        assert_eq!(pane_sz.screen_lines(), 33);
+
+        let fallback = initial_terminal_size(None, 8.0, 16.0);
+        assert_eq!(fallback.columns(), 80);
+        assert_eq!(fallback.screen_lines(), 24);
+
+        // Degenerate zero/sub-cell sizes fall back to 80x24 instead of panicking.
+        let degenerate = initial_terminal_size(Some((0, 0)), 8.0, 16.0);
+        assert_eq!(degenerate.columns(), 80);
+        assert_eq!(degenerate.screen_lines(), 24);
     }
 }
 
