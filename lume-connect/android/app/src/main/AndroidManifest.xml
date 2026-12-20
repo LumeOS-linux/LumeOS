@@ -45,10 +45,12 @@
             </intent-filter>
         </activity>
 
+        <!-- Only the app opens it (explicit intents): its extras name the host
+             and port the pairing token is sent to. -->
         <activity
             android:name=".sidecar.SidecarActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
-            android:exported="true"
+            android:exported="false"
             android:launchMode="singleTop"
             android:resizeableActivity="true"
             android:screenOrientation="sensorLandscape"
