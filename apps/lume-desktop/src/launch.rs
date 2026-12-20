@@ -25,6 +25,8 @@ pub struct DesktopFile {
     pub icon: Option<String>,
     pub exec: Option<String>,
     pub url: Option<String>,
+    /// `Terminal=true`: the program needs a terminal to show anything.
+    pub terminal: bool,
 }
 
 pub fn parse_desktop(text: &str) -> DesktopFile {
@@ -47,6 +49,7 @@ pub fn parse_desktop(text: &str) -> DesktopFile {
             "Icon" => out.icon = Some(value),
             "Exec" => out.exec = Some(value),
             "URL" => out.url = Some(value),
+            "Terminal" => out.terminal = value.eq_ignore_ascii_case("true"),
             _ => {}
         }
     }
@@ -142,8 +145,17 @@ fn apps() -> Arc<MimeAppCache> {
     cache.get_or_insert_with(|| Arc::new(MimeAppCache::new())).clone()
 }
 
+/// Whether an app's launcher asks for a terminal. Started without one, such
+/// an app (vim, nano) runs where no one can see it.
+fn needs_terminal(app: &cosmic_files::mime_app::MimeApp) -> bool {
+    app.path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| parse_desktop(&t).terminal)
+}
+
 fn launch_with(cache: &MimeAppCache, mime: &Mime, path: &Path) -> bool {
     for app in cache.get(mime) {
+        if needs_terminal(&app) {
+            continue;
+        }
         let Some(commands) = app.command(&[path]) else { continue };
         let mut ok = false;
         for mut command in commands {
@@ -226,6 +238,8 @@ mod tests {
     #[test]
     fn only_the_entry_group_counts() {
         let d = parse_desktop(APP);
+        assert!(!d.terminal);
+        assert!(parse_desktop("[Desktop Entry]\nType=Application\nExec=nvim %F\nTerminal=true\n").terminal);
         assert_eq!(d.kind, "Application");
         assert_eq!(d.exec.as_deref(), Some("lume-edit %F"));
         assert_eq!(d.name.as_deref(), Some("Editor"));
