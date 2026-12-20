@@ -23,7 +23,8 @@ use tracing::{debug, info, warn};
 use crate::capture::{CapturedFrame, OutputCapturer};
 use crate::dmabuf;
 use crate::encoder::{
-    EncodedUnit, IdrGate, SharedFrame, SoftwareEncoderPref, VideoEncoder, pull_unit_from_sink,
+    EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, SharedFrame, SoftwareEncoderPref, VideoEncoder,
+    idle_idr_wait, pull_unit_from_sink,
 };
 use crate::ext_capture;
 use crate::ext_shm::LatestFrameSlot;
@@ -889,6 +890,7 @@ fn encode_worker(
     let mut encoder: Option<VideoEncoder> = None;
     let mut last_frame: Option<SharedFrame> = None;
     let mut last_pushed: Option<(u64, Instant)> = None;
+    let mut last_real_frame_at: Option<Instant> = None;
     let mut pull_stop: Option<Arc<AtomicBool>> = None;
     let mut pull_join: Option<std::thread::JoinHandle<()>> = None;
     let mut push_times: Arc<StdMutex<VecDeque<(u64, Instant)>>> =
@@ -919,15 +921,24 @@ fn encode_worker(
                     encoder = None;
                     last_frame = None;
                     last_pushed = None;
+                    last_real_frame_at = None;
                 }
             }
         }
 
-        let wait = match (&encoder, &last_frame) {
-            (Some(_), Some(_)) => match idr_gate.time_until_ready(Instant::now()) {
-                Some(rem) => rem.min(Duration::from_millis(100)),
-                None => Duration::from_millis(100),
-            },
+        let wait = match (&encoder, &last_frame, last_real_frame_at) {
+            (Some(_), Some(_), Some(last_at)) => {
+                let now = Instant::now();
+                match idle_idr_wait(
+                    last_at,
+                    idr_gate.time_until_ready(now),
+                    now,
+                    IDLE_IDR_MIN_QUIET,
+                ) {
+                    Some(rem) => rem.min(Duration::from_millis(100)),
+                    None => Duration::from_millis(100),
+                }
+            }
             _ => Duration::from_millis(100),
         };
 
@@ -938,11 +949,19 @@ fn encode_worker(
         };
 
         let Some(frame) = frame else {
-            // While idle (no new compositor damage), re-encode the last frame as an IDR
-            // keyframe when the client requests recovery so the screen never stays stuck
-            // on a dropped or corrupted picture.
-            if let (Some(enc), Some(cached)) = (&encoder, &last_frame)
-                && idr_gate.take_if_ready(Instant::now())
+            // While genuinely idle (>= IDLE_IDR_MIN_QUIET since the last real frame),
+            // re-encode the last frame as an IDR keyframe when the client requests recovery
+            // so the screen never stays stuck on a dropped or corrupted picture.
+            let now = Instant::now();
+            if let (Some(enc), Some(cached), Some(last_at)) =
+                (&encoder, &last_frame, last_real_frame_at)
+                && idle_idr_wait(
+                    last_at,
+                    idr_gate.time_until_ready(now),
+                    now,
+                    IDLE_IDR_MIN_QUIET,
+                ) == Some(Duration::ZERO)
+                && idr_gate.take_if_ready(now)
             {
                 let ok = enc.force_keyframe();
                 info!(
@@ -954,7 +973,6 @@ fn encode_worker(
                     idle = true,
                     "forced IDR keyframe from last frame while idle"
                 );
-                let now = Instant::now();
                 let pts_us = next_monotonic_pts_us(last_pushed, None, now);
                 {
                     let mut q = push_times.lock().unwrap_or_else(|e| e.into_inner());
@@ -969,6 +987,7 @@ fn encode_worker(
                     encoder = None;
                     last_frame = None;
                     last_pushed = None;
+                    last_real_frame_at = None;
                 } else {
                     last_pushed = Some((pts_us, now));
                 }
@@ -1125,9 +1144,11 @@ fn encode_worker(
                 encoder = None;
                 last_frame = None;
                 last_pushed = None;
+                last_real_frame_at = None;
             } else {
                 last_frame = Some(shared);
                 last_pushed = Some((pts_us, now));
+                last_real_frame_at = Some(now);
             }
         }
     }

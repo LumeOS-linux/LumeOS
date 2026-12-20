@@ -43,7 +43,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 };
 
 use crate::dmabuf::is_keyframe_au;
-use crate::encoder::{EncodedUnit, IdrGate};
+use crate::encoder::{EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, idle_idr_wait};
 
 const GST_FD_MEMORY_FLAG_DONT_CLOSE: u32 = 1 << 2;
 
@@ -1040,6 +1040,7 @@ pub fn run_ext_capture_blocking(
         let mut slot_initialized = [false, false];
         let mut armed: usize = 0;
         let mut last_pts_us: u64 = 0;
+        let mut last_frame_ready_at: Option<Instant> = None;
         let mut enc_sum_ms: f32 = 0.0;
         let mut enc_max_ms: f32 = 0.0;
         let mut enc_frames: u32 = 0;
@@ -1085,11 +1086,17 @@ pub fn run_ext_capture_blocking(
                     break;
                 }
                 let last_slot = 1 - armed;
-                let poll_wait = if slot_initialized[last_slot] {
-                    match idr_gate.time_until_ready(Instant::now()) {
-                        Some(rem) => rem.min(Duration::from_millis(50)),
-                        None => Duration::from_millis(50),
-                    }
+                let poll_now = Instant::now();
+                let poll_wait = if slot_initialized[last_slot]
+                    && let Some(last_at) = last_frame_ready_at
+                    && let Some(rem) = idle_idr_wait(
+                        last_at,
+                        idr_gate.time_until_ready(poll_now),
+                        poll_now,
+                        IDLE_IDR_MIN_QUIET,
+                    )
+                {
+                    rem.min(Duration::from_millis(50))
                 } else {
                     Duration::from_millis(50)
                 };
@@ -1117,15 +1124,20 @@ pub fn run_ext_capture_blocking(
                     let _ = eq.dispatch_pending(&mut state);
                 }
 
-                // While idle (no new compositor damage), re-encode the last captured DMA-BUF
-                // as an IDR keyframe if the client requested recovery and the throttle allows it.
+                // While genuinely idle (>= IDLE_IDR_MIN_QUIET since the last real frame),
+                // re-encode the last captured DMA-BUF as an IDR keyframe if requested.
+                let now = Instant::now();
                 if !stop.load(Ordering::Relaxed)
                     && !state.frame_ready
                     && state.frame_failed.is_none()
                     && !state.session_stopped
                     && !state.constraints_updated
                     && slot_initialized[last_slot]
-                    && idr_gate.take_if_ready(Instant::now())
+                    && last_frame_ready_at.is_some_and(|t| {
+                        idle_idr_wait(t, idr_gate.time_until_ready(now), now, IDLE_IDR_MIN_QUIET)
+                            == Some(Duration::ZERO)
+                    })
+                    && idr_gate.take_if_ready(now)
                 {
                     let ok = encoder.force_keyframe();
                     info!(
@@ -1199,6 +1211,7 @@ pub fn run_ext_capture_blocking(
 
             let ready_slot = armed;
             slot_initialized[ready_slot] = true;
+            last_frame_ready_at = Some(Instant::now());
             let damage_rects = std::mem::take(&mut state.frame_damage);
 
             // IMMEDIATELY arm the NEXT capture on the opposite buffer BEFORE encoding

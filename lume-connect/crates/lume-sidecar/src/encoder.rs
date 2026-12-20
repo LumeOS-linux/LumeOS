@@ -96,6 +96,31 @@ pub enum SoftwareEncoderPref {
 /// on the first request) or within 500 ms on consecutive drops.
 pub const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Minimum quiet period since the last real captured frame before an idle IDR replay
+/// of the cached last frame may fire. Keeps active 24-120 Hz animation from triggering
+/// duplicate stale-frame replays between normal frames: during motion, pending IDR
+/// requests wait for the next fresh frame instead.
+pub const IDLE_IDR_MIN_QUIET: Duration = Duration::from_millis(200);
+
+/// Returns how long to wait before an idle IDR replay is allowed, given the timestamp
+/// of the last real captured frame and the `IdrGate` cooldown (`idr_ready_in`).
+///
+/// - `None`: no IDR request is pending.
+/// - `Some(Duration::ZERO)`: both the IDR throttle and the quiet period (`>= min_quiet`)
+///   have elapsed, so replaying the cached last frame as an IDR is allowed now.
+/// - `Some(wait)`: wait at least `wait` so any fresh frame arriving during animation
+///   takes precedence over an idle replay.
+pub fn idle_idr_wait(
+    last_frame_at: Instant,
+    idr_ready_in: Option<Duration>,
+    now: Instant,
+    min_quiet: Duration,
+) -> Option<Duration> {
+    let idr_rem = idr_ready_in?;
+    let quiet_rem = min_quiet.saturating_sub(now.saturating_duration_since(last_frame_at));
+    Some(idr_rem.max(quiet_rem))
+}
+
 /// Pure coalescing + rate-limiting state machine for client IDR requests.
 #[derive(Debug)]
 pub struct KeyframeThrottle {
@@ -823,6 +848,57 @@ mod tests {
         assert!(gate.take_if_ready(t0 + KEYFRAME_MIN_INTERVAL));
         assert_eq!(gate.request_count(), 3);
         assert_eq!(gate.forced_count(), 2);
+    }
+
+    #[test]
+    fn idle_idr_does_not_fire_during_30fps_animation() {
+        let t0 = Instant::now();
+        // Simulate 30 frames arriving every 33 ms with an always-ready IDR request:
+        // checking between frames must never authorize an idle replay.
+        for frame_idx in 0..30u64 {
+            let last_frame_at = t0 + Duration::from_millis(frame_idx * 33);
+            for offset_ms in [0u64, 10, 20, 32] {
+                let now = last_frame_at + Duration::from_millis(offset_ms);
+                let wait = idle_idr_wait(
+                    last_frame_at,
+                    Some(Duration::ZERO),
+                    now,
+                    IDLE_IDR_MIN_QUIET,
+                );
+                assert!(
+                    wait.is_some_and(|d| d > Duration::ZERO),
+                    "unexpected idle replay at frame {frame_idx} +{offset_ms}ms: {wait:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn idle_idr_waits_for_both_quiet_period_and_throttle() {
+        let t0 = Instant::now();
+        assert_eq!(idle_idr_wait(t0, None, t0 + Duration::from_secs(1), IDLE_IDR_MIN_QUIET), None);
+        assert_eq!(
+            idle_idr_wait(t0, Some(Duration::ZERO), t0 + Duration::from_millis(50), IDLE_IDR_MIN_QUIET),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(
+            idle_idr_wait(t0, Some(Duration::ZERO), t0 + Duration::from_millis(199), IDLE_IDR_MIN_QUIET),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(
+            idle_idr_wait(t0, Some(Duration::ZERO), t0 + IDLE_IDR_MIN_QUIET, IDLE_IDR_MIN_QUIET),
+            Some(Duration::ZERO)
+        );
+        // Quiet period elapsed, but IDR throttle still has 300 ms remaining.
+        assert_eq!(
+            idle_idr_wait(
+                t0,
+                Some(Duration::from_millis(300)),
+                t0 + Duration::from_millis(250),
+                IDLE_IDR_MIN_QUIET,
+            ),
+            Some(Duration::from_millis(300))
+        );
     }
 
     #[test]
