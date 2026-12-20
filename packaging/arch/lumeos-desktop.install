@@ -1,33 +1,45 @@
 # shellcheck shell=bash
 # Pacman install scriptlet for lumeos-desktop.
 
-_setup_greeter_cache() {
-  install -dm755 \
-    /etc/lumeos \
-    /var/cache/lume-greeter \
-    /var/cache/lume-greeter/config \
-    /var/cache/lume-greeter/cache \
-    /var/cache/lume-greeter/state
+_LUME_USER_UNITS=(
+  lume-accent-sync.path
+  lume-cosmic-theme.path
+  lume-lock.service
+  lume-update-check.timer
+)
 
-  if id -u greeter >/dev/null 2>&1; then
-    if getent group greeter >/dev/null 2>&1; then
-      chown -R greeter:greeter /var/cache/lume-greeter
-    else
-      chown -R greeter /var/cache/lume-greeter
+_installed_user_units() {
+  local unit
+  for unit in "${_LUME_USER_UNITS[@]}"; do
+    if [[ -f "/usr/lib/systemd/user/${unit}" ]]; then
+      printf '%s\n' "${unit}"
     fi
+  done
+}
+
+_preset_user_units() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local units=()
+  mapfile -t units < <(_installed_user_units)
+  if (( ${#units[@]} > 0 )); then
+    systemctl --global preset "${units[@]}" >/dev/null 2>&1 || true
   fi
 }
 
-_enable_user_units() {
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --global enable lume-accent-sync.path lume-cosmic-theme.path >/dev/null 2>&1 || true
+_disable_user_units() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local units=()
+  mapfile -t units < <(_installed_user_units)
+  if (( ${#units[@]} > 0 )); then
+    systemctl --global disable "${units[@]}" >/dev/null 2>&1 || true
   fi
 }
 
 _print_greeter_hint() {
   cat <<'EOF'
 ==> LumeOS desktop installed.
-==> User theme-sync watchers enabled globally (lume-accent-sync.path, lume-cosmic-theme.path).
+==> Default systemd user units were applied via /usr/lib/systemd/user-preset/90-lumeos.preset.
+==> Greeter cache permissions (/var/cache/lume-greeter) are managed by tmpfiles.d.
 ==>
 ==> To enable the LumeOS login screen (greetd + lume-greeter) without overwriting
 ==> an existing display manager automatically:
@@ -42,15 +54,13 @@ EOF
 }
 
 post_install() {
-  _setup_greeter_cache
-  _enable_user_units
+  _preset_user_units
   _print_greeter_hint
 }
 
 post_upgrade() {
-  _setup_greeter_cache
-  _enable_user_units
-
+  # Do not re-run `systemctl --global preset/enable` on upgrade so admin
+  # overrides (`systemctl --global disable ...`) are preserved.
   if [[ -f /etc/greetd/config.toml ]] && grep -q '/usr/local/bin/lume-greeter-session' /etc/greetd/config.toml 2>/dev/null; then
     cat <<'EOF'
 ==> Note: /etc/greetd/config.toml still references /usr/local/bin/lume-greeter-session.
@@ -60,7 +70,23 @@ EOF
 }
 
 pre_remove() {
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --global disable lume-accent-sync.path lume-cosmic-theme.path >/dev/null 2>&1 || true
+  _disable_user_units
+}
+
+post_remove() {
+  if [[ -f /etc/greetd/config.toml ]] && grep -q 'lume-greeter-session' /etc/greetd/config.toml 2>/dev/null; then
+    cat <<'EOF'
+==> WARNING: /etc/greetd/config.toml still references lume-greeter-session, which was removed.
+==> Before rebooting, switch greetd back to agreety (or disable greetd and enable another DM):
+==>   sudo sed -i 's|command = ".*lume-greeter-session"|command = "agreety --cmd /bin/sh"|' /etc/greetd/config.toml
+==>   # or: sudo systemctl disable greetd.service && sudo systemctl enable <display-manager>.service
+EOF
+  fi
+
+  if [[ -d /var/cache/lume-greeter || -d /etc/lumeos ]]; then
+    cat <<'EOF'
+==> Note: leftover state directories were preserved (/var/cache/lume-greeter, /etc/lumeos).
+==> Remove them manually if you no longer plan to reinstall lumeos-desktop.
+EOF
   fi
 }

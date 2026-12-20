@@ -5,8 +5,9 @@
 #
 # Pulls in `lume-comp` (built separately against host SONAMEs such as
 # libdisplay-info.so) along with the complete LumeOS shell, native apps,
-# XDG portals, MIME defaults, systemd user units, default wallpaper, fonts,
-# theming stack, and greetd greeter template.
+# XDG portals, MIME defaults, systemd user units & presets, Polkit update
+# action, tmpfiles.d greeter cache rules, default wallpaper, fonts, theming
+# stack, and greetd greeter template.
 
 pkgname=lumeos-desktop
 pkgver=0.1.0.r0.g0000000
@@ -16,7 +17,7 @@ arch=('x86_64')
 _repo="${LUMEOS_REPO:-LumeOS-linux/LumeOS}"
 url="https://github.com/${_repo}"
 license=('GPL-3.0-only')
-provides=('lumeos' 'lumeos-desktop')
+provides=('lumeos')
 conflicts=('lumeos' 'lumeos-git' 'lumeos-bin' 'lumeos-desktop-git')
 install=lumeos-desktop.install
 backup=(
@@ -29,14 +30,16 @@ depends=(
   'bash'
   'dbus'
   'gcc-libs'
+  'glib2'
   'glibc'
   'greetd'
+  'hyprlock'
   'libxkbcommon'
   'mesa'
+  'pam'
   'polkit-gnome'
   'swaybg'
   'swayidle'
-  'swaylock'
   'systemd'
   'util-linux'
   'vulkan-icd-loader'
@@ -57,12 +60,13 @@ depends=(
   'playerctl'
   'power-profiles-daemon'
   'python'
+  'python-gobject'
   'slurp'
   'upower'
   'wireplumber'
   'wl-clipboard'
   'xdg-user-dirs'
-  # Portals, media/calc/image backends, theming & fonts
+  # Portals, media/calc/image backends (with SONAME pins), theming & fonts
   'adwaita-cursors'
   'adwaita-fonts'
   'adwaita-icon-theme'
@@ -78,6 +82,9 @@ depends=(
   'kvantum'
   'libadwaita'
   'libheif'
+  'libheif.so'
+  'libjpeg-turbo'
+  'libturbojpeg.so'
   'libqalculate'
   'noto-fonts-emoji'
   'qt6ct'
@@ -93,21 +100,27 @@ makedepends=(
   'cmake'
   'git'
   'pkgconf'
-  'rust'
   'wayland-protocols'
 )
 optdepends=(
   'flatpak: Flatpak application updates in LumeOS Settings'
   'fwupd: firmware updates in LumeOS Settings'
   'snapper: automatic pre-update Btrfs snapshots'
+  'swaylock: fallback Wayland screen locker'
   'vulkan-tools: Vulkan adapter diagnostics in lume-doctor'
   'gnome-network-displays: wireless display casting (AUR)'
+  'jq: JSON theme syncing in toggle-theme'
+  'libnotify: desktop notifications in toggle-theme'
   'papirus-icon-theme: optional icon theme'
   'python-pillow: icon overlay generator for setup-icons.sh'
   'librsvg: SVG rendering for icon theme overlay'
 )
 options=('!lto')
-source=("lumeos::git+https://github.com/${_repo}.git")
+if [[ -n "${LUMEOS_SRC:-}" ]]; then
+  source=("lumeos::git+file://${LUMEOS_SRC}")
+else
+  source=("lumeos::git+https://github.com/${_repo}.git")
+fi
 sha256sums=('SKIP')
 
 _required_binaries=(
@@ -118,6 +131,7 @@ _required_binaries=(
   lume-edit
   lume-files
   lume-greeter
+  lume-hints
   lume-launcher-ui
   lume-launcherd
   lume-launchpad
@@ -126,10 +140,6 @@ _required_binaries=(
   lume-settings
   lume-term
   lume-viewer
-)
-
-_optional_binaries=(
-  lume-hints
 )
 
 _core_bin_scripts=(
@@ -143,7 +153,6 @@ _core_bin_scripts=(
 _optional_bin_scripts=(
   lume-lock-session
   lume-firstboot-setup
-  lume-update-helper
 )
 
 _systemd_units=(
@@ -155,12 +164,19 @@ _systemd_units=(
   lume-cosmic-theme.path
 )
 
+_optional_systemd_units=(
+  lume-lock.service
+  lume-update-check.service
+  lume-update-check.timer
+)
+
 _install_rewritten() {
   local src="$1" dst="$2" mode="$3"
   install -dm755 "$(dirname "$dst")"
   sed -E \
     -e 's|@BINDIR@|/usr/bin|g' \
     -e 's|@SCRIPTDIR@|/usr/share/lumeos/scripts|g' \
+    -e 's|%h/\.local/bin/lume-update-helper|/usr/lib/lumeos/lume-update-helper|g' \
     -e 's|%h/\.local/bin/|/usr/bin/|g' \
     -e 's|/home/[^/]+/\.local/bin/|/usr/bin/|g' \
     -e 's|/usr/local/bin/|/usr/bin/|g' \
@@ -180,7 +196,6 @@ pkgver() {
 
 prepare() {
   cd "${srcdir}/lumeos"
-  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   local host_target
   host_target="$(rustc -vV | sed -n 's/host: //p')"
 
@@ -198,7 +213,6 @@ prepare() {
 
 build() {
   cd "${srcdir}/lumeos"
-  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   export CARGO_TARGET_DIR="${srcdir}/target"
 
   cargo build --frozen --release --workspace
@@ -216,9 +230,12 @@ package() {
   cd "${srcdir}/lumeos"
 
   local bindir="${pkgdir}/usr/bin"
+  local libdir="${pkgdir}/usr/lib/lumeos"
   local sharedir="${pkgdir}/usr/share"
   local scriptsdir="${sharedir}/lumeos/scripts"
   local unitdir="${pkgdir}/usr/lib/systemd/user"
+  local presetdir="${pkgdir}/usr/lib/systemd/user-preset"
+  local tmpfilesdir="${pkgdir}/usr/lib/tmpfiles.d"
 
   install -dm755 \
     "${bindir}" \
@@ -229,26 +246,24 @@ package() {
     "${scriptsdir}" \
     "${sharedir}/lumeos/greeter" \
     "${pkgdir}/etc/xdg/xdg-desktop-portal" \
-    "${unitdir}"
+    "${unitdir}" \
+    "${presetdir}" \
+    "${tmpfilesdir}"
 
   # 1. Native Rust binaries
   local b
   for b in "${_required_binaries[@]}"; do
     install -Dm755 "${srcdir}/target/release/${b}" "${bindir}/${b}"
   done
-  for b in "${_optional_binaries[@]}"; do
-    if [[ -x "${srcdir}/target/release/${b}" ]]; then
-      install -Dm755 "${srcdir}/target/release/${b}" "${bindir}/${b}"
-    fi
-  done
 
-  # 2. Helper scripts under /usr/share/lumeos/scripts and CLI launchers under /usr/bin
+  # 2. Helper scripts under /usr/share/lumeos/scripts and launchers under /usr/bin
   shopt -s nullglob
   local f base
   for f in scripts/*; do
     [[ -f "$f" ]] || continue
     base="$(basename "$f")"
     [[ "$base" == *.desktop ]] && continue
+    [[ "$base" == lume-update-helper ]] && continue
     install -Dm755 "$f" "${scriptsdir}/${base}"
   done
 
@@ -263,10 +278,20 @@ package() {
     fi
   done
 
-  # 3. Wayland session desktop entry (zero /usr/local/bin)
+  # 3. Privileged Software Update helper & Polkit action (F29: fixed root-owned path)
+  if [[ -f scripts/lume-update-helper ]]; then
+    install -Dm755 scripts/lume-update-helper "${libdir}/lume-update-helper"
+    ln -s /usr/lib/lumeos/lume-update-helper "${bindir}/lume-update-helper"
+  fi
+  if [[ -f data/polkit/org.lumeos.update.policy ]]; then
+    install -Dm644 data/polkit/org.lumeos.update.policy \
+      "${sharedir}/polkit-1/actions/org.lumeos.update.policy"
+  fi
+
+  # 4. Wayland session desktop entry (zero /usr/local/bin)
   _install_rewritten scripts/lumeos-comp.desktop "${sharedir}/wayland-sessions/lumeos-comp.desktop" 644
 
-  # 4. Application desktop entries, D-Bus services & portal backend unit
+  # 5. Application desktop entries, D-Bus services & portal backend unit
   for f in apps/lume-*/data/org.lumeos.*.desktop; do
     base="$(basename "$f")"
     _install_rewritten "$f" "${sharedir}/applications/${base}" 644
@@ -280,71 +305,82 @@ package() {
     fi
   done
 
-  # 5. XDG Desktop Portal registration and LumeOS routing config
+  # 6. XDG Desktop Portal registration and LumeOS routing config
   install -Dm644 apps/lume-files/data/lume-files.portal \
     "${sharedir}/xdg-desktop-portal/portals/lume-files.portal"
   install -Dm644 apps/lume-files/data/lumeos-portals.conf \
     "${pkgdir}/etc/xdg/xdg-desktop-portal/lumeos-portals.conf"
 
-  # 6. Default MIME associations for LumeOS
-  local mime_src=""
-  for f in \
-    assets/xdg/lumeos-mimeapps.list \
-    scripts/lumeos-mimeapps.list \
-    apps/lume-files/data/lumeos-mimeapps.list; do
-    if [[ -f "$f" ]]; then
-      mime_src="$f"
-      break
+  # 7. Default MIME associations (single source of truth from F28: data/xdg/lumeos-mimeapps.list)
+  if [[ -f data/xdg/lumeos-mimeapps.list ]]; then
+    install -Dm644 data/xdg/lumeos-mimeapps.list "${pkgdir}/etc/xdg/lumeos-mimeapps.list"
+    if [[ -f data/xdg/lumeos-mimeapps.viewer.list && -x "${bindir}/lume-viewer" ]]; then
+      {
+        printf '\n'
+        grep -Ev '^\[Default Applications\][[:space:]]*$' data/xdg/lumeos-mimeapps.viewer.list || true
+      } >> "${pkgdir}/etc/xdg/lumeos-mimeapps.list"
     fi
-  done
-  if [[ -n "$mime_src" ]]; then
-    install -Dm644 "$mime_src" "${pkgdir}/etc/xdg/lumeos-mimeapps.list"
-  else
-    cat > "${pkgdir}/etc/xdg/lumeos-mimeapps.list" <<'EOF'
-[Default Applications]
-inode/directory=org.lumeos.Files.desktop
-x-scheme-handler/file=org.lumeos.Files.desktop
-text/plain=org.lumeos.Edit.desktop
-text/markdown=org.lumeos.Edit.desktop
-image/png=org.lumeos.Viewer.desktop
-image/jpeg=org.lumeos.Viewer.desktop
-image/webp=org.lumeos.Viewer.desktop
-image/gif=org.lumeos.Viewer.desktop
-image/svg+xml=org.lumeos.Viewer.desktop
-image/avif=org.lumeos.Viewer.desktop
-image/heif=org.lumeos.Viewer.desktop
-image/heic=org.lumeos.Viewer.desktop
-video/mp4=org.lumeos.Player.desktop
-video/x-matroska=org.lumeos.Player.desktop
-video/webm=org.lumeos.Player.desktop
-audio/mpeg=org.lumeos.Player.desktop
-audio/flac=org.lumeos.Player.desktop
-audio/ogg=org.lumeos.Player.desktop
-audio/opus=org.lumeos.Player.desktop
-EOF
-    chmod 644 "${pkgdir}/etc/xdg/lumeos-mimeapps.list"
   fi
 
-  # 7. Systemd user units (installed to /usr/lib/systemd/user, never /etc/systemd/user)
+  # 8. Systemd user units (installed to /usr/lib/systemd/user, never /etc/systemd/user)
+  #    and systemd user preset (90-lumeos.preset) so admin disables survive upgrades.
   local u
   for u in "${_systemd_units[@]}"; do
     _install_rewritten "systemd/${u}" "${unitdir}/${u}" 644
   done
+  for u in "${_optional_systemd_units[@]}"; do
+    if [[ -f "systemd/${u}" ]]; then
+      _install_rewritten "systemd/${u}" "${unitdir}/${u}" 644
+    fi
+  done
 
-  # 8. Bundled default wallpaper & packaged greetd config template
-  #    Note: /etc/greetd/config.toml is owned by greetd and never overwritten here.
-  #    We ship the ready-to-use template pointing at /usr/bin/lume-greeter-session.
+  {
+    printf 'enable lume-accent-sync.path\n'
+    printf 'enable lume-cosmic-theme.path\n'
+    if [[ -f "${unitdir}/lume-lock.service" ]]; then
+      printf 'enable lume-lock.service\n'
+    fi
+    if [[ -f "${unitdir}/lume-update-check.timer" ]]; then
+      printf 'enable lume-update-check.timer\n'
+    fi
+  } > "${presetdir}/90-lumeos.preset"
+  chmod 644 "${presetdir}/90-lumeos.preset"
+
+  # 9. tmpfiles.d entry for /etc/lumeos and /var/cache/lume-greeter
+  #    Runs via 30-systemd-tmpfiles.hook AFTER 20-systemd-sysusers.hook creates `greeter`.
+  cat > "${tmpfilesdir}/lume-greeter.conf" <<'EOF'
+d /etc/lumeos 0755 root root -
+d /var/cache/lume-greeter 0750 greeter greeter -
+d /var/cache/lume-greeter/config 0750 greeter greeter -
+d /var/cache/lume-greeter/cache 0750 greeter greeter -
+d /var/cache/lume-greeter/state 0750 greeter greeter -
+EOF
+  chmod 644 "${tmpfilesdir}/lume-greeter.conf"
+
+  # 10. Bundled default wallpaper & packaged greetd config template
+  #     Note: /etc/greetd/config.toml is owned by greetd and never overwritten here.
   install -Dm644 assets/wallpapers/lume-default.jpg "${sharedir}/lumeos/wallpaper.jpg"
   _install_rewritten scripts/greeter/config.toml "${sharedir}/lumeos/greeter/greetd.config.toml" 644
 
-  # 9. Theme presets (GTK, Kvantum, Qt6ct, xsettingsd)
-  if [[ -d themes ]]; then
-    install -dm755 "${sharedir}/lumeos/themes"
-    cp -a themes/. "${sharedir}/lumeos/themes/"
-    rm -f "${sharedir}/lumeos/themes/.gitignore"
+  # 11. System Kvantum theme & static reference theme configs (omit install-themes.sh & C++ sources)
+  if [[ -d themes/Kvantum/KvLibadwaita ]]; then
+    install -dm755 "${sharedir}/Kvantum/KvLibadwaita"
+    for f in themes/Kvantum/KvLibadwaita/*.kvconfig themes/Kvantum/KvLibadwaita/*.svg; do
+      install -Dm644 "$f" "${sharedir}/Kvantum/KvLibadwaita/$(basename "$f")"
+    done
+  fi
+  local tdir
+  for tdir in gtk-3.0 gtk-4.0 qt6ct xsettingsd; do
+    if [[ -d "themes/${tdir}" ]]; then
+      install -dm755 "${sharedir}/lumeos/themes/${tdir}"
+      cp -a "themes/${tdir}/." "${sharedir}/lumeos/themes/${tdir}/"
+    fi
+  done
+  if [[ -f themes/Kvantum/kvantum.kvconfig ]]; then
+    install -Dm644 themes/Kvantum/kvantum.kvconfig "${sharedir}/lumeos/themes/Kvantum/kvantum.kvconfig"
   fi
   shopt -u nullglob
 
-  # 10. License
+  # 12. License
   install -Dm644 LICENSE "${sharedir}/licenses/${pkgname}/LICENSE"
 }
