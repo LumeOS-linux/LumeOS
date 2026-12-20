@@ -60,6 +60,9 @@ const APP_ICON: f32 = 18.0;
 const FONT_PX: f32 = 12.5;
 /// The QML shell's fallback order for the bar screen (Config.barScreens).
 const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
+/// Safety-net delay before placing the bar if preferred output / monitor list
+/// never settles during startup.
+const PICK_OUTPUT_FALLBACK: Duration = Duration::from_millis(300);
 
 /// Framework7 glyphs are drawn at 90 % of the size asked, as the QML does
 /// (Theme.macIconScale): they fill more of the em than Material's.
@@ -273,20 +276,35 @@ struct Bar {
 }
 
 impl Bar {
+    fn preferred_output_name() -> Option<String> {
+        // LUME_BAR_OUTPUT pins the bar to one output (tests, a second bar).
+        std::env::var("LUME_BAR_OUTPUT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| settings::text("primary_display"))
+    }
+
     /// The output the bar belongs on: the main display, else the first of
     /// the fallback list, else any.
     fn wanted_output(&self) -> Option<&(Option<String>, WlOutput)> {
-        // LUME_BAR_OUTPUT pins the bar to one output (tests, a second bar).
-        let primary = std::env::var("LUME_BAR_OUTPUT")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| settings::text("primary_display"));
+        let primary = Self::preferred_output_name();
         let by_name = |n: &str| self.outputs.iter().find(|(name, _)| name.as_deref() == Some(n));
         primary
             .as_deref()
             .and_then(by_name)
             .or_else(|| BAR_SCREENS.iter().find_map(|n| by_name(n)))
             .or_else(|| self.outputs.first())
+    }
+
+    /// True once the currently known Wayland outputs already include the
+    /// highest-priority connected output, so `place()` can run immediately
+    /// without waiting for `PICK_OUTPUT_FALLBACK` and without flashing on a
+    /// secondary monitor before the preferred one arrives.
+    fn should_place_now(&self) -> bool {
+        let outputs: Vec<Option<&str>> = self.outputs.iter().map(|(n, _)| n.as_deref()).collect();
+        let monitors: Vec<&str> = self.sv.hypr.monitors.iter().map(|m| m.name.as_str()).collect();
+        let preferred = Self::preferred_output_name();
+        can_place_output(&outputs, &monitors, preferred.as_deref())
     }
 
     /// What the surfaces' host needs of the bar.
@@ -728,9 +746,11 @@ impl Application for Bar {
         };
         bar.topbar.rebuild_glyphs(&ctx!(bar));
         hover::set_animated(bar.animations);
-        // Outputs arrive as events; the bar is placed once they settled.
+        // Outputs arrive as Wayland events and trigger `place()` immediately
+        // once the preferred (or sole connected) output is known; this timer
+        // is only a fallback when compositor monitor discovery is unavailable.
         let place = cosmic::task::future(async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(PICK_OUTPUT_FALLBACK).await;
             Message::PickOutput
         });
         // The surfaces made ahead, parked, so the first open is smooth too.
@@ -841,17 +861,22 @@ impl Application for Bar {
                 let glyphs = matches!(update, Update::power(_) | Update::audio(_));
                 let changed = update.name();
                 self.sv.apply(update);
+                let place = if changed == "hypr" && self.surface.is_none() && self.should_place_now() {
+                    self.place()
+                } else {
+                    Task::none()
+                };
                 // The overlays watching it (the OSDs).
                 let overlays = self.surfaces(surfaces::Event::Services(changed));
                 if glyphs {
                     self.last_bar_fg = self.effective_bar_look().fg;
                     self.topbar.rebuild_glyphs(&ctx!(self));
-                    return Task::batch([self.surfaces.remeasure(), overlays]);
+                    return Task::batch([place, self.surfaces.remeasure(), overlays]);
                 }
                 if self.sync_bar_glyphs() {
                     window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
                 }
-                return Task::batch([overlays, icons]);
+                return Task::batch([place, overlays, icons]);
             }
             Message::Minute => {
                 self.now = chrono::Local::now();
@@ -936,12 +961,18 @@ impl Application for Bar {
                 }
                 // The overlays' layers follow the outputs.
                 let sync = self.surfaces(surfaces::Event::Sync);
-                if self.surface.is_some() {
+                if self.surface.is_some() || self.should_place_now() {
                     return self.place().chain(sync);
                 }
                 return sync;
             }
-            Message::PickOutput => return self.place(),
+            Message::PickOutput => {
+                if self.surface.is_some() {
+                    window::changed(None);
+                    return Task::none();
+                }
+                return self.place();
+            }
             Message::Press(seg) => {
                 if seg == Seg::Search {
                     return run(async {
@@ -1269,10 +1300,83 @@ fn glyph<M>(name: &'static str, size: f32, color: Color) -> Element<'static, M> 
 const LAUNCHPAD_PREWARM_AFTER: Duration = Duration::from_secs(4);
 const SETTINGS_PREWARM_AFTER: Duration = Duration::from_secs(8);
 
+/// Picks the highest-priority named output from `names` using `preferred`,
+/// then `BAR_SCREENS`, then the first named entry.
+fn pick_preferred_name<'a>(names: &[Option<&'a str>], preferred: Option<&str>) -> Option<&'a str> {
+    let find = |target: &str| names.iter().flatten().copied().find(|&n| n == target);
+    preferred
+        .and_then(find)
+        .or_else(|| BAR_SCREENS.iter().find_map(|&n| find(n)))
+        .or_else(|| names.iter().flatten().copied().next())
+}
+
+/// Decides whether the bar can be placed immediately on startup without
+/// risking a visible jump/flash onto a secondary monitor before the preferred
+/// output arrives:
+/// - Never places on an unnamed `wl_output` (waits for `InfoUpdate` with its name).
+/// - Places immediately when the explicit `preferred` output (or `BAR_SCREENS[0]`
+///   when no explicit preference exists) has arrived.
+/// - Places immediately when compositor `monitors` are known and the highest-priority
+///   connected monitor is already among `outputs` (covers single-monitor machines
+///   and setups where the preferred display is disconnected).
+/// - Otherwise waits for the preferred output, the monitor list, or the fallback timer.
+fn can_place_output(outputs: &[Option<&str>], monitors: &[&str], preferred: Option<&str>) -> bool {
+    let Some(chosen) = pick_preferred_name(outputs, preferred) else {
+        return false;
+    };
+    if preferred == Some(chosen) {
+        return true;
+    }
+    if preferred.is_none() && chosen == BAR_SCREENS[0] {
+        return true;
+    }
+    if !monitors.is_empty() {
+        let mon_opts: Vec<Option<&str>> = monitors.iter().copied().map(Some).collect();
+        if pick_preferred_name(&mon_opts, preferred) == Some(chosen) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs a service call, nothing to report back.
 fn run(f: impl std::future::Future<Output = ()> + Send + 'static) -> Task<Message> {
     cosmic::task::future(async move {
         f.await;
         Message::Noop
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_placement_is_immediate_without_flashing_on_secondary_monitor() {
+        // Unnamed output (OutputEvent::Created(None) before InfoUpdate): never place early.
+        assert!(!can_place_output(&[None], &["Virtual-1"], None));
+
+        // Explicit preferred output arrives first: immediate placement even before monitors arrive.
+        assert!(can_place_output(&[Some("DP-1")], &[], Some("DP-1")));
+
+        // Top fallback (HDMI-A-1) arrives with no explicit preference: immediate placement.
+        assert!(can_place_output(&[Some("HDMI-A-1")], &[], None));
+
+        // Multi-monitor: secondary (eDP-1) arrives before preferred (HDMI-A-1) — must wait so
+        // the bar never flashes on eDP-1 and jumps to HDMI-A-1.
+        assert!(!can_place_output(&[Some("eDP-1")], &[], None));
+        assert!(!can_place_output(&[Some("eDP-1")], &["eDP-1", "HDMI-A-1"], None));
+        assert!(!can_place_output(&[Some("eDP-1")], &["eDP-1", "DP-2"], Some("DP-2")));
+        // As soon as the preferred output arrives, place immediately once.
+        assert!(can_place_output(&[Some("eDP-1"), Some("HDMI-A-1")], &["eDP-1", "HDMI-A-1"], None));
+        assert!(can_place_output(&[Some("eDP-1"), Some("DP-2")], &["eDP-1", "DP-2"], Some("DP-2")));
+
+        // Single-monitor (VM Virtual-1 or laptop eDP-1): once monitors list confirms no
+        // higher-priority display is connected, place immediately without waiting 300 ms.
+        assert!(can_place_output(&[Some("Virtual-1")], &["Virtual-1"], None));
+        assert!(can_place_output(&[Some("eDP-1")], &["eDP-1"], None));
+
+        // Preferred display is disconnected: monitors list proves only eDP-1 exists -> immediate.
+        assert!(can_place_output(&[Some("eDP-1")], &["eDP-1"], Some("HDMI-A-1")));
+    }
 }
