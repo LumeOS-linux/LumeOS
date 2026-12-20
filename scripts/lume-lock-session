@@ -3,9 +3,9 @@
 # lume-lock-session — Wayland screen lock bridge for LumeOS.
 #
 # Modes:
-#   lume-lock-session [--now] [--detach]   Lock the session now (single-instance via flock)
+#   lume-lock-session [--now] [--detach]   Lock the session (confirmed via ext-session-lock-v1)
 #   lume-lock-session --listen             Watch logind Lock / PrepareForSleep and trigger lock
-#   lume-lock-session --check              Print detected Wayland locker path, or exit 1
+#   lume-lock-session --check              Validate detected locker (+ hyprlock config), or exit 1
 #   lume-lock-session --dry-run [--listen] Print resolved command without executing
 #   lume-lock-session --help               Show this help
 set -euo pipefail
@@ -15,12 +15,18 @@ readonly DEFAULT_BG_HEX="0f141e"
 MODE="now"
 DRY_RUN=0
 DETACH=0
+SUPERVISE_SOCK=""
+SUPERVISE_SPEC=""
 
 RUNTIME_DIR=""
 WALLPAPER=""
-LOCKER_KIND=""
-LOCKER_BIN=""
+HYPRLOCK_CONF=""
+HYPRLOCK_USER_CONF_BROKEN=""
+
+CAND_KINDS=()
+CAND_BINS=()
 LOCKER_CMD=()
+LOCKER_STRATEGY=""
 _GDBUS_MON_PID=""
 
 err() {
@@ -34,19 +40,22 @@ Usage: lume-lock-session [OPTIONS]
 Wayland screen lock bridge for LumeOS.
 
 Options:
-  --now       Lock the session immediately (default mode)
-  --detach    Start the locker detached (used by --listen / before-sleep)
+  --now       Lock the session immediately and confirm lock (default mode)
+  --detach    Start the supervised locker detached, returning only after lock is confirmed
   --listen    Listen for systemd-logind Lock and PrepareForSleep signals
-  --check     Print the detected locker executable path and exit 0, or exit 1
+  --check     Validate the detected locker (and hyprlock config) and exit 0, or exit 1
   --dry-run   Print the resolved command without acquiring locks or executing
   -h, --help  Show this help message
 
 Environment:
   LUME_LOCKER                 Override locker binary (path or command in PATH)
-  XDG_RUNTIME_DIR             Required owned runtime directory for flock files
+  XDG_RUNTIME_DIR             Required owned runtime directory for lock/state/log files
   LUME_SYSTEM_WALLPAPER_DIRS  Colon-separated system wallpaper dirs
                               (default: /usr/local/share/lumeos:/usr/share/lumeos)
-  LUME_LOCK_DETACH_WAIT       Seconds to wait after detached launch (default: 0.3)
+  LUME_SYSTEM_HYPRLOCK_CONFS  Colon-separated system hyprlock.conf fallback paths
+                              (default: /usr/local/share/lumeos/hyprlock.conf:/usr/share/lumeos/hyprlock.conf)
+  LUME_LOCK_READY_TIMEOUT     Seconds to wait for lock confirmation per candidate (default: 2.5)
+  LUME_LOCK_MAX_RETRIES       Max post-lock crash relaunches per minute (default: 5)
 EOF
 }
 
@@ -206,43 +215,152 @@ resolve_wallpaper() {
     return 0
 }
 
-detect_locker() {
-    LOCKER_KIND=""
-    LOCKER_BIN=""
+write_fallback_hyprlock_conf() {
+    local dst=$1
+    local dst_dir=""
+    dst_dir=$(dirname "$dst")
+    local old_umask=""
+    old_umask=$(umask)
+    umask 077
+    mkdir -p "$dst_dir"
+    local tmp="${dst}.tmp.$$"
+    {
+        printf '# Auto-generated LumeOS fallback hyprlock config (zero fake blur).\n'
+        printf 'general {\n'
+        printf '    hide_cursor = true\n'
+        printf '    ignore_empty_input = true\n'
+        printf '    disable_screencopy = true\n'
+        printf '}\n\n'
+        printf 'background {\n'
+        printf '    monitor =\n'
+        if [[ -n "$WALLPAPER" ]]; then
+            printf '    path = %s\n' "$WALLPAPER"
+        fi
+        printf '    color = rgba(15, 20, 30, 1.0)\n'
+        printf '    blur_passes = 0\n'
+        printf '}\n\n'
+        printf 'input-field {\n'
+        printf '    monitor =\n'
+        printf '    size = 300, 50\n'
+        printf '    outline_thickness = 2\n'
+        printf '    outer_color = rgb(59, 71, 96)\n'
+        printf '    inner_color = rgb(15, 20, 30)\n'
+        printf '    font_color = rgb(230, 237, 247)\n'
+        printf '    check_color = rgb(130, 220, 204)\n'
+        printf '    fail_color = rgb(224, 108, 117)\n'
+        printf '    fade_on_empty = false\n'
+        printf '    placeholder_text = Password...\n'
+        printf '    position = 0, -40\n'
+        printf '    halign = center\n'
+        printf '    valign = center\n'
+        printf '}\n\n'
+        printf 'label {\n'
+        printf '    monitor =\n'
+        printf '    text = $TIME\n'
+        printf '    color = rgb(230, 237, 247)\n'
+        printf '    font_size = 64\n'
+        printf '    position = 0, 80\n'
+        printf '    halign = center\n'
+        printf '    valign = center\n'
+        printf '}\n'
+    } > "$tmp"
+    mv -f "$tmp" "$dst"
+    umask "$old_umask"
+}
+
+resolve_hyprlock_conf() {
+    local allow_write=${1:-1}
+    HYPRLOCK_CONF=""
+    HYPRLOCK_USER_CONF_BROKEN=""
+
+    local -a user_confs=()
+    if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+        user_confs+=("${XDG_CONFIG_HOME}/hypr/hyprlock.conf")
+    fi
+    if [[ -n "${HOME:-}" ]]; then
+        local home_conf="${HOME}/.config/hypr/hyprlock.conf"
+        if (( ${#user_confs[@]} == 0 )) || [[ "${user_confs[0]}" != "$home_conf" ]]; then
+            user_confs+=("$home_conf")
+        fi
+    fi
+
+    local cf=""
+    for cf in "${user_confs[@]}"; do
+        if [[ -e "$cf" || -L "$cf" ]]; then
+            if [[ -f "$cf" && -r "$cf" && -s "$cf" ]]; then
+                HYPRLOCK_CONF="$cf"
+                return 0
+            fi
+            HYPRLOCK_USER_CONF_BROKEN="$cf"
+            err "warning: hyprlock config '$cf' is empty, unreadable, or a broken symlink"
+        fi
+    done
+
+    local sys_raw="${LUME_SYSTEM_HYPRLOCK_CONFS-/usr/local/share/lumeos/hyprlock.conf:/usr/share/lumeos/hyprlock.conf}"
+    if [[ -n "$sys_raw" ]]; then
+        local -a sys_confs=()
+        IFS=':' read -r -a sys_confs <<< "$sys_raw"
+        for cf in "${sys_confs[@]}"; do
+            if [[ -n "$cf" && -f "$cf" && -r "$cf" && -s "$cf" ]]; then
+                HYPRLOCK_CONF="$cf"
+                return 0
+            fi
+        done
+    fi
+
+    if [[ -n "$RUNTIME_DIR" ]]; then
+        local fallback="${RUNTIME_DIR}/lume-session/hyprlock.conf"
+        if (( allow_write )); then
+            write_fallback_hyprlock_conf "$fallback"
+        fi
+        HYPRLOCK_CONF="$fallback"
+        return 0
+    fi
+
+    return 1
+}
+
+detect_lockers() {
+    CAND_KINDS=()
+    CAND_BINS=()
     local cand="" resolved=""
 
     if [[ -n "${LUME_LOCKER:-}" ]]; then
         cand="$LUME_LOCKER"
         if [[ "$cand" == */* ]]; then
             if [[ -f "$cand" && -x "$cand" ]]; then
-                LOCKER_KIND="custom"
-                LOCKER_BIN="$cand"
+                CAND_KINDS+=("custom")
+                CAND_BINS+=("$cand")
                 return 0
             fi
         else
             resolved=$(type -P "$cand" 2>/dev/null || true)
             if [[ -n "$resolved" && -f "$resolved" && -x "$resolved" ]]; then
-                LOCKER_KIND="custom"
-                LOCKER_BIN="$resolved"
+                CAND_KINDS+=("custom")
+                CAND_BINS+=("$resolved")
                 return 0
             fi
         fi
         err "warning: LUME_LOCKER='$cand' is not executable; falling back to auto-detection"
     fi
 
+    # Priority: native lume-lock -> swaylock (proven ext-session-lock-v1 on lume-comp) ->
+    # hyprlock (with zero-blur LumeOS fallback config) -> gtklock.
     local name=""
     for name in lume-lock swaylock hyprlock gtklock; do
         resolved=$(type -P "$name" 2>/dev/null || true)
         if [[ -n "$resolved" && -f "$resolved" && -x "$resolved" ]]; then
-            LOCKER_KIND="$name"
-            LOCKER_BIN="$resolved"
-            return 0
+            CAND_KINDS+=("$name")
+            CAND_BINS+=("$resolved")
         fi
     done
 
-    err "no supported Wayland screen locker found in PATH."
-    err "Install swaylock (recommended), swaylock-effects, hyprlock, or gtklock, or set LUME_LOCKER."
-    return 1
+    if (( ${#CAND_BINS[@]} == 0 )); then
+        err "no supported Wayland screen locker found in PATH."
+        err "Install swaylock (recommended), hyprlock, or gtklock, or set LUME_LOCKER."
+        return 1
+    fi
+    return 0
 }
 
 probe_help() {
@@ -255,146 +373,938 @@ probe_help() {
 }
 
 build_locker_cmd() {
+    local kind=$1 bin=$2 allow_write=${3:-1}
     LOCKER_CMD=()
+    LOCKER_STRATEGY="wayland-debug"
     local help_out=""
 
-    case "$LOCKER_KIND" in
-        custom|lume-lock|hyprlock)
-            LOCKER_CMD=("$LOCKER_BIN")
+    case "$kind" in
+        custom)
+            LOCKER_CMD=("$bin")
+            LOCKER_STRATEGY="wayland-debug"
+            ;;
+        lume-lock)
+            LOCKER_CMD=("$bin")
+            help_out=$(probe_help "$bin")
+            if [[ "$help_out" == *"--ready-fd"* ]]; then
+                LOCKER_STRATEGY="ready-fd"
+            fi
             ;;
         swaylock)
+            # Vanilla opaque styling only: never pass --effect-*, --screenshots,
+            # --fade-in, or alpha colors.
             LOCKER_CMD=(
-                "$LOCKER_BIN"
+                "$bin"
                 --ignore-empty-password
                 --show-failed-attempts
                 -c "$DEFAULT_BG_HEX"
-                --inside-color 0f141ecc
+                --inside-color 0f141eff
                 --ring-color 3b4760ff
                 --key-hl-color 82dcccff
                 --bs-hl-color e06c75ff
                 --text-color e6edf7ff
-                --line-color 00000000
-                --separator-color 00000000
+                --line-color 0f141eff
+                --separator-color 0f141eff
             )
             if [[ -n "$WALLPAPER" ]]; then
                 LOCKER_CMD+=(-i "$WALLPAPER" -s fill)
             fi
-            help_out=$(probe_help "$LOCKER_BIN")
-            if [[ "$help_out" == *"--effect-blur"* ]]; then
-                LOCKER_CMD+=(--effect-blur 7x5)
+            help_out=$(probe_help "$bin")
+            if [[ "$help_out" == *"--ready-fd"* ]]; then
+                LOCKER_STRATEGY="ready-fd"
+            elif [[ "$help_out" == *"-f,"* || "$help_out" == *"--daemonize"* ]]; then
+                LOCKER_STRATEGY="swaylock-fork"
+            else
+                LOCKER_STRATEGY="wayland-debug"
             fi
-            if [[ "$help_out" == *"--clock"* ]]; then
-                LOCKER_CMD+=(--clock)
+            ;;
+        hyprlock)
+            if ! resolve_hyprlock_conf "$allow_write"; then
+                err "could not resolve or generate a valid hyprlock.conf"
+                return 1
             fi
-            if [[ "$help_out" == *"--fade-in"* ]]; then
-                LOCKER_CMD+=(--fade-in 0.2)
+            LOCKER_CMD=("$bin" -c "$HYPRLOCK_CONF")
+            help_out=$(probe_help "$bin")
+            if [[ "$help_out" == *"--ready-fd"* ]]; then
+                LOCKER_STRATEGY="ready-fd"
             fi
             ;;
         gtklock)
-            LOCKER_CMD=("$LOCKER_BIN")
-            if [[ -n "$WALLPAPER" ]]; then
-                help_out=$(probe_help "$LOCKER_BIN")
-                if [[ "$help_out" == *"--background"* ]]; then
-                    LOCKER_CMD+=(--background "$WALLPAPER")
-                fi
+            LOCKER_CMD=("$bin")
+            help_out=$(probe_help "$bin")
+            if [[ -n "$WALLPAPER" && "$help_out" == *"--background"* ]]; then
+                LOCKER_CMD+=(--background "$WALLPAPER")
+            fi
+            if [[ "$help_out" == *"--ready-fd"* ]]; then
+                LOCKER_STRATEGY="ready-fd"
             fi
             ;;
         *)
-            err "unsupported locker kind: $LOCKER_KIND"
+            err "unsupported locker kind: $kind"
             return 1
             ;;
     esac
 }
 
-is_pid_running() {
-    local pid=$1 state="" key="" val="" _rest=""
-    if [[ -r "/proc/${pid}/status" ]]; then
-        while IFS=$' \t' read -r key val _rest; do
-            if [[ "$key" == "State:" ]]; then
-                state="$val"
-                break
-            fi
-        done < "/proc/${pid}/status" 2>/dev/null || return 1
-        [[ -n "$state" && "$state" != "Z" && "$state" != "X" ]]
-        return $?
+run_check() {
+    detect_lockers
+    local primary_kind="${CAND_KINDS[0]}"
+    local primary_bin="${CAND_BINS[0]}"
+
+    if [[ "$primary_kind" == "hyprlock" ]]; then
+        # Validate hyprlock config availability (without modifying runtime dir).
+        validate_runtime_dir >/dev/null 2>&1 || true
+        resolve_hyprlock_conf 0 || true
+        if [[ -n "$HYPRLOCK_USER_CONF_BROKEN" ]]; then
+            err "hyprlock config is invalid: $HYPRLOCK_USER_CONF_BROKEN"
+            return 1
+        fi
+        if [[ -z "$HYPRLOCK_CONF" ]]; then
+            err "no readable hyprlock.conf found and XDG_RUNTIME_DIR is unavailable for fallback config"
+            return 1
+        fi
     fi
-    kill -0 "$pid" 2>/dev/null
+
+    printf '%s\n' "$primary_bin"
 }
 
-run_check() {
-    detect_locker
-    printf '%s\n' "$LOCKER_BIN"
+run_python_engine() {
+    local subcmd=$1
+    shift
+    if ! command -v python3 >/dev/null 2>&1; then
+        err "python3 is required for lock confirmation and crash supervision"
+        return 1
+    fi
+
+    python3 - "$subcmd" "$@" <<'PY'
+import errno
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WAYLAND_DEBUG_LINE_RE = re.compile(r"^\[\d+\.\d+\]\s")
+LOCKED_EVENT_RE = re.compile(
+    r"^\[\d+\.\d+\]\s+(?:\{[^}]*\}\s+)?ext_session_lock_v1[#@]\d+\.locked\("
+)
+FINISHED_EVENT_RE = re.compile(
+    r"^\[\d+\.\d+\]\s+(?:\{[^}]*\}\s+)?ext_session_lock_v1[#@]\d+\.finished\("
+)
+
+
+def log_line(log_path: str, msg: str) -> None:
+    now = time.time()
+    ms = int((now - int(now)) * 1000)
+    ts = f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now))}.{ms:03d}"
+    line = f"[{ts} epoch={now:.3f}] lume-lock-session: {msg}\n"
+    try:
+        os.makedirs(os.path.dirname(log_path), mode=0o700, exist_ok=True)
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8", errors="replace"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def notify_critical(title: str, body: str) -> None:
+    nb = shutil.which("notify-send")
+    if not nb:
+        return
+    try:
+        subprocess.run(
+            [nb, "-u", "critical", "-a", "LumeOS", title, body],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def open_safe_lock(path: str) -> int:
+    if os.path.islink(path):
+        raise RuntimeError(f"refusing symlink lockfile: {path}")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid():
+        os.close(fd)
+        raise RuntimeError(f"refusing unowned lockfile: {path}")
+    return fd
+
+
+def write_state(state_path: str, content: str) -> None:
+    tmp = f"{state_path}.tmp.{os.getpid()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, (content + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, state_path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def read_state(state_path: str) -> str:
+    try:
+        if os.path.islink(state_path):
+            return ""
+        with open(state_path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def remove_quiet(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def kill_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    deadline = time.monotonic() + 0.3
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def send_sock_reply(sock_path: str, msg: str) -> None:
+    if not sock_path:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+            cli.settimeout(2.0)
+            cli.connect(sock_path)
+            cli.sendall((msg + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def drain_stderr_line(line: str, log_path: str, kind: str, filter_wayland: bool) -> None:
+    clean = line.rstrip("\r\n")
+    if not clean:
+        return
+    if filter_wayland and WAYLAND_DEBUG_LINE_RE.match(clean):
+        # Never persist Wayland protocol traces (avoids logging wl_keyboard keycodes).
+        return
+    log_line(log_path, f"[{kind}] {clean}")
+
+
+def start_and_confirm(cand: dict, timeout_sec: float, log_path: str):
+    """Launch one candidate locker and wait for explicit lock confirmation.
+
+    Returns (ok, proc, filter_wayland, reason, exit_code).
+    When ok is True and proc is None, the locker forked via swaylock -f and confirmed lock.
+    """
+    kind = cand["kind"]
+    argv = list(cand["argv"])
+    strategy = cand["strategy"]
+
+    if kind == "custom":
+        log_line(log_path, f"using LUME_LOCKER override: {argv[0]}")
+
+    env = os.environ.copy()
+    env.pop("WAYLAND_DEBUG", None)
+
+    if strategy == "swaylock-fork":
+        cmd = [argv[0], "-f"] + argv[1:]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+                close_fds=True,
+            )
+        except OSError as exc:
+            log_line(log_path, f"{kind} spawn failed: {exc}")
+            return False, None, False, f"spawn failed: {exc}", 1
+        try:
+            _, err_bytes = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            kill_proc(proc)
+            log_line(log_path, f"{kind} -f timed out after {timeout_sec:.1f}s without locking")
+            return False, None, False, "timed out waiting for lock confirmation", 1
+        if err_bytes:
+            for line in err_bytes.decode("utf-8", errors="replace").splitlines():
+                drain_stderr_line(line, log_path, kind, False)
+        if proc.returncode == 0:
+            return True, None, False, "confirmed via swaylock -f", 0
+        log_line(log_path, f"{kind} -f failed with rc={proc.returncode}")
+        return False, None, False, f"exited rc={proc.returncode}", proc.returncode
+
+    if strategy == "ready-fd":
+        ready_r, ready_w = os.pipe()
+        os.set_inheritable(ready_w, True)
+        cmd = argv + ["--ready-fd", str(ready_w)]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+                pass_fds=(ready_w,),
+                close_fds=True,
+            )
+        except OSError as exc:
+            os.close(ready_r)
+            os.close(ready_w)
+            log_line(log_path, f"{kind} spawn failed: {exc}")
+            return False, None, False, f"spawn failed: {exc}", 1
+        os.close(ready_w)
+
+        err_fd = proc.stderr.fileno()
+        os.set_blocking(ready_r, False)
+        os.set_blocking(err_fd, False)
+        err_buf = b""
+        deadline = time.monotonic() + timeout_sec
+        confirmed = False
+        ready_eof = False
+        reason = "timed out waiting for --ready-fd lock confirmation"
+
+        try:
+            while time.monotonic() < deadline:
+                wait_s = max(0.0, min(0.05, deadline - time.monotonic()))
+                watch = [err_fd]
+                if not ready_eof:
+                    watch.append(ready_r)
+                rlist, _, _ = select.select(watch, [], [], wait_s)
+                if err_fd in rlist:
+                    try:
+                        chunk = os.read(err_fd, 4096)
+                    except BlockingIOError:
+                        chunk = b""
+                    if chunk:
+                        err_buf += chunk
+                        while b"\n" in err_buf:
+                            raw_line, err_buf = err_buf.split(b"\n", 1)
+                            drain_stderr_line(raw_line.decode("utf-8", errors="replace"), log_path, kind, False)
+                if ready_r in rlist:
+                    try:
+                        chunk = os.read(ready_r, 64)
+                    except BlockingIOError:
+                        chunk = b""
+                    if chunk:
+                        confirmed = True
+                        break
+                    ready_eof = True
+                if proc.poll() is not None:
+                    break
+                if ready_eof:
+                    # Ready pipe closed with 0 bytes: locker never signaled lock.
+                    reason = "ready-fd closed without lock confirmation"
+                    break
+        finally:
+            os.close(ready_r)
+            os.set_blocking(err_fd, True)
+
+        if err_buf:
+            drain_stderr_line(err_buf.decode("utf-8", errors="replace"), log_path, kind, False)
+
+        if confirmed and proc.poll() is None:
+            return True, proc, False, "confirmed via --ready-fd", 0
+
+        rc = proc.poll()
+        if confirmed and rc is not None:
+            reason = f"exited immediately after ready-fd (rc={rc})"
+        elif rc is not None:
+            reason = f"exited without confirming lock (rc={rc})"
+        kill_proc(proc)
+        # Drain any trailing stderr after termination.
+        try:
+            rest = proc.stderr.read()
+            if rest:
+                for line in rest.decode("utf-8", errors="replace").splitlines():
+                    drain_stderr_line(line, log_path, kind, False)
+        except OSError:
+            pass
+        log_line(log_path, f"{kind} failed: {reason}")
+        fail_rc = rc if (rc is not None and rc != 0) else 1
+        return False, None, False, reason, fail_rc
+
+    # Generic Wayland client strategy: in-memory WAYLAND_DEBUG=client confirmation.
+    env["WAYLAND_DEBUG"] = "client"
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
+            close_fds=True,
+        )
+    except OSError as exc:
+        log_line(log_path, f"{kind} spawn failed: {exc}")
+        return False, None, True, f"spawn failed: {exc}", 1
+
+    err_fd = proc.stderr.fileno()
+    os.set_blocking(err_fd, False)
+    buf = b""
+    deadline = time.monotonic() + timeout_sec
+    confirmed = False
+    finished = False
+    err_eof = False
+    reason = "timed out waiting for ext_session_lock_v1.locked"
+
+    while time.monotonic() < deadline:
+        wait_s = max(0.0, min(0.05, deadline - time.monotonic()))
+        rlist, _, _ = select.select([err_fd], [], [], wait_s)
+        if err_fd in rlist:
+            try:
+                chunk = os.read(err_fd, 4096)
+            except BlockingIOError:
+                chunk = b""
+            if not chunk:
+                err_eof = True
+            else:
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace")
+                    if LOCKED_EVENT_RE.match(line):
+                        confirmed = True
+                        break
+                    if FINISHED_EVENT_RE.match(line):
+                        finished = True
+                        reason = "compositor sent ext_session_lock_v1.finished"
+                        break
+                    drain_stderr_line(line, log_path, kind, True)
+        if confirmed or finished:
+            break
+        if err_eof and proc.poll() is not None:
+            break
+
+    os.set_blocking(err_fd, True)
+    if buf:
+        line = buf.decode("utf-8", errors="replace")
+        if not confirmed and LOCKED_EVENT_RE.match(line):
+            confirmed = True
+        elif not finished and FINISHED_EVENT_RE.match(line):
+            finished = True
+            reason = "compositor sent ext_session_lock_v1.finished"
+        else:
+            drain_stderr_line(line, log_path, kind, True)
+
+    if confirmed and not finished and proc.poll() is None:
+        return True, proc, True, "confirmed via ext_session_lock_v1.locked", 0
+
+    rc = proc.poll()
+    if not finished:
+        if confirmed and rc is not None:
+            reason = f"exited immediately after locked (rc={rc})"
+        elif rc is not None:
+            reason = f"exited without confirming ext_session_lock_v1.locked (rc={rc})"
+    kill_proc(proc)
+    try:
+        rest = proc.stderr.read()
+        if rest:
+            for line in rest.decode("utf-8", errors="replace").splitlines():
+                drain_stderr_line(line, log_path, kind, True)
+    except OSError:
+        pass
+    log_line(log_path, f"{kind} failed: {reason}")
+    fail_rc = rc if (rc is not None and rc != 0) else 1
+    return False, None, True, reason, fail_rc
+
+
+def wait_and_drain(proc: subprocess.Popen, log_path: str, kind: str, filter_wayland: bool) -> int:
+    """Drain stderr in memory (stripping Wayland debug lines) until locker exits."""
+    err_fd = proc.stderr.fileno()
+    buf = b""
+    while True:
+        try:
+            chunk = os.read(err_fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            raw_line, buf = buf.split(b"\n", 1)
+            drain_stderr_line(raw_line.decode("utf-8", errors="replace"), log_path, kind, filter_wayland)
+    if buf:
+        drain_stderr_line(buf.decode("utf-8", errors="replace"), log_path, kind, filter_wayland)
+    return proc.wait()
+
+
+def supervise_session(spec: dict, ready_sock: str, handoff_fd: int | None) -> int:
+    runtime_dir = spec["runtime_dir"]
+    lock_path = os.path.join(runtime_dir, "lume-lock.lock")
+    state_path = os.path.join(runtime_dir, "lume-lock.state")
+    log_path = os.path.join(runtime_dir, "lume-session", "lock.log")
+    candidates = spec["candidates"]
+    ready_timeout = float(spec["ready_timeout"])
+    max_retries = int(spec["max_retries"])
+
+    try:
+        lock_fd = open_safe_lock(lock_path)
+    except RuntimeError as exc:
+        log_line(log_path, str(exc))
+        send_sock_reply(ready_sock, f"FAIL 1 {exc}")
+        return 1
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        send_sock_reply(ready_sock, "BUSY")
+        return 0
+
+    def release_handoff() -> None:
+        nonlocal handoff_fd
+        if handoff_fd is not None:
+            try:
+                os.close(handoff_fd)
+            except OSError:
+                pass
+            handoff_fd = None
+
+    active_proc = None
+    try:
+        write_state(state_path, f"starting {os.getpid()}")
+
+        chosen_idx = -1
+        proc = None
+        filter_wl = False
+        failures = []
+        last_rc = 1
+
+        for idx, cand in enumerate(candidates):
+            ok, p, fwl, reason, rc = start_and_confirm(cand, ready_timeout, log_path)
+            if ok:
+                chosen_idx = idx
+                proc = p
+                filter_wl = fwl
+                log_line(log_path, f"locked via {cand['kind']} ({reason})")
+                break
+            failures.append(f"{cand['kind']}: {reason}")
+            last_rc = rc if rc != 0 else 1
+
+        if chosen_idx < 0:
+            summary = "; ".join(failures) if failures else "no candidate locker succeeded"
+            log_line(log_path, f"LOCK FAILED (all candidates): {summary}")
+            notify_critical("Screen lock failed", summary)
+            remove_quiet(state_path)
+            release_handoff()
+            send_sock_reply(ready_sock, f"FAIL {last_rc} {summary}")
+            print(f"lume-lock-session: lock failed: {summary}", file=sys.stderr)
+            return last_rc
+
+        chosen_kind = candidates[chosen_idx]["kind"]
+        locker_pid = proc.pid if proc is not None else os.getpid()
+        write_state(state_path, f"locked {locker_pid} {chosen_kind}")
+        release_handoff()
+        send_sock_reply(ready_sock, f"OK {chosen_kind} {locker_pid}")
+
+        if proc is None:
+            # Legacy swaylock -f without --ready-fd: cannot supervise post-lock exit.
+            remove_quiet(state_path)
+            return 0
+
+        # A7 post-lock crash supervision: if the locker dies abnormally while the
+        # compositor still holds the session lock, automatically relaunch it.
+        window_start = time.monotonic()
+        crashes = 0
+        cur_idx = chosen_idx
+        active_proc = proc
+
+        def on_term(_signum, _frame):
+            if active_proc is not None and active_proc.poll() is None:
+                kill_proc(active_proc)
+            remove_quiet(state_path)
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGINT, on_term)
+
+        while True:
+            rc = wait_and_drain(active_proc, log_path, candidates[cur_idx]["kind"], filter_wl)
+            active_proc = None
+            if rc == 0:
+                log_line(log_path, f"unlocked cleanly via {candidates[cur_idx]['kind']}")
+                remove_quiet(state_path)
+                return 0
+
+            now = time.monotonic()
+            if now - window_start >= 60.0:
+                window_start = now
+                crashes = 0
+            crashes += 1
+            log_line(
+                log_path,
+                f"locker {candidates[cur_idx]['kind']} died abnormally after lock (rc={rc}, attempt {crashes}/{max_retries}); relaunching",
+            )
+            if crashes > max_retries:
+                msg = f"locker died {crashes} times in 60s; giving up"
+                log_line(log_path, msg)
+                notify_critical("Screen lock recovery failed", msg)
+                remove_quiet(state_path)
+                return 1
+
+            time.sleep(0.2)
+            # Re-try the working locker first, then any remaining candidates.
+            order = [cur_idx] + [i for i in range(len(candidates)) if i != cur_idx]
+            relaunched = False
+            for idx in order:
+                ok, p, fwl, reason, _ = start_and_confirm(candidates[idx], ready_timeout, log_path)
+                if ok and p is not None:
+                    cur_idx = idx
+                    active_proc = p
+                    filter_wl = fwl
+                    write_state(state_path, f"locked {p.pid} {candidates[idx]['kind']}")
+                    log_line(log_path, f"re-locked via {candidates[idx]['kind']} ({reason})")
+                    relaunched = True
+                    break
+                if ok and p is None:
+                    remove_quiet(state_path)
+                    return 0
+            if not relaunched:
+                msg = "failed to relaunch any locker after post-lock crash"
+                log_line(log_path, msg)
+                notify_critical("Screen lock recovery failed", msg)
+                remove_quiet(state_path)
+                return 1
+    finally:
+        release_handoff()
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def check_already_locked(runtime_dir: str, wait_timeout: float) -> tuple[bool, int]:
+    """Check if an active supervisor holds lume-lock.lock and confirm its state (A11).
+
+    Returns (handled, exit_code). If handled is False, caller should proceed to lock.
+    """
+    lock_path = os.path.join(runtime_dir, "lume-lock.lock")
+    state_path = os.path.join(runtime_dir, "lume-lock.state")
+    deadline = time.monotonic() + wait_timeout
+
+    while True:
+        fd = open_safe_lock(lock_path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Lock is free: no active supervisor.
+            os.close(fd)
+            return False, 0
+        except BlockingIOError:
+            os.close(fd)
+
+        state = read_state(state_path)
+        if state.startswith("locked "):
+            return True, 0
+        if time.monotonic() >= deadline:
+            print(
+                "lume-lock-session: another lock attempt is stuck without confirming lock",
+                file=sys.stderr,
+            )
+            return True, 1
+        time.sleep(0.05)
+
+
+def run_entry(spec: dict, detach: bool, self_path: str) -> int:
+    runtime_dir = spec["runtime_dir"]
+    log_path = os.path.join(runtime_dir, "lume-session", "lock.log")
+    handoff_path = os.path.join(runtime_dir, "lume-lock-handoff.lock")
+    ready_timeout = float(spec["ready_timeout"])
+
+    handoff_fd = open_safe_lock(handoff_path)
+    # Serialize concurrent callers during startup (A11), bounded so we never hang.
+    handoff_deadline = time.monotonic() + max(4.0, ready_timeout * len(spec["candidates"]) + 1.0)
+    acquired_handoff = False
+    while True:
+        try:
+            fcntl.flock(handoff_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired_handoff = True
+            break
+        except BlockingIOError:
+            if time.monotonic() >= handoff_deadline:
+                os.close(handoff_fd)
+                print("lume-lock-session: timed out waiting for concurrent lock attempt", file=sys.stderr)
+                return 1
+            time.sleep(0.05)
+
+    try:
+        handled, rc = check_already_locked(runtime_dir, ready_timeout)
+        if handled:
+            return rc
+
+        if not detach:
+            # Foreground mode: supervise_session takes ownership of handoff_fd and
+            # releases it as soon as lock is confirmed (or fails).
+            fd_pass = handoff_fd
+            handoff_fd = None
+            return supervise_session(spec, "", fd_pass)
+
+        # Detached mode: spawn supervisor in its own systemd scope (A7) or setsid,
+        # and wait on private AF_UNIX socket until lock is confirmed or fails.
+        sock_path = os.path.join(runtime_dir, f"lume-lock-ready.{os.getpid()}.sock")
+        spec_path = os.path.join(runtime_dir, f"lume-lock-spec.{os.getpid()}.json")
+        remove_quiet(sock_path)
+        remove_quiet(spec_path)
+
+        old_umask = os.umask(0o077)
+        try:
+            fd = os.open(spec_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, json.dumps(spec).encode("utf-8"))
+            finally:
+                os.close(fd)
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(1)
+        finally:
+            os.umask(old_umask)
+
+        def spawn_supervisor(use_scope: bool) -> subprocess.Popen:
+            base = [self_path, "--_supervise", sock_path, spec_path]
+            if use_scope:
+                srun = shutil.which("systemd-run")
+                if not srun and os.path.isfile("/usr/bin/systemd-run") and os.access("/usr/bin/systemd-run", os.X_OK):
+                    srun = "/usr/bin/systemd-run"
+                priv_sock = os.path.join(runtime_dir, "systemd", "private")
+                if srun and os.path.exists(priv_sock) and os.environ.get("LUME_LOCK_NO_SYSTEMD_SCOPE", "0") != "1":
+                    cmd = [
+                        srun,
+                        "--user",
+                        "--scope",
+                        "--slice=lume-ui.slice",
+                        "--collect",
+                        "--quiet",
+                        "--description=LumeOS Lockscreen Supervisor",
+                        "--",
+                    ] + base
+                    return subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+            return subprocess.Popen(
+                base,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+
+        total_timeout = ready_timeout * max(1, len(spec["candidates"])) + 1.5
+        try:
+            reply = ""
+            for attempt_scope in (True, False):
+                sup = spawn_supervisor(attempt_scope)
+                deadline = time.monotonic() + total_timeout
+                srv.setblocking(False)
+                conn = None
+                while time.monotonic() < deadline:
+                    rlist, _, _ = select.select([srv], [], [], 0.05)
+                    if srv in rlist:
+                        conn, _ = srv.accept()
+                        break
+                    if sup.poll() is not None:
+                        # Check once more in case supervisor sent reply just before exit.
+                        rlist, _, _ = select.select([srv], [], [], 0.02)
+                        if srv in rlist:
+                            conn, _ = srv.accept()
+                        break
+
+                if conn is not None:
+                    try:
+                        conn.settimeout(1.0)
+                        data = b""
+                        while not data.endswith(b"\n"):
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            data += chunk
+                        reply = data.decode("utf-8", errors="replace").strip()
+                    finally:
+                        conn.close()
+                    break
+
+                # If systemd-run failed before reaching supervisor, retry once via setsid.
+                if attempt_scope and os.path.exists(spec_path):
+                    log_line(log_path, "systemd-run --scope failed to start supervisor; falling back to setsid")
+                    continue
+                break
+
+            if reply.startswith("OK "):
+                return 0
+            if reply == "BUSY":
+                handled, rc = check_already_locked(runtime_dir, ready_timeout)
+                return rc if handled else 1
+            if reply.startswith("FAIL "):
+                parts = reply.split(" ", 2)
+                rc = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else 1
+                msg = parts[2] if len(parts) > 2 else "lock failed"
+                print(f"lume-lock-session: lock failed: {msg}", file=sys.stderr)
+                return rc if rc != 0 else 1
+
+            msg = "lock supervisor did not confirm lock before timeout"
+            log_line(log_path, msg)
+            notify_critical("Screen lock failed", msg)
+            print(f"lume-lock-session: {msg}", file=sys.stderr)
+            return 1
+        finally:
+            srv.close()
+            remove_quiet(sock_path)
+            remove_quiet(spec_path)
+    finally:
+        if acquired_handoff and handoff_fd is not None:
+            try:
+                os.close(handoff_fd)
+            except OSError:
+                pass
+
+
+def main() -> int:
+    subcmd = sys.argv[1]
+    if subcmd == "entry":
+        detach = sys.argv[2] == "1"
+        self_path = sys.argv[3]
+        spec = json.loads(sys.argv[4])
+        return run_entry(spec, detach, self_path)
+    if subcmd == "supervise":
+        sock_path = sys.argv[2]
+        spec_path = sys.argv[3]
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            spec = json.load(fh)
+        remove_quiet(spec_path)
+        return supervise_session(spec, sock_path, None)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+}
+
+build_spec_json() {
+    python3 - "$RUNTIME_DIR" "${LUME_LOCK_READY_TIMEOUT:-2.5}" "${LUME_LOCK_MAX_RETRIES:-5}" "$@" <<'PY'
+import json, sys
+runtime_dir = sys.argv[1]
+ready_timeout = float(sys.argv[2])
+max_retries = int(sys.argv[3])
+args = sys.argv[4:]
+cands = []
+i = 0
+while i < len(args):
+    if args[i] != "--cand":
+        raise SystemExit(2)
+    kind = args[i + 1]
+    strategy = args[i + 2]
+    argc = int(args[i + 3])
+    argv = args[i + 4 : i + 4 + argc]
+    cands.append({"kind": kind, "strategy": strategy, "argv": argv})
+    i += 4 + argc
+print(json.dumps({
+    "runtime_dir": runtime_dir,
+    "ready_timeout": ready_timeout,
+    "max_retries": max_retries,
+    "candidates": cands,
+}))
+PY
 }
 
 run_now() {
     validate_runtime_dir
+    detect_lockers
+    resolve_wallpaper
 
     if (( DRY_RUN )); then
-        detect_locker
-        resolve_wallpaper
-        build_locker_cmd
+        build_locker_cmd "${CAND_KINDS[0]}" "${CAND_BINS[0]}" 0
         print_cmd "${LOCKER_CMD[@]}"
         return 0
     fi
 
-    if ! command -v flock >/dev/null 2>&1; then
-        err "flock (util-linux) is required for single-instance locking"
+    local lock_file="${RUNTIME_DIR}/lume-lock.lock"
+    local handoff_file="${RUNTIME_DIR}/lume-lock-handoff.lock"
+    check_lock_file_safe "$lock_file"
+    check_lock_file_safe "$handoff_file"
+
+    local -a spec_args=()
+    local i=0
+    for (( i = 0; i < ${#CAND_BINS[@]}; i++ )); do
+        if build_locker_cmd "${CAND_KINDS[i]}" "${CAND_BINS[i]}" 1; then
+            spec_args+=(--cand "${CAND_KINDS[i]}" "$LOCKER_STRATEGY" "${#LOCKER_CMD[@]}" "${LOCKER_CMD[@]}")
+        fi
+    done
+
+    if (( ${#spec_args[@]} == 0 )); then
+        err "no usable locker candidate could be configured"
         return 1
     fi
 
-    local lock_file="${RUNTIME_DIR}/lume-lock.lock"
-    check_lock_file_safe "$lock_file"
+    local spec_json="" self=""
+    spec_json=$(build_spec_json "${spec_args[@]}")
+    self=$(resolve_self)
+    run_python_engine entry "$DETACH" "$self" "$spec_json"
+}
 
-    local old_umask=""
-    old_umask=$(umask)
-    umask 077
-    exec 9>"$lock_file"
-    umask "$old_umask"
-
-    if ! flock -n 9; then
-        # Another instance already holds the lock; exit cleanly without
-        # spawning a duplicate locker.
-        exit 0
+run_supervise() {
+    validate_runtime_dir
+    if [[ -z "$SUPERVISE_SOCK" || -z "$SUPERVISE_SPEC" ]]; then
+        err "missing supervisor arguments"
+        return 2
     fi
-
-    detect_locker
-    resolve_wallpaper
-    build_locker_cmd
-
-    if (( DETACH )); then
-        local locker_pid="" wait_sec="" rc=0
-        if command -v setsid >/dev/null 2>&1; then
-            setsid -w "${LOCKER_CMD[@]}" </dev/null >/dev/null 2>&1 8>&- &
-        else
-            "${LOCKER_CMD[@]}" </dev/null >/dev/null 2>&1 8>&- &
-        fi
-        locker_pid=$!
-        # Release our copy of FD 9 only after spawning so the locker keeps the
-        # flock continuously held until it exits.
-        exec 9>&-
-        wait_sec="${LUME_LOCK_DETACH_WAIT:-0.3}"
-        sleep "$wait_sec" 2>/dev/null || true
-        if ! is_pid_running "$locker_pid"; then
-            wait "$locker_pid" || rc=$?
-            exit "$rc"
-        fi
-        disown "$locker_pid" 2>/dev/null || true
-        exit 0
+    if [[ "$SUPERVISE_SPEC" != "${RUNTIME_DIR}/"* || -L "$SUPERVISE_SPEC" || ! -f "$SUPERVISE_SPEC" || ! -O "$SUPERVISE_SPEC" ]]; then
+        err "refusing unsafe supervisor spec: $SUPERVISE_SPEC"
+        return 1
     fi
-
-    # Replace this shell so the locker holds FD 9 directly for its full
-    # lifetime without leaving an idle wrapper process behind.
-    exec "${LOCKER_CMD[@]}" 8>&-
+    run_python_engine supervise "$SUPERVISE_SOCK" "$SUPERVISE_SPEC"
 }
 
 resolve_logind_session_path() {
     local gdbus_bin=$1 out=""
-    if [[ -n "${XDG_SESSION_ID:-}" ]]; then
+    local sid="${XDG_SESSION_ID:-auto}"
+    out=$("$gdbus_bin" call --system \
+        --dest org.freedesktop.login1 \
+        --object-path /org/freedesktop/login1 \
+        --method org.freedesktop.login1.Manager.GetSession \
+        "$sid" 2>/dev/null || true)
+    if [[ -z "$out" && "$sid" != "auto" ]]; then
         out=$("$gdbus_bin" call --system \
             --dest org.freedesktop.login1 \
             --object-path /org/freedesktop/login1 \
             --method org.freedesktop.login1.Manager.GetSession \
-            "$XDG_SESSION_ID" 2>/dev/null || true)
+            "auto" 2>/dev/null || true)
     fi
     if [[ -z "$out" ]]; then
         out=$("$gdbus_bin" call --system \
@@ -421,6 +1331,7 @@ run_gdbus_listener() {
     local gdbus_bin=$1 self=$2
     local session_path=""
     session_path=$(resolve_logind_session_path "$gdbus_bin")
+    err "warning: swayidle not found; gdbus fallback does not hold a logind sleep delay inhibitor"
     if [[ -z "$session_path" ]]; then
         err "warning: could not determine active logind session path; matching any Lock signal"
     fi
@@ -436,10 +1347,10 @@ run_gdbus_listener() {
     while IFS= read -r line <&7; do
         if [[ "$line" == *"org.freedesktop.login1.Session.Lock"* ]]; then
             if [[ -z "$session_path" || "$line" == "${session_path}:"* ]]; then
-                "$self" --now --detach 8>&- || true
+                "$self" --now --detach 7>&- 8>&- || true
             fi
         elif [[ "$line" == *"org.freedesktop.login1.Manager.PrepareForSleep (true,"* ]]; then
-            "$self" --now --detach 8>&- || true
+            "$self" --now --detach 7>&- 8>&- || true
         fi
     done
 
@@ -488,9 +1399,7 @@ run_listen() {
         exit 0
     fi
 
-    # Warn early without failing so the listener stays active and begins
-    # locking as soon as a supported locker is installed.
-    if ! detect_locker >/dev/null 2>&1; then
+    if ! detect_lockers >/dev/null 2>&1; then
         err "warning: no supported Wayland screen locker found yet; install swaylock, hyprlock, or gtklock"
     fi
 
@@ -524,6 +1433,13 @@ parse_args() {
             --detach)
                 DETACH=1
                 ;;
+            --_supervise)
+                MODE="supervise"
+                shift || true
+                SUPERVISE_SOCK="${1:-}"
+                shift || true
+                SUPERVISE_SPEC="${1:-}"
+                ;;
             -h|--help)
                 usage
                 exit 0
@@ -534,16 +1450,19 @@ parse_args() {
                 exit 2
                 ;;
         esac
-        shift
+        if (( $# > 0 )); then
+            shift
+        fi
     done
 }
 
 main() {
     parse_args "$@"
     case "$MODE" in
-        check)  run_check ;;
-        listen) run_listen ;;
-        now)    run_now ;;
+        check)     run_check ;;
+        listen)    run_listen ;;
+        supervise) run_supervise ;;
+        now)       run_now ;;
     esac
 }
 
