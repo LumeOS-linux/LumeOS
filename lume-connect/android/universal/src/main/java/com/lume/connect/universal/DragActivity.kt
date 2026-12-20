@@ -60,6 +60,10 @@ class DragActivity : Activity() {
             }
         }
         root.setOnDragListener { _, e -> onDrag(e) }
+        root.setOnHoverListener { _, _ ->
+            if (waiting) inputIsOurs("hover")
+            false
+        }
         setContentView(root)
         begin(intent)
     }
@@ -71,20 +75,37 @@ class DragActivity : Activity() {
         link?.close()
         dragging = false
         ready = false
+        focused = false
+        waiting = false
         setTouchable(true)
         begin(intent)
+        // Already focused (reused): wait for the hover again.
+        if (root.hasWindowFocus()) onWindowFocusChanged(true)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         Log.i(TAG, "window focus $hasFocus")
-        if (hasFocus && !focused) {
-            focused = true
-            maybeReady()
+        if (hasFocus && !focused && !waiting) {
+            // Focus is not enough: while the window is being shown, input may still
+            // go to the app below, and the press would click there. The pointer's
+            // own hover over this window proves it is ours; a pointer at rest gets
+            // the benefit of the doubt after a while.
+            waiting = true
+            root.postDelayed({ inputIsOurs("no hover, timed out") }, INPUT_FALLBACK_MS)
         }
     }
 
-    /** "ready" once both the list has come and the window is up (launching takes ~1 s). */
+    private var waiting = false
+
+    private fun inputIsOurs(why: String) {
+        if (focused) return
+        Log.i(TAG, "input is ours ($why)")
+        focused = true
+        maybeReady()
+    }
+
+    /** "ready" once both the list has come and the window takes the input (launching takes ~1 s). */
     private fun maybeReady() {
         if (ready || !focused || carried == null || dragging) return
         ready = true
@@ -228,6 +249,10 @@ class DragActivity : Activity() {
                 writer.shutdown()
             }
         }
+    }
+
+    private companion object {
+        const val INPUT_FALLBACK_MS = 800L
     }
 
     /** A rounded chip with the file name (or the count) under the pointer. */
