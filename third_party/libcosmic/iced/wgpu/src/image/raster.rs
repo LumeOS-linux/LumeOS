@@ -23,6 +23,10 @@ pub enum Pool {
 pub enum Memory {
     /// Image data on host
     Host(Image),
+    /// Large host image (> 4 MiB) whose decoded bytes were released after
+    /// uploading a downsampled copy, keeping native dimensions so later
+    /// frames hit `resampled` without re-decoding.
+    Released { size: Size<u32> },
     /// Storage entry
     Device {
         entry: atlas::Entry,
@@ -48,6 +52,7 @@ impl Memory {
 
                 Size::new(width, height)
             }
+            Memory::Released { size } => *size,
             Memory::Device { entry, .. } => entry.size(),
             Memory::Error(_) => Size::new(1, 1),
         }
@@ -56,7 +61,9 @@ impl Memory {
     pub fn host(&self) -> Option<Image> {
         match self {
             Memory::Host(image) => Some(image.clone()),
-            Memory::Device { .. } | Memory::Error(_) => None,
+            Memory::Released { .. }
+            | Memory::Device { .. }
+            | Memory::Error(_) => None,
         }
     }
 }
@@ -100,6 +107,24 @@ impl Cache {
 
     pub fn contains(&self, handle: &image::Handle) -> bool {
         self.map.contains_key(&handle.id())
+    }
+
+    pub fn contains_id(&self, id: image::Id) -> bool {
+        self.map.contains_key(&id)
+    }
+
+    /// Drops the decoded host RGBA buffer for `id` while keeping its native
+    /// dimensions so existing downsampled atlas entries continue to hit without
+    /// re-decoding.
+    pub fn release_host(&mut self, id: image::Id) {
+        if let Some(entry) = self.map.get_mut(&id)
+            && let Memory::Host(image) = &entry.memory
+        {
+            let (width, height) = image.dimensions();
+            entry.memory = Memory::Released {
+                size: Size::new(width, height),
+            };
+        }
     }
 
     pub fn evict(

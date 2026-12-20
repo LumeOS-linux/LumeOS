@@ -22,6 +22,18 @@ const KEEP_EPOCHS: u64 = 6;
 /// transient window captures do not pin multi-layer storage behind bar icons.
 #[cfg(feature = "image")]
 const THUMB_MIN_SIDE: u32 = 160;
+/// Release decoded `Memory::Host` originals above 4 MiB after target sizing
+/// settles, while keeping smaller icons cached for animations/zoom.
+#[cfg(feature = "image")]
+const MAX_RETAINED_HOST_BYTES: usize = 4 * 1024 * 1024;
+/// Drawn frames without needing a new resampled target before releasing a
+/// large (`> 4 MiB`) `Memory::Host` original in `Cache::trim`.
+#[cfg(feature = "image")]
+const HOST_RELEASE_FRAMES: u64 = 32;
+/// Wall time without needing a new resampled target before releasing a large
+/// (`> 4 MiB`) `Memory::Host` original in `Cache::trim`.
+#[cfg(feature = "image")]
+const HOST_RELEASE_AFTER: Duration = Duration::from_millis(500);
 
 #[cfg(feature = "image")]
 fn pool_for(width: u32, height: u32) -> crate::image::raster::Pool {
@@ -248,6 +260,7 @@ impl Cache {
                 pending: HashMap::new(),
                 resampled: FxHashMap::default(),
                 sizes: Sizes::default(),
+                large_hosts: FxHashMap::default(),
                 belt: wgpu::util::StagingBelt::new(
                     device.clone(),
                     2 * 1024 * 1024,
@@ -415,6 +428,7 @@ impl Cache {
                 }
             });
             self.raster.sizes.remove_key(id);
+            let _ = self.raster.large_hosts.remove(&id);
         }
 
         let shrunk = self.atlas.shrink_if_empty() | self.thumbs.drop_if_empty();
@@ -434,7 +448,10 @@ impl Cache {
 
         let now = self.now();
 
-        if !self.raster.cache.contains(handle) {
+        if matches!(
+            self.raster.cache.get_mut(handle, now),
+            None | Some(Memory::Released { .. })
+        ) {
             self.raster.cache.insert(handle, Memory::load(handle), now);
         }
 
@@ -492,6 +509,7 @@ impl Cache {
                     },
                     now,
                 );
+                let _ = self.raster.large_hosts.remove(&handle.id());
 
                 Ok(allocation)
             }
@@ -514,6 +532,7 @@ impl Cache {
                 Ok(new)
             }
             Memory::Error(error) => Err(error.clone()),
+            Memory::Released { .. } => unreachable!("reloaded above"),
         }
     }
 
@@ -605,6 +624,7 @@ impl Cache {
 
             if !self.raster.resampled.contains_key(&key) {
                 let image = memory.host().or_else(|| load(handle).ok())?;
+                let host_bytes = image.len();
                 let image = downsample(&image, target);
                 let pool = pool_for(target.width, target.height);
                 let atlas = match pool {
@@ -632,6 +652,15 @@ impl Cache {
                 self.raster
                     .sizes
                     .add(handle.id(), (target.width, target.height));
+
+                if host_bytes > MAX_RETAINED_HOST_BYTES
+                    && matches!(memory, Memory::Host(_))
+                {
+                    let _ = self
+                        .raster
+                        .large_hosts
+                        .insert(handle.id(), (self.clock.frame, Instant::now()));
+                }
             } else if let Some(resampled) = self.raster.resampled.get_mut(&key)
             {
                 resampled.last_used = now;
@@ -663,7 +692,12 @@ impl Cache {
             ));
         }
 
-        let image = memory.host()?;
+        let image = match memory {
+            Memory::Host(image) => image.clone(),
+            Memory::Released { .. } => load(handle).ok()?,
+            Memory::Device { .. } | Memory::Error(_) => return None,
+        };
+        let _ = self.raster.large_hosts.remove(&handle.id());
 
         const MAX_SYNC_SIZE: usize = 2 * 1024 * 1024;
 
@@ -756,11 +790,15 @@ impl Cache {
     }
 
     pub fn trim(&mut self) {
-        let ended = self.clock.tick(Instant::now());
+        let now_instant = Instant::now();
+        let ended = self.clock.tick(now_instant);
         let now = self.now();
 
         #[cfg(feature = "image")]
-        self.receive(now);
+        {
+            self.receive(now);
+            self.release_settled_large_hosts(now_instant);
+        }
 
         if !ended {
             return;
@@ -777,6 +815,10 @@ impl Cache {
                     self.worker.drop(_bind_group);
                 },
             );
+            let raster_cache = &self.raster.cache;
+            self.raster
+                .large_hosts
+                .retain(|id, _| raster_cache.contains_id(*id));
 
             let icons = &mut self.atlas;
             let thumbs = &mut self.thumbs;
@@ -816,6 +858,33 @@ impl Cache {
         if shrunk {
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
+    }
+
+    #[cfg(feature = "image")]
+    fn release_settled_large_hosts(&mut self, now: Instant) {
+        if self.raster.large_hosts.is_empty() {
+            return;
+        }
+
+        let current_frame = self.clock.frame;
+        let cache = &mut self.raster.cache;
+
+        self.raster
+            .large_hosts
+            .retain(|&id, &mut (last_frame, last_at)| {
+                let frame_delta = current_frame.saturating_sub(last_frame);
+                let settled = frame_delta >= HOST_RELEASE_FRAMES
+                    || (frame_delta >= 2
+                        && now.saturating_duration_since(last_at)
+                            >= HOST_RELEASE_AFTER);
+
+                if settled {
+                    cache.release_host(id);
+                    false
+                } else {
+                    true
+                }
+            });
     }
 
     #[cfg(feature = "image")]
@@ -910,6 +979,10 @@ struct Raster {
     pending: HashMap<core::image::Id, PendingUpload>,
     resampled: FxHashMap<(core::image::Id, u32, u32), ResampledEntry>,
     sizes: Sizes<core::image::Id>,
+    /// Large (`> 4 MiB`) `Memory::Host` originals that already produced a
+    /// downsampled copy, storing `(frame, instant)` of the last new target
+    /// size generated from the original so animated resizes never re-decode.
+    large_hosts: FxHashMap<core::image::Id, (u64, Instant)>,
     belt: wgpu::util::StagingBelt,
 }
 
@@ -1841,6 +1914,161 @@ mod tests {
         assert!(
             !cache.thumbs.has_storage(),
             "thumbnail atlas must drop GPU storage once empty even while bar icons stay live"
+        );
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn large_downsampled_host_original_survives_20_resizes_then_releases_in_trim()
+    {
+        let Some((device, _queue, mut cache)) = headless_test_cache() else {
+            return;
+        };
+        let mut belt = wgpu::util::StagingBelt::new(device.clone(), 1024 * 1024);
+
+        // Write a real 1600x1000 PPM (6.4 MiB RGBA > 4 MiB) so Handle::from_path
+        // actually decodes from disk. Deleting it after frame 0 proves that none
+        // of the next 20 animated target sizes ever calls load(handle) again.
+        let path = std::env::temp_dir().join(format!(
+            "iced_wgpu_host_release_{}.ppm",
+            std::process::id()
+        ));
+        let mut ppm = Vec::with_capacity(32 + 1600 * 1000 * 3);
+        ppm.extend_from_slice(b"P6\n1600 1000\n255\n");
+        ppm.resize(ppm.len() + 1600 * 1000 * 3, 0x55);
+        std::fs::write(&path, &ppm).expect("write test ppm");
+        let large = core::image::Handle::from_path(path.clone());
+
+        // Frame 0: initial decode from disk + first downsampled upload.
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            assert!(
+                cache
+                    .upload_raster(
+                        &device,
+                        &mut enc,
+                        &mut belt,
+                        &large,
+                        Size::new(100.0, 62.5),
+                        false,
+                    )
+                    .is_some()
+            );
+        }
+        // Delete source file immediately: any subsequent re-decode would fail.
+        let _ = std::fs::remove_file(&path);
+
+        // 20 different downsampled targets (all <= 262,144 px Lanczos limit)
+        // across 20 consecutive frames must decode only once.
+        let mut last_size = Size::new(100.0, 62.5);
+        for step in 1..=20 {
+            cache.trim();
+            let w = 100.0 + (step as f32) * 24.0;
+            let h = w * 0.625;
+            last_size = Size::new(w, h);
+            let mut enc = device.create_command_encoder(&Default::default());
+            assert!(
+                cache
+                    .upload_raster(
+                        &device,
+                        &mut enc,
+                        &mut belt,
+                        &large,
+                        last_size,
+                        false,
+                    )
+                    .is_some(),
+                "frame {step} ({w}x{h}) must resample from cached Memory::Host without re-decoding"
+            );
+        }
+
+        let now = cache.now();
+        assert!(
+            cache.raster.resampled.len() >= 5,
+            "animated resize across 20 targets should have produced multiple resampled sizes"
+        );
+        assert!(
+            matches!(
+                cache.raster.cache.get_mut(&large, now),
+                Some(crate::image::raster::Memory::Host(_))
+            ),
+            "Memory::Host must stay alive while targets keep changing"
+        );
+
+        // Once resizing stops, HOST_RELEASE_FRAMES trims release the > 4 MiB original.
+        for _ in 0..HOST_RELEASE_FRAMES {
+            cache.trim();
+        }
+        let now = cache.now();
+        let large_mem = cache
+            .raster
+            .cache
+            .get_mut(&large, now)
+            .expect("large image entry should remain with dimensions");
+        assert!(
+            matches!(
+                large_mem,
+                crate::image::raster::Memory::Released {
+                    size: Size {
+                        width: 1600,
+                        height: 1000
+                    }
+                }
+            ),
+            "decoded host buffer > 4 MiB must release in trim once settled, got {large_mem:?}"
+        );
+        assert!(cache.raster.large_hosts.is_empty());
+
+        // Settled target still renders from resampled even with file gone and host released.
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            assert!(
+                cache
+                    .upload_raster(
+                        &device,
+                        &mut enc,
+                        &mut belt,
+                        &large,
+                        last_size,
+                        false,
+                    )
+                    .is_some()
+            );
+        }
+
+        // Small image (256x256 = 256 KiB <= 4 MiB) stays Memory::Host even after trim.
+        let small = core::image::Handle::from_rgba(
+            256,
+            256,
+            vec![0x33u8; 256 * 256 * 4],
+        );
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            assert!(
+                cache
+                    .upload_raster(
+                        &device,
+                        &mut enc,
+                        &mut belt,
+                        &small,
+                        Size::new(48.0, 48.0),
+                        true,
+                    )
+                    .is_some()
+            );
+        }
+        for _ in 0..(HOST_RELEASE_FRAMES + 4) {
+            cache.trim();
+        }
+        let now = cache.now();
+        let small_mem = cache
+            .raster
+            .cache
+            .get_mut(&small, now)
+            .expect("small image entry should stay cached");
+        assert!(
+            matches!(small_mem, crate::image::raster::Memory::Host(_)),
+            "decoded host buffer <= 4 MiB must remain cached for icon resizing, got {small_mem:?}"
         );
     }
 }
