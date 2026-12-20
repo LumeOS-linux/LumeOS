@@ -64,6 +64,9 @@ const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
 /// Safety-net delay before placing the bar if preferred output / monitor list
 /// never settles during startup.
 const PICK_OUTPUT_FALLBACK: Duration = Duration::from_millis(300);
+/// Safety-net delay to start deferred background work if no RedrawRequested
+/// ever arrives for the bar window.
+const BOOT_READY_FALLBACK: Duration = Duration::from_secs(1);
 
 /// Framework7 glyphs are drawn at 90 % of the size asked, as the QML does
 /// (Theme.macIconScale): they fill more of the em than Material's.
@@ -201,6 +204,11 @@ pub enum Message {
     WallpaperSampled(Option<WallpaperKey>, Option<bool>),
     Output(Option<String>, WlOutput, bool),
     PickOutput,
+    /// First `RedrawRequested` observed on the bar's own window.
+    FirstFrame(window::Id),
+    /// Fires right after the bar's first frame commits to start deferred services,
+    /// overlays, shortcuts, watchers, and staggered app prewarms.
+    BootReady,
     /// The topbar's own messages (topbar.rs).
     Topbar(topbar::Msg),
     /// A popover segment pressed (from the topbar).
@@ -270,6 +278,11 @@ struct Bar {
     wallpaper_dark_top: Option<bool>,
     /// Tracks the last `fg` built into the topbar's SVG glyphs so we rebuild on ink flip.
     last_bar_fg: Color,
+    /// True once the bar's own layer surface has seen its first `RedrawRequested`.
+    first_frame_seen: bool,
+    /// True once deferred startup work (non-first-frame services, overlays,
+    /// shortcuts, watchers, and app prewarms) has been started.
+    boot_ready: bool,
     animations: bool,
     surfaces: surfaces::Registry,
     media: media::State,
@@ -463,6 +476,52 @@ impl Bar {
         };
         let scrim_task = self.sync_scrim_surface();
         Task::batch([bar_task, scrim_task])
+    }
+
+    /// Starts everything deferred past the bar's first frame (idempotent).
+    fn finish_boot(&mut self) -> Task<Message> {
+        if self.boot_ready {
+            window::changed(None);
+            return Task::none();
+        }
+        self.boot_ready = true;
+        self.surfaces.set_overlays_ready(true);
+        let sync = self.surfaces(surfaces::Event::Sync);
+        // The surfaces made ahead, parked, so the first open is smooth too.
+        let warm = cosmic::task::future(async {
+            tokio::time::sleep(surfaces::WARM_AFTER).await;
+            Message::Surfaces(surfaces::Event::Warm)
+        });
+        // Prewarm Monitor, Launchpad and Settings only on machines with > 8 GiB RAM,
+        // staggered well after the first frame so startup has no CPU/GPU contention.
+        let high_ram = lume_shell_core::shell::roomy();
+        let monitor = if high_ram {
+            run(async {
+                tokio::time::sleep(MONITOR_PREWARM_AFTER).await;
+                topbar::monitor_launch("prewarm").await;
+            })
+        } else {
+            Task::none()
+        };
+        let launchpad = if high_ram {
+            run(async {
+                tokio::time::sleep(LAUNCHPAD_PREWARM_AFTER).await;
+                lume_shell_core::shell::prewarm_launchpad();
+            })
+        } else {
+            Task::none()
+        };
+        let settings = if high_ram {
+            run(async {
+                tokio::time::sleep(SETTINGS_PREWARM_AFTER).await;
+                lume_shell_core::shell::open_settings("prewarm");
+            })
+        } else {
+            Task::none()
+        };
+        // Only decode the wallpaper if Tahoe Transparent + Auto missed the disk cache in init().
+        let sample_wall = if self.wallpaper_key.is_none() { self.sample_wallpaper() } else { Task::none() };
+        Task::batch([sync, warm, monitor, launchpad, settings, sample_wall])
     }
 
     /// Mounts or removes the extended `Layer::Bottom` wallpaper scrim (`SCRIM_H` px tall,
@@ -856,11 +915,14 @@ impl Application for Bar {
             wallpaper_key,
             wallpaper_dark_top,
             last_bar_fg: look.fg,
+            first_frame_seen: false,
+            boot_ready: false,
             animations: read_animations(),
             surfaces: surfaces::Registry::default(),
             media: media::State::default(),
             topbar: topbar::Topbar::new(look),
         };
+        bar.surfaces.set_overlays_ready(false);
         bar.sync_bar_glyphs();
         hover::set_animated(bar.animations);
         // Outputs arrive as Wayland events and trigger `place()` immediately
@@ -870,37 +932,15 @@ impl Application for Bar {
             tokio::time::sleep(PICK_OUTPUT_FALLBACK).await;
             Message::PickOutput
         });
-        // The surfaces made ahead, parked, so the first open is smooth too.
-        let warm = cosmic::task::future(async {
-            tokio::time::sleep(surfaces::WARM_AFTER).await;
-            Message::Surfaces(surfaces::Event::Warm)
+        // Everything not needed for the bar's first frame (overlays, shortcuts,
+        // background services, watchers, wallpaper decode on cache miss, and
+        // staggered prewarms) starts right after `FirstFrame` commits, with this
+        // safety-net timer in case no redraw ever arrives.
+        let boot_fallback = cosmic::task::future(async {
+            tokio::time::sleep(BOOT_READY_FALLBACK).await;
+            Message::BootReady
         });
-        // Prewarm Monitor, Launchpad and Settings only on machines with > 8 GiB RAM so
-        // 4–8 GiB laptops keep ~100 MB RAM + ~60 MB VRAM free until opened.
-        let high_ram = lume_shell_core::shell::roomy();
-        let monitor = if high_ram {
-            run(topbar::monitor_launch("prewarm"))
-        } else {
-            Task::none()
-        };
-        let settings = if high_ram {
-            run(async {
-                tokio::time::sleep(SETTINGS_PREWARM_AFTER).await;
-                lume_shell_core::shell::open_settings("prewarm");
-            })
-        } else {
-            Task::none()
-        };
-        let launchpad = if high_ram {
-            run(async {
-                tokio::time::sleep(LAUNCHPAD_PREWARM_AFTER).await;
-                lume_shell_core::shell::prewarm_launchpad();
-            })
-        } else {
-            Task::none()
-        };
-        let sample_wall = bar.sample_wallpaper();
-        (bar, Task::batch([place, warm, monitor, launchpad, settings, sample_wall]))
+        (bar, Task::batch([place, boot_fallback]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -911,26 +951,31 @@ impl Application for Bar {
         lume_shell_core::system::set_detailed_load(detailed_load);
         static IS_LUME_COMP: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp);
+        let ready = self.boot_ready;
         Subscription::batch([
-            self.sv.subscription().map(Message::Service),
+            self.sv.subscription_for(ready).map(Message::Service),
             Subscription::run(media_stream),
-            Subscription::run(minute_stream),
-            if self.config.topbar_clock_seconds {
+            if ready { Subscription::run(minute_stream) } else { Subscription::none() },
+            if ready && self.config.topbar_clock_seconds {
                 Subscription::run(clock_second_stream)
             } else {
                 Subscription::none()
             },
-            Subscription::run(settings_stream),
-            Subscription::run(wallpaper_stream),
-            if *IS_LUME_COMP {
+            if ready { Subscription::run(settings_stream) } else { Subscription::none() },
+            if ready { Subscription::run(wallpaper_stream) } else { Subscription::none() },
+            if ready && *IS_LUME_COMP {
                 Subscription::run(touch_gesture_stream)
             } else {
                 Subscription::none()
             },
-            // Light/dark, accent and opacity, live: the bar, every surface and
-            // overlay repaint from `self.look`.
-            lume_ui::theme::subscription().map(Message::Look),
-            self.topbar.subscription(&ctx!(self)),
+            // Light/dark, accent and opacity, live: initial palette is already
+            // loaded in `init()`, so the live watcher waits until after the first frame.
+            if ready {
+                lume_ui::theme::subscription().map(Message::Look)
+            } else {
+                Subscription::none()
+            },
+            if ready { self.topbar.subscription(&ctx!(self)) } else { Subscription::none() },
             event::listen_with(|event, _, _| match event {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Output(e, output))) => match e {
                     OutputEvent::Created(info) => Some(Message::Output(info.and_then(|i| i.name), output, true)),
@@ -939,7 +984,15 @@ impl Application for Bar {
                 },
                 _ => None,
             }),
-            self.surfaces.subscription(),
+            if !self.first_frame_seen && self.surface.is_some() {
+                event::listen_with(|event, _, id| match event {
+                    Event::Window(window::Event::RedrawRequested(_)) => Some(Message::FirstFrame(id)),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
+            self.surfaces.subscription_for(ready),
         ])
     }
 
@@ -1090,24 +1143,52 @@ impl Application for Bar {
                 }
                 return self.place();
             }
-            Message::Press(seg) => {
-                if seg == Seg::Search {
-                    return run(async {
-                        let home = std::env::var("HOME").unwrap_or_default();
-                        let _ = tokio::process::Command::new(format!("{home}/.local/bin/lume-launcher-ui"))
-                            .arg("toggle")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn();
-                    });
-                }
-                if let Some(name) = seg.popup() {
-                    return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle(name, Some(seg.id()))));
+            Message::FirstFrame(id) => {
+                window::changed(None);
+                if !self.first_frame_seen && self.surface.as_ref().is_some_and(|(bar, _)| *bar == id) {
+                    self.first_frame_seen = true;
+                    if !self.boot_ready {
+                        return cosmic::task::future(async {
+                            // Let the bar's initial draw/present/commit finish cleanly
+                            // before deferred overlays, shortcuts, and services start.
+                            tokio::time::sleep(Duration::from_millis(16)).await;
+                            Message::BootReady
+                        });
+                    }
                 }
             }
+            Message::BootReady => return self.finish_boot(),
+            Message::Press(seg) => {
+                let boot = if !self.boot_ready { self.finish_boot() } else { Task::none() };
+                if seg == Seg::Search {
+                    return Task::batch([
+                        boot,
+                        run(async {
+                            let home = std::env::var("HOME").unwrap_or_default();
+                            let _ = tokio::process::Command::new(format!("{home}/.local/bin/lume-launcher-ui"))
+                                .arg("toggle")
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
+                        }),
+                    ]);
+                }
+                if let Some(name) = seg.popup() {
+                    return Task::batch([
+                        boot,
+                        self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle(name, Some(seg.id())))),
+                    ]);
+                }
+                return boot;
+            }
             Message::ClosePopup => return self.surfaces.close_all_smooth(&shared!(self)),
-            Message::Surfaces(event) => return self.surfaces(event),
+            Message::Surfaces(event) => {
+                let promote =
+                    !self.boot_ready && matches!(event, surfaces::Event::Ipc(..) | surfaces::Event::Request(..));
+                let boot = if promote { self.finish_boot() } else { Task::none() };
+                return Task::batch([boot, self.surfaces(event)]);
+            }
             Message::TouchGesture(gesture) => match gesture.kind.as_str() {
                 "edge_bottom_up" => {
                     return self.surfaces(surfaces::Event::Ipc("open".to_string(), "dock".to_string()));
@@ -1412,8 +1493,9 @@ fn glyph<M>(name: &'static str, size: f32, color: Color) -> Element<'static, M> 
         .into()
 }
 
-/// How long after the bar starts the Launchpad and the Settings app are
-/// prewarmed, one after the other.
+/// How long after the bar's first frame the Monitor, Launchpad and Settings
+/// apps are prewarmed, staggered so startup has no CPU/GPU contention.
+const MONITOR_PREWARM_AFTER: Duration = Duration::from_secs(2);
 const LAUNCHPAD_PREWARM_AFTER: Duration = Duration::from_secs(4);
 const SETTINGS_PREWARM_AFTER: Duration = Duration::from_secs(8);
 
@@ -1572,5 +1654,19 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_first_frame_services_and_prewarms_are_deferred() {
+        let (eager, deferred) = services::Services::startup_split();
+        for needed in ["hypr", "power", "audio", "net", "bt", "sys", "tray", "pieces", "notifications"] {
+            assert!(eager.contains(&needed), "{needed} must start eagerly for the bar's first frame");
+        }
+        for bg in ["caffeine", "decorations", "lidswitch", "bluelight", "dim", "focus", "backlight", "airplane", "buds", "phones", "cast", "alerts"] {
+            assert!(deferred.contains(&bg), "{bg} does not draw on the bar's first frame and must be deferred");
+        }
+        assert!(MONITOR_PREWARM_AFTER >= Duration::from_secs(2));
+        assert!(LAUNCHPAD_PREWARM_AFTER > MONITOR_PREWARM_AFTER);
+        assert!(SETTINGS_PREWARM_AFTER > LAUNCHPAD_PREWARM_AFTER);
     }
 }
