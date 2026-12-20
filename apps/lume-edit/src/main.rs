@@ -163,6 +163,8 @@ pub enum Message {
     Lights(lume_ui::lights::Event),
     /// The `⌄` at the header's right end: the compositor's window menu.
     WindowMenu,
+    /// A double-click on the header: maximized ↔ not.
+    ToggleMaximize,
     MenuToggle,
     MenuClose,
     /// A menu item: closes the menu, then does the item's message.
@@ -520,6 +522,7 @@ impl App {
             end.into(),
             lume_ui::lights::window_menu_button(dark, Message::WindowMenu),
             Message::Drag,
+            Message::ToggleMaximize,
         )
     }
 }
@@ -970,11 +973,19 @@ impl App {
             Message::Lights(event) => match self.lights.update(event) {
                 // As the compositor's close: unsaved changes ask first.
                 Some(lume_ui::lights::Light::Close) => return self.update(Message::Quit),
-                Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
+                Some(lume_ui::lights::Light::Minimize) => {
+                    self.lights.hovered = false;
+                    lume_ui::lights::minimize();
+                }
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
             Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::ToggleMaximize => {
+                if let Some(id) = self.core.main_window_id() {
+                    return window::toggle_maximize(id);
+                }
+            }
             Message::ContextMenu(open) => self.context_open = open,
             Message::ContextAction(edit) => {
                 self.context_open = false;
