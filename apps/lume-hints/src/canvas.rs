@@ -53,13 +53,49 @@ pub struct HintsCanvas<'a> {
     pub pending_action: PendingAction,
     pub a11y_loading: bool,
     pub a11y_note: Option<&'a str>,
-    pub open_ms: Option<u64>,
-    pub a11y_ms: Option<u64>,
 }
 
-fn with_alpha(mut c: Color, a: f32) -> Color {
-    c.a = a.clamp(0.0, 1.0);
-    c
+/// Resolves pill colors purely from `Palette` (no hardcoded alpha overrides;
+/// transparency comes strictly from Settings via `Palette::current()`).
+pub fn hint_pill_colors(
+    p: Palette,
+    has_prefix: bool,
+    focused_window: bool,
+    source: TargetSource,
+) -> (Color, Color, f32, Color) {
+    if has_prefix {
+        (p.accent, p.active_edge, 1.5, p.fg_on_accent)
+    } else if focused_window {
+        let edge = if source == TargetSource::Ssd {
+            p.active_edge
+        } else {
+            p.accent
+        };
+        (p.card.bg, edge, 1.5, p.fg)
+    } else {
+        (p.pill, p.pill_edge, 1.0, p.fg_subtle)
+    }
+}
+
+/// Formats the HUD status line for Hint Mode without any debug timing metrics.
+pub fn hints_hud_status(
+    count: usize,
+    prefix: Option<char>,
+    a11y_loading: bool,
+    a11y_note: Option<&str>,
+) -> String {
+    let mut parts = vec![format!("{count} targets")];
+    if let Some(ch) = prefix {
+        parts.push(format!("prefix '{}'", ch.to_ascii_uppercase()));
+    }
+    if a11y_loading {
+        parts.push("scanning…".to_string());
+    } else if count == 0
+        && let Some(note) = a11y_note
+    {
+        parts.push(note.to_string());
+    }
+    parts.join(" · ")
 }
 
 fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
@@ -141,7 +177,7 @@ impl<'a> HintsCanvas<'a> {
                         lh.min(size.height - ly.max(0.0)).max(2.0),
                         5.0,
                     );
-                    frame.fill(&outline, with_alpha(p.accent_soft, 0.28));
+                    frame.fill(&outline, p.selection);
                     frame.stroke(
                         &outline,
                         Stroke::default().with_color(p.accent).with_width(1.5),
@@ -154,18 +190,8 @@ impl<'a> HintsCanvas<'a> {
                 let py = (ly - 2.0).clamp(4.0, (size.height - pill_h - 4.0).max(4.0));
                 let pill = rounded_rect(px, py, pill_w, pill_h, 5.0);
 
-                let (bg, border, border_w, fg) = if prefix.is_some() {
-                    (p.accent, p.active_edge, 1.5, p.fg_on_accent)
-                } else if target.focused_window {
-                    let edge = if target.source == TargetSource::Ssd {
-                        p.active_edge
-                    } else {
-                        p.accent
-                    };
-                    (with_alpha(p.card.bg, 0.96), edge, 1.5, p.fg)
-                } else {
-                    (with_alpha(p.pill, 0.92), p.pill_edge, 1.0, p.fg_subtle)
-                };
+                let (bg, border, border_w, fg) =
+                    hint_pill_colors(p, prefix.is_some(), target.focused_window, target.source);
 
                 // Subtle elevation shadow from palette token.
                 let shadow = rounded_rect(px, py + 1.5, pill_w, pill_h, 5.0);
@@ -201,7 +227,7 @@ impl<'a> HintsCanvas<'a> {
         let cell_h = size.height / rows as f32;
 
         // Grid hairlines
-        let line_color = with_alpha(p.pill_edge, 0.72);
+        let line_color = p.pill_edge;
         for c in 1..cols {
             let x = (c as f32) * cell_w;
             let path = Path::line(Point::new(x, 0.0), Point::new(x, size.height));
@@ -233,7 +259,7 @@ impl<'a> HintsCanvas<'a> {
                                 Point::new(cx + 1.0, cy + 1.0),
                                 Size::new((cell_w - 2.0).max(1.0), (cell_h - 2.0).max(1.0)),
                             );
-                            frame.fill(&cell_box, with_alpha(p.accent_soft, 0.22));
+                            frame.fill(&cell_box, p.selection);
                             frame.stroke(
                                 &cell_box,
                                 Stroke::default().with_color(p.accent).with_width(1.25),
@@ -248,7 +274,7 @@ impl<'a> HintsCanvas<'a> {
                         let (bg, edge, fg) = if active_row == Some(r) {
                             (p.accent, p.active_edge, p.fg_on_accent)
                         } else {
-                            (with_alpha(p.card.bg, 0.92), p.card.edge, p.fg)
+                            (p.card.bg, p.card.edge, p.fg)
                         };
                         frame.fill(&pill, bg);
                         frame.stroke(&pill, Stroke::default().with_color(edge).with_width(1.25));
@@ -273,7 +299,7 @@ impl<'a> HintsCanvas<'a> {
                 let cx = (col as f32) * cell_w;
                 let cy = (row as f32) * cell_h;
                 let cell_path = rounded_rect(cx, cy, cell_w, cell_h, 4.0);
-                frame.fill(&cell_path, with_alpha(p.accent_soft, 0.24));
+                frame.fill(&cell_path, p.selection);
                 frame.stroke(
                     &cell_path,
                     Stroke::default().with_color(p.accent).with_width(2.0),
@@ -285,16 +311,12 @@ impl<'a> HintsCanvas<'a> {
                     let vx = cx + (i as f32) * sw;
                     frame.stroke(
                         &Path::line(Point::new(vx, cy), Point::new(vx, cy + cell_h)),
-                        Stroke::default()
-                            .with_color(with_alpha(p.accent, 0.75))
-                            .with_width(1.0),
+                        Stroke::default().with_color(p.accent).with_width(1.0),
                     );
                     let hy = cy + (i as f32) * sh;
                     frame.stroke(
                         &Path::line(Point::new(cx, hy), Point::new(cx + cell_w, hy)),
-                        Stroke::default()
-                            .with_color(with_alpha(p.accent, 0.75))
-                            .with_width(1.0),
+                        Stroke::default().with_color(p.accent).with_width(1.0),
                     );
                 }
 
@@ -307,7 +329,7 @@ impl<'a> HintsCanvas<'a> {
                         let px = sx + (sw - pill_w) * 0.5;
                         let py = sy + (sh - pill_h) * 0.5;
                         let pill = rounded_rect(px, py, pill_w, pill_h, 5.0);
-                        frame.fill(&pill, with_alpha(p.card.bg, 0.96));
+                        frame.fill(&pill, p.card.bg);
                         frame.stroke(
                             &pill,
                             Stroke::default().with_color(p.accent).with_width(1.25),
@@ -373,24 +395,12 @@ impl<'a> HintsCanvas<'a> {
         };
 
         let status = match self.mode {
-            NavMode::Hints => {
-                let count = self.store.matching_count();
-                let mut parts = vec![format!("{count} targets")];
-                if let Some(ch) = self.store.prefix() {
-                    parts.push(format!("prefix '{}'", ch.to_ascii_uppercase()));
-                }
-                if self.a11y_loading {
-                    parts.push("scanning AT-SPI…".to_string());
-                } else if let Some(ms) = self.a11y_ms {
-                    parts.push(format!("a11y {ms}ms"));
-                } else if let Some(note) = self.a11y_note {
-                    parts.push(note.to_string());
-                }
-                if let Some(oms) = self.open_ms {
-                    parts.push(format!("open {oms}ms"));
-                }
-                parts.join(" · ")
-            }
+            NavMode::Hints => hints_hud_status(
+                self.store.matching_count(),
+                self.store.prefix(),
+                self.a11y_loading,
+                self.a11y_note,
+            ),
             NavMode::Grid => match self.grid.stage {
                 GridStage::PickRow => "Row (A S D F G H) · Tab: Hints".to_string(),
                 GridStage::PickCol { row } => format!(
@@ -422,7 +432,7 @@ impl<'a> HintsCanvas<'a> {
         frame.fill(&shadow, p.card.shadow);
 
         let card = rounded_rect(hx, hy, hud_w, hud_h, 12.0);
-        frame.fill(&card, with_alpha(p.card.bg, 0.96));
+        frame.fill(&card, p.card.bg);
         frame.stroke(&card, Stroke::default().with_color(p.card.edge).with_width(1.0));
 
         // Mode pill inside HUD left
@@ -453,5 +463,35 @@ impl<'a> HintsCanvas<'a> {
             align_y: Vertical::Center,
             ..Text::default()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pill_colors_preserve_settings_palette_alpha_without_overrides() {
+        let accent = Color::from_rgb8(0x3B, 0x82, 0xF6);
+        let glass = Palette::new_with_blur(true, accent, 0.72, true);
+        let (focused_bg, _, _, _) = hint_pill_colors(glass, false, true, TargetSource::A11y);
+        let (bg_win_bg, _, _, _) = hint_pill_colors(glass, false, false, TargetSource::A11y);
+        assert_eq!(focused_bg.a, glass.card.bg.a);
+        assert_eq!(bg_win_bg.a, glass.pill.a);
+
+        let opaque = Palette::new_with_blur(true, accent, 0.72, false);
+        let (opaque_focused, _, _, _) = hint_pill_colors(opaque, false, true, TargetSource::A11y);
+        let (opaque_bg, _, _, _) = hint_pill_colors(opaque, false, false, TargetSource::A11y);
+        assert_eq!(opaque_focused.a, 1.0);
+        assert_eq!(opaque_bg.a, 1.0);
+    }
+
+    #[test]
+    fn hud_status_never_contains_debug_timing_metrics() {
+        let s = hints_hud_status(38, Some('a'), false, None);
+        assert_eq!(s, "38 targets · prefix 'A'");
+        assert!(!s.contains("ms"));
+        assert!(!s.contains("a11y"));
+        assert!(!s.contains("open"));
     }
 }

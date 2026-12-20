@@ -94,7 +94,6 @@ struct LumeHintsApp {
     overlay: Option<window::Id>,
     overlay_drawn: bool,
     opened_at: Option<Instant>,
-    open_ms: Option<u64>,
     mode: NavMode,
     active_output: String,
     monitor_bounds: Rect,
@@ -105,7 +104,6 @@ struct LumeHintsApp {
     drag_origin: Option<(f64, f64)>,
     session_id: u64,
     a11y_loading: bool,
-    a11y_ms: Option<u64>,
     a11y_note: Option<String>,
     /// Whether `lume-hints` should toggle `org.a11y.Status.IsEnabled` on demand (`--a11y-ondemand`)
     /// instead of relying on session-wide accessibility.
@@ -285,7 +283,6 @@ impl Application for LumeHintsApp {
             overlay: None,
             overlay_drawn: false,
             opened_at: None,
-            open_ms: None,
             mode: NavMode::Hints,
             active_output: String::new(),
             monitor_bounds: default_bounds,
@@ -296,7 +293,6 @@ impl Application for LumeHintsApp {
             drag_origin: None,
             session_id: 0,
             a11y_loading: false,
-            a11y_ms: None,
             a11y_note: None,
             a11y_on_demand,
             a11y_rx_tx: req_tx,
@@ -422,17 +418,16 @@ impl Application for LumeHintsApp {
             Message::OverlayDrawn(id) => {
                 if self.overlay == Some(id) && !self.overlay_drawn {
                     self.overlay_drawn = true;
-                    if let Some(t0) = self.opened_at {
+                    if let Some(t0) = self.opened_at
+                        && env::var_os("LUME_HINTS_STATS").is_some()
+                    {
                         let ms = t0.elapsed().as_millis() as u64;
-                        self.open_ms = Some(ms);
-                        if env::var_os("LUME_HINTS_STATS").is_some() {
-                            eprintln!(
-                                "[lume-hints] drawn mode={:?} open_ms={} initial_targets={}",
-                                self.mode,
-                                ms,
-                                self.store.len()
-                            );
-                        }
+                        eprintln!(
+                            "[lume-hints] drawn mode={:?} open_ms={} initial_targets={}",
+                            self.mode,
+                            ms,
+                            self.store.len()
+                        );
                     }
                 }
                 Task::none()
@@ -496,7 +491,6 @@ impl Application for LumeHintsApp {
             } => {
                 if session_id == self.session_id {
                     self.a11y_loading = false;
-                    self.a11y_ms = Some(elapsed_ms);
                     if env::var_os("LUME_HINTS_STATS").is_some() {
                         eprintln!(
                             "[lume-hints] a11y_done elapsed_ms={} total_targets={}",
@@ -537,8 +531,6 @@ impl Application for LumeHintsApp {
             pending_action: pending_action_from_modifiers(self.modifiers),
             a11y_loading: self.a11y_loading,
             a11y_note: self.a11y_note.as_deref(),
-            open_ms: self.open_ms,
-            a11y_ms: self.a11y_ms,
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -619,14 +611,12 @@ impl LumeHintsApp {
         let teardown_old = self.overlay.take().map(destroy_layer_surface).unwrap_or_else(Task::none);
 
         self.opened_at = Some(Instant::now());
-        self.open_ms = None;
         self.overlay_drawn = false;
         self.mode = mode;
         self.drag_mode = false;
         self.drag_origin = None;
         self.modifiers = Modifiers::empty();
         self.store.clear();
-        self.a11y_ms = None;
         self.a11y_note = None;
 
         // Snapshot compositor geometry & SSD titlebar targets synchronously (<1 ms over Unix sock).
