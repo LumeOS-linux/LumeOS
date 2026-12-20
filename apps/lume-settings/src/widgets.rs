@@ -326,26 +326,36 @@ pub fn slider<'a, M: Clone + 'static>(
     if let Some(release) = on_release {
         input = input.on_release(release);
     }
-    cosmic::iced::widget::Stack::with_children(vec![Element::new(face), input.into()]).width(Length::Fill).height(18).into()
+    // Wrap `input` directly instead of a `Stack` so `SliderFace` paints in the
+    // current layer without `iced::widget::slider` emitting 3 transparent quads
+    // on a separate layer.
+    Element::new(SliderWidget { input: input.into(), face })
 }
 
-/// The slider as it shows: the track and its shade, the fill, the knob's
-/// shadow and the knob.
-struct SliderFace {
-    t: f32,
-    fill: Color,
-    track: Color,
-    dark: bool,
-    disabled: bool,
+struct SliderWidget<'a, M> {
+    input: Element<'a, M>,
+    face: SliderFace,
 }
 
-impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderFace {
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderWidget<'a, M> {
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fixed(18.0))
     }
 
-    fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(18.0), Size::ZERO))
+    fn size_hint(&self) -> Size<Length> {
+        self.input.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.input)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.input));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.input.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
     }
 
     fn draw(
@@ -358,10 +368,71 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderFace {
         _cursor: cosmic::iced::mouse::Cursor,
         _viewport: &Rectangle,
     ) {
+        self.face.draw_in(renderer, layout.bounds());
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.input.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.input.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        self.input.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.input.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// The slider as it shows: the track and its shade, the fill, the knob's
+/// shadow and the knob.
+struct SliderFace {
+    t: f32,
+    fill: Color,
+    track: Color,
+    dark: bool,
+    disabled: bool,
+}
+
+impl SliderFace {
+    fn draw_in(&self, renderer: &mut cosmic::Renderer, b: Rectangle) {
         use cosmic::iced::Radians;
         use cosmic::iced::gradient::Linear;
         use renderer::Renderer as _;
-        let b = layout.bounds();
         let black = |a: f32| Color::from_rgba(0.0, 0.0, 0.0, a);
         let down = |stops: [(f32, Color); 3]| {
             let l = stops.into_iter().fold(Linear::new(Radians(std::f32::consts::PI)), |l, (at, c)| l.add_stop(at, c));
@@ -397,6 +468,29 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderFace {
     }
 }
 
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderFace {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fixed(18.0))
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(18.0), Size::ZERO))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: cosmic::iced::mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        self.draw_in(renderer, layout.bounds());
+    }
+}
+
 /// The Settings stepper (SettingsStepper.qml): value with round − and +.
 #[allow(dead_code)] // for the pages still being ported
 pub fn stepper<'a, M: Clone + 'static>(
@@ -423,33 +517,62 @@ pub fn value_row<'a, M: 'a>(label: impl Into<Cow<'a, str>> + 'a, value: impl Int
     .into()
 }
 
-fn button_style(bg: Color, fg: Color, radius: f32) -> widget::button::Style {
-    let mut s = widget::button::Style::new();
-    s.background = Some(Background::Color(bg));
-    s.border_radius = radius.into();
-    s.text_color = Some(fg);
-    s.icon_color = Some(fg);
-    s
+/// Zero-layer button backed by `cosmic::iced::widget::button` (draws background,
+/// border and shadow in a single quad in the current layer, unlike libcosmic's
+/// `button::custom` which opens an unmergeable per-button layer for its border).
+pub fn flat_button<'a, M: Clone + 'a>(
+    content: impl Into<Element<'a, M>>,
+) -> cosmic::iced::widget::Button<'a, M, cosmic::Theme, cosmic::Renderer> {
+    cosmic::iced::widget::button(content).padding(0)
+}
+
+pub fn flat_button_style(
+    background: Option<Color>,
+    text_color: Color,
+    border: Border,
+    shadow: cosmic::iced::Shadow,
+) -> cosmic::iced::widget::button::Style {
+    cosmic::iced::widget::button::Style {
+        background: background.map(Background::Color),
+        text_color,
+        icon_color: Some(text_color),
+        border,
+        shadow,
+        snap: true,
+        ..Default::default()
+    }
+}
+
+pub fn flat_button_class(
+    f: impl Fn(cosmic::iced::widget::button::Status) -> cosmic::iced::widget::button::Style + 'static,
+) -> cosmic::theme::iced::Button {
+    cosmic::theme::iced::Button::Custom(Box::new(move |_, status| f(status)))
+}
+
+fn flat_fill_style(bg: Color, fg: Color, radius: f32) -> cosmic::iced::widget::button::Style {
+    flat_button_style(
+        Some(bg),
+        fg,
+        Border { radius: radius.into(), ..Default::default() },
+        cosmic::iced::Shadow::default(),
+    )
 }
 
 /// A neutral borderless macOS Tahoe grey button on settings surfaces.
-pub fn button_class(look: &Look, radius: f32) -> cosmic::style::Button {
+pub fn button_class(look: &Look, radius: f32) -> cosmic::theme::iced::Button {
+    use cosmic::iced::widget::button::Status;
     let (rest, hover, pressed, fg) = (look.control_bg, look.control_hover, look.control_pressed, look.fg);
-    cosmic::style::Button::Custom {
-        active: Box::new(move |_, _| button_style(rest, fg, radius)),
-        disabled: Box::new(move |_| {
-            let mut s = button_style(rest, fg, radius);
-            s.text_color = Some(Color { a: 0.4, ..fg });
-            s
-        }),
-        hovered: Box::new(move |_, _| button_style(hover, fg, radius)),
-        pressed: Box::new(move |_, _| button_style(pressed, fg, radius)),
-    }
+    flat_button_class(move |status| match status {
+        Status::Active => flat_fill_style(rest, fg, radius),
+        Status::Hovered => flat_fill_style(hover, fg, radius),
+        Status::Pressed => flat_fill_style(pressed, fg, radius),
+        Status::Disabled => flat_fill_style(rest, Color { a: 0.4, ..fg }, radius),
+    })
 }
 
 /// A compact borderless neutral grey button (Expand preview, Change…, Forget, Apply…).
 pub fn small_button<'a, M: Clone + 'static>(label: &'a str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
-    widget::button::custom(
+    flat_button(
         widget::container(text::<M>(label, FONT_CTL, look.fg, Weight::Medium).wrapping(Wrapping::None))
             .height(ROW_CTL_H)
             .align_y(Vertical::Center),
@@ -478,17 +601,18 @@ pub fn page_spaced<'a, M: 'a>(blocks: Vec<Element<'a, M>>, spacing: f32) -> Elem
 /// A filled TextButton across the page (Copy system info): 34 px, the
 /// accent with its lighter outline, an 11 px label and a 12 px glyph after.
 pub fn wide_accent_button<'a, M: Clone + 'static>(label: &'a str, glyph: &str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+    use cosmic::iced::widget::button::Status;
     let accent = look.accent;
     let hover = crate::look::mix(Color::WHITE, accent, 0.06);
     let pressed = crate::look::mix(Color::BLACK, accent, 0.11);
+    let edge = crate::look::mix(Color::WHITE, accent, 0.4);
     let style = move |bg: Color| {
-        let mut s = widget::button::Style::new();
-        s.background = Some(Background::Color(bg));
-        s.border_radius = RADIUS_CTL.into();
-        s.border_width = 0.5;
-        s.border_color = crate::look::mix(Color::WHITE, accent, 0.4);
-        s.text_color = Some(Color::WHITE);
-        s
+        flat_button_style(
+            Some(bg),
+            Color::WHITE,
+            Border { radius: RADIUS_CTL.into(), width: 0.5, color: edge },
+            cosmic::iced::Shadow::default(),
+        )
     };
     let content = widget::row::with_children(vec![
         text::<M>(label, 11.0, Color::WHITE, Weight::Semibold).into(),
@@ -496,49 +620,43 @@ pub fn wide_accent_button<'a, M: Clone + 'static>(label: &'a str, glyph: &str, o
     ])
     .spacing(4)
     .align_y(Alignment::Center);
-    widget::button::custom(widget::container(content).center(Length::Fill))
+    flat_button(widget::container(content).center(Length::Fill))
         .width(Length::Fill)
         .height(34)
-        .padding(0)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(accent)),
-            disabled: Box::new(move |_| style(accent)),
-            hovered: Box::new(move |_, _| style(hover)),
-            pressed: Box::new(move |_, _| style(pressed)),
-        })
+        .class(flat_button_class(move |status| match status {
+            Status::Active | Status::Disabled => style(accent),
+            Status::Hovered => style(hover),
+            Status::Pressed => style(pressed),
+        }))
         .on_press_maybe(on_press)
         .into()
 }
 
 /// The accent button (Apply, Keep): white label on the accent.
 pub fn accent_button<'a, M: Clone + 'static>(label_text: &'a str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+    use cosmic::iced::widget::button::Status;
     let accent = look.accent;
     let hover = crate::look::mix(Color::WHITE, accent, 0.08);
     let pressed = crate::look::mix(Color::BLACK, accent, 0.12);
     let style = move |bg: Color, a: f32| {
-        let mut s = widget::button::Style::new();
-        s.background = Some(Background::Color(Color { a, ..bg }));
-        s.border_radius = RADIUS_CTL.into();
-        s.text_color = Some(Color { a, ..Color::WHITE });
-        s
+        flat_fill_style(Color { a, ..bg }, Color { a, ..Color::WHITE }, RADIUS_CTL)
     };
     let fg = if on_press.is_some() { Color::WHITE } else { Color { a: 0.5, ..Color::WHITE } };
-    widget::button::custom(
+    flat_button(
         widget::container(text::<M>(label_text, FONT_CTL, fg, Weight::Semibold).wrapping(Wrapping::None))
             .height(ROW_CTL_H)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center)
             .padding([0.0, BUTTON_PAD_X]),
     )
-    .padding(0)
-    .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(accent, 1.0)),
-            disabled: Box::new(move |_| style(accent, 0.5)),
-            hovered: Box::new(move |_, _| style(hover, 1.0)),
-            pressed: Box::new(move |_, _| style(pressed, 1.0)),
-        })
-        .on_press_maybe(on_press)
-        .into()
+    .class(flat_button_class(move |status| match status {
+        Status::Active => style(accent, 1.0),
+        Status::Disabled => style(accent, 0.5),
+        Status::Hovered => style(hover, 1.0),
+        Status::Pressed => style(pressed, 1.0),
+    }))
+    .on_press_maybe(on_press)
+    .into()
 }
 
 /// The Tahoe pop-up, closed: no frame, the current option and, 6 after it,
@@ -825,22 +943,18 @@ pub fn card_pad<'a, M: 'a>(content: impl Into<Element<'a, M>>, pad: f32, look: &
 /// for the first, the row divider ON its top edge, 12 px in from both
 /// sides: the rows touch, as in the QML Repeaters.
 pub fn list_row<'a, M: 'a>(content: Element<'a, M>, height: f32, first: bool, look: &Look) -> Element<'a, M> {
-    let body = widget::container(content).height(height).center_y(height).width(Length::Fill);
+    let body: Element<'a, M> = widget::container(content).height(height).center_y(height).width(Length::Fill).into();
     if first {
-        return body.into();
+        return body;
     }
-    cosmic::iced::widget::Stack::new()
-        .push(body)
-        .push(widget::container(fill(look.row_divider, Length::Fill, 1)).padding([0, 12]).width(Length::Fill))
-        .into()
+    top_divider(body, 12.0, 12.0, look.row_divider)
 }
 
 /// A compact fixed-size neutral grey control button (Disconnect 96 × 24, Forget 70 × 24).
 pub fn sized_button<'a, M: Clone + 'static>(label_text: &'a str, w: f32, h: f32, on_press: Option<M>, look: &Look) -> Element<'a, M> {
-    widget::button::custom(widget::container(text::<M>(label_text, 12.0, look.fg, Weight::Normal)).center(Length::Fill))
+    flat_button(widget::container(text::<M>(label_text, 12.0, look.fg, Weight::Normal)).center(Length::Fill))
         .width(w)
         .height(h)
-        .padding(0)
         .class(button_class(look, RADIUS_CTL))
         .on_press_maybe(on_press)
         .into()
@@ -883,11 +997,11 @@ pub fn card_ruled<'a, M: 'a>(rows: Vec<Element<'a, M>>, pad: f32, spacing: f32, 
 /// A list row like `list_row` whose divider runs the whole content width
 /// (Network's lists, inside 14 px cards).
 pub fn list_row_full<'a, M: 'a>(content: Element<'a, M>, height: f32, first: bool, look: &Look) -> Element<'a, M> {
-    let body = widget::container(content).height(height).center_y(height).width(Length::Fill);
+    let body: Element<'a, M> = widget::container(content).height(height).center_y(height).width(Length::Fill).into();
     if first {
-        return body.into();
+        return body;
     }
-    cosmic::iced::widget::Stack::new().push(body).push(fill(look.row_divider, Length::Fill, 1)).into()
+    top_divider(body, 0.0, 0.0, look.row_divider)
 }
 
 /// TextButton with `settingsStyle`: 24 px (19 `compact`), a demibold 11 px
@@ -1002,21 +1116,19 @@ impl<'a> TextButton<'a> {
             content = content.push(crate::icons::glyph(name, icon, fg));
         }
         let radius = self.radius.unwrap_or(RADIUS_ROW_CTL);
-        let style = move |bg: Color| button_style(bg, fg, radius);
-        let button = widget::button::custom(
+        let style = move |bg: Color| flat_fill_style(bg, fg, radius);
+        let button = flat_button(
             widget::container(content)
                 .height(height)
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center)
                 .padding([0.0, pad]),
         )
-        .padding(0)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(rest)),
-            disabled: Box::new(move |_| style(rest)),
-            hovered: Box::new(move |_, _| style(hover)),
-            pressed: Box::new(move |_, _| style(pressed)),
-        })
+        .class(flat_button_class(move |status| match status {
+            cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => style(rest),
+            cosmic::iced::widget::button::Status::Hovered => style(hover),
+            cosmic::iced::widget::button::Status::Pressed => style(pressed),
+        }))
         .on_press_maybe(on_press);
         button.into()
     }
@@ -1089,33 +1201,33 @@ pub fn segmented_control<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
             }
 
             let mk_btn = move |bg: Option<Color>, text_fg: Color| {
-                let mut s = widget::button::Style::new();
-                s.background = bg.map(Background::Color);
-                s.border_radius = RADIUS_SEGMENT_PILL.into();
-                s.text_color = Some(text_fg);
-                s.icon_color = Some(text_fg);
-                s
+                flat_button_style(
+                    bg,
+                    text_fg,
+                    Border { radius: RADIUS_SEGMENT_PILL.into(), ..Default::default() },
+                    cosmic::iced::Shadow::default(),
+                )
             };
-            let mut btn = widget::button::custom(inner)
-                .padding(0)
-                .class(cosmic::style::Button::Custom {
-                    active: Box::new(move |_, _| mk_btn(None, fg)),
-                    disabled: Box::new(move |_| mk_btn(None, fg)),
-                    hovered: Box::new(move |_, _| {
+            let mut btn = flat_button(inner)
+                .class(flat_button_class(move |status| match status {
+                    cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
+                        mk_btn(None, fg)
+                    }
+                    cosmic::iced::widget::button::Status::Hovered => {
                         if is_active {
                             mk_btn(None, fg_active)
                         } else {
                             mk_btn(Some(hover_bg), fg_active)
                         }
-                    }),
-                    pressed: Box::new(move |_, _| {
+                    }
+                    cosmic::iced::widget::button::Status::Pressed => {
                         if is_active {
                             mk_btn(None, fg_active)
                         } else {
                             mk_btn(Some(pressed_bg), fg_active)
                         }
-                    }),
-                })
+                    }
+                }))
                 .on_press(on_select(val));
             if full_width {
                 btn = btn.width(Length::FillPortion(1));
@@ -1212,17 +1324,26 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
         .align_y(Alignment::Center);
     if let (Some(clear), false) = (on_clear, value.is_empty()) {
         let hover = look.control_hover;
-        let round = move |bg: Color| button_style(bg, Color::TRANSPARENT, 9.0);
-        let button = widget::button::custom(crate::icons::glyph("xmark", 12.0, look.fg_subtle))
+        let round = move |bg: Option<Color>| {
+            flat_button_style(
+                bg,
+                Color::TRANSPARENT,
+                Border { radius: 9.0.into(), ..Default::default() },
+                cosmic::iced::Shadow::default(),
+            )
+        };
+        let button = flat_button(crate::icons::glyph("xmark", 12.0, look.fg_subtle))
             .width(18)
             .height(18)
             .padding(3)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| round(Color::TRANSPARENT)),
-                disabled: Box::new(move |_| round(Color::TRANSPARENT)),
-                hovered: Box::new(move |_, _| round(hover)),
-                pressed: Box::new(move |_, _| round(hover)),
-            })
+            .class(flat_button_class(move |status| match status {
+                cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
+                    round(None)
+                }
+                cosmic::iced::widget::button::Status::Hovered | cosmic::iced::widget::button::Status::Pressed => {
+                    round(Some(hover))
+                }
+            }))
             .on_press(clear);
         row = row.push(button);
     }
@@ -1545,18 +1666,14 @@ fn squircle_svg(top_rgb: u32, bot_rgb: u32, active: bool, dark_rim: bool) -> wid
     handle
 }
 
-/// Renders `content` centered on a true One UI superellipse squircle gradient plate.
+/// Renders `content` centered on a true One UI superellipse squircle gradient plate
+/// in the current layer (no `Stack`).
 pub fn squircle_gradient<'a, M: 'a>(top_rgb: u32, bot_rgb: u32, size: f32, content: Element<'a, M>) -> Element<'a, M> {
-    let plate = widget::svg(squircle_svg(top_rgb, bot_rgb, false, false))
-        .width(size)
-        .height(size);
-    cosmic::iced::widget::Stack::with_children(vec![
-        plate.into(),
-        widget::container(content).center(size).into(),
-    ])
-    .width(size)
-    .height(size)
-    .into()
+    Element::new(SvgPlate {
+        plate: squircle_svg(top_rgb, bot_rgb, false, false),
+        size,
+        content: widget::container(content).center(size).into(),
+    })
 }
 
 /// A LumeOS One UI squircle sidebar/page icon tile (`22x22` in sidebar, `26x26`
@@ -1580,20 +1697,126 @@ pub fn tile_state<'a, M: 'a>(info: &crate::sections::Info, size: f32, _radius: f
             .class(cosmic::theme::Svg::custom(|_| cosmic::iced::widget::svg::Style { color: Some(Color::WHITE) }))
             .into(),
     };
-    let plate = widget::svg(squircle_svg(top_rgb, info.tint, active, dark && !active))
-        .width(size)
-        .height(size);
-    cosmic::iced::widget::Stack::with_children(vec![
-        plate.into(),
-        widget::container(glyph).center(size).into(),
-    ])
-    .width(size)
-    .height(size)
-    .into()
+    Element::new(SvgPlate {
+        plate: squircle_svg(top_rgb, info.tint, active, dark && !active),
+        size,
+        content: widget::container(glyph).center(size).into(),
+    })
+}
+
+/// Draws a square SVG plate beneath `content` in the same GPU layer (SVG sits
+/// in the `images` sublayer ahead of text and in submission order ahead of any
+/// inner SVG icon).
+struct SvgPlate<'a, M> {
+    plate: widget::svg::Handle,
+    size: f32,
+    content: Element<'a, M>,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for SvgPlate<'a, M> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let fixed = layout::Limits::new(Size::ZERO, Size::new(self.size, self.size));
+        let bounds = limits.resolve(Length::Fixed(self.size), Length::Fixed(self.size), Size::ZERO);
+        let child = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, &fixed);
+        layout::Node::with_children(bounds, vec![child])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::advanced::svg::{Renderer as _, Svg};
+        let bounds = layout.bounds();
+        if bounds.intersects(viewport) {
+            renderer.draw_svg(
+                Svg {
+                    handle: self.plate.clone(),
+                    color: None,
+                    rotation: cosmic::iced::Radians(0.0),
+                    opacity: 1.0,
+                    border_radius: [0.0; 4],
+                    snap: true,
+                },
+                bounds,
+                bounds,
+            );
+            let child_layout = layout.children().next().unwrap();
+            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child_layout, cursor, viewport);
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        let child_layout = layout.children().next().unwrap();
+        self.content.as_widget_mut().operate(&mut tree.children[0], child_layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let child_layout = layout.children().next().unwrap();
+        self.content.as_widget_mut().update(&mut tree.children[0], event, child_layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        let child_layout = layout.children().next().unwrap();
+        self.content.as_widget().mouse_interaction(&tree.children[0], child_layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        let child_layout = layout.children().next().unwrap();
+        self.content.as_widget_mut().overlay(&mut tree.children[0], child_layout, renderer, viewport, translation)
+    }
 }
 
 /// LumeOS circular icon button style (full pill radius + subtle 1 px glass edge).
-pub fn round_button_class(look: &Look, radius: f32) -> cosmic::style::Button {
+pub fn round_button_class(look: &Look, radius: f32) -> cosmic::theme::iced::Button {
+    use cosmic::iced::widget::button::Status;
     let (bg, hover, pressed, edge, fg) = (
         look.control_bg,
         look.control_hover,
@@ -1602,21 +1825,18 @@ pub fn round_button_class(look: &Look, radius: f32) -> cosmic::style::Button {
         look.fg,
     );
     let make = move |fill: Color, border_color: Color| {
-        let mut s = widget::button::Style::new();
-        s.background = Some(Background::Color(fill));
-        s.border_radius = radius.into();
-        s.border_width = 1.0;
-        s.border_color = border_color;
-        s.text_color = Some(fg);
-        s.icon_color = Some(fg);
-        s
+        flat_button_style(
+            Some(fill),
+            fg,
+            Border { radius: radius.into(), width: 1.0, color: border_color },
+            cosmic::iced::Shadow::default(),
+        )
     };
-    cosmic::style::Button::Custom {
-        active: Box::new(move |_, _| make(bg, edge)),
-        disabled: Box::new(move |_| make(bg, edge)),
-        hovered: Box::new(move |_, _| make(hover, edge)),
-        pressed: Box::new(move |_, _| make(pressed, edge)),
-    }
+    flat_button_class(move |status| match status {
+        Status::Active | Status::Disabled => make(bg, edge),
+        Status::Hovered => make(hover, edge),
+        Status::Pressed => make(pressed, edge),
+    })
 }
 
 /// Animated 8-spoke macOS/LumeOS activity spinner (advance `step` every ~85 ms).
@@ -1947,5 +2167,497 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for EdgeFadeScroll<'a, M>
         translation: cosmic::iced::Vector,
     ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
         self.inner.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// Draws a 1 px hairline along the top edge of `content` (inset by `left`/`right`)
+/// in the same GPU layer, replacing a per-row `Stack`.
+pub fn top_divider<'a, M: 'a>(content: Element<'a, M>, left: f32, right: f32, color: Color) -> Element<'a, M> {
+    Element::new(TopDivider { content, left, right, color })
+}
+
+struct TopDivider<'a, M> {
+    content: Element<'a, M>,
+    left: f32,
+    right: f32,
+    color: Color,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopDivider<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        let b = layout.bounds();
+        let w = (b.width - self.left - self.right).max(0.0);
+        if w > 0.0 && b.intersects(viewport) {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle { x: b.x + self.left, y: b.y, width: w, height: 1.0 },
+                    ..Default::default()
+                },
+                Background::Color(self.color),
+            );
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// Paints the 84 px smooth cubic top-fade backdrop directly beneath `header`
+/// in the same layer while keeping `header`'s exact 54 px layout/hit bounds
+/// so clicks in the lower fade tail pass through to the scrolled body.
+pub fn top_fade_header<'a, M: 'a>(header: Element<'a, M>, bg: Color, fade_height: f32) -> Element<'a, M> {
+    Element::new(TopFadeHeader { header, bg, fade_height })
+}
+
+struct TopFadeHeader<'a, M> {
+    header: Element<'a, M>,
+    bg: Color,
+    fade_height: f32,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopFadeHeader<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.header.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.header.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.header)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.header));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.header.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+        use cosmic::iced::gradient::Linear;
+        use cosmic::iced::{Gradient, Radians};
+
+        let b = layout.bounds();
+        let bg = self.bg;
+        let at = |a: f32| Color { a: bg.a * a, ..bg };
+        let grad = Gradient::Linear(
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.00, at(1.00))
+                .add_stop(0.42, at(0.96))
+                .add_stop(0.52, at(0.93))
+                .add_stop(0.61, at(0.74))
+                .add_stop(0.71, at(0.50))
+                .add_stop(0.81, at(0.26))
+                .add_stop(0.90, at(0.07))
+                .add_stop(1.00, at(0.00)),
+        );
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle { height: self.fade_height, ..b },
+                ..Default::default()
+            },
+            Background::Gradient(grad),
+        );
+        self.header.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.header.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.header.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        self.header.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.header.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// Draws a purely decorative `overlay` over `base` in the same GPU layer
+/// without a `Stack` (events, focus, and sizing follow `base`).
+pub fn decorative_overlay<'a, M: 'a>(base: Element<'a, M>, overlay: Element<'a, M>) -> Element<'a, M> {
+    Element::new(DecorativeOverlay { children: [base, overlay] })
+}
+
+struct DecorativeOverlay<'a, M> {
+    children: [Element<'a, M>; 2],
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for DecorativeOverlay<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.children[0].as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.children[0].as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.children[0]), Tree::new(&self.children[1])]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut self.children);
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let base = self.children[0].as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        let size = base.size();
+        let over_limits = layout::Limits::new(Size::ZERO, size);
+        let over = self.children[1].as_widget_mut().layout(&mut tree.children[1], renderer, &over_limits);
+        layout::Node::with_children(size, vec![base, over])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let mut kids = layout.children();
+        let base_layout = kids.next().unwrap();
+        let over_layout = kids.next().unwrap();
+        self.children[0].as_widget().draw(&tree.children[0], renderer, theme, style, base_layout, cursor, viewport);
+        self.children[1].as_widget().draw(&tree.children[1], renderer, theme, style, over_layout, cursor, viewport);
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        let base_layout = layout.children().next().unwrap();
+        self.children[0].as_widget_mut().operate(&mut tree.children[0], base_layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let base_layout = layout.children().next().unwrap();
+        self.children[0].as_widget_mut().update(&mut tree.children[0], event, base_layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        let base_layout = layout.children().next().unwrap();
+        self.children[0].as_widget().mouse_interaction(&tree.children[0], base_layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        let base_layout = layout.children().next().unwrap();
+        self.children[0].as_widget_mut().overlay(&mut tree.children[0], base_layout, renderer, viewport, translation)
+    }
+}
+
+/// Thumbnail wrapper (Wallpapers) that paints an active/hover ring and optional
+/// corner badges in a single overlay layer ONLY when visible — unselected,
+/// unhovered tiles without badges push 0 extra layers and emit 0 hover messages.
+pub fn tile_overlay<'a, M: 'a>(
+    base: Element<'a, M>,
+    badges: Option<Element<'a, M>>,
+    radius: f32,
+    active_ring: Option<(f32, Color)>,
+    hover_ring: (f32, Color),
+) -> Element<'a, M> {
+    let mut children = Vec::with_capacity(if badges.is_some() { 2 } else { 1 });
+    children.push(base);
+    if let Some(b) = badges {
+        children.push(b);
+    }
+    Element::new(TileOverlay { children, radius, active_ring, hover_ring })
+}
+
+struct TileOverlay<'a, M> {
+    children: Vec<Element<'a, M>>,
+    radius: f32,
+    active_ring: Option<(f32, Color)>,
+    hover_ring: (f32, Color),
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TileOverlay<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.children[0].as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.children[0].as_widget().size_hint()
+    }
+
+    fn tag(&self) -> cosmic::iced::advanced::widget::tree::Tag {
+        cosmic::iced::advanced::widget::tree::Tag::of::<HoverState>()
+    }
+
+    fn state(&self) -> cosmic::iced::advanced::widget::tree::State {
+        cosmic::iced::advanced::widget::tree::State::new(HoverState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut self.children);
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let base = self.children[0].as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        let size = base.size();
+        let mut nodes = Vec::with_capacity(self.children.len());
+        nodes.push(base);
+        if self.children.len() > 1 {
+            let over_limits = layout::Limits::new(Size::ZERO, size);
+            nodes.push(self.children[1].as_widget_mut().layout(&mut tree.children[1], renderer, &over_limits));
+        }
+        layout::Node::with_children(size, nodes)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+
+        let bounds = layout.bounds();
+        let mut kids = layout.children();
+        let base_layout = kids.next().unwrap();
+        self.children[0].as_widget().draw(&tree.children[0], renderer, theme, style, base_layout, cursor, viewport);
+
+        let ring = self.active_ring.or_else(|| cursor.is_over(bounds).then_some(self.hover_ring));
+        let has_badges = self.children.len() > 1;
+        if ring.is_none() && !has_badges {
+            return;
+        }
+        let Some(visible) = bounds.intersection(viewport) else {
+            return;
+        };
+        let badge_layout = kids.next();
+        renderer.with_layer(visible, |renderer| {
+            if let Some((width, color)) = ring {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: Border { radius: self.radius.into(), width, color },
+                        ..Default::default()
+                    },
+                    Background::Color(Color::TRANSPARENT),
+                );
+            }
+            if let Some(bl) = badge_layout {
+                self.children[1].as_widget().draw(&tree.children[1], renderer, theme, style, bl, cursor, viewport);
+            }
+        });
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        let base_layout = layout.children().next().unwrap();
+        self.children[0].as_widget_mut().operate(&mut tree.children[0], base_layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if self.active_ring.is_none() {
+            let over = cursor.is_over(layout.bounds());
+            let state = tree.state.downcast_mut::<HoverState>();
+            if state.0 != over {
+                state.0 = over;
+                shell.request_redraw();
+            }
+        }
+        let base_layout = layout.children().next().unwrap();
+        self.children[0].as_widget_mut().update(&mut tree.children[0], event, base_layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        let base_layout = layout.children().next().unwrap();
+        self.children[0].as_widget().mouse_interaction(&tree.children[0], base_layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        let base_layout = layout.children().next().unwrap();
+        self.children[0].as_widget_mut().overlay(&mut tree.children[0], base_layout, renderer, viewport, translation)
     }
 }

@@ -502,11 +502,10 @@ fn sidebar_scroll_emits_no_messages_and_draws_edge_fade() {
             total_msgs += fm.len();
         }
     }
-    // Let animation settle.
-    for _ in 0..30 {
-        let (fm, _) = sb.frame(16);
-        total_msgs += fm.len();
-    }
+    // Let FastWheel's exponential glide settle past its real-clock `anim.start`.
+    sb.now = Instant::now() + Duration::from_secs(2);
+    let (fm, _) = sb.frame(16);
+    total_msgs += fm.len();
     assert_eq!(total_msgs, 0, "scrolling to bottom must emit zero messages");
     let bot_quads = sidebar_fade_quads(&mut sb.renderer);
     assert_eq!(bot_quads.len(), 1, "expected only top fade at bottom, got {bot_quads:?}");
@@ -519,4 +518,64 @@ fn sidebar_scroll_emits_no_messages_and_draws_edge_fade() {
     let _ = sb.draw();
     let fit_quads = sidebar_fade_quads(&mut sb.renderer);
     assert!(fit_quads.is_empty(), "expected no fade quads when list fits, got {fit_quads:?}");
+}
+
+#[test]
+fn pages_stay_within_layer_budget_and_constant_with_list_size() {
+    // Shortcuts with all 63 default binds: must not create per-row layers.
+    let mut shortcuts = Bench::new(Section::Shortcuts);
+    let defaults = keybinds::lume_comp_defaults();
+    let _ = shortcuts.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(defaults))));
+    let sc = shortcuts.draw();
+    assert_eq!(sc.raw_slots, sc.merged_visible, "no unmerged/wasted layers on Shortcuts");
+    assert!(sc.merged_visible <= 7, "Shortcuts exceeded layer budget: {}", sc.merged_visible);
+
+    // Taller window showing ~25 rows at once must not grow layer count with visible rows.
+    shortcuts.size = Size::new(1100.0, 1400.0);
+    let sc_tall = shortcuts.draw();
+    assert!(
+        sc_tall.merged_visible <= sc.merged_visible,
+        "Shortcuts layer count must not grow with visible row count: {} > {}",
+        sc_tall.merged_visible,
+        sc.merged_visible
+    );
+
+    // Applications with 60 rows.
+    let mut apps = Bench::new(Section::Applications);
+    let _ = apps.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(sample_apps(60)))));
+    let ap = apps.draw();
+    assert!(ap.merged_visible <= 7, "Applications exceeded layer budget: {}", ap.merged_visible);
+
+    // Wallpapers with 16 tiles: unselected tiles must not create layers, and
+    // hovering a tile must emit zero Messages.
+    let mut wp = Bench::new(Section::Wallpapers);
+    populate_wallpapers(&mut wp, 16);
+    let wp_idle = wp.draw();
+    assert!(wp_idle.merged_visible <= 9, "Wallpapers exceeded layer budget: {}", wp_idle.merged_visible);
+    // Move pointer over tile 1 (next to active tile 0) and verify 0 messages emitted.
+    wp.cursor = mouse::Cursor::Available(Point::new(620.0, 550.0));
+    let (hover_msgs, _) = wp.send(Event::Mouse(mouse::Event::CursorMoved { position: Point::new(620.0, 550.0) }));
+    assert!(hover_msgs.is_empty(), "hovering a wallpaper tile must not rebuild the window");
+
+    // Representative control-heavy pages.
+    for (section, max_layers) in [
+        (Section::Appearance, 7),
+        (Section::Audio, 6),
+        (Section::Displays, 6),
+        (Section::Power, 6),
+        (Section::Motion, 7),
+        (Section::Switcher, 7),
+        (Section::Island, 7),
+        (Section::Wifi, 6),
+        (Section::Bluetooth, 6),
+        (Section::Devices, 7),
+    ] {
+        let mut b = Bench::new(section);
+        let st = b.draw();
+        assert!(
+            st.merged_visible <= max_layers,
+            "{section:?} exceeded layer budget: {} > {max_layers}",
+            st.merged_visible
+        );
+    }
 }

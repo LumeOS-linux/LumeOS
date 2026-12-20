@@ -1169,54 +1169,52 @@ impl Page {
         };
         let sec_fg = look.fg;
         let sec_style = move |bg: Color| {
-            let mut s = widget::button::Style::new();
-            s.background = Some(Background::Color(bg));
-            s.border_radius = 999.0.into();
-            s.border_width = 1.0;
-            s.border_color = sec_border;
-            s.text_color = Some(sec_fg);
-            s
+            crate::widgets::flat_button_style(
+                Some(bg),
+                sec_fg,
+                Border { radius: 999.0.into(), width: 1.0, color: sec_border },
+                cosmic::iced::Shadow::default(),
+            )
         };
-        let revert_btn = widget::button::custom(
+        let revert_btn = crate::widgets::flat_button(
             widget::container(text::<Msg>("Revert", 13.0, look.fg, Weight::Medium))
                 .center_x(Length::Fill)
                 .center_y(30),
         )
         .width(Length::Fill)
-        .padding(0)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| sec_style(sec_bg)),
-            disabled: Box::new(move |_| sec_style(sec_bg)),
-            hovered: Box::new(move |_, _| sec_style(sec_hover)),
-            pressed: Box::new(move |_, _| sec_style(sec_press)),
-        })
+        .class(crate::widgets::flat_button_class(move |status| match status {
+            cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
+                sec_style(sec_bg)
+            }
+            cosmic::iced::widget::button::Status::Hovered => sec_style(sec_hover),
+            cosmic::iced::widget::button::Status::Pressed => sec_style(sec_press),
+        }))
         .on_press(Msg::Revert);
 
         let hover_acc = crate::look::mix(Color::WHITE, accent, 0.10);
         let press_acc = crate::look::mix(Color::BLACK, accent, 0.12);
         let acc_rim = Color::from_rgba(1.0, 1.0, 1.0, 0.18);
         let acc_style = move |bg: Color| {
-            let mut s = widget::button::Style::new();
-            s.background = Some(Background::Color(bg));
-            s.border_radius = 999.0.into();
-            s.border_width = 0.5;
-            s.border_color = acc_rim;
-            s.text_color = Some(Color::WHITE);
-            s
+            crate::widgets::flat_button_style(
+                Some(bg),
+                Color::WHITE,
+                Border { radius: 999.0.into(), width: 0.5, color: acc_rim },
+                cosmic::iced::Shadow::default(),
+            )
         };
-        let keep_btn = widget::button::custom(
+        let keep_btn = crate::widgets::flat_button(
             widget::container(text::<Msg>("Keep Changes", 13.0, Color::WHITE, Weight::Semibold))
                 .center_x(Length::Fill)
                 .center_y(30),
         )
         .width(Length::Fill)
-        .padding(0)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| acc_style(accent)),
-            disabled: Box::new(move |_| acc_style(accent)),
-            hovered: Box::new(move |_, _| acc_style(hover_acc)),
-            pressed: Box::new(move |_, _| acc_style(press_acc)),
-        })
+        .class(crate::widgets::flat_button_class(move |status| match status {
+            cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
+                acc_style(accent)
+            }
+            cosmic::iced::widget::button::Status::Hovered => acc_style(hover_acc),
+            cosmic::iced::widget::button::Status::Pressed => acc_style(press_acc),
+        }))
         .on_press(Msg::Keep);
 
         let buttons = widget::row::with_children(vec![revert_btn.into(), keep_btn.into()])
@@ -1543,20 +1541,19 @@ impl Page {
             let edge_c = if active { Color::TRANSPARENT } else { look.card_edge };
 
             let mk = move |fill_c: Color, border_c: Color| {
-                let mut s = widget::button::Style::new();
-                s.background = Some(Background::Color(fill_c));
-                s.border_radius = 9.0.into();
-                s.border_width = 1.0;
-                s.border_color = border_c;
-                s.text_color = Some(fg_c);
-                s
+                crate::widgets::flat_button_style(
+                    Some(fill_c),
+                    fg_c,
+                    Border { radius: 9.0.into(), width: 1.0, color: border_c },
+                    cosmic::iced::Shadow::default(),
+                )
             };
             let on_press = if dock_cfg.split_edge {
                 Some(Msg::DockEdgePreset(preset))
             } else {
                 None
             };
-            widget::button::custom(
+            crate::widgets::flat_button(
                 container(
                     text::<Msg>(
                         preset.label(),
@@ -1577,13 +1574,14 @@ impl Page {
                 .align_y(Vertical::Center),
             )
             .width(Length::FillPortion(1))
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| mk(bg, edge_c)),
-                disabled: Box::new(move |_| mk(bg, edge_c)),
-                hovered: Box::new(move |_, _| mk(hover_bg, accent)),
-                pressed: Box::new(move |_, _| mk(hover_bg, accent)),
-            })
+            .class(crate::widgets::flat_button_class(move |status| match status {
+                cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
+                    mk(bg, edge_c)
+                }
+                cosmic::iced::widget::button::Status::Hovered | cosmic::iced::widget::button::Status::Pressed => {
+                    mk(hover_bg, accent)
+                }
+            }))
             .on_press_maybe(on_press)
             .into()
         };

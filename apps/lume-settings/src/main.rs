@@ -678,9 +678,10 @@ impl App {
             .align_y(Alignment::Center);
         if !self.query.is_empty() {
             row = row.push(
-                widget::button::custom(symbol(sym::XMARK_CIRCLE_FILL, 13.0, Weight::Normal).class(cosmic::style::Text::Color(subtle)))
-                    .padding(0)
-                    .class(cosmic::style::Button::Text)
+                widgets::flat_button(symbol(sym::XMARK_CIRCLE_FILL, 13.0, Weight::Normal).class(cosmic::style::Text::Color(subtle)))
+                    .class(widgets::flat_button_class(move |_| {
+                        widgets::flat_button_style(None, subtle, Border::default(), iced::Shadow::default())
+                    }))
                     .on_press(Message::Query(String::new())),
             );
         }
@@ -854,30 +855,10 @@ impl App {
         let header: Element<'_, Message> = widget::mouse_area(strip).on_press(Message::Drag).into();
 
         // Tahoe 84 px smooth cubic top fade (no divider line, no solid bar):
-        // scrolled cards pass underneath the floating header and melt seamlessly into `content_bg`.
+        // painted beneath `header` in the same layer so scrolled cards melt
+        // seamlessly into `content_bg` without an extra GPU layer.
         const TOP_FADE_H: f32 = 84.0;
-        let top_fade = widget::container(widget::Space::new())
-            .width(Length::Fill)
-            .height(TOP_FADE_H)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                let bg = look.content_bg;
-                let at = |a: f32| Color { a: bg.a * a, ..bg };
-                let grad = iced::Gradient::Linear(
-                    iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
-                        .add_stop(0.00, at(1.00))
-                        .add_stop(0.42, at(0.96))
-                        .add_stop(0.52, at(0.93))
-                        .add_stop(0.61, at(0.74))
-                        .add_stop(0.71, at(0.50))
-                        .add_stop(0.81, at(0.26))
-                        .add_stop(0.90, at(0.07))
-                        .add_stop(1.00, at(0.00)),
-                );
-                iced::widget::container::Style {
-                    background: Some(Background::Gradient(grad)),
-                    ..Default::default()
-                }
-            })));
+        let header_with_fade = widgets::top_fade_header(header, look.content_bg, TOP_FADE_H);
 
         let page: Element<'_, Message> = match self.pages.view(self.section, &self.ctx) {
             Some(v) => v.map(Message::Page),
@@ -897,8 +878,7 @@ impl App {
 
         let content_stack = Stack::new()
             .push(body)
-            .push(top_fade)
-            .push(header)
+            .push(header_with_fade)
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true);

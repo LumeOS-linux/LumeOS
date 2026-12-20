@@ -721,13 +721,14 @@ impl Page {
                 };
                 let border_w = if active { 1.5 } else { 1.0 };
 
+                let fg = look.fg;
                 let mk = move |bg: Color, edge: Color| {
-                    let mut s = widget::button::Style::new();
-                    s.background = Some(Background::Color(bg));
-                    s.border_radius = 12.0.into();
-                    s.border_width = border_w;
-                    s.border_color = edge;
-                    s
+                    crate::widgets::flat_button_style(
+                        Some(bg),
+                        fg,
+                        Border { radius: 12.0.into(), width: border_w, color: edge },
+                        cosmic::iced::Shadow::default(),
+                    )
                 };
 
                 let mini_curve: Element<'a, Msg> = Canvas::new(MiniCurveCanvas {
@@ -762,15 +763,15 @@ impl Page {
                 .align_x(Alignment::Center)
                 .width(Length::Fill);
 
-                widget::button::custom(container(inner).padding([9, 6]).width(Length::Fill))
-                    .padding(0)
+                crate::widgets::flat_button(container(inner).padding([9, 6]).width(Length::Fill))
                     .width(Length::FillPortion(1))
-                    .class(cosmic::style::Button::Custom {
-                        active: Box::new(move |_, _| mk(rest_bg, border_c)),
-                        disabled: Box::new(move |_| mk(rest_bg, border_c)),
-                        hovered: Box::new(move |_, _| mk(hover_bg, hover_border)),
-                        pressed: Box::new(move |_, _| mk(hover_bg, accent)),
-                    })
+                    .class(crate::widgets::flat_button_class(move |status| match status {
+                        cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
+                            mk(rest_bg, border_c)
+                        }
+                        cosmic::iced::widget::button::Status::Hovered => mk(hover_bg, hover_border),
+                        cosmic::iced::widget::button::Status::Pressed => mk(hover_bg, accent),
+                    }))
                     .on_press(Msg::ApplyPreset(preset))
                     .into()
             })
@@ -860,7 +861,8 @@ impl Page {
         .width(Length::Fill);
 
         let hover_bg = look.control_hover;
-        let disclosure_btn = widget::button::custom(
+        let fg = look.fg;
+        let disclosure_btn = crate::widgets::flat_button(
             widget::row::with_children(vec![
                 header_left.into(),
                 text::<Msg>(
@@ -881,22 +883,19 @@ impl Page {
         )
         .padding([10, 14])
         .width(Length::Fill)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(|_, _| widget::button::Style::new()),
-            disabled: Box::new(|_| widget::button::Style::new()),
-            hovered: Box::new(move |_, _| {
-                let mut s = widget::button::Style::new();
-                s.background = Some(Background::Color(hover_bg));
-                s.border_radius = RADIUS_GROUP.into();
-                s
-            }),
-            pressed: Box::new(move |_, _| {
-                let mut s = widget::button::Style::new();
-                s.background = Some(Background::Color(hover_bg));
-                s.border_radius = RADIUS_GROUP.into();
-                s
-            }),
-        })
+        .class(crate::widgets::flat_button_class(move |status| match status {
+            cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
+                crate::widgets::flat_button_style(None, fg, Border::default(), cosmic::iced::Shadow::default())
+            }
+            cosmic::iced::widget::button::Status::Hovered | cosmic::iced::widget::button::Status::Pressed => {
+                crate::widgets::flat_button_style(
+                    Some(hover_bg),
+                    fg,
+                    Border { radius: RADIUS_GROUP.into(), ..Default::default() },
+                    cosmic::iced::Shadow::default(),
+                )
+            }
+        }))
         .on_press(Msg::ToggleLuaPreview);
 
         let copy_btn = text_button(if self.copied_lua { "Copied" } else { "Copy Lua" })

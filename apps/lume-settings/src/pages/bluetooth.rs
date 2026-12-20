@@ -27,7 +27,7 @@ use lume_shell_core::bluetooth::{self as shell_bt, Known};
 
 use super::Ctx;
 use crate::look::{Look, mix};
-use crate::widgets::{RADIUS_CTL, RADIUS_GROUP, card, card_pad, fill, group, label, page, small_button, switch, switch_row, text};
+use crate::widgets::{RADIUS_CTL, RADIUS_GROUP, card, card_pad, group, label, page, small_button, switch, switch_row, text};
 
 /// Upper bound waiting for BlueZ properties to reflect a completed action (Bluetooth.qml `settleWatchdog`).
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -791,14 +791,7 @@ impl Page {
             col = col.push(if i == 0 {
                 row
             } else {
-                cosmic::iced::widget::Stack::new()
-                    .push(row)
-                    .push(
-                        widget::container(fill(look.row_divider, Length::Fill, 1))
-                            .padding(Padding { left: 52.0, right: 12.0, ..Padding::ZERO })
-                            .width(Length::Fill),
-                    )
-                    .into()
+                crate::widgets::top_divider(row, 52.0, 12.0, look.row_divider)
             });
         }
         card_pad(col.width(Length::Fill), 2.0, look)
@@ -1163,20 +1156,21 @@ fn filled_button<'a>(label: &'a str, bg: Color, on_press: Option<Msg>) -> Elemen
     let hover = mix(Color::WHITE, bg, 0.08);
     let pressed = mix(Color::BLACK, bg, 0.14);
     let make = move |fill: Color, alpha: f32| {
-        let mut s = widget::button::Style::new();
-        s.background = Some(Background::Color(Color { a: alpha, ..fill }));
-        s.border_radius = RADIUS_CTL.into();
-        s.text_color = Some(Color { a: alpha, ..Color::WHITE });
-        s
+        crate::widgets::flat_button_style(
+            Some(Color { a: alpha, ..fill }),
+            Color { a: alpha, ..Color::WHITE },
+            Border { radius: RADIUS_CTL.into(), ..Default::default() },
+            cosmic::iced::Shadow::default(),
+        )
     };
-    widget::button::custom(text::<Msg>(label, 12.0, Color::WHITE, Weight::Semibold).wrapping(Wrapping::None))
+    crate::widgets::flat_button(text::<Msg>(label, 12.0, Color::WHITE, Weight::Semibold).wrapping(Wrapping::None))
         .padding([6, 14])
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| make(bg, 1.0)),
-            disabled: Box::new(move |_| make(bg, 0.45)),
-            hovered: Box::new(move |_, _| make(hover, 1.0)),
-            pressed: Box::new(move |_, _| make(pressed, 1.0)),
-        })
+        .class(crate::widgets::flat_button_class(move |status| match status {
+            cosmic::iced::widget::button::Status::Active => make(bg, 1.0),
+            cosmic::iced::widget::button::Status::Disabled => make(bg, 0.45),
+            cosmic::iced::widget::button::Status::Hovered => make(hover, 1.0),
+            cosmic::iced::widget::button::Status::Pressed => make(pressed, 1.0),
+        }))
         .on_press_maybe(on_press)
         .into()
 }
