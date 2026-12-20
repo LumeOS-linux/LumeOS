@@ -29,6 +29,7 @@ use cosmic::widget::{self, container, mouse_area};
 use lume_ui::shell::edge_fade::edge_fade_strength;
 use lume_ui::shell::fast_wheel::{Viewport, fast_wheel};
 use lume_ui::shell::row::hover_gate;
+use lume_ui::virtual_list;
 
 use self::picker::{Slide, danger, kind_fg, label, line_px, search_style};
 use super::kit;
@@ -138,7 +139,7 @@ pub enum Msg {
     Escape,
     Tab,
     Mods(Modifiers),
-    Scrolled(Viewport),
+    ListRange(virtual_list::Update),
     TextScrolled(Viewport),
     Frame,
     HoverDel(Option<usize>),
@@ -171,7 +172,7 @@ pub struct Clipboard {
     texts: HashMap<String, CachedText>,
     reading: Option<String>,
     mods: Modifiers,
-    viewport: Option<Viewport>,
+    vlist: virtual_list::State,
     text_view: Option<Viewport>,
     slide: Slide,
     hover_del: Option<usize>,
@@ -201,7 +202,7 @@ impl Default for Clipboard {
             texts: HashMap::new(),
             reading: None,
             mods: Modifiers::default(),
-            viewport: None,
+            vlist: virtual_list::State::new(MAX_ROWS),
             text_view: None,
             slide: Slide::default(),
             hover_del: None,
@@ -232,8 +233,9 @@ impl Surface for Clipboard {
         self.selected = 0;
         self.hover_del = None;
         self.hover_clear = false;
+        self.vlist.reset();
         self.slide.go((0.0, 1.0), false);
-        Task::batch([widget::text_input::focus(self.search_id.clone()), list_task()])
+        Task::batch([widget::text_input::focus(self.search_id.clone()), self.snap_top(), list_task()])
     }
 
     fn ipc(&self, verb: &str, _arg: &str) -> Option<Msg> {
@@ -292,6 +294,7 @@ impl Clipboard {
                 self.query = q;
                 self.rebuild_filtered();
                 self.selected = 0;
+                self.vlist.reset();
                 return Task::batch([self.after_select(), self.snap_top()]);
             }
             Msg::Listed(items, cached, preloaded_thumbs) => {
@@ -396,7 +399,10 @@ impl Clipboard {
                 return Task::batch([self.after_select(), self.reveal_selected()]);
             }
             Msg::Mods(m) => self.mods = m,
-            Msg::Scrolled(vp) => self.viewport = Some(vp),
+            Msg::ListRange(u) => {
+                self.vlist.apply(u);
+                return self.want_visible_binaries();
+            }
             Msg::TextScrolled(vp) => self.text_view = Some(vp),
             Msg::Frame => self.slide.tick(),
             Msg::HoverDel(i) => self.hover_del = i,
@@ -449,19 +455,27 @@ impl Clipboard {
 
     /// Keeps the selected row in view (ListView.Contain).
     fn reveal_selected(&self) -> Task<Msg> {
-        let Some(vp) = self.viewport else { return Task::none() };
-        let top = self.selected as f32 * ROW_H;
-        let bottom = top + ROW_H;
-        let cur = vp.offset();
-        let h = vp.bounds().height;
-        let target = if top < cur {
-            top
-        } else if bottom > cur + h {
-            bottom - h
-        } else {
+        let Some(target) = self.vlist.reveal_offset(self.selected, ROW_H, 0.0, 0.0) else {
             return Task::none();
         };
-        scrollable::scroll_to(self.list_id.clone(), AbsoluteOffset { x: None, y: Some(target.max(0.0)) })
+        scrollable::scroll_to(self.list_id.clone(), AbsoluteOffset { x: None, y: Some(target) })
+    }
+
+    fn want_visible_binaries(&mut self) -> Task<Msg> {
+        let range = self.vlist.range(self.filtered.len());
+        let visible_bins: Vec<Item> = range
+            .iter()
+            .filter_map(|row| self.filtered_item(row))
+            .filter(|it| it.binary)
+            .cloned()
+            .collect();
+        if visible_bins.is_empty() {
+            return Task::none();
+        }
+        for it in &visible_bins {
+            self.want(it, false);
+        }
+        self.decode_next()
     }
 
     fn snap_top(&self) -> Task<Msg> {
@@ -703,13 +717,11 @@ impl Clipboard {
                 .center(Length::Fill)
                 .into();
         }
-        let rows: Vec<Element<'a, Msg>> = self
-            .filtered
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &idx)| self.items.get(idx).map(|it| self.row(look, i, it)))
-            .collect();
-        let col = widget::column::with_children(rows).width(Length::Fill);
+        let list = virtual_list::virtual_list(&self.vlist, self.filtered.len(), ROW_H, Msg::ListRange, |i| {
+            self.filtered_item(i)
+                .map(|it| self.row(look, i, it))
+                .unwrap_or_else(|| widget::Space::new().height(ROW_H).into())
+        });
         // The selection plate slides under the rows (Spotlight veil + the CC
         // tiles' edge).
         let veil = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
@@ -722,10 +734,9 @@ impl Clipboard {
             })),
         );
         let under = container(plate).padding(Padding { top: self.slide.at().1.max(0.0), ..Padding::ZERO });
-        let layers = cosmic::iced::widget::Stack::new().push(hover_gate(col)).push_under(under);
+        let layers = cosmic::iced::widget::Stack::new().push(hover_gate(list)).push_under(under);
         let wheel = fast_wheel(layers)
             .id(self.list_id.clone())
-            .on_scroll(Msg::Scrolled)
             .step(ROW_H * 3.0)
             .height(Length::Fill);
         container(wheel)
@@ -1434,5 +1445,42 @@ mod tests {
         assert!(!c.previews.contains_key("0"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn virtual_list_caps_rows_queues_scrolled_binaries_and_clamps_on_shrink() {
+        let mut lines = String::new();
+        for i in 0..80 {
+            if i == 50 {
+                lines.push_str(&format!("{i}\t[[ binary data 12 KiB png 100x100 ]]\n"));
+            } else {
+                lines.push_str(&format!("{i}\tentry number {i}\n"));
+            }
+        }
+        let mut c = Clipboard { items: parse_list(&lines), ..Clipboard::default() };
+        c.rebuild_filtered();
+        assert_eq!(c.filtered.len(), 80);
+
+        // Initial window only covers the first viewport + slack, not all 80 rows.
+        let top = c.vlist.range(c.filtered.len());
+        assert_eq!(top.start, 0);
+        assert!(top.end < 20);
+
+        // Scrolling down over row 50 queues its binary thumbnail lazily.
+        c.vlist.apply(virtual_list::Update {
+            range: virtual_list::Range { start: 45, end: 58 },
+            pool_len: 16,
+        });
+        // Prevent spawning cliphist in unit test by marking decoding=true, then verify queue.
+        c.decoding = true;
+        let _ = c.want_visible_binaries();
+        assert!(c.queued.contains("50"), "binary item scrolled into view must be queued");
+
+        // Filtering down to a tiny subset clamps the window cleanly without panic.
+        c.query = "entry number 7".into();
+        c.rebuild_filtered();
+        let shrunk = c.vlist.range(c.filtered.len());
+        assert!(shrunk.end <= c.filtered.len());
+        assert!(!shrunk.is_empty());
     }
 }
