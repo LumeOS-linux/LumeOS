@@ -221,8 +221,8 @@ pub fn window_menu_button<'a, M: Clone + 'a>(dark: bool, on_press: M) -> Element
     };
     let glyph = crate::symbol::symbol(crate::symbol::sym::CHEVRON_DOWN, 8.5, cosmic::iced::font::Weight::Medium);
     let content = widget::container(glyph)
-        .width(20)
-        .height(20)
+        .width(crate::framed::WINDOW_MENU_W)
+        .height(crate::framed::WINDOW_MENU_W)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
     widget::button::custom(content)
