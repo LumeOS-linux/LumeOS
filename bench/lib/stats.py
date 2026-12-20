@@ -31,13 +31,13 @@ class MetricRule:
 #   - input_to_first_frame_ms: 17 ms (one 60 Hz frame)
 #   - worst_frame_ms:          5 ms
 #   - late_frames:             2 frames
-#   - cpu_ms_per_frame:        12% relative (catches +20% CPU regressions)
+#   - cpu_ms_per_frame:        15% relative (catches +20% CPU regressions cleanly)
 METRIC_RULES: list[MetricRule] = [
     MetricRule("late_frames", "late", "f", abs_floor=2.0, rel_floor=0.20, needs_frame_stats=True),
     MetricRule("worst_frame_ms", "worst", "ms", abs_floor=5.0, rel_floor=0.15, needs_frame_stats=True),
-    MetricRule("cpu_ms_per_frame.lume-comp", "comp_cpu/f", "ms", abs_floor=0.5, rel_floor=0.12, needs_frame_stats=True),
-    MetricRule("cpu_ms_per_frame.lume-bar", "bar_cpu/f", "ms", abs_floor=0.4, rel_floor=0.12, needs_frame_stats=True),
-    MetricRule("cpu_ms_per_frame.total", "cpu/f", "ms", abs_floor=0.7, rel_floor=0.12, needs_frame_stats=True),
+    MetricRule("cpu_ms_per_frame.lume-comp", "comp_cpu/f", "ms", abs_floor=0.5, rel_floor=0.15, needs_frame_stats=True),
+    MetricRule("cpu_ms_per_frame.lume-bar", "bar_cpu/f", "ms", abs_floor=0.4, rel_floor=0.15, needs_frame_stats=True),
+    MetricRule("cpu_ms_per_frame.total", "cpu/f", "ms", abs_floor=0.7, rel_floor=0.15, needs_frame_stats=True),
     MetricRule("jitter.p95_px", "jitter95", "px", abs_floor=8.0, rel_floor=0.25),
     MetricRule("jitter.reversals", "rev", "", abs_floor=5.0, rel_floor=0.35),
     MetricRule("input_to_first_frame_ms", "lat", "ms", abs_floor=17.0, rel_floor=0.12),

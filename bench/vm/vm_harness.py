@@ -557,16 +557,17 @@ class VmHarness:
         outputs_ron.parent.mkdir(parents=True, exist_ok=True)
         outputs_ron.write_text(GABRIEL_OUTPUTS_RON)
 
-        # 3. Enable Virtual-2 so both screens exist.
+        # 3. Keep Virtual-2 OFF during initial session startup so lume-bar ALWAYS anchors
+        #    deterministically to Virtual-1 (4K@1.5) instead of randomly binding to Virtual-2.
         v2_status = glob.glob("/sys/class/drm/card*-Virtual-2/status")
         if v2_status:
-            subprocess.run(["sudo", "tee", v2_status[0]], input=b"on\n", stdout=subprocess.DEVNULL, check=True)
+            subprocess.run(["sudo", "tee", v2_status[0]], input=b"off\n", stdout=subprocess.DEVNULL, check=True)
             subprocess.run(
                 ["sudo", "udevadm", "trigger", "--subsystem-match=drm", "--action=change"],
                 stdout=subprocess.DEVNULL,
                 check=True,
             )
-            time.sleep(1.2)
+            time.sleep(0.5)
 
         # 4. Install temporary wrappers for BOTH lume-comp and lume-bar so the session
         #    supervises the exact binaries under test (zero duplicate bar processes!).
@@ -621,9 +622,22 @@ class VmHarness:
         self.env = self.read_bar_env()
         self.sock_path = self.env["LUME_COMP_SOCK"]
 
-        # 5. Configure dual outputs matching Gabriel's screens:
-        #    Virtual-2: 1920x1200 @ scale 1.0 at (0, 0)
-        #    Virtual-1: 3840x2160 @ scale 1.5 at (1920, 0)
+        # 5. Now enable Virtual-2 and wait for compositor to see both outputs, then configure
+        #    Gabriel's exact dual-screen topology:
+        #      Virtual-2: 1920x1200 @ scale 1.0 at (0, 0)
+        #      Virtual-1: 3840x2160 @ scale 1.5 at (1920, 0)
+        if v2_status:
+            subprocess.run(["sudo", "tee", v2_status[0]], input=b"on\n", stdout=subprocess.DEVNULL, check=True)
+            subprocess.run(
+                ["sudo", "udevadm", "trigger", "--subsystem-match=drm", "--action=change"],
+                stdout=subprocess.DEVNULL,
+                check=True,
+            )
+            for _ in range(25):
+                snap = self.snapshot()
+                if any(o["name"] == "Virtual-2" for o in snap.get("outputs", [])):
+                    break
+                time.sleep(0.2)
         snap = self.snapshot()
         specs = []
         for o in snap["outputs"]:
@@ -1165,28 +1179,45 @@ class VmHarness:
         self.mouse.send({"op": "click", "button": "left"})
 
         prof_dir = self.work_dir / "chromium-profile"
-        shutil.rmtree(prof_dir, ignore_errors=True)
         heavy_url = f"file://{self.work_dir / 'heavy.html'}#240"
-        subprocess.Popen(
-            [
-                "chromium",
-                f"--user-data-dir={prof_dir}",
-                "--no-first-run",
-                "--ozone-platform=wayland",
-                f"--app={heavy_url}",
-            ],
-            env=self.wayland_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        wc = self.wait_window("chrom", timeout=10.0) or self.wait_window("heavy", timeout=5.0)
+        chrom_log = self.work_dir / "chromium.log"
+
+        def launch_chromium():
+            subprocess.run(["pkill", "-x", "chromium"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.2)
+            shutil.rmtree(prof_dir, ignore_errors=True)
+            with open(chrom_log, "wb") as clf:
+                subprocess.Popen(
+                    [
+                        "chromium",
+                        f"--user-data-dir={prof_dir}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-extensions",
+                        "--disable-sync",
+                        "--disable-background-networking",
+                        "--ozone-platform=wayland",
+                        f"--app={heavy_url}",
+                    ],
+                    env=self.wayland_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=clf,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            return self.wait_window("chrom", timeout=14.0) or self.wait_window("heavy", timeout=4.0)
+
+        wc = launch_chromium() or launch_chromium()
         self.spawn_window("ff0000", 0, "mate", 520, 380)
         wm = self.wait_window("bench.mate")
         time.sleep(0.8)
         if not (wc and wm):
-            raise RuntimeError("chromium or mate window failed to appear")
+            wins = self.snapshot().get("windows", [])
+            tail = chrom_log.read_text(errors="replace")[-600:] if chrom_log.exists() else ""
+            raise RuntimeError(
+                f"chromium or mate window failed to appear (wc={bool(wc)}, wm={bool(wm)}, wins={wins})\n"
+                f"chromium.log:\n{tail}"
+            )
 
         if wc.get("floating", True):
             self.ipc({"op": "action", "action": {"type": "toggle_float", "id": wc["id"]}})

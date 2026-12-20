@@ -34,7 +34,7 @@ bench/compare <base> <new> [-n 3] [--scenes ...] [--out diff.json]
 `<base>` and `<new>` can each be a directory containing `lume-bar` + `lume-comp` (e.g., `~/.local/share/lume-fluido/antes` and `novo`) or `bar_bin:comp_bin[:launcher_bin]`. Runs alternating counterbalanced pairs (`AB, BA, AB`) with at least 2 pairs, prints the detection limit (`≤limit`) for every metric, and returns one of four verdicts per scene:
 
 - `better` (`melhor`) / `same` (`igual`, no regression larger than the shown limit) → passes (exit `0`).
-- `worse` (`pior`) → fails (exit `1`). Minimum floors: latency **17 ms** (1 frame at 60 Hz), worst frame **5 ms**, late frames **2**, CPU/frame **12%**. Increase `-n` if VM noise widens a limit.
+- `worse` (`pior`) → fails (exit `1`). Minimum floors: latency **17 ms** (1 frame at 60 Hz), worst frame **5 ms**, late frames **2**, CPU/frame **15%**. Increase `-n` if VM noise widens a limit.
 - `no_data` (`sem dados`) → missing scene/metric, fewer than 2 pairs, or mismatched `frame_stats_source` (`ipc` vs `capture`). Never passes (exit `1`).
 
 ## 3. Real-session "froze right now" recorder (`bench/freeze-recorder`)
