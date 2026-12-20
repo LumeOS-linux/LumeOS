@@ -1244,6 +1244,14 @@ impl<T: Application> Cosmic<T> {
                 let mut ret = if let Some(msg) = self.app.on_close_requested(id) {
                     self.app.update(msg)
                 } else {
+                    if self
+                        .app
+                        .core()
+                        .main_window_id()
+                        .is_some_and(|m_id| id != m_id)
+                    {
+                        iced_runtime::window::changed(None);
+                    }
                     Task::none()
                 };
                 let core = self.app.core();
@@ -1425,6 +1433,15 @@ impl<T: Application> Cosmic<T> {
                 core.applet.suggested_bounds = b;
             }
             Action::Opened(id) => {
+                if self
+                    .app
+                    .core()
+                    .main_window_id()
+                    .is_some_and(|main_id| main_id != id)
+                {
+                    // lume: opening a popup or secondary surface does not change the main window.
+                    iced_runtime::window::changed(Some(id));
+                }
                 #[cfg(wayland_platform)]
                 {
                     use iced_winit::platform_specific::commands::corner_radius::corner_radius;
@@ -1540,6 +1557,10 @@ impl<T: Application> Cosmic<T> {
                     }
                     return Task::batch(cmds);
                 }
+            }
+            Action::WindowingSystemInitialized => {
+                // lume: only initializes a OnceLock; no window needs redrawing.
+                iced_runtime::window::changed(None);
             }
             _ => (),
         }
