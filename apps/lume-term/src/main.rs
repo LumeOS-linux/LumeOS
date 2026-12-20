@@ -1570,14 +1570,7 @@ impl Application for App {
             if animating { iced::window::frames().map(|_| Message::Frame) } else { Subscription::none() },
             lume_ui::theme::subscription().map(Message::Look),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
-            event::listen_with(|event, _status, _window| match event {
-                Event::Keyboard(KeyEvent::KeyPressed { key, physical_key, modifiers, .. }) => {
-                    Some(Message::Key(modifiers, physical_key, key))
-                }
-                Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
-                Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
-                _ => None,
-            }),
+            event::listen_with(|event, status, _window| subscription_event_message(event, status)),
             Subscription::run_with(TypeId::of::<TermEvents>(), |_| {
                 stream::channel(100, |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
                     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1591,6 +1584,79 @@ impl Application for App {
             cosmic_config::config_subscription(TypeId::of::<ConfigWatch>(), COSMIC_TERM_ID.into(), tconfig::CONFIG_VERSION)
                 .map(|update| Message::Config(Box::new(update.config))),
         ])
+    }
+}
+
+/// Decides whether a `KeyPressed` event should be forwarded to `Message::Key`.
+///
+/// Uncaptured (`Ignored`) keys always pass through (including shortcuts left
+/// uncaptured by `TerminalBox`). Already-`Captured` keys are skipped only when
+/// they are plain typing (no Ctrl/Alt/Super and not a function/Insert key), so
+/// typing in the terminal does not trigger a synchronous `view()` + redraw
+/// before the PTY echoes, while shortcuts captured by a focused `text_input`
+/// (such as Ctrl+Shift+T/W/F, Ctrl+comma, zoom, pane focus, F-keys, or
+/// Shift+Insert while the find bar is open) still reach `Message::Key`.
+fn should_dispatch_key(status: event::Status, modifiers: Modifiers, key: &Key) -> bool {
+    use cosmic::iced::keyboard::key::Named;
+    if status == event::Status::Ignored {
+        return true;
+    }
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return true;
+    }
+    matches!(
+        key,
+        Key::Named(
+            Named::Insert
+                | Named::F1
+                | Named::F2
+                | Named::F3
+                | Named::F4
+                | Named::F5
+                | Named::F6
+                | Named::F7
+                | Named::F8
+                | Named::F9
+                | Named::F10
+                | Named::F11
+                | Named::F12
+                | Named::F13
+                | Named::F14
+                | Named::F15
+                | Named::F16
+                | Named::F17
+                | Named::F18
+                | Named::F19
+                | Named::F20
+                | Named::F21
+                | Named::F22
+                | Named::F23
+                | Named::F24
+                | Named::F25
+                | Named::F26
+                | Named::F27
+                | Named::F28
+                | Named::F29
+                | Named::F30
+                | Named::F31
+                | Named::F32
+                | Named::F33
+                | Named::F34
+                | Named::F35
+        )
+    )
+}
+
+fn subscription_event_message(event: Event, status: event::Status) -> Option<Message> {
+    match event {
+        Event::Keyboard(KeyEvent::KeyPressed { key, physical_key, modifiers, .. })
+            if should_dispatch_key(status, modifiers, &key) =>
+        {
+            Some(Message::Key(modifiers, physical_key, key))
+        }
+        Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
+        Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+        _ => None,
     }
 }
 
@@ -2242,5 +2308,92 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         assert!(status.success(), "open_link_reaper_helper failed (zombie children left behind)");
+    }
+
+    fn key_press_event(modifiers: Modifiers, key: Key) -> Event {
+        use cosmic::iced::keyboard::{Location, key::Code};
+        Event::Keyboard(KeyEvent::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(Code::KeyA),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn captured_plain_typing_is_not_dispatched() {
+        use cosmic::iced::keyboard::key::Named;
+        for (mods, key) in [
+            (Modifiers::empty(), Key::Character("x".into())),
+            (Modifiers::SHIFT, Key::Character("X".into())),
+            (Modifiers::empty(), Key::Character(" ".into())),
+            (Modifiers::empty(), Key::Named(Named::Enter)),
+            (Modifiers::empty(), Key::Named(Named::Backspace)),
+            (Modifiers::empty(), Key::Named(Named::Tab)),
+            (Modifiers::empty(), Key::Named(Named::ArrowLeft)),
+            (Modifiers::empty(), Key::Named(Named::Escape)),
+        ] {
+            assert!(
+                !should_dispatch_key(event::Status::Captured, mods, &key),
+                "plain typing ({mods:?}, {key:?}) must not dispatch when Captured"
+            );
+            assert!(
+                subscription_event_message(key_press_event(mods, key), event::Status::Captured)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn captured_shortcuts_and_function_keys_still_dispatch() {
+        use cosmic::iced::keyboard::key::Named;
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        for (mods, key) in [
+            (ctrl_shift, Key::Character("t".into())),
+            (ctrl_shift, Key::Character("w".into())),
+            (ctrl_shift, Key::Character("f".into())),
+            (Modifiers::CTRL, Key::Character(",".into())),
+            (Modifiers::CTRL, Key::Character("=".into())),
+            (Modifiers::ALT, Key::Character("1".into())),
+            (Modifiers::LOGO, Key::Character("1".into())),
+            (Modifiers::empty(), Key::Named(Named::F11)),
+            (Modifiers::SHIFT, Key::Named(Named::Insert)),
+        ] {
+            assert!(
+                should_dispatch_key(event::Status::Captured, mods, &key),
+                "shortcut ({mods:?}, {key:?}) must still dispatch when Captured (e.g. find input focused)"
+            );
+            assert!(matches!(
+                subscription_event_message(key_press_event(mods, key), event::Status::Captured),
+                Some(Message::Key(..))
+            ));
+        }
+    }
+
+    #[test]
+    fn ignored_shortcut_dispatches_once() {
+        use cosmic::iced::keyboard::key::Code;
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        let key = Key::Character("t".into());
+
+        // Single KeyPressed with Ignored produces exactly one Message::Key.
+        let pressed = key_press_event(ctrl_shift, key.clone());
+        assert!(matches!(
+            subscription_event_message(pressed, event::Status::Ignored),
+            Some(Message::Key(m, _, k)) if m == ctrl_shift && k == key
+        ));
+
+        // Matching KeyReleased does not dispatch a second Message::Key.
+        let released = Event::Keyboard(KeyEvent::KeyReleased {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(Code::KeyT),
+            location: cosmic::iced::keyboard::Location::Standard,
+            modifiers: ctrl_shift,
+        });
+        assert!(subscription_event_message(released, event::Status::Ignored).is_none());
     }
 }

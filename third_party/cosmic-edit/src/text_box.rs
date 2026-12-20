@@ -4,9 +4,8 @@ use cosmic::{
     Renderer,
     cosmic_theme::palette::{WithAlpha, blend::Compose},
     iced::core::{
-        Border, Radians, Shell, Transformation,
+        Border, Shell, Transformation,
         clipboard::Clipboard,
-        image,
         input_method::{Event as InputMethodEvent, InputMethod, Preedit, Purpose},
         keyboard::{Key, key::Named},
         layout::{self, Layout},
@@ -29,17 +28,39 @@ use cosmic::{
     theme::Theme,
 };
 use cosmic_text::{
-    Action, BorrowedWithFontSystem, Cursor, Edit, Metrics, Motion, Renderer as _, Scroll,
-    Selection, ViEditor,
+    Action, Align, AttrsList, BorrowedWithFontSystem, Buffer, BufferLine, Cursor, Edit, Family,
+    FontSystem, LineEnding, Metrics, Motion, Renderer as _, Scroll, Selection, Shaping, ViEditor,
+    Wrap,
 };
 use std::{
     cell::Cell,
     cmp,
+    fmt::Write as _,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use crate::{LINE_NUMBER_CACHE, SWASH_CACHE, line_number::LineNumberKey};
+use crate::{LINE_NUMBER_CACHE, line_number::LineNumberKey};
+
+/// Convert a wheel/touchpad `ScrollDelta` into physical pixels for the
+/// editor's scaled `cosmic_text::Buffer`.
+///
+/// `ScrollDelta::Lines` uses `line_height`, which is already scaled by
+/// `scale_factor`. `ScrollDelta::Pixels` arrives in logical pixels (matching
+/// pointer positions), so it must be multiplied by `scale_factor` to move the
+/// same logical distance across HiDPI scales.
+fn scroll_delta_physical(delta: ScrollDelta, line_height: f32, scale_factor: f32) -> (f32, f32) {
+    let (mut x, mut y) = match delta {
+        ScrollDelta::Lines { x, y } => {
+            //TODO: this adjustment is just a guess!
+            (-x * line_height, -y * line_height)
+        }
+        ScrollDelta::Pixels { x, y } => (-x * scale_factor, -y * scale_factor),
+    };
+    x *= 4.0;
+    y *= 4.0;
+    (x, y)
+}
 
 pub struct TextBox<'a, Message> {
     editor: &'a Mutex<ViEditor<'static, 'static>>,
@@ -192,96 +213,179 @@ where
     TextBox::new(editor, metrics)
 }
 
-#[derive(Clone, Copy)]
-struct Canvas {
-    w: i32,
-    h: i32,
+/// Cached GPU-rendered text buffer for the line-number gutter.
+///
+/// Replaces per-frame CPU pixel rasterization and `image::Handle` uploads:
+/// unchanged frames do no shaping, scroll steps rotate existing `BufferLine`s
+/// so only newly entering line numbers are shaped, and disabling line numbers
+/// frees the buffer entirely.
+struct GutterState {
+    initialized: bool,
+    buffer: Option<Arc<Buffer>>,
+    metrics: Metrics,
+    width: i32,
+    line_number_chars: usize,
+    monospace_family: String,
+    first_line_top: f32,
+    rows: Vec<Option<usize>>,
+    scratch_rows: Vec<Option<usize>>,
 }
 
-#[derive(Clone, Copy)]
-struct Offset {
-    x: i32,
-    y: i32,
-}
-
-/// This function is called canvas.x * canvas.y number of times
-/// each time the text is scrolled or the canvas is resized.
-/// If the canvas is moved, it's not called as the pixel buffer
-/// is the same, it's just translated for the screen's x, y.
-/// canvas is the location of the pixel in the canvas.
-/// Screen is the location of the pixel on the screen.
-// TODO: improve performance
-fn draw_rect(
-    buffer: &mut [u32],
-    canvas: Canvas,
-    offset: Canvas,
-    screen: Offset,
-    cosmic_color: cosmic_text::Color,
-) {
-    // Grab alpha channel and green channel
-    let mut color = cosmic_color.0 & 0xFF00FF00;
-    // Shift red channel
-    color |= (cosmic_color.0 & 0x00FF0000) >> 16;
-    // Shift blue channel
-    color |= (cosmic_color.0 & 0x000000FF) << 16;
-
-    let alpha = (color >> 24) & 0xFF;
-    match alpha {
-        0 => {
-            // Do not draw if alpha is zero.
+impl GutterState {
+    fn new() -> Self {
+        Self {
+            initialized: false,
+            buffer: None,
+            metrics: Metrics::new(1.0, 1.0),
+            width: 0,
+            line_number_chars: 0,
+            monospace_family: String::new(),
+            first_line_top: 0.0,
+            rows: Vec::new(),
+            scratch_rows: Vec::new(),
         }
-        255 => {
-            // Handle overwrite
-            for x in screen.x..screen.x + offset.w {
-                if x < 0 || x >= canvas.w {
-                    // Skip if y out of bounds
-                    continue;
-                }
+    }
 
-                for y in screen.y..screen.y + offset.h {
-                    if y < 0 || y >= canvas.h {
-                        // Skip if x out of bounds
-                        continue;
-                    }
+    fn clear_line_numbers(&mut self) {
+        self.buffer = None;
+        self.rows.clear();
+        self.scratch_rows.clear();
+        self.width = 0;
+        self.line_number_chars = 0;
+        self.first_line_top = 0.0;
+    }
 
-                    let line_offset = y as usize * canvas.w as usize;
-                    let offset = line_offset + x as usize;
-                    buffer[offset] = color;
+    /// Detect how many visual rows the visible gutter shifted between `old` and
+    /// `new` so unchanged `BufferLine`s can be rotated in place.
+    /// Positive = scrolled down (rotate left), negative = scrolled up (rotate right).
+    fn row_shift(old: &[Option<usize>], new: &[Option<usize>]) -> isize {
+        if old.is_empty() || new.is_empty() {
+            return 0;
+        }
+        // Match the first numbered row in `new` against `old` (scroll down),
+        // or the first numbered row in `old` against `new` (scroll up).
+        if let Some((i_new, Some(n))) = new.iter().enumerate().find(|(_, r)| r.is_some())
+            && let Some(i_old) = old.iter().position(|r| *r == Some(*n))
+        {
+            return i_old as isize - i_new as isize;
+        }
+        if let Some((i_old, Some(n))) = old.iter().enumerate().find(|(_, r)| r.is_some())
+            && let Some(i_new) = new.iter().position(|r| *r == Some(*n))
+        {
+            return i_old as isize - i_new as isize;
+        }
+        0
+    }
+
+    /// Sync `self.buffer` with the desired visible rows currently stored in
+    /// `self.scratch_rows`. Returns how many gutter lines were updated.
+    fn sync(
+        &mut self,
+        font_system: &mut FontSystem,
+        metrics: Metrics,
+        width: i32,
+        line_number_chars: usize,
+        first_line_top: f32,
+    ) -> usize {
+        self.first_line_top = first_line_top;
+
+        let family = font_system.db().family_name(&Family::Monospace);
+        let family_changed = self.monospace_family != family;
+        let full_reset = self.buffer.is_none()
+            || self.metrics != metrics
+            || self.line_number_chars != line_number_chars
+            || family_changed;
+
+        if !full_reset && self.width == width && self.rows == self.scratch_rows {
+            return 0;
+        }
+
+        if family_changed {
+            self.monospace_family.clear();
+            self.monospace_family.push_str(family);
+        }
+
+        let attrs = crate::monospace_attrs();
+        let buffer_arc = self.buffer.get_or_insert_with(|| {
+            let mut buf = Buffer::new_empty(metrics);
+            buf.set_wrap(Wrap::None);
+            buf.set_size(Some(width as f32), None);
+            Arc::new(buf)
+        });
+        let buffer = Arc::make_mut(buffer_arc);
+
+        if full_reset {
+            buffer.set_metrics(metrics);
+            buffer.set_wrap(Wrap::None);
+            buffer.set_size(Some(width as f32), None);
+            buffer.lines.clear();
+            self.metrics = metrics;
+            self.line_number_chars = line_number_chars;
+            self.rows.clear();
+        } else if self.width != width {
+            buffer.set_size(Some(width as f32), None);
+        }
+        self.width = width;
+
+        let new_len = self.scratch_rows.len();
+        if !full_reset && !buffer.lines.is_empty() && new_len > 0 {
+            let shift = Self::row_shift(&self.rows, &self.scratch_rows);
+            let target_len = buffer.lines.len().max(new_len);
+            if shift != 0 && shift.unsigned_abs() < target_len {
+                while buffer.lines.len() < target_len {
+                    let mut line = BufferLine::new(
+                        "",
+                        LineEnding::default(),
+                        AttrsList::new(&attrs),
+                        Shaping::Advanced,
+                    );
+                    line.set_align(Some(Align::Left));
+                    buffer.lines.push(line);
                 }
+                if shift > 0 {
+                    buffer.lines.rotate_left(shift as usize);
+                } else {
+                    buffer.lines.rotate_right((-shift) as usize);
+                }
+                buffer.set_redraw(true);
             }
         }
-        _ => {
-            let n_alpha = 255 - alpha;
-            for y in screen.y..screen.y + offset.h {
-                if y < 0 || y >= canvas.h {
-                    // Skip if y out of bounds
-                    continue;
-                }
 
-                let line_offset = y as usize * canvas.w as usize;
-                for x in screen.x..screen.x + offset.w {
-                    if x < 0 || x >= canvas.w {
-                        // Skip if x out of bounds
-                        continue;
-                    }
+        while buffer.lines.len() < new_len {
+            let mut line = BufferLine::new(
+                "",
+                LineEnding::default(),
+                AttrsList::new(&attrs),
+                Shaping::Advanced,
+            );
+            line.set_align(Some(Align::Left));
+            buffer.lines.push(line);
+            buffer.set_redraw(true);
+        }
+        if buffer.lines.len() != new_len {
+            buffer.lines.truncate(new_len);
+            buffer.set_redraw(true);
+        }
 
-                    // Alpha blend with current value
-                    let offset = line_offset + x as usize;
-                    let current = buffer[offset];
-                    if current & 0xFF000000 == 0 {
-                        // Overwrite if buffer empty
-                        buffer[offset] = color;
-                    } else {
-                        let rb = ((n_alpha * (current & 0x00FF00FF))
-                            + (alpha * (color & 0x00FF00FF)))
-                            >> 8;
-                        let ag = (n_alpha * ((current & 0xFF00FF00) >> 8))
-                            + (alpha * (0x01000000 | ((color & 0x0000FF00) >> 8)));
-                        buffer[offset] = (rb & 0x00FF00FF) | (ag & 0xFF00FF00);
-                    }
-                }
+        let mut label = String::with_capacity(line_number_chars);
+        let mut replaced = 0usize;
+        for (i, row_num) in self.scratch_rows.iter().enumerate() {
+            label.clear();
+            if let Some(n) = row_num {
+                let _ = write!(&mut label, "{n:width$}", width = line_number_chars);
+            }
+            let line = &mut buffer.lines[i];
+            if line.text() != label.as_str() {
+                line.set_text(&label, LineEnding::default(), AttrsList::new(&attrs));
+                line.set_align(Some(Align::Left));
+                buffer.set_redraw(true);
+                replaced += 1;
             }
         }
+
+        std::mem::swap(&mut self.rows, &mut self.scratch_rows);
+        buffer.shape_until_scroll(font_system, true);
+        replaced
     }
 }
 
@@ -535,219 +639,166 @@ where
         // Shape and layout as needed
         editor.shape_as_needed(font_system.raw(), true);
 
-        let mut handle_opt = state.handle_opt.lock().unwrap();
-        let image_canvas = Canvas {
-            w: editor_offset_x,
-            h: image_h,
-        };
-        if editor.redraw() || handle_opt.is_none() {
-            // Draw to pixel buffer
-            let mut pixels_u8 = vec![0; image_canvas.w as usize * image_canvas.h as usize * 4];
-            {
-                let mut swash_cache = SWASH_CACHE.get().unwrap().lock().unwrap();
+        let mut gutter = state.gutter.lock().unwrap();
+        let needs_gutter_sync = editor.redraw()
+            || !gutter.initialized
+            || (self.line_numbers && gutter.buffer.is_none())
+            || (!self.line_numbers && gutter.buffer.is_some());
 
-                let pixels = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        pixels_u8.as_mut_ptr() as *mut u32,
-                        pixels_u8.len() / 4,
-                    )
-                };
+        if needs_gutter_sync {
+            let mut first_line_top = 0.0f32;
+            gutter.scratch_rows.clear();
 
-                //TODO: draw line numbers using iced functions for performance
-                if self.line_numbers {
-                    let (gutter, gutter_foreground) = {
-                        let convert_color = |color: syntect::highlighting::Color| {
-                            cosmic_text::Color::rgba(color.r, color.g, color.b, color.a)
-                        };
-                        let syntax_theme = editor.theme();
-                        let gutter = syntax_theme
-                            .settings
-                            .gutter
-                            .map_or(editor.background_color(), convert_color);
-                        let gutter_foreground = syntax_theme
-                            .settings
-                            .gutter_foreground
-                            .map_or(editor.foreground_color(), convert_color);
-                        (gutter, gutter_foreground)
-                    };
-
-                    // Ensure fill with gutter color
-                    draw_rect(
-                        pixels,
-                        image_canvas,
-                        Canvas {
-                            w: editor_offset_x,
-                            h: image_h,
-                        },
-                        Offset { x: 0, y: 0 },
-                        gutter,
-                    );
-
-                    // Draw line numbers
-                    //TODO: move to cosmic-text?
-                    editor.with_buffer(|buffer| {
-                        let mut line_number_cache =
-                            LINE_NUMBER_CACHE.get().unwrap().lock().unwrap();
-                        let mut last_line_number = 0;
-                        for run in buffer.layout_runs() {
-                            let line_number = run.line_i.saturating_add(1);
-                            if line_number == last_line_number {
-                                // Skip duplicate lines
-                                continue;
-                            } else {
-                                last_line_number = line_number;
-                            }
-
-                            if let Some(layout_line) = line_number_cache
-                                .get(
-                                    font_system.raw(),
-                                    LineNumberKey {
-                                        number: line_number,
-                                        width: line_number_chars,
-                                    },
-                                )
-                                .first()
-                            {
-                                // These values must be scaled since layout is done at font size 1.0
-                                let max_ascent = layout_line.max_ascent * metrics.font_size;
-                                let max_descent = layout_line.max_descent * metrics.font_size;
-
-                                // This code comes from cosmic_text::LayoutRunIter
-                                let glyph_height = max_ascent + max_descent;
-                                let centering_offset = (metrics.line_height - glyph_height) / 2.0;
-                                let line_y = run.line_top + centering_offset + max_ascent;
-
-                                for layout_glyph in layout_line.glyphs.iter() {
-                                    let physical_glyph =
-                                        layout_glyph.physical((0., line_y), metrics.font_size);
-
-                                    swash_cache.with_pixels(
-                                        font_system.raw(),
-                                        physical_glyph.cache_key,
-                                        gutter_foreground,
-                                        |x, y, color| {
-                                            draw_rect(
-                                                pixels,
-                                                image_canvas,
-                                                Canvas { w: 1, h: 1 },
-                                                Offset {
-                                                    x: physical_glyph.x + x,
-                                                    y: physical_glyph.y + y,
-                                                },
-                                                color,
-                                            );
-                                        },
-                                    );
-                                }
-                            }
+            // Collect visible line numbers and compute scrollbars in one pass.
+            editor.with_buffer(|buffer| {
+                let mut start_line_opt = None;
+                let mut end_line = 0;
+                let mut max_line_width = 0.0;
+                let mut layout_run_count = 0usize;
+                let mut last_line_number = 0usize;
+                for run in buffer.layout_runs() {
+                    if layout_run_count == 0 {
+                        first_line_top = run.line_top;
+                    }
+                    layout_run_count += 1;
+                    end_line = run.line_i;
+                    if start_line_opt.is_none() {
+                        start_line_opt = Some(end_line);
+                    }
+                    if run.line_w > max_line_width {
+                        max_line_width = run.line_w;
+                    }
+                    if self.line_numbers {
+                        let line_number = run.line_i.saturating_add(1);
+                        if line_number != last_line_number {
+                            last_line_number = line_number;
+                            gutter.scratch_rows.push(Some(line_number));
+                        } else {
+                            gutter.scratch_rows.push(None);
                         }
-                    });
+                    }
                 }
 
-                // Calculate scrollbar
-                editor.with_buffer(|buffer| {
-                    let mut start_line_opt = None;
-                    let mut end_line = 0;
-                    let mut max_line_width = 0.0;
-                    let mut layout_run_count = 0usize;
-                    for run in buffer.layout_runs() {
-                        layout_run_count += 1;
-                        end_line = run.line_i;
-                        if start_line_opt.is_none() {
-                            start_line_opt = Some(end_line);
-                        }
-                        if run.line_w > max_line_width {
-                            max_line_width = run.line_w;
-                        }
-                    }
+                let start_line = start_line_opt.unwrap_or(end_line);
+                let lines = buffer.lines.len();
+                let start_y = (start_line * image_h as usize) / lines;
+                let end_y = ((end_line + 1) * image_h as usize) / lines;
 
-                    let start_line = start_line_opt.unwrap_or(end_line);
-                    let lines = buffer.lines.len();
-                    let start_y = (start_line * image_h as usize) / lines;
-                    let end_y = ((end_line + 1) * image_h as usize) / lines;
+                let original_condition = start_line > 0 || (end_line + 1) < lines;
+                let visible_runs = (((image_h as f32 / scale_factor) / metrics.line_height)
+                    .floor() as usize)
+                    .max(1);
+                let wrap_overflow = layout_run_count > visible_runs;
+                let scrollable = original_condition || wrap_overflow;
+                if scrollable {
+                    let rect = Rectangle::new(
+                        [image_w as f32 / scale_factor, start_y as f32 / scale_factor].into(),
+                        Size::new(
+                            scrollbar_size as f32,
+                            (end_y as f32 - start_y as f32) / scale_factor,
+                        ),
+                    );
+                    state.scrollbar_v_rect.set(Some(rect));
+                } else {
+                    state.scrollbar_v_rect.set(None);
+                }
 
-                    let original_condition = start_line > 0 || (end_line + 1) < lines;
-                    let visible_runs = (((image_h as f32 / scale_factor) / metrics.line_height)
-                        .floor() as usize)
-                        .max(1);
-                    let wrap_overflow = layout_run_count > visible_runs;
-                    let scrollable = original_condition || wrap_overflow;
-                    if scrollable {
-                        let rect = Rectangle::new(
-                            [image_w as f32 / scale_factor, start_y as f32 / scale_factor].into(),
-                            Size::new(
-                                scrollbar_size as f32,
-                                (end_y as f32 - start_y as f32) / scale_factor,
-                            ),
-                        );
-                        state.scrollbar_v_rect.set(Some(rect));
-                    } else {
-                        state.scrollbar_v_rect.set(None);
-                    }
+                let (buffer_w_opt, buffer_h_opt) = buffer.size();
+                let buffer_w = buffer_w_opt.unwrap_or(0.0);
+                let buffer_h = buffer_h_opt.unwrap_or(0.0);
+                let scrollbar_h_width = (image_w as f32) / scale_factor;
+                if buffer_w < max_line_width {
+                    let rect = Rectangle::new(
+                        [
+                            (buffer.scroll().horizontal / max_line_width) * scrollbar_h_width,
+                            buffer_h / scale_factor - scrollbar_size as f32,
+                        ]
+                        .into(),
+                        Size::new(
+                            (buffer_w / max_line_width) * scrollbar_h_width,
+                            scrollbar_size as f32,
+                        ),
+                    );
+                    state.scrollbar_h_rect.set(Some(rect));
+                } else {
+                    state.scrollbar_h_rect.set(None);
+                }
+            });
 
-                    let (buffer_w_opt, buffer_h_opt) = buffer.size();
-                    let buffer_w = buffer_w_opt.unwrap_or(0.0);
-                    let buffer_h = buffer_h_opt.unwrap_or(0.0);
-                    let scrollbar_h_width = (image_w as f32) / scale_factor;
-                    if buffer_w < max_line_width {
-                        let rect = Rectangle::new(
-                            [
-                                (buffer.scroll().horizontal / max_line_width) * scrollbar_h_width,
-                                buffer_h / scale_factor - scrollbar_size as f32,
-                            ]
-                            .into(),
-                            Size::new(
-                                (buffer_w / max_line_width) * scrollbar_h_width,
-                                scrollbar_size as f32,
-                            ),
-                        );
-                        state.scrollbar_h_rect.set(Some(rect));
-                    } else {
-                        state.scrollbar_h_rect.set(None);
-                    }
-                });
+            if self.line_numbers {
+                gutter.sync(
+                    font_system.raw(),
+                    metrics,
+                    editor_offset_x,
+                    line_number_chars,
+                    first_line_top,
+                );
+            } else {
+                gutter.clear_line_numbers();
             }
 
+            gutter.initialized = true;
             // Clear redraw flag
             editor.set_redraw(false);
-
             state.scale_factor.set(scale_factor);
-            *handle_opt = Some(image::Handle::from_rgba(
-                image_canvas.w as u32,
-                image_canvas.h as u32,
-                pixels_u8,
-            ));
         }
 
-        // Draw cached image
+        let gutter_colors = if self.line_numbers && editor_offset_x > 0 {
+            let convert_color = |color: syntect::highlighting::Color| {
+                cosmic_text::Color::rgba(color.r, color.g, color.b, color.a)
+            };
+            let syntax_theme = editor.theme();
+            let gutter_bg = syntax_theme
+                .settings
+                .gutter
+                .map_or(editor.background_color(), convert_color);
+            let gutter_fg = syntax_theme
+                .settings
+                .gutter_foreground
+                .map_or(editor.foreground_color(), convert_color);
+            Some((gutter_bg, gutter_fg))
+        } else {
+            None
+        };
+
         let image_position = layout.position() + [self.padding.left, self.padding.top].into();
 
         // Draw editor UI
         renderer.with_translation(Vector::new(view_position.x, view_position.y), |renderer| {
             renderer.with_transformation(Transformation::scale(1.0 / scale_factor), |renderer| {
-                // Draw cached image (only has line numbers)
-                if let Some(ref handle) = *handle_opt {
-                    let image_size = image::Renderer::measure_image(renderer, handle)
-                        .unwrap_or_else(|| Size::new(1, 1));
-                    image::Renderer::draw_image(
-                        renderer,
-                        image::Image {
-                            handle: handle.clone(),
-                            filter_method: image::FilterMethod::Nearest,
-                            rotation: Radians(0.0),
-                            border_radius: [0.0; 4].into(),
-                            opacity: 1.0,
-                            snap: false,
-                        },
-                        Rectangle::new(
-                            Point::new(0.0, 0.0),
-                            Size::new(image_size.width as f32, image_size.height as f32),
-                        ),
-                        Rectangle::new(
-                            Point::new(0.0, 0.0),
-                            Size::new(image_size.width as f32, image_size.height as f32),
-                        ),
+                // Draw line numbers directly via GPU quad + cryoglyph text
+                if let (Some((gutter_bg, gutter_fg)), Some(gutter_buffer)) =
+                    (gutter_colors, gutter.buffer.as_ref())
+                {
+                    let gutter_clip = Rectangle::new(
+                        Point::new(0.0, 0.0),
+                        Size::new(editor_offset_x as f32, image_h as f32),
                     );
+                    if gutter_bg.a() > 0 {
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: gutter_clip,
+                                ..Default::default()
+                            },
+                            Color::from_rgba8(
+                                gutter_bg.r(),
+                                gutter_bg.g(),
+                                gutter_bg.b(),
+                                f32::from(gutter_bg.a()) / 255.0,
+                            ),
+                        );
+                    }
+                    renderer.fill_raw(Raw {
+                        buffer: Arc::downgrade(gutter_buffer),
+                        position: Point::new(0.0, gutter.first_line_top),
+                        color: Color::from_rgba8(
+                            gutter_fg.r(),
+                            gutter_fg.g(),
+                            gutter_fg.b(),
+                            f32::from(gutter_fg.a()) / 255.0,
+                        ),
+                        clip_bounds: gutter_clip,
+                    });
                 }
 
                 // Calculate editor position
@@ -1430,16 +1481,8 @@ where
             }
             Event::Mouse(MouseEvent::WheelScrolled { delta }) => {
                 if let Some(_p) = cursor_position.position_in(layout.bounds()) {
-                    let (mut x, mut y) = match delta {
-                        ScrollDelta::Lines { x, y } => {
-                            //TODO: this adjustment is just a guess!
-                            let metrics = editor.with_buffer(|buffer| buffer.metrics());
-                            (-x * metrics.line_height, -y * metrics.line_height)
-                        }
-                        ScrollDelta::Pixels { x, y } => (-x, -y),
-                    };
-                    x *= 4.0;
-                    y *= 4.0;
+                    let line_height = editor.with_buffer(|buffer| buffer.metrics().line_height);
+                    let (x, y) = scroll_delta_physical(*delta, line_height, scale_factor);
                     editor.action(Action::Scroll { pixels: y });
                     editor.with_buffer_mut(|buffer| {
                         //TODO: store this in state?
@@ -1515,7 +1558,7 @@ pub struct State {
     scale_factor: Cell<f32>,
     scrollbar_v_rect: Cell<Option<Rectangle<f32>>>,
     scrollbar_h_rect: Cell<Option<Rectangle<f32>>>,
-    handle_opt: Mutex<Option<image::Handle>>,
+    gutter: Mutex<GutterState>,
     shift_anchor: Mutex<Option<Cursor>>,
     caret_position: (i32, i32),
     preedit: Option<Preedit>,
@@ -1534,7 +1577,7 @@ impl State {
             scale_factor: Cell::new(1.0),
             scrollbar_v_rect: Cell::new(None),
             scrollbar_h_rect: Cell::new(None),
-            handle_opt: Mutex::new(None),
+            gutter: Mutex::new(GutterState::new()),
             shift_anchor: Mutex::new(None),
             caret_position: (0, 0),
             preedit: None,
@@ -1556,5 +1599,112 @@ impl operation::Focusable for State {
 
     fn unfocus(&mut self) {
         self.is_focused = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_rows(gutter: &mut GutterState, rows: &[Option<usize>]) {
+        gutter.scratch_rows.clear();
+        gutter.scratch_rows.extend_from_slice(rows);
+    }
+
+    fn buffer_texts(gutter: &GutterState) -> Vec<String> {
+        gutter
+            .buffer
+            .as_ref()
+            .expect("gutter buffer")
+            .lines
+            .iter()
+            .map(|l| l.text().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn gutter_reuses_buffer_when_unchanged_and_rotates_on_scroll() {
+        let mut font_system = FontSystem::new();
+        let mut gutter = GutterState::new();
+        let metrics = Metrics::new(21.0, 30.0);
+
+        let initial: Vec<Option<usize>> = (1..=30).map(Some).collect();
+        set_rows(&mut gutter, &initial);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0), 30);
+        assert_eq!(buffer_texts(&gutter)[0], " 1");
+        assert_eq!(buffer_texts(&gutter)[29], "30");
+
+        // Same visible rows (e.g., cursor edit without scrolling): zero updates.
+        set_rows(&mut gutter, &initial);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0), 0);
+
+        // Scroll down 4 lines: only the 4 newly entering bottom lines update.
+        let down: Vec<Option<usize>> = (5..=34).map(Some).collect();
+        set_rows(&mut gutter, &down);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0), 4);
+        assert_eq!(buffer_texts(&gutter)[0], " 5");
+        assert_eq!(buffer_texts(&gutter)[29], "34");
+
+        // Scroll up 3 lines: only the 3 newly entering top lines update.
+        let up: Vec<Option<usize>> = (2..=31).map(Some).collect();
+        set_rows(&mut gutter, &up);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, -6.0), 3);
+        assert_eq!(buffer_texts(&gutter)[0], " 2");
+        assert_eq!(buffer_texts(&gutter)[29], "31");
+        assert_eq!(gutter.first_line_top, -6.0);
+    }
+
+    #[test]
+    fn gutter_handles_wrapped_continuations_digit_width_and_disable() {
+        let mut font_system = FontSystem::new();
+        let mut gutter = GutterState::new();
+        let metrics = Metrics::new(21.0, 30.0);
+
+        set_rows(&mut gutter, &[Some(9), None, None, Some(10), None]);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0), 2);
+        assert_eq!(buffer_texts(&gutter), vec![" 9", "", "", "10", ""]);
+        assert!(
+            gutter
+                .buffer
+                .as_ref()
+                .unwrap()
+                .lines
+                .iter()
+                .all(|l| l.layout_opt().is_some())
+        );
+
+        // Growing from 2 digits to 3 digits rebuilds all visible labels with
+        // the new right-alignment width.
+        set_rows(&mut gutter, &[Some(99), Some(100)]);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 64, 3, 0.0), 2);
+        assert_eq!(buffer_texts(&gutter), vec![" 99", "100"]);
+
+        // Disabling line numbers releases the gutter buffer completely.
+        gutter.clear_line_numbers();
+        assert!(gutter.buffer.is_none());
+        assert!(gutter.rows.is_empty());
+    }
+
+    #[test]
+    fn touchpad_pixel_scroll_moves_same_logical_distance_across_scales() {
+        let delta = ScrollDelta::Pixels { x: -3.5, y: -12.0 };
+        let logical_line_height = 24.0;
+
+        let (x1, y1) = scroll_delta_physical(delta, logical_line_height * 1.0, 1.0);
+        let (x15, y15) = scroll_delta_physical(delta, logical_line_height * 1.5, 1.5);
+        let (x2, y2) = scroll_delta_physical(delta, logical_line_height * 2.0, 2.0);
+
+        // Same logical distance (physical / scale_factor) and same line count
+        // (y / scaled_line_height) at 1.0x, 1.5x, and 2.0x.
+        assert!((x1 / 1.0 - x15 / 1.5).abs() < 1e-5);
+        assert!((y1 / 1.0 - y15 / 1.5).abs() < 1e-5);
+        assert!((x1 / 1.0 - x2 / 2.0).abs() < 1e-5);
+        assert!((y1 / 1.0 - y2 / 2.0).abs() < 1e-5);
+        assert!(
+            (y1 / (logical_line_height * 1.0) - y15 / (logical_line_height * 1.5)).abs() < 1e-5
+        );
+        assert!(
+            (y1 / (logical_line_height * 1.0) - y2 / (logical_line_height * 2.0)).abs() < 1e-5
+        );
     }
 }
