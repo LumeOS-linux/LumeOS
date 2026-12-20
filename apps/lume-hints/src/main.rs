@@ -42,7 +42,7 @@ use tokio::sync::mpsc;
 use crate::canvas::{HintsCanvas, NavMode, PendingAction};
 use crate::client::MouseButton;
 use crate::grid::{GridOutcome, GridState};
-use crate::hints::{HintStore, KeyMatch};
+use crate::hints::{HintStore, KeyMatch, SceneOcclusion, WindowZRect};
 
 const NAMESPACE: &str = "lume-hints";
 const SCROLL_STEP: f64 = 18.0;
@@ -649,40 +649,68 @@ impl LumeHintsApp {
         self.monitor_bounds = bounds;
         self.grid.reset(bounds);
 
-        // Register focused/covering windows on this output as occluders so background
-        // windows behind a maximized or focused window never bleed hints through.
-        if let Some(wm_ref) = &wm {
-            let occluders: Vec<(String, Rect)> = lume_a11y::visible_windows_for_query(
-                wm_ref,
-                if out_name.is_empty() {
-                    None
-                } else {
-                    Some(out_name.as_str())
-                },
-            )
-            .into_iter()
-            .filter(|w| w.focused || w.fullscreen)
-            .map(|w| {
-                (
-                    w.id,
-                    Rect {
-                        x: f64::from(w.x),
-                        y: f64::from(w.y),
-                        w: f64::from(w.width),
-                        h: f64::from(w.height),
-                    },
-                )
-            })
-            .collect();
-            self.store.set_occluders(occluders);
-        }
-
         let scene = client::scene_snapshot();
         let out_filter = if out_name.is_empty() {
             None
         } else {
             Some(out_name.as_str())
         };
+
+        // Build full compositor Z-order + layer-shell (Overlay/Top/popups) occlusion model
+        // so floating/sticky windows, stacked unfocused windows, dock, bar, and notifications
+        // accurately hide covered targets underneath.
+        let mut occlusion = SceneOcclusion::default();
+        for layer in &scene.layer_occluders {
+            if out_filter.is_some_and(|o| o != layer.output) {
+                continue;
+            }
+            let rect = Rect {
+                x: layer.x,
+                y: layer.y,
+                w: layer.width,
+                h: layer.height,
+            };
+            if layer.above_fullscreen {
+                occlusion.overlay_occluders.push(rect);
+            } else {
+                occlusion.top_occluders.push(rect);
+            }
+        }
+        if !scene.windows.is_empty() {
+            for w in &scene.windows {
+                if out_filter.is_some_and(|o| o != w.output) {
+                    continue;
+                }
+                occlusion.windows_top_to_bottom.push(WindowZRect {
+                    window_id: w.window_id.clone(),
+                    rect: Rect {
+                        x: w.x,
+                        y: w.y,
+                        w: w.width,
+                        h: w.height,
+                    },
+                    fullscreen: w.fullscreen,
+                });
+            }
+        } else if let Some(wm_ref) = &wm {
+            // Fallback for older compositor builds without `scene`.
+            let mut wins = lume_a11y::visible_windows_for_query(wm_ref, out_filter);
+            wins.sort_by_key(|w| (!w.fullscreen, !w.floating, !w.focused));
+            for w in wins {
+                occlusion.windows_top_to_bottom.push(WindowZRect {
+                    window_id: w.id,
+                    rect: Rect {
+                        x: f64::from(w.x),
+                        y: f64::from(w.y),
+                        w: f64::from(w.width),
+                        h: f64::from(w.height),
+                    },
+                    fullscreen: w.fullscreen,
+                });
+            }
+        }
+        self.store.set_occlusion(occlusion);
+
         let window_pids: HashMap<String, u32> = scene
             .windows
             .iter()

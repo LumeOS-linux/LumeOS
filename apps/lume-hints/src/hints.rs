@@ -50,6 +50,50 @@ pub enum KeyMatch {
     NoMatch,
 }
 
+/// Visible window rectangle at a given position in top-to-bottom compositor Z-order.
+#[derive(Debug, Clone)]
+pub struct WindowZRect {
+    pub window_id: String,
+    pub rect: Rect,
+    pub fullscreen: bool,
+}
+
+/// Full top-to-bottom compositor occlusion model for the active output:
+/// overlay layers, top layers (bar, dock, notifications, popovers), and all visible windows.
+#[derive(Debug, Default, Clone)]
+pub struct SceneOcclusion {
+    pub overlay_occluders: Vec<Rect>,
+    pub top_occluders: Vec<Rect>,
+    pub windows_top_to_bottom: Vec<WindowZRect>,
+}
+
+impl SceneOcclusion {
+    pub fn is_occluded(&self, window_id: &str, cx: f64, cy: f64) -> bool {
+        if self.overlay_occluders.iter().any(|r| r.contains(cx, cy)) {
+            return true;
+        }
+        if self.windows_top_to_bottom.is_empty() {
+            return self.top_occluders.iter().any(|r| r.contains(cx, cy));
+        }
+        let Some(my_z) = self
+            .windows_top_to_bottom
+            .iter()
+            .position(|w| w.window_id == window_id)
+        else {
+            // Window is not visible in the active output's Z-order (e.g. inactive stack tab).
+            return true;
+        };
+        if !self.windows_top_to_bottom[my_z].fullscreen
+            && self.top_occluders.iter().any(|r| r.contains(cx, cy))
+        {
+            return true;
+        }
+        self.windows_top_to_bottom[..my_z]
+            .iter()
+            .any(|above| above.rect.contains(cx, cy))
+    }
+}
+
 /// Progressive store of on-screen hint targets with monotonic code allocation.
 #[derive(Debug, Default)]
 pub struct HintStore {
@@ -57,9 +101,8 @@ pub struct HintStore {
     next_code_idx: usize,
     /// Optional 1st letter typed so far.
     prefix: Option<char>,
-    /// Rectangles of higher-z (e.g. focused / covering) windows used to cull
-    /// occluded targets from background windows behind them.
-    occluders: Vec<(String, Rect)>,
+    /// Full compositor Z-order and layer-surface occlusion state for the active output.
+    occlusion: SceneOcclusion,
 }
 
 impl HintStore {
@@ -71,22 +114,16 @@ impl HintStore {
         self.targets.clear();
         self.next_code_idx = 0;
         self.prefix = None;
-        self.occluders.clear();
+        self.occlusion = SceneOcclusion::default();
     }
 
-    /// Registers higher-priority window rectangles (e.g. focused/maximized windows on the
-    /// active output) so background-window targets behind them are never shown through.
-    pub fn set_occluders(&mut self, rects: Vec<(String, Rect)>) {
-        self.occluders = rects;
+    /// Sets the compositor-derived Z-order and layer-surface occlusion model for the output.
+    pub fn set_occlusion(&mut self, occlusion: SceneOcclusion) {
+        self.occlusion = occlusion;
     }
 
-    fn is_occluded(&self, window_id: &str, focused_window: bool, cx: f64, cy: f64) -> bool {
-        if focused_window {
-            return false;
-        }
-        self.occluders
-            .iter()
-            .any(|(occ_id, rect)| occ_id != window_id && rect.contains(cx, cy))
+    fn is_occluded(&self, window_id: &str, cx: f64, cy: f64) -> bool {
+        self.occlusion.is_occluded(window_id, cx, cy)
     }
 
     pub fn targets(&self) -> &[HintTarget] {
@@ -149,7 +186,7 @@ impl HintStore {
                 h: t.height,
             };
             let (cx, cy) = rect.center();
-            if self.is_occluded(&t.window_id, t.focused, cx, cy) || self.has_near_duplicate(cx, cy) {
+            if self.is_occluded(&t.window_id, cx, cy) || self.has_near_duplicate(cx, cy) {
                 continue;
             }
             let Some(code) = self.alloc_code() else {
@@ -182,9 +219,7 @@ impl HintStore {
                 continue;
             }
             let (cx, cy) = el.rect.center();
-            if self.is_occluded(&el.window_id, el.focused_window, cx, cy)
-                || self.has_near_duplicate(cx, cy)
-            {
+            if self.is_occluded(&el.window_id, cx, cy) || self.has_near_duplicate(cx, cy) {
                 continue;
             }
             let Some(code) = self.alloc_code() else {
@@ -334,24 +369,91 @@ mod tests {
     }
 
     #[test]
-    fn culls_background_targets_occluded_by_focused_window_but_keeps_side_by_side() {
+    fn culls_targets_occluded_by_higher_z_windows_and_top_layers() {
         let mut store = HintStore::new();
-        // Focused window covers x=[0..800], y=[32..800].
-        store.set_occluders(vec![(
-            "w_focus".into(),
-            Rect { x: 0.0, y: 32.0, w: 800.0, h: 768.0 },
-        )]);
-        let hidden_bg = SsdTargetInfo {
-            window_id: "w_bg".into(),
-            focused: false,
-            ..mk_ssd("close", 300.0, 140.0, false)
-        };
-        let visible_side = SsdTargetInfo {
-            window_id: "w_side".into(),
-            focused: false,
-            ..mk_ssd("close", 900.0, 140.0, false)
-        };
-        assert_eq!(store.append_ssd_targets(&[hidden_bg, visible_side], Some("DP-1")), 1);
-        assert_eq!(store.targets()[0].rect.x, 900.0);
+        // Top-to-bottom Z-order:
+        //   0: sticky/floating window covering (200..600, 100..400)
+        //   1: focused tiled window covering (0..800, 32..800)
+        //   2: unfocused window covering (600..1280, 32..800)
+        //   3: lower unfocused window behind #2 covering (700..1200, 100..600)
+        // Top layer: topbar (0..1280, 0..32) + dock (340..940, 740..796).
+        store.set_occlusion(SceneOcclusion {
+            overlay_occluders: vec![],
+            top_occluders: vec![
+                Rect { x: 0.0, y: 0.0, w: 1280.0, h: 32.0 },
+                Rect { x: 340.0, y: 740.0, w: 600.0, h: 56.0 },
+            ],
+            windows_top_to_bottom: vec![
+                WindowZRect {
+                    window_id: "w_sticky".into(),
+                    rect: Rect { x: 200.0, y: 100.0, w: 400.0, h: 300.0 },
+                    fullscreen: false,
+                },
+                WindowZRect {
+                    window_id: "w_focus".into(),
+                    rect: Rect { x: 0.0, y: 32.0, w: 800.0, h: 768.0 },
+                    fullscreen: false,
+                },
+                WindowZRect {
+                    window_id: "w_unfocus_top".into(),
+                    rect: Rect { x: 600.0, y: 32.0, w: 680.0, h: 768.0 },
+                    fullscreen: false,
+                },
+                WindowZRect {
+                    window_id: "w_unfocus_bot".into(),
+                    rect: Rect { x: 700.0, y: 100.0, w: 500.0, h: 500.0 },
+                    fullscreen: false,
+                },
+            ],
+        });
+
+        let els = vec![
+            // Focused window target hidden behind sticky window above it -> culled!
+            A11yElement {
+                window_id: "w_focus".into(),
+                focused_window: true,
+                rect: Rect { x: 300.0, y: 200.0, w: 80.0, h: 28.0 },
+                ..mk_el("Behind sticky", 300.0, 200.0)
+            },
+            // Focused window target hidden behind dock (Layer::Top) -> culled!
+            A11yElement {
+                window_id: "w_focus".into(),
+                focused_window: true,
+                rect: Rect { x: 500.0, y: 750.0, w: 80.0, h: 28.0 },
+                ..mk_el("Behind dock", 500.0, 750.0)
+            },
+            // Focused window visible target -> kept!
+            A11yElement {
+                window_id: "w_focus".into(),
+                focused_window: true,
+                rect: Rect { x: 40.0, y: 120.0, w: 80.0, h: 28.0 },
+                ..mk_el("Visible focused", 40.0, 120.0)
+            },
+            // Unfocused lower window hidden behind unfocused upper window -> culled!
+            A11yElement {
+                window_id: "w_unfocus_bot".into(),
+                focused_window: false,
+                rect: Rect { x: 800.0, y: 250.0, w: 80.0, h: 28.0 },
+                ..mk_el("Behind unfocused", 800.0, 250.0)
+            },
+            // Unfocused upper window visible target -> kept!
+            A11yElement {
+                window_id: "w_unfocus_top".into(),
+                focused_window: false,
+                rect: Rect { x: 900.0, y: 250.0, w: 80.0, h: 28.0 },
+                ..mk_el("Visible unfocused", 900.0, 250.0)
+            },
+            // Target from an inactive stack tab not in Z-order -> culled!
+            A11yElement {
+                window_id: "w_inactive_tab".into(),
+                focused_window: false,
+                rect: Rect { x: 100.0, y: 500.0, w: 80.0, h: 28.0 },
+                ..mk_el("Inactive tab", 100.0, 500.0)
+            },
+        ];
+
+        assert_eq!(store.append_a11y_elements(&els, Some("DP-1")), 2);
+        assert_eq!(store.targets()[0].rect.x, 40.0);
+        assert_eq!(store.targets()[1].rect.x, 900.0);
     }
 }
