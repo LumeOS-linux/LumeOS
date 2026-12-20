@@ -66,7 +66,6 @@ use cosmic_files::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
 use cosmic_files::config::IconSizes;
 use cosmic_files::item::FsKind;
 use cosmic_files::location::Location;
-use cosmic_files::mime_app::MimeAppCache;
 use cosmic_files::mounter::{MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage};
 use cosmic_files::operation::Operation;
 
@@ -525,7 +524,7 @@ pub struct App {
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
-    mime_apps: MimeAppCache,
+    mime_apps: open::LazyMimeApps,
     /// The Finder's Quick Look, when open.
     quick_look: Option<quicklook::QuickLook>,
     /// The listing (tab, scan, size) whose apps the groups last learned.
@@ -984,6 +983,7 @@ impl App {
             }
             Message::WindowOpened(id) => {
                 if self.core.main_window_id() == Some(id) {
+                    self.mime_apps.start_loading();
                     return window::scale_factor(id).map(move |s| cosmic::Action::App(Message::WindowScale(id, s)));
                 }
             }
@@ -1401,7 +1401,8 @@ impl App {
                 if target.exists() {
                     // A file: open it with its default app, as a double click does.
                     self.path_edit = None;
-                    open::open(&self.mime_apps, &[target]);
+                    let cache = self.mime_apps.get();
+                    open::open(&cache, &[target]);
                     return Task::none();
                 }
                 // Nothing there: the field stays, with an error border.
@@ -1749,7 +1750,8 @@ impl App {
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
-                self.open_with = open::apps_for(&self.mime_apps, &self.tab().selected_paths());
+                let cache = self.mime_apps.get();
+                self.open_with = open::apps_for(&cache, &self.tab().selected_paths());
                 self.menu = Some(menu::ContextMenu::new(menu::Kind::Item, point.unwrap_or_default()));
             }
             Message::ContextEmpty(point) => {
@@ -1849,7 +1851,8 @@ impl App {
             }
             Message::QuickLookOpen => {
                 if let Some(path) = self.quick_look.take().and_then(|ql| ql.path().cloned()) {
-                    open::open(&self.mime_apps, &[path]);
+                    let cache = self.mime_apps.get();
+                    open::open(&cache, &[path]);
                 }
             }
             Message::ShareMail => {
@@ -1896,7 +1899,8 @@ impl App {
             }
             Message::OpenWith(id) => {
                 let paths = self.tab().selected_paths();
-                open::open_with(&self.mime_apps, &id, &paths);
+                let cache = self.mime_apps.get();
+                open::open_with(&cache, &id, &paths);
             }
             Message::Duplicate => {
                 let tab = self.tab();
@@ -3103,7 +3107,8 @@ impl App {
     /// Quick Look of `item`, its preview on its way.
     fn quick_look_at(&mut self, item: cosmic_files::item::Item) -> Task<Message> {
         let app = item.path_opt().and_then(|p| {
-            open::apps_for(&self.mime_apps, std::slice::from_ref(p)).into_iter().find(|a| a.default).map(|a| a.name)
+            let cache = self.mime_apps.get();
+            open::apps_for(&cache, std::slice::from_ref(p)).into_iter().find(|a| a.default).map(|a| a.name)
         });
         let ql = quicklook::QuickLook::new(item, app);
         let task = ql.load();
@@ -3140,7 +3145,7 @@ impl App {
         if unknown.is_empty() {
             return;
         }
-        let cache = &self.mime_apps;
+        let cache = self.mime_apps.get();
         groups::learn_default_apps(unknown.into_iter().map(|essence| {
             let name = essence
                 .parse::<cosmic_files::mime_app::Mime>()
@@ -3263,7 +3268,8 @@ impl App {
             }
         }
         if !files.is_empty() {
-            open::open(&self.mime_apps, &files);
+            let cache = self.mime_apps.get();
+            open::open(&cache, &files);
         }
         match folders.len() {
             0 => Task::none(),
@@ -3807,7 +3813,7 @@ impl Application for App {
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 0,
-            mime_apps: MimeAppCache::new(),
+            mime_apps: open::LazyMimeApps::new(),
             quick_look: None,
             apps_learned: None,
             bookmarks: places::bookmarks(),
