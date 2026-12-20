@@ -176,6 +176,7 @@ pub struct LatestFrameSlot {
 #[derive(Default)]
 struct Mailbox {
     frame: Option<CapturedFrame>,
+    woken: bool,
     closed: bool,
 }
 
@@ -202,10 +203,15 @@ impl LatestFrameSlot {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(frame) = guard.frame.take() {
+            guard.woken = false;
             return Ok(Some(frame));
         }
         if guard.closed {
             return Err(());
+        }
+        if guard.woken {
+            guard.woken = false;
+            return Ok(None);
         }
         if timeout.is_zero() {
             return Ok(None);
@@ -214,20 +220,24 @@ impl LatestFrameSlot {
             .wait_timeout(guard, timeout)
             .unwrap_or_else(|e| e.into_inner());
         if let Some(frame) = guard.frame.take() {
+            guard.woken = false;
             return Ok(Some(frame));
         }
         if guard.closed {
             Err(())
         } else {
+            guard.woken = false;
             Ok(None)
         }
     }
 
     /// Wakes a blocked consumer early without publishing a frame (e.g. when a client
-    /// requests an IDR keyframe while the screen is idle).
+    /// requests an IDR keyframe while the screen is idle). Latches a pending wake flag
+    /// so a `wake()` racing just ahead of `take_timeout()` is never lost.
     pub fn wake(&self) {
         let (lock, cv) = &*self.inner;
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.woken = true;
         cv.notify_one();
     }
 
@@ -519,5 +529,11 @@ mod tests {
             "consumer took too long after wake: {:?}",
             done_at.saturating_duration_since(woken_at)
         );
+
+        // A wake() called before take_timeout() is latched rather than lost.
+        slot.wake();
+        let t0 = Instant::now();
+        assert!(slot.take_timeout(Duration::from_secs(1)).unwrap().is_none());
+        assert!(t0.elapsed() < Duration::from_millis(100));
     }
 }
