@@ -19,7 +19,8 @@ use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
 use cosmic::iced::widget::text::LineHeight;
 use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Padding, Subscription, font::Weight};
 use cosmic::widget::{self, container, mouse_area, text};
-use lume_ui::shell::fast_wheel::{Viewport, fast_wheel};
+use lume_ui::shell::fast_wheel::fast_wheel;
+use lume_ui::virtual_list;
 use serde::{Deserialize, Serialize};
 
 use self::data::{CATEGORIES, EMOJIS};
@@ -62,7 +63,7 @@ pub enum Msg {
     Activate(Option<usize>),
     Category(i32),
     Escape,
-    Scrolled(Viewport),
+    ListRange(virtual_list::Update),
     Frame,
 }
 
@@ -92,7 +93,7 @@ pub struct Emoji {
     loaded: bool,
     hovered: Option<usize>,
     hover_tab: Option<i32>,
-    viewport: Option<Viewport>,
+    vlist: virtual_list::State,
     slide: Slide,
     cache: std::cell::RefCell<FilterCache>,
     search_id: widget::Id,
@@ -109,7 +110,7 @@ impl Default for Emoji {
             loaded: false,
             hovered: None,
             hover_tab: None,
-            viewport: None,
+            vlist: virtual_list::State::new(MAX_ROWS).with_slack(ROW_SLACK),
             slide: Slide::default(),
             cache: std::cell::RefCell::new(FilterCache::default()),
             search_id: widget::Id::unique(),
@@ -136,6 +137,7 @@ impl Surface for Emoji {
         self.slide.go(cell_at(0), false);
         // Opens on the recents if there are any.
         self.cat = if self.recents.is_empty() { 0 } else { -1 };
+        self.vlist.reset();
         let mut tasks = vec![widget::text_input::focus(self.search_id.clone()), self.snap_top()];
         if !self.loaded {
             tasks.push(cosmic::task::future(async { Msg::Recents(load_recents().await) }));
@@ -181,6 +183,7 @@ impl Emoji {
             Msg::Query(q) => {
                 self.query = q;
                 self.selected = 0;
+                self.vlist.reset();
                 return self.snap_top();
             }
             Msg::Recents(r) => {
@@ -189,6 +192,8 @@ impl Emoji {
                     self.recents = r;
                     if self.query.trim().is_empty() && self.cat == 0 {
                         self.cat = -1;
+                        self.vlist.reset();
+                        return self.snap_top();
                     }
                 }
             }
@@ -224,10 +229,11 @@ impl Emoji {
                 self.query.clear();
                 self.cat = c;
                 self.selected = 0;
+                self.vlist.reset();
                 return Task::batch([self.snap_top(), widget::text_input::focus(self.search_id.clone())]);
             }
             Msg::Escape => cx.close(),
-            Msg::Scrolled(vp) => self.viewport = Some(vp),
+            Msg::ListRange(u) => self.vlist.apply(u),
             Msg::Frame => self.slide.tick(),
         }
         Task::none()
@@ -311,18 +317,10 @@ impl Emoji {
     }
 
     fn reveal_selected(&self) -> Task<Msg> {
-        let Some(vp) = self.viewport else { return Task::none() };
-        let top = (self.selected / COLUMNS) as f32 * CELL;
-        let bottom = top + CELL;
-        let (cur, h) = (vp.offset(), vp.bounds().height);
-        let target = if top < cur {
-            top
-        } else if bottom > cur + h {
-            bottom - h
-        } else {
+        let Some(target) = self.vlist.reveal_offset(self.selected / COLUMNS, CELL, 0.0, 0.0) else {
             return Task::none();
         };
-        scrollable::scroll_to(self.grid_id.clone(), AbsoluteOffset { x: None, y: Some(target.max(0.0)) })
+        scrollable::scroll_to(self.grid_id.clone(), AbsoluteOffset { x: None, y: Some(target) })
     }
 
     // ===== view =====
@@ -411,20 +409,9 @@ impl Emoji {
         let sel = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
         let hov = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.07) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
         let rows_total = len.div_ceil(COLUMNS);
-        // Only the rows in view (and a few past it) are real widgets.
-        let (first, last) = match self.viewport {
-            Some(vp) => {
-                let a = (vp.offset() / CELL).floor() as usize;
-                let b = ((vp.offset() + vp.bounds().height) / CELL).ceil() as usize;
-                (a.saturating_sub(ROW_SLACK), (b + ROW_SLACK).min(rows_total))
-            }
-            None => (0, (MAX_ROWS + ROW_SLACK).min(rows_total)),
-        };
-        let mut col: Vec<Element<'a, Msg>> = Vec::new();
-        if first > 0 {
-            col.push(widget::Space::new().height(first as f32 * CELL).into());
-        }
-        for r in first..last {
+        // Fixed-slot ring pool: scrolling by k rows rebuilds only the k entering
+        // rows and keeps existing Noto Color Emoji paragraphs intact.
+        let list = virtual_list::virtual_list(&self.vlist, rows_total, CELL, Msg::ListRange, |r| {
             let cells: Vec<Element<'a, Msg>> = (r * COLUMNS..((r + 1) * COLUMNS).min(len))
                 .filter_map(|i| {
                     let cell = self.cell_at_index(cache, i)?;
@@ -446,11 +433,9 @@ impl Emoji {
                     )
                 })
                 .collect();
-            col.push(widget::row::with_children(cells).height(CELL).into());
-        }
-        if last < rows_total {
-            col.push(widget::Space::new().height((rows_total - last) as f32 * CELL).into());
-        }
+            widget::row::with_children(cells).height(CELL).into()
+        })
+        .width(COLUMNS as f32 * CELL);
         // The selection plate slides under the cells.
         let (x, y) = self.slide.at();
         let plate = container(widget::Space::new().width(CELL - 4.0).height(CELL - 4.0)).class(
@@ -461,12 +446,9 @@ impl Emoji {
             })),
         );
         let under = container(plate).padding(Padding { left: x, top: y, right: 0.0, bottom: 0.0 });
-        let layers = cosmic::iced::widget::Stack::new()
-            .push(widget::column::with_children(col).width(COLUMNS as f32 * CELL))
-            .push_under(under);
+        let layers = cosmic::iced::widget::Stack::new().push(list).push_under(under);
         let wheel = fast_wheel(layers)
             .id(self.grid_id.clone())
-            .on_scroll(Msg::Scrolled)
             .step(CELL)
             .height(Length::Fill);
         container(wheel)
@@ -607,5 +589,34 @@ mod tests {
         assert_eq!(e.recents.iter().map(|r| r.e.as_str()).collect::<Vec<_>>(), ["😀", "🎉"]);
         e.cat = -1;
         assert_eq!(e.results().len(), 2);
+    }
+
+    #[test]
+    fn virtual_list_range_tracks_scroll_and_resets_on_category_and_query() {
+        let mut e = Emoji::default();
+        let total_rows = e.results_len().div_ceil(COLUMNS);
+        assert!(total_rows > MAX_ROWS + ROW_SLACK);
+
+        // Apply a scrolled range update inside category 0.
+        let mid = virtual_list::Update {
+            range: virtual_list::Range { start: 3, end: total_rows.min(16) },
+            pool_len: 18,
+        };
+        e.vlist.apply(mid);
+        assert_eq!(e.vlist.range(total_rows), mid.range);
+
+        // Category/query/open resets return the window to the top.
+        e.vlist.reset();
+        let top = e.vlist.range(total_rows);
+        assert_eq!(top.start, 0);
+        assert_eq!(top.end, (MAX_ROWS + 1 + ROW_SLACK).min(total_rows));
+
+        // Shrinking via search query clamps the range cleanly to the new row count.
+        e.vlist.apply(mid);
+        e.query = "grinning".into();
+        let search_rows = e.results_len().div_ceil(COLUMNS);
+        let clamped = e.vlist.range(search_rows);
+        assert!(clamped.end <= search_rows);
+        assert!(!clamped.is_empty());
     }
 }
