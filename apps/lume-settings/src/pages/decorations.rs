@@ -663,7 +663,7 @@ impl Page {
                 delay_row,
                 switch_row(
                     "Raise floating window on hover",
-                    Some("Bring overlapped floating windows to the front (Super+H)".into()),
+                    Some("Bring overlapped floating windows to the front".into()),
                     self.focus.hover_raise,
                     Msg::FocusHoverRaise,
                     look,
