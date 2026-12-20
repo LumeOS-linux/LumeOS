@@ -7,12 +7,12 @@
 //! 4. Wayland `zwlr_screencopy` capture -> GStreamer VA-API encode -> TCP_NODELAY stream
 //! 5. Live resize/rotation, dynamic bitrate control, on-demand IDR, text paste, and gestures
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use lume_protocol::SidecarCodec;
 use tokio::io::AsyncWriteExt;
@@ -22,8 +22,9 @@ use tracing::{debug, info, warn};
 
 use crate::capture::{CapturedFrame, OutputCapturer};
 use crate::dmabuf;
-use crate::encoder::{EncodedUnit, VideoEncoder, pull_unit_from_sink};
+use crate::encoder::{EncodedUnit, SoftwareEncoderPref, VideoEncoder, pull_unit_from_sink};
 use crate::ext_capture;
+use crate::ext_shm::LatestFrameSlot;
 use crate::hypr::{SidecarDisplay, bind_touch_and_stylus_to_output, dispatch_gesture, recommended_scale};
 use crate::protocol::{
     BitrateControl, ClientHello, FLAG_VIDEO_KEYFRAME, FrameType, GestureAction, RawFrame,
@@ -84,6 +85,55 @@ enum ControlCmd {
     ForceKeyframe,
     SetBitrate(u32),
     Reconfigure { fps: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoPathMode {
+    Normal,
+    Off,
+    Software(SoftwareEncoderPref),
+}
+
+fn parse_video_path_mode(video_env: Option<&str>, swenc_env: Option<&str>) -> VideoPathMode {
+    let video = video_env.unwrap_or("").trim().to_ascii_lowercase();
+    if video == "off" {
+        return VideoPathMode::Off;
+    }
+    let swenc = swenc_env.unwrap_or("").trim().to_ascii_lowercase();
+    match swenc.as_str() {
+        "1" | "true" | "yes" => return VideoPathMode::Software(SoftwareEncoderPref::Auto),
+        "x264" | "x264enc" => return VideoPathMode::Software(SoftwareEncoderPref::X264),
+        "openh264" | "openh264enc" => return VideoPathMode::Software(SoftwareEncoderPref::OpenH264),
+        _ => {}
+    }
+    if video == "shm" {
+        return VideoPathMode::Software(SoftwareEncoderPref::Auto);
+    }
+    VideoPathMode::Normal
+}
+
+fn current_video_path_mode() -> VideoPathMode {
+    let video = std::env::var("LUME_SIDECAR_VIDEO").ok();
+    let swenc = std::env::var("LUME_SIDECAR_SWENC").ok();
+    parse_video_path_mode(video.as_deref(), swenc.as_deref())
+}
+
+enum FrameSource {
+    Channel(std::sync::mpsc::Receiver<CapturedFrame>),
+    Latest(LatestFrameSlot),
+}
+
+impl FrameSource {
+    fn recv_timeout(&self, timeout: Duration) -> Result<Option<CapturedFrame>, ()> {
+        match self {
+            Self::Channel(rx) => match rx.recv_timeout(timeout) {
+                Ok(f) => Ok(Some(f)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+            },
+            Self::Latest(slot) => slot.take_timeout(timeout),
+        }
+    }
 }
 
 type ActiveInputSlot = Arc<RwLock<Option<(String, mpsc::Sender<RawFrame>)>>>;
@@ -274,7 +324,15 @@ async fn handle_client(
         .scale
         .filter(|s| *s >= 0.5 && *s <= 3.0)
         .unwrap_or_else(|| recommended_scale(req_w, req_h, hello.dpi));
-    let codec = VideoEncoder::pick_codec(&hello.preferred_codecs);
+    let video_path = current_video_path_mode();
+    let codec = match video_path {
+        VideoPathMode::Software(pref) => {
+            VideoEncoder::pick_software_codec(&hello.preferred_codecs, pref)
+        }
+        VideoPathMode::Normal | VideoPathMode::Off => {
+            VideoEncoder::pick_codec(&hello.preferred_codecs)
+        }
+    };
 
     info!(
         %peer,
@@ -371,22 +429,27 @@ async fn handle_client(
     // 3. Wayland SHM screencopy + GStreamer fallback.
     // LUME_SIDECAR_VIDEO=off: screen and input without the video path, to tell a capture or
     // encoder problem apart from the rest (and to test input where there is no GPU).
-    // LUME_SIDECAR_VIDEO=shm: the picture through shared memory and the software encoder, to
-    // prove the whole chain where there is no VA-API (a test VM). Slow; never the normal path.
-    let video_mode = std::env::var("LUME_SIDECAR_VIDEO").unwrap_or_default();
-    let video_off = video_mode == "off";
-    let video_shm = video_mode == "shm" && display.comp.is_some();
+    // LUME_SIDECAR_SWENC=1 (or LUME_SIDECAR_VIDEO=shm): the picture through shared memory and a
+    // software encoder (x264enc / openh264enc), to prove the whole chain where there is no VA-API
+    // (a test VM). Slow; never alters the normal path when unset.
+    let video_off = matches!(video_path, VideoPathMode::Off);
+    let sw_pref = match video_path {
+        VideoPathMode::Software(pref) => Some(pref),
+        _ => None,
+    };
+    let video_shm = sw_pref.is_some() && display.comp.is_some();
     if video_off {
         warn!("LUME_SIDECAR_VIDEO=off: no video for this session");
     }
-    if video_shm {
-        warn!("LUME_SIDECAR_VIDEO=shm: software capture and encoding, a proof path");
+    if let Some(pref) = sw_pref {
+        warn!(?pref, shm = video_shm, "software video encoding active (LUME_SIDECAR_SWENC / LUME_SIDECAR_VIDEO=shm)");
     }
-    let use_ext_capture = !video_off && !video_shm && ext_capture::is_available();
-    let use_dmabuf = !video_off && !video_shm && !use_ext_capture && dmabuf::is_available();
+    let use_ext_capture = !video_off && sw_pref.is_none() && ext_capture::is_available();
+    let use_dmabuf = !video_off && sw_pref.is_none() && !use_ext_capture && dmabuf::is_available();
     let (wake_tx, _wake_rx) = watch::channel(0u64);
     let force_keyframe_flag = Arc::new(AtomicBool::new(false));
     let mut capturer: Option<OutputCapturer> = None;
+    let mut shm_slot: Option<LatestFrameSlot> = None;
     let mut shm_thread: Option<std::thread::JoinHandle<()>> = None;
     let mut enc_thread: Option<std::thread::JoinHandle<()>> = None;
     let mut dmabuf_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -439,28 +502,35 @@ async fn handle_client(
             }
         }));
     } else if !video_off {
-        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<CapturedFrame>(1);
-        if video_shm {
+        let frame_source = if video_shm {
+            let slot = LatestFrameSlot::new();
+            let slot_cap = slot.clone();
+            shm_slot = Some(slot.clone());
             let out_name = display.output_name.clone();
             let stop_bg = session_stop.clone();
             shm_thread = Some(
                 std::thread::Builder::new()
                     .name("sidecar-ext-shm".into())
                     .spawn(move || {
-                        if let Err(e) = crate::ext_shm::run_ext_shm_blocking(out_name, frame_tx, stop_bg.clone()) {
+                        if let Err(e) =
+                            crate::ext_shm::run_ext_shm_blocking(out_name, slot_cap, stop_bg.clone())
+                        {
                             warn!(error = %e, "Sidecar SHM capture failed");
                             stop_bg.store(true, Ordering::Relaxed);
                         }
                     })
                     .map_err(|e| format!("failed spawning SHM capture thread: {e}"))?,
             );
+            FrameSource::Latest(slot)
         } else {
+            let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<CapturedFrame>(1);
             capturer = Some(OutputCapturer::start(
                 display.output_name.clone(),
                 display.fps,
                 frame_tx,
             )?);
-        }
+            FrameSource::Channel(frame_rx)
+        };
         let enc_stop = session_stop.clone();
         let enc_fps = display.fps;
         let enc_bitrate = hello.bitrate_kbps;
@@ -470,9 +540,10 @@ async fn handle_client(
                 .spawn(move || {
                     encode_worker(
                         codec,
+                        sw_pref,
                         enc_fps,
                         enc_bitrate,
-                        frame_rx,
+                        frame_source,
                         ctrl_rx,
                         au_tx,
                         enc_stop,
@@ -549,6 +620,7 @@ async fn handle_client(
                     if el >= 1.0 {
                         info!(
                             fps = format!("{:.1}", win_frames as f32 / el),
+                            total_aus = seq,
                             host_gap_max_ms = format!("{:.1}", max_au_gap_ms),
                             write_max_ms = format!("{:.2}", max_write_ms),
                             "host stream stats"
@@ -562,6 +634,7 @@ async fn handle_client(
                 else => break,
             }
         }
+        info!(total_aus = seq, "host video writer ended");
         writer_stop.store(true, Ordering::Relaxed);
         writer_notify.notify_waiters();
     });
@@ -717,6 +790,9 @@ async fn handle_client(
     if let Some(mut cap) = capturer {
         cap.stop();
     }
+    if let Some(slot) = shm_slot {
+        slot.close();
+    }
     if let Some(t) = shm_thread {
         let _ = t.join();
     }
@@ -739,11 +815,13 @@ async fn next_comp_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_worker(
     codec: SidecarCodec,
+    software_pref: Option<SoftwareEncoderPref>,
     mut fps: u32,
     mut bitrate_kbps: u32,
-    frame_rx: std::sync::mpsc::Receiver<CapturedFrame>,
+    frame_rx: FrameSource,
     ctrl_rx: std::sync::mpsc::Receiver<ControlCmd>,
     au_tx: mpsc::Sender<EncodedUnit>,
     stop: Arc<AtomicBool>,
@@ -751,6 +829,8 @@ fn encode_worker(
     let mut encoder: Option<VideoEncoder> = None;
     let mut pull_stop: Option<Arc<AtomicBool>> = None;
     let mut pull_join: Option<std::thread::JoinHandle<()>> = None;
+    let mut push_times: Arc<StdMutex<VecDeque<(u64, Instant)>>> =
+        Arc::new(StdMutex::new(VecDeque::with_capacity(16)));
 
     let stop_puller = |pstop: &mut Option<Arc<AtomicBool>>,
                        pjoin: &mut Option<std::thread::JoinHandle<()>>| {
@@ -784,10 +864,10 @@ fn encode_worker(
             }
         }
 
-        let frame = match frame_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(f) => f,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        let frame = match frame_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
+            Err(()) => break,
         };
 
         let need_new = match &encoder {
@@ -797,17 +877,30 @@ fn encode_worker(
         if need_new {
             stop_puller(&mut pull_stop, &mut pull_join);
             encoder = None;
-            match VideoEncoder::new(
-                codec,
-                frame.width,
-                frame.height,
-                fps,
-                bitrate_kbps,
-                frame.format.gst_format_name(),
-            ) {
+            let built = match software_pref {
+                Some(pref) => VideoEncoder::new_software(
+                    codec,
+                    frame.width,
+                    frame.height,
+                    fps,
+                    bitrate_kbps,
+                    frame.format.gst_format_name(),
+                    pref,
+                ),
+                None => VideoEncoder::new(
+                    codec,
+                    frame.width,
+                    frame.height,
+                    fps,
+                    bitrate_kbps,
+                    frame.format.gst_format_name(),
+                ),
+            };
+            match built {
                 Ok(enc) => {
+                    let enc_name = enc.encoder_name().to_string();
                     info!(
-                        encoder = enc.encoder_name(),
+                        encoder = %enc_name,
                         width = frame.width,
                         height = frame.height,
                         "encoder pipeline active"
@@ -817,20 +910,79 @@ fn encode_worker(
                     let pflag_bg = pflag.clone();
                     let stop_bg = stop.clone();
                     let tx_bg = au_tx.clone();
+                    push_times = Arc::new(StdMutex::new(VecDeque::with_capacity(16)));
+                    let times_bg = push_times.clone();
                     let j = std::thread::Builder::new()
                         .name("sidecar-enc-pull".into())
                         .spawn(move || {
+                            let mut total_aus = 0u64;
+                            let mut win_aus = 0u64;
+                            let mut win_enc_sum_ms = 0.0f64;
+                            let mut win_enc_max_ms = 0.0f64;
+                            let mut win_start = Instant::now();
                             while !pflag_bg.load(Ordering::Relaxed)
                                 && !stop_bg.load(Ordering::Relaxed)
                             {
-                                if let Some(unit) =
-                                    pull_unit_from_sink(&sink, Duration::from_millis(40))
-                                    && tx_bg.blocking_send(unit).is_err()
-                                {
+                                let Some(mut unit) =
+                                    pull_unit_from_sink(&sink, Duration::from_millis(100))
+                                else {
+                                    continue;
+                                };
+                                let enc_ms = {
+                                    let mut q = times_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(pos) = q.iter().position(|(pts, _)| *pts == unit.pts_us) {
+                                        for _ in 0..pos {
+                                            q.pop_front();
+                                        }
+                                        q.pop_front().map(|(_, t)| t.elapsed().as_secs_f64() * 1000.0)
+                                    } else if software_pref.is_some() {
+                                        // x264enc shifts output PTS by +1000h internally even with
+                                        // bframes=0; in zero-latency FIFO mode, restore original PTS.
+                                        q.pop_front().map(|(orig_pts, t)| {
+                                            unit.pts_us = orig_pts;
+                                            t.elapsed().as_secs_f64() * 1000.0
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                };
+                                total_aus += 1;
+                                if total_aus == 1 {
+                                    info!(
+                                        encoder = %enc_name,
+                                        bytes = unit.data.len(),
+                                        keyframe = unit.is_keyframe,
+                                        enc_ms = enc_ms.map(|v| format!("{v:.2}")).unwrap_or_else(|| "n/a".into()),
+                                        "first encoded AU ready"
+                                    );
+                                }
+                                if let Some(ms) = enc_ms {
+                                    win_aus += 1;
+                                    win_enc_sum_ms += ms;
+                                    if ms > win_enc_max_ms {
+                                        win_enc_max_ms = ms;
+                                    }
+                                    if win_start.elapsed() >= Duration::from_secs(1) {
+                                        info!(
+                                            encoder = %enc_name,
+                                            aus = win_aus,
+                                            total_aus,
+                                            enc_avg_ms = format!("{:.2}", win_enc_sum_ms / win_aus as f64),
+                                            enc_max_ms = format!("{:.2}", win_enc_max_ms),
+                                            "encoder stats"
+                                        );
+                                        win_aus = 0;
+                                        win_enc_sum_ms = 0.0;
+                                        win_enc_max_ms = 0.0;
+                                        win_start = Instant::now();
+                                    }
+                                }
+                                if tx_bg.blocking_send(unit).is_err() {
                                     stop_bg.store(true, Ordering::Relaxed);
                                     break;
                                 }
                             }
+                            info!(encoder = %enc_name, total_aus, "encoder puller ended");
                         })
                         .ok();
                     pull_stop = Some(pflag);
@@ -845,12 +997,20 @@ fn encode_worker(
             }
         }
 
-        if let Some(ref enc) = encoder
-            && let Err(e) = enc.push_frame(frame)
-        {
-            debug!(error = %e, "push_frame error, rebuilding encoder");
-            stop_puller(&mut pull_stop, &mut pull_join);
-            encoder = None;
+        if let Some(ref enc) = encoder {
+            let pts_us = frame.pts_us;
+            {
+                let mut q = push_times.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() >= 32 {
+                    q.pop_front();
+                }
+                q.push_back((pts_us, Instant::now()));
+            }
+            if let Err(e) = enc.push_frame(frame) {
+                debug!(error = %e, "push_frame error, rebuilding encoder");
+                stop_puller(&mut pull_stop, &mut pull_join);
+                encoder = None;
+            }
         }
     }
 
@@ -895,5 +1055,33 @@ async fn commit_utf8_text(text: &str, injector: Option<&mut InputInjector>) {
             pressed: false,
             modifiers: 0,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_path_mode_defaults_normal_and_parses_swenc_and_shm() {
+        assert_eq!(parse_video_path_mode(None, None), VideoPathMode::Normal);
+        assert_eq!(parse_video_path_mode(Some(""), Some("0")), VideoPathMode::Normal);
+        assert_eq!(parse_video_path_mode(Some("off"), Some("1")), VideoPathMode::Off);
+        assert_eq!(
+            parse_video_path_mode(None, Some("1")),
+            VideoPathMode::Software(SoftwareEncoderPref::Auto)
+        );
+        assert_eq!(
+            parse_video_path_mode(None, Some("x264")),
+            VideoPathMode::Software(SoftwareEncoderPref::X264)
+        );
+        assert_eq!(
+            parse_video_path_mode(None, Some("openh264")),
+            VideoPathMode::Software(SoftwareEncoderPref::OpenH264)
+        );
+        assert_eq!(
+            parse_video_path_mode(Some("shm"), None),
+            VideoPathMode::Software(SoftwareEncoderPref::Auto)
+        );
     }
 }

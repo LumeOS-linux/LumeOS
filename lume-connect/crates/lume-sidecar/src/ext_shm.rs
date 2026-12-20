@@ -10,9 +10,8 @@
 //! change (a resize) and given up when the compositor stops it.
 
 use std::os::fd::AsFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use memmap2::MmapMut;
@@ -164,7 +163,72 @@ delegate_noop!(State: ext_output_image_capture_source_manager_v1::ExtOutputImage
 delegate_noop!(State: ext_image_capture_source_v1::ExtImageCaptureSourceV1);
 delegate_noop!(State: ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1);
 
-/// Waits up to 50 ms for the compositor and dispatches what came. `false` when the connection broke.
+/// Single-slot latest-frame mailbox between SHM capture and the software encoder.
+///
+/// Unlike a bounded channel that drops the *newest* frame when full, this replaces an unconsumed
+/// older frame with the latest one so the encoder always gets the freshest image and the final
+/// frame before an idle period is never lost.
+#[derive(Clone, Default)]
+pub struct LatestFrameSlot {
+    inner: Arc<(Mutex<Mailbox>, Condvar)>,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    frame: Option<CapturedFrame>,
+    closed: bool,
+}
+
+impl LatestFrameSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Publishes `frame`, returning `Ok(true)` if an older unconsumed frame was replaced,
+    /// `Ok(false)` if the slot was empty, or `Err(())` if closed.
+    pub fn push(&self, frame: CapturedFrame) -> Result<bool, ()> {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(());
+        }
+        let replaced = guard.frame.replace(frame).is_some();
+        cv.notify_one();
+        Ok(replaced)
+    }
+
+    /// Waits up to `timeout` for the latest frame. Returns `Err(())` once closed and empty.
+    pub fn take_timeout(&self, timeout: Duration) -> Result<Option<CapturedFrame>, ()> {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(frame) = guard.frame.take() {
+            return Ok(Some(frame));
+        }
+        if guard.closed {
+            return Err(());
+        }
+        let (mut guard, _) = cv
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(frame) = guard.frame.take() {
+            return Ok(Some(frame));
+        }
+        if guard.closed {
+            Err(())
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn close(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        cv.notify_all();
+    }
+}
+
+/// Waits up to 100 ms for the compositor and dispatches what came. `false` when the connection broke.
 fn pump(eq: &mut wayland_client::EventQueue<State>, state: &mut State) -> bool {
     if eq.dispatch_pending(state).is_err() {
         return false;
@@ -172,31 +236,47 @@ fn pump(eq: &mut wayland_client::EventQueue<State>, state: &mut State) -> bool {
     let Some(guard) = eq.prepare_read() else { return eq.dispatch_pending(state).is_ok() };
     let fd = guard.connection_fd();
     let mut pfd = [PollFd::new(&fd, PollFlags::IN)];
-    let _ = poll(&mut pfd, Some(&rustix::event::Timespec { tv_sec: 0, tv_nsec: 50_000_000 }));
-    match guard.read() {
-        Ok(_) => {}
-        Err(wayland_client::backend::WaylandError::Io(e))
-            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+    match poll(&mut pfd, Some(&rustix::event::Timespec { tv_sec: 0, tv_nsec: 100_000_000 })) {
+        Ok(n) if n > 0 => match guard.read() {
+            Ok(_) => {}
+            Err(wayland_client::backend::WaylandError::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+            Err(e) => {
+                warn!(error = %e, "Sidecar SHM capture: Wayland read error");
+                return false;
+            }
+        },
+        Ok(_) => drop(guard),
+        Err(e) if e == rustix::io::Errno::INTR => drop(guard),
         Err(e) => {
-            warn!(error = %e, "Sidecar SHM capture: Wayland read error");
+            drop(guard);
+            warn!(error = %e, "Sidecar SHM capture: Wayland poll error");
             return false;
         }
     }
     eq.dispatch_pending(state).is_ok()
 }
 
-/// Captures `output_name` into shared memory and hands each frame to `frames` (dropped when the
-/// encoder is still busy with the last one) until `stop` is set or the compositor stops the session.
+/// Captures `output_name` into shared memory and publishes the freshest frame into `frames`
+/// until `stop` is set or the compositor stops the session.
 pub fn run_ext_shm_blocking(
     output_name: String,
-    frames: SyncSender<CapturedFrame>,
+    frames: LatestFrameSlot,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
+    struct CloseOnDrop<'a>(&'a LatestFrameSlot);
+    impl Drop for CloseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close_guard = CloseOnDrop(&frames);
+
     crate::ext_capture::ensure_wayland_env();
     let conn = Connection::connect_to_env().map_err(|e| format!("Wayland connect failed: {e}"))?;
     let started = Instant::now();
     let mut missing = 0u32;
-    let (mut sent, mut dropped) = (0u64, 0u64);
+    let (mut sent, mut replaced) = (0u64, 0u64);
 
     while !stop.load(Ordering::Relaxed) {
         let mut eq = conn.new_event_queue::<State>();
@@ -284,10 +364,17 @@ pub fn run_ext_shm_blocking(
                 pts_us: started.elapsed().as_micros() as u64,
                 data: map[..size].to_vec(),
             };
-            match frames.try_send(shot) {
-                Ok(()) => sent += 1,
-                Err(TrySendError::Full(_)) => dropped += 1,
-                Err(TrySendError::Disconnected(_)) => state.stopped = true,
+            match frames.push(shot) {
+                Ok(was_replaced) => {
+                    sent += 1;
+                    if was_replaced {
+                        replaced += 1;
+                    }
+                    if sent == 1 {
+                        info!(output = %output_name, width, height, "first SHM frame captured");
+                    }
+                }
+                Err(()) => state.stopped = true,
             }
         }
         buffer.destroy();
@@ -299,13 +386,25 @@ pub fn run_ext_shm_blocking(
             break;
         }
     }
-    info!(sent, dropped, "Sidecar SHM capture ended");
+    info!(sent, replaced, "Sidecar SHM capture ended");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dummy_frame(pts_us: u64) -> CapturedFrame {
+        CapturedFrame {
+            width: 16,
+            height: 16,
+            stride: 64,
+            format: PixelFormat::Bgrx,
+            y_invert: false,
+            pts_us,
+            data: Vec::new(),
+        }
+    }
 
     #[test]
     fn the_encoder_gets_a_format_it_knows_or_none() {
@@ -314,5 +413,18 @@ mod tests {
         assert_eq!(pick_format(&both).map(|(_, p)| p), Some(PixelFormat::Bgrx));
         assert_eq!(pick_format(&[code(wl_shm::Format::Abgr8888)]).map(|(_, p)| p), Some(PixelFormat::Rgba));
         assert_eq!(pick_format(&[code(wl_shm::Format::Abgr2101010)]), None);
+    }
+
+    #[test]
+    fn latest_frame_slot_keeps_newest_and_unblocks_on_close() {
+        let slot = LatestFrameSlot::new();
+        assert_eq!(slot.push(dummy_frame(1)), Ok(false));
+        assert_eq!(slot.push(dummy_frame(2)), Ok(true));
+        let got = slot.take_timeout(Duration::from_millis(5)).unwrap().unwrap();
+        assert_eq!(got.pts_us, 2);
+        assert!(slot.take_timeout(Duration::from_millis(1)).unwrap().is_none());
+        slot.close();
+        assert_eq!(slot.push(dummy_frame(3)), Err(()));
+        assert!(slot.take_timeout(Duration::from_millis(5)).is_err());
     }
 }

@@ -36,6 +36,13 @@ pub struct EncodedUnit {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoftwareEncoderPref {
+    Auto,
+    X264,
+    OpenH264,
+}
+
 pub struct VideoEncoder {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
@@ -61,6 +68,23 @@ impl VideoEncoder {
         SidecarCodec::H264
     }
 
+    /// Selects a codec for the explicit software-encoding proof path (`LUME_SIDECAR_SWENC=1` /
+    /// `LUME_SIDECAR_VIDEO=shm`), ignoring VA-API/NVENC plugins and preferring H.264 whenever
+    /// accepted by the client for speed and Android MediaCodec compatibility.
+    pub fn pick_software_codec(preferred: &[SidecarCodec], pref: SoftwareEncoderPref) -> SidecarCodec {
+        let _ = ensure_gst_init();
+        let wants_h264 = preferred.is_empty() || preferred.contains(&SidecarCodec::H264);
+        if wants_h264 && find_software_encoder_factory(SidecarCodec::H264, pref).is_some() {
+            return SidecarCodec::H264;
+        }
+        for &c in preferred {
+            if find_software_encoder_factory(c, pref).is_some() {
+                return c;
+            }
+        }
+        SidecarCodec::H264
+    }
+
     pub fn new(
         codec: SidecarCodec,
         width: u32,
@@ -69,14 +93,42 @@ impl VideoEncoder {
         bitrate_kbps: u32,
         pixel_format: &str,
     ) -> Result<Self, String> {
+        Self::new_internal(codec, width, height, fps, bitrate_kbps, pixel_format, None)
+    }
+
+    pub fn new_software(
+        codec: SidecarCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        pixel_format: &str,
+        pref: SoftwareEncoderPref,
+    ) -> Result<Self, String> {
+        Self::new_internal(codec, width, height, fps, bitrate_kbps, pixel_format, Some(pref))
+    }
+
+    fn new_internal(
+        codec: SidecarCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        pixel_format: &str,
+        software_pref: Option<SoftwareEncoderPref>,
+    ) -> Result<Self, String> {
         ensure_gst_init()?;
         let fps = fps.clamp(15, 120);
         let bitrate_kbps = bitrate_kbps.clamp(1_000, 100_000);
 
-        let (enc_name, parser_name, out_mime) = select_chain(codec)?;
+        let (enc_name, parser_name, out_mime) = match software_pref {
+            Some(pref) => select_software_chain(codec, pref)?,
+            None => select_chain(codec)?,
+        };
         info!(
             ?codec,
             encoder = %enc_name,
+            software_only = software_pref.is_some(),
             width,
             height,
             fps,
@@ -109,8 +161,15 @@ impl VideoEncoder {
 
         // Prefer GPU color conversion (vapostproc: BGRA -> NV12 in VAMemory) when using VA-API
         // to eliminate ~15-30 ms of CPU BGRA->NV12 conversion per frame.
-        let use_va_postproc = enc_name.starts_with("va")
+        let use_va_postproc = software_pref.is_none()
+            && enc_name.starts_with("va")
             && gst::ElementFactory::find("vapostproc").is_some();
+        // openh264enc only accepts I420; x264enc and x265enc accept I420 natively as well.
+        let sw_yuv_format = if enc_name == "openh264enc" || software_pref.is_some() {
+            "I420"
+        } else {
+            "NV12"
+        };
 
         let (convert, enc_in_caps) = if use_va_postproc {
             let vp = gst::ElementFactory::make("vapostproc")
@@ -140,7 +199,7 @@ impl VideoEncoder {
                 .property(
                     "caps",
                     gst::Caps::builder("video/x-raw")
-                        .field("format", "NV12")
+                        .field("format", sw_yuv_format)
                         .build(),
                 )
                 .build()
@@ -162,15 +221,19 @@ impl VideoEncoder {
             parser.set_property("config-interval", -1i32);
         }
 
+        let out_caps_builder = gst::Caps::builder(out_mime)
+            .field("stream-format", "byte-stream")
+            .field("alignment", "au");
+        let out_caps_built = if software_pref.is_some() && codec == SidecarCodec::H264 {
+            out_caps_builder
+                .field("profile", "constrained-baseline")
+                .build()
+        } else {
+            out_caps_builder.build()
+        };
         let out_caps = gst::ElementFactory::make("capsfilter")
             .name("out_caps")
-            .property(
-                "caps",
-                gst::Caps::builder(out_mime)
-                    .field("stream-format", "byte-stream")
-                    .field("alignment", "au")
-                    .build(),
-            )
+            .property("caps", out_caps_built)
             .build()
             .map_err(|e| format!("failed to create out_caps: {e}"))?;
 
@@ -275,17 +338,18 @@ impl VideoEncoder {
         let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
             .all_headers(true)
             .build();
-        if let Some(pad) = self.appsink.static_pad("sink") {
-            let ok = pad.send_event(ev);
-            debug!(ok, "sent ForceKeyUnit upstream event");
-        }
+        // Send upstream through the sink element (not `pad.send_event` on a sink pad, which
+        // rejects upstream events as wrong-direction).
+        let ok = self.appsink.send_event(ev);
+        debug!(ok, "sent ForceKeyUnit upstream event");
     }
 
     /// Updates encoder target bitrate dynamically without interrupting the stream.
     pub fn set_bitrate(&self, bitrate_kbps: u32) {
         let kbps = bitrate_kbps.clamp(1_000, 100_000);
         if self.encoder.has_property("bitrate", None) {
-            self.encoder.set_property("bitrate", kbps);
+            let prop_val = encoder_bitrate_property_value(&self.encoder_name, kbps);
+            self.encoder.set_property("bitrate", prop_val);
             info!(kbps, encoder = %self.encoder_name, "updated live bitrate");
         }
     }
@@ -298,10 +362,37 @@ impl Drop for VideoEncoder {
     }
 }
 
+fn encoder_bitrate_property_value(name: &str, bitrate_kbps: u32) -> u32 {
+    if name == "openh264enc" {
+        bitrate_kbps.saturating_mul(1_000)
+    } else {
+        bitrate_kbps
+    }
+}
+
+fn software_candidates(codec: SidecarCodec, pref: SoftwareEncoderPref) -> &'static [&'static str] {
+    match (codec, pref) {
+        (SidecarCodec::Hevc, _) => &["x265enc"],
+        (SidecarCodec::H264, SoftwareEncoderPref::OpenH264) => &["openh264enc", "x264enc"],
+        (SidecarCodec::H264, SoftwareEncoderPref::Auto | SoftwareEncoderPref::X264) => {
+            &["x264enc", "openh264enc"]
+        }
+    }
+}
+
+fn find_software_encoder_factory(codec: SidecarCodec, pref: SoftwareEncoderPref) -> Option<String> {
+    for &name in software_candidates(codec, pref) {
+        if gst::ElementFactory::find(name).is_some() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
 fn find_encoder_factory(codec: SidecarCodec) -> Option<String> {
     let candidates: &[&str] = match codec {
         SidecarCodec::Hevc => &["vah265enc", "vaapih265enc", "nvh265enc", "x265enc"],
-        SidecarCodec::H264 => &["vah264enc", "vaapih264enc", "nvh264enc", "x264enc"],
+        SidecarCodec::H264 => &["vah264enc", "vaapih264enc", "nvh264enc", "x264enc", "openh264enc"],
     };
     for &name in candidates {
         if gst::ElementFactory::find(name).is_some() {
@@ -320,12 +411,27 @@ fn select_chain(codec: SidecarCodec) -> Result<(String, &'static str, &'static s
     }
 }
 
+fn select_software_chain(
+    codec: SidecarCodec,
+    pref: SoftwareEncoderPref,
+) -> Result<(String, &'static str, &'static str), String> {
+    let enc = find_software_encoder_factory(codec, pref)
+        .ok_or_else(|| format!("no GStreamer software encoder found for codec {codec:?}"))?;
+    match codec {
+        SidecarCodec::Hevc => Ok((enc, "h265parse", "video/x-h265")),
+        SidecarCodec::H264 => Ok((enc, "h264parse", "video/x-h264")),
+    }
+}
+
 fn configure_encoder(enc: &gst::Element, name: &str, bitrate_kbps: u32, fps: u32) {
     if enc.has_property("bitrate", None) {
-        enc.set_property("bitrate", bitrate_kbps);
+        enc.set_property("bitrate", encoder_bitrate_property_value(name, bitrate_kbps));
     }
     if enc.has_property("b-frames", None) {
         enc.set_property("b-frames", 0u32);
+    }
+    if enc.has_property("bframes", None) {
+        enc.set_property("bframes", 0u32);
     }
     if enc.has_property("key-int-max", None) {
         enc.set_property("key-int-max", fps);
@@ -357,8 +463,35 @@ fn configure_encoder(enc: &gst::Element, name: &str, bitrate_kbps: u32, fps: u32
         if enc.has_property("speed-preset", None) {
             enc.set_property_from_str("speed-preset", "ultrafast");
         }
+        if enc.has_property("byte-stream", None) {
+            enc.set_property("byte-stream", true);
+        }
+        if enc.has_property("sliced-threads", None) {
+            // Keep sliced-threads=true with threads>1: frame-level threading buffers 3 frames
+            // (~100 ms at 30 fps) and holds the last frames on idle screens.
+            enc.set_property("sliced-threads", true);
+        }
+        if enc.has_property("threads", None) {
+            enc.set_property("threads", 4u32);
+        }
         if enc.has_property("key-int-max", None) {
             enc.set_property("key-int-max", fps * 2);
+        }
+    } else if name == "openh264enc" {
+        if enc.has_property("complexity", None) {
+            enc.set_property_from_str("complexity", "low");
+        }
+        if enc.has_property("rate-control", None) {
+            enc.set_property_from_str("rate-control", "bitrate");
+        }
+        if enc.has_property("usage-type", None) {
+            enc.set_property_from_str("usage-type", "screen");
+        }
+        if enc.has_property("gop-size", None) {
+            enc.set_property("gop-size", fps * 2);
+        }
+        if enc.has_property("multi-thread", None) {
+            enc.set_property("multi-thread", 4u32);
         }
     } else if name == "x265enc" {
         if enc.has_property("tune", None) {
@@ -418,5 +551,19 @@ mod tests {
     fn host_has_at_least_one_h264_or_hevc_encoder() {
         let chosen = VideoEncoder::pick_codec(&[SidecarCodec::Hevc, SidecarCodec::H264]);
         assert!(matches!(chosen, SidecarCodec::Hevc | SidecarCodec::H264));
+    }
+
+    #[test]
+    fn software_candidates_honor_encoder_preference_and_bitrate_units() {
+        assert_eq!(
+            software_candidates(SidecarCodec::H264, SoftwareEncoderPref::Auto),
+            &["x264enc", "openh264enc"]
+        );
+        assert_eq!(
+            software_candidates(SidecarCodec::H264, SoftwareEncoderPref::OpenH264),
+            &["openh264enc", "x264enc"]
+        );
+        assert_eq!(encoder_bitrate_property_value("x264enc", 8_000), 8_000);
+        assert_eq!(encoder_bitrate_property_value("openh264enc", 8_000), 8_000_000);
     }
 }
