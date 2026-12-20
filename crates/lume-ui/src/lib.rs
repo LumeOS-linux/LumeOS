@@ -19,6 +19,7 @@ pub mod tab_motion;
 pub mod text;
 pub mod theme;
 pub mod unified;
+pub mod virtual_list;
 
 pub use unified::{Toolbar, unified_toolbar};
 
