@@ -114,26 +114,13 @@ where
     T::Message: Send + 'static,
 {
     pub fn init(
-        (mut core, flags): (Core, T::Flags),
+        (core, flags): (Core, T::Flags),
     ) -> (Self, iced::Task<crate::Action<T::Message>>) {
-        #[cfg(all(feature = "dbus-config", target_os = "linux"))]
-        {
-            use iced_futures::futures::executor::block_on;
-            // lume: only while cosmic-settings-daemon owns its name. A proxy to
-            // an unowned name makes watch_config pick the D-Bus watcher, which
-            // then fails for ever ("Failed to create watcher for
-            // com.system76.CosmicTheme.Mode") and the theme never follows a
-            // change; with None it falls back to the inotify watcher.
-            core.settings_daemon = block_on(async {
-                let proxy = cosmic_config::dbus::settings_daemon_proxy().await.ok()?;
-                let dbus = zbus::fdo::DBusProxy::new(proxy.inner().connection()).await.ok()?;
-                let owned = dbus.name_has_owner(proxy.inner().destination().clone()).await.ok()?;
-                if !owned {
-                    tracing::info!("cosmic-settings-daemon is not running: config watched by inotify");
-                }
-                owned.then_some(proxy)
-            });
-        }
+        // lume (P7-D): do not block window startup with a synchronous D-Bus
+        // `block_on` round-trip to `com.system76.CosmicSettingsDaemon`, which
+        // does not run on LumeOS. With `core.settings_daemon == None`,
+        // `watch_config` and `watch_state` immediately use the local inotify
+        // watcher without opening an idle zbus session connection.
         let id = core.main_window_id().unwrap_or(window::Id::RESERVED);
 
         let (model, command) = T::init(core, flags);
