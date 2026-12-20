@@ -378,7 +378,12 @@ uninstall_lumeos() {
       done
     fi
   else
-    # Clean legacy user-dir lumeos-mimeapps.list only if byte-identical to repo copy
+    local _user_mime="${XDG_DATA_HOME:-$HOME/.local/share}/applications/lumeos-mimeapps.list"
+    if [[ -e "$_user_mime" || -L "$_user_mime" ]]; then
+      rm -f "$_user_mime"
+      ok "removed ${_user_mime}"
+    fi
+    # Clean legacy ~/.config/lumeos-mimeapps.list only if byte-identical to repo copy
     local _legacy_user_mime="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos-mimeapps.list"
     local _repo_mime="${SCRIPT_DIR}/data/xdg/lumeos-mimeapps.list"
     if [[ -f "$_legacy_user_mime" && -f "$_repo_mime" ]] && cmp -s "$_legacy_user_mime" "$_repo_mime"; then
@@ -876,30 +881,34 @@ install_desktop_dbus_portal() {
   fi
 
   # Default MIME associations for XDG_CURRENT_DESKTOP=LumeOS
-  # Installed ONLY to /etc/xdg/lumeos-mimeapps.list on system-prefix installs
-  # (never ~/.config/lumeos-mimeapps.list, which would shadow the user's
-  # ~/.config/mimeapps.list under the XDG MIME spec).
+  # System prefix -> /etc/xdg/lumeos-mimeapps.list
+  # User prefix   -> ${XDG_DATA_HOME:-$HOME/.local/share}/applications/lumeos-mimeapps.list
+  # Both sit BELOW ~/.config/mimeapps.list under the XDG MIME spec (NEVER write
+  # ~/.config/lumeos-mimeapps.list, which would shadow user preferences).
+  local mimeapps_src="" viewer_frag="" mimeapps_dst_dir=""
   if [[ "$IS_SYSTEM_PREFIX" -eq 1 ]]; then
-    local mimeapps_src="" viewer_frag=""
-    if [[ -f "${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.list" ]]; then
-      mimeapps_src="${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.list"
-      [[ -f "${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.viewer.list" ]] && viewer_frag="${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.viewer.list"
-    elif [[ -f "${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.list" ]]; then
-      mimeapps_src="${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.list"
-      [[ -f "${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.viewer.list" ]] && viewer_frag="${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.viewer.list"
+    mimeapps_dst_dir="${ETC_XDG_DIR}"
+  else
+    mimeapps_dst_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  fi
+  if [[ -f "${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.list" ]]; then
+    mimeapps_src="${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.list"
+    [[ -f "${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.viewer.list" ]] && viewer_frag="${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.viewer.list"
+  elif [[ -f "${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.list" ]]; then
+    mimeapps_src="${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.list"
+    [[ -f "${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.viewer.list" ]] && viewer_frag="${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.viewer.list"
+  fi
+  if [[ -n "$mimeapps_src" ]]; then
+    local mime_tmp
+    mime_tmp="$(mktemp)"
+    cat "$mimeapps_src" > "$mime_tmp"
+    if [[ -x "${BIN_DIR}/lume-viewer" && -n "$viewer_frag" ]]; then
+      grep -v '^\[Default Applications\]$' "$viewer_frag" >> "$mime_tmp" || true
     fi
-    if [[ -n "$mimeapps_src" ]]; then
-      local mime_tmp
-      mime_tmp="$(mktemp)"
-      cat "$mimeapps_src" > "$mime_tmp"
-      if [[ -x "${BIN_DIR}/lume-viewer" && -n "$viewer_frag" ]]; then
-        grep -v '^\[Default Applications\]$' "$viewer_frag" >> "$mime_tmp" || true
-      fi
-      mkdir -p "${ETC_XDG_DIR}"
-      install -Dm644 "$mime_tmp" "${ETC_XDG_DIR}/lumeos-mimeapps.list"
-      rm -f "$mime_tmp"
-      ok "mimeapps: ${ETC_XDG_DIR}/lumeos-mimeapps.list"
-    fi
+    mkdir -p "${mimeapps_dst_dir}"
+    install -Dm644 "$mime_tmp" "${mimeapps_dst_dir}/lumeos-mimeapps.list"
+    rm -f "$mime_tmp"
+    ok "mimeapps: ${mimeapps_dst_dir}/lumeos-mimeapps.list"
   fi
 
   # Bundled default wallpaper (used by lume-greeter and lume-session-comp fallback)
