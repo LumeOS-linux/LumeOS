@@ -67,7 +67,7 @@ def create_rel_mouse() -> int:
     fd = os.open("/dev/uinput", os.O_WRONLY)
     for ev in (EV_KEY, EV_REL):
         fcntl.ioctl(fd, UI_SET_EVBIT, ev)
-    for k in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
+    for k in (*range(1, 128), BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
         fcntl.ioctl(fd, UI_SET_KEYBIT, k)
     for r in (REL_X, REL_Y, REL_WHEEL, REL_WHEEL_HI_RES):
         fcntl.ioctl(fd, UI_SET_RELBIT, r)
@@ -266,6 +266,22 @@ def serve() -> int:
                 time.sleep(0.06)
                 emit(abs_fd, (EV_KEY, BTN_LEFT, 0))
                 cur_x, cur_y = pts[-1]
+                sys.stdout.write(json.dumps({"ok": True, "t_first_ms": t_first}) + "\n")
+                sys.stdout.flush()
+
+            elif op == "type_keys":
+                codes = [int(c) for c in req.get("codes", [])]
+                hold_s = float(req.get("hold_ms", 12.0)) / 1000.0
+                gap_s = float(req.get("gap_ms", 48.0)) / 1000.0
+                t_first = None
+                for code in codes:
+                    if t_first is None:
+                        t_first = now_ms()
+                    emit(rel_fd, (EV_KEY, code, 1))
+                    time.sleep(hold_s)
+                    emit(rel_fd, (EV_KEY, code, 0))
+                    if gap_s > 0:
+                        time.sleep(gap_s)
                 sys.stdout.write(json.dumps({"ok": True, "t_first_ms": t_first}) + "\n")
                 sys.stdout.flush()
 

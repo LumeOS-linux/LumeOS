@@ -151,6 +151,7 @@ class VmClient:
             VM_FILES_DIR / "window.c",
             VM_FILES_DIR / "page.c",
             VM_FILES_DIR / "heavy.html",
+            VM_FILES_DIR / "type_app.py",
             VM_FILES_DIR / "uinput_mouse.py",
             VM_FILES_DIR / "vm_harness.py",
         ]
@@ -337,6 +338,16 @@ def format_run_table(data: dict) -> str:
             tex = after.get("live_textures_delta")
             rss = after.get("comp_rss_mb", 0.0)
             lines.append(f"{'leak':16}  (live_textures_after={tex}, comp_rss_after={rss:.1f} MiB)")
+            continue
+        if name == "quadros-a-toa":
+            ef = sc.get("empty_frames", {})
+            po = ef.get("per_output", {})
+            lat = f"{sc['input_to_first_frame_ms']:.1f}" if sc.get("input_to_first_frame_ms") is not None else "-"
+            lines.append(
+                f"{'quadros-a-toa':16} {sc.get('frames', 0):6d} {sc.get('late_frames', 0):5d} "
+                f"{sc.get('worst_frame_ms', 0.0):7.1f}  empty: V1={po.get('Virtual-1')} V2={po.get('Virtual-2')} "
+                f"tot={ef.get('total')}  lat={lat}ms"
+            )
             continue
         lat = f"{sc['input_to_first_frame_ms']:.1f}" if sc.get("input_to_first_frame_ms") is not None else "-"
         cpu_tot = sc.get("cpu_ms_per_frame", {}).get("total", 0.0)
