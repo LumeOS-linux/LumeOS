@@ -17,6 +17,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -115,15 +116,17 @@ const OUTPUTS_COALESCE: Duration = Duration::from_secs(2);
 
 struct OutputsCache {
     probe: AsyncMutex<()>,
+    epoch: AtomicU64,
     cached: Mutex<Option<(Instant, Vec<Output>)>>,
 }
 
 impl OutputsCache {
     fn new() -> Self {
-        Self { probe: AsyncMutex::new(()), cached: Mutex::new(None) }
+        Self { probe: AsyncMutex::new(()), epoch: AtomicU64::new(0), cached: Mutex::new(None) }
     }
 
     fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -138,8 +141,11 @@ impl OutputsCache {
         {
             return list.clone();
         }
+        let start_epoch = self.epoch.load(Ordering::SeqCst);
         let fresh = probe().await;
-        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
+        if self.epoch.load(Ordering::SeqCst) == start_epoch {
+            *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
+        }
         fresh
     }
 }
@@ -851,5 +857,62 @@ mod tests {
         let c = cache.get_or_probe(OUTPUTS_COALESCE, probe).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(c[0].id, "bus-2");
+    }
+
+    #[tokio::test]
+    async fn in_flight_probe_does_not_cache_stale_value_after_invalidation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(OutputsCache::new());
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c1 = cache.clone();
+        let e1 = entered.clone();
+        let r1 = release.clone();
+        let n1 = calls.clone();
+        let first = tokio::spawn(async move {
+            c1.get_or_probe(OUTPUTS_COALESCE, move || async move {
+                n1.fetch_add(1, Ordering::SeqCst);
+                e1.notify_one();
+                r1.notified().await;
+                vec![Output {
+                    id: "stale".into(),
+                    name: "Stale".into(),
+                    connector: "HDMI-A-1".into(),
+                    value: 0.2,
+                    contrast: None,
+                    bus: Some(1),
+                }]
+            })
+            .await
+        });
+
+        // Wait until the first probe is in flight, then invalidate (simulating write()).
+        entered.notified().await;
+        cache.invalidate();
+        release.notify_one();
+        let stale = first.await.unwrap();
+        assert_eq!(stale[0].id, "stale");
+
+        // The next caller must NOT receive the stale probe's cached result.
+        let fresh = cache
+            .get_or_probe(OUTPUTS_COALESCE, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                vec![Output {
+                    id: "fresh".into(),
+                    name: "Fresh".into(),
+                    connector: "HDMI-A-1".into(),
+                    value: 0.8,
+                    contrast: None,
+                    bus: Some(1),
+                }]
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fresh[0].id, "fresh");
     }
 }
