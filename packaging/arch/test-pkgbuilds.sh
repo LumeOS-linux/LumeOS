@@ -67,11 +67,16 @@ if command -v makepkg >/dev/null 2>&1; then
   comp_dir="${TMP_ROOT}/lume-comp"
   mkdir -p "${comp_dir}"
   cp "${PKG_COMP}" "${comp_dir}/PKGBUILD"
-  if (cd "${comp_dir}" && makepkg --printsrcinfo > "${comp_dir}/.SRCINFO"); then
+  if (cd "${comp_dir}" && env -u LUME_COMP_SRC makepkg --printsrcinfo > "${comp_dir}/.SRCINFO"); then
     ok "makepkg --printsrcinfo (PKGBUILD.lume-comp)"
     assert_grep '^pkgbase = lume-comp$' "${comp_dir}/.SRCINFO" "lume-comp pkgbase"
     assert_grep '^pkgname = lume-comp$' "${comp_dir}/.SRCINFO" "lume-comp pkgname"
     assert_grep '^[[:space:]]+license = GPL-3\.0-only$' "${comp_dir}/.SRCINFO" "lume-comp license"
+    assert_grep '^[[:space:]]+makedepends = cargo$' "${comp_dir}/.SRCINFO" "lume-comp makedepends on cargo"
+    assert_not_grep '^[[:space:]]+makedepends = rust$' "${comp_dir}/.SRCINFO" "lume-comp avoids rust/rustup makedepends conflict"
+    assert_not_grep '^[[:space:]]+provides = ' "${comp_dir}/.SRCINFO" "lume-comp omits redundant provides"
+    assert_not_grep '^[[:space:]]+depends = lua$' "${comp_dir}/.SRCINFO" "lume-comp drops unused lua dependency"
+    assert_grep '^[[:space:]]+depends = vulkan-icd-loader$' "${comp_dir}/.SRCINFO" "lume-comp depends on vulkan-icd-loader"
     assert_grep '^[[:space:]]+depends = libdisplay-info$' "${comp_dir}/.SRCINFO" "lume-comp depends on libdisplay-info"
     assert_grep '^[[:space:]]+depends = libdisplay-info\.so$' "${comp_dir}/.SRCINFO" "lume-comp pins libdisplay-info.so SONAME"
     assert_grep '^[[:space:]]+depends = libseat\.so$' "${comp_dir}/.SRCINFO" "lume-comp pins libseat.so SONAME"
@@ -83,40 +88,55 @@ if command -v makepkg >/dev/null 2>&1; then
     fail "makepkg --printsrcinfo (PKGBUILD.lume-comp)"
   fi
 
+  # Local checkout override (LUME_COMP_SRC -> git+file://)
+  if (cd "${comp_dir}" && LUME_COMP_SRC=/srv/src/lume-comp makepkg --printsrcinfo > "${comp_dir}/.SRCINFO.local"); then
+    assert_grep '^[[:space:]]+source = lume-comp::git\+file:///srv/src/lume-comp$' "${comp_dir}/.SRCINFO.local" \
+      "LUME_COMP_SRC selects local git+file:// source"
+  else
+    fail "makepkg --printsrcinfo with LUME_COMP_SRC"
+  fi
+
   # 2b. PKGBUILD.lumeos-desktop
   desk_dir="${TMP_ROOT}/lumeos-desktop"
   mkdir -p "${desk_dir}"
   cp "${PKG_DESKTOP}" "${desk_dir}/PKGBUILD"
   cp "${INSTALL_HOOK}" "${desk_dir}/lumeos-desktop.install"
-  if (cd "${desk_dir}" && makepkg --printsrcinfo > "${desk_dir}/.SRCINFO"); then
+  if (cd "${desk_dir}" && env -u LUMEOS_SRC makepkg --printsrcinfo > "${desk_dir}/.SRCINFO"); then
     ok "makepkg --printsrcinfo (PKGBUILD.lumeos-desktop)"
     assert_grep '^pkgbase = lumeos-desktop$' "${desk_dir}/.SRCINFO" "lumeos-desktop pkgbase"
     assert_grep '^pkgname = lumeos-desktop$' "${desk_dir}/.SRCINFO" "lumeos-desktop pkgname"
+    assert_grep '^[[:space:]]+provides = lumeos$' "${desk_dir}/.SRCINFO" "lumeos-desktop provides lumeos"
+    assert_not_grep '^[[:space:]]+provides = lumeos-desktop$' "${desk_dir}/.SRCINFO" "lumeos-desktop omits redundant self-provides"
+    assert_grep '^[[:space:]]+makedepends = cargo$' "${desk_dir}/.SRCINFO" "lumeos-desktop makedepends on cargo"
+    assert_not_grep '^[[:space:]]+makedepends = rust$' "${desk_dir}/.SRCINFO" "lumeos-desktop avoids rust/rustup makedepends conflict"
     assert_grep '^[[:space:]]+install = lumeos-desktop\.install$' "${desk_dir}/.SRCINFO" "lumeos-desktop install hook"
     assert_grep '^[[:space:]]+backup = etc/xdg/xdg-desktop-portal/lumeos-portals\.conf$' "${desk_dir}/.SRCINFO" "backup lumeos-portals.conf"
     assert_grep '^[[:space:]]+backup = etc/xdg/lumeos-mimeapps\.list$' "${desk_dir}/.SRCINFO" "backup lumeos-mimeapps.list"
+    assert_not_grep '^[[:space:]]+depends = swaylock$' "${desk_dir}/.SRCINFO" "swaylock is not in required depends (hyprlock is primary)"
 
+    total_deps="$(grep -Ec '^[[:space:]]+depends = ' "${desk_dir}/.SRCINFO")"
     required_deps=(
-      lume-comp noto-fonts-emoji xorg-xrdb xdg-user-dirs swaylock pacman-contrib
+      lume-comp hyprlock noto-fonts-emoji xorg-xrdb xdg-user-dirs pacman-contrib
       pipewire wireplumber polkit-gnome xdg-desktop-portal xdg-desktop-portal-gtk
       xdg-desktop-portal-cosmic swaybg swayidle greetd brightnessctl playerctl
       wl-clipboard cliphist grim slurp fd fzf networkmanager bluez bluez-utils
       upower power-profiles-daemon kvantum qt6ct xsettingsd inter-font
-      ttf-jetbrains-mono-nerd adwaita-fonts
+      ttf-jetbrains-mono-nerd adwaita-fonts python-gobject glib2 pam
+      libjpeg-turbo libturbojpeg.so libheif libheif.so
     )
     missing_deps=()
     for dep in "${required_deps[@]}"; do
-      if ! grep -Eq "^[[:space:]]+depends = ${dep}$" "${desk_dir}/.SRCINFO"; then
+      if ! grep -Eq "^[[:space:]]+depends = ${dep//./\\.}$" "${desk_dir}/.SRCINFO"; then
         missing_deps+=("${dep}")
       fi
     done
     if [[ ${#missing_deps[@]} -eq 0 ]]; then
-      ok "lumeos-desktop declares all ${#required_deps[@]} required OOTB runtime depends"
+      ok "lumeos-desktop declares all ${#required_deps[@]} checked OOTB/SONAME depends (of ${total_deps} total depends)"
     else
       fail "lumeos-desktop missing depends in .SRCINFO: ${missing_deps[*]}"
     fi
 
-    required_optdeps=(flatpak fwupd snapper vulkan-tools gnome-network-displays)
+    required_optdeps=(flatpak fwupd snapper swaylock vulkan-tools gnome-network-displays jq libnotify)
     missing_optdeps=()
     for opt in "${required_optdeps[@]}"; do
       if ! grep -Eq "^[[:space:]]+optdepends = ${opt}:" "${desk_dir}/.SRCINFO"; then
@@ -124,7 +144,7 @@ if command -v makepkg >/dev/null 2>&1; then
       fi
     done
     if [[ ${#missing_optdeps[@]} -eq 0 ]]; then
-      ok "lumeos-desktop declares all ${#required_optdeps[@]} required optdepends"
+      ok "lumeos-desktop declares all ${#required_optdeps[@]} checked optdepends"
     else
       fail "lumeos-desktop missing optdepends in .SRCINFO: ${missing_optdeps[*]}"
     fi
@@ -142,6 +162,7 @@ else
     [[ "${pkgname}" == "lumeos-desktop" ]]
     [[ "${install}" == "lumeos-desktop.install" ]]
     printf "%s\n" "${depends[@]}" | grep -qx "lume-comp"
+    printf "%s\n" "${depends[@]}" | grep -qx "hyprlock"
   ' _ "${PKG_COMP}" "${PKG_DESKTOP}"; then
     ok "fallback bash metadata check passed"
   else
@@ -149,12 +170,17 @@ else
   fi
 fi
 
-printf '\n== 3. Packaging invariants & zero /usr/local/bin leak checks ==\n'
+printf '\n== 3. Packaging invariants & dry-run package() checks ==\n'
 assert_not_grep '/etc/systemd/user' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop never targets /etc/systemd/user"
 assert_grep '/usr/lib/systemd/user' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop targets /usr/lib/systemd/user"
 assert_not_grep 'install-greeter\.sh' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop does not ship broken install-greeter.sh"
+assert_not_grep 'install-themes\.sh' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop does not ship broken install-themes.sh"
 assert_not_grep 'pkgdir.*/etc/greetd/config\.toml' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop never clobbers /etc/greetd/config.toml"
 assert_grep 'greetd\.config\.toml' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop installs /usr/share/lumeos/greeter/greetd.config.toml"
+assert_grep 'data/xdg/lumeos-mimeapps\.list' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop uses F28 data/xdg/lumeos-mimeapps.list"
+assert_grep 'data/xdg/lumeos-mimeapps\.viewer\.list' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop appends F28 viewer mimeapps fragment"
+assert_grep 'data/polkit/org\.lumeos\.update\.policy' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop installs F29 Polkit update policy"
+assert_grep '/usr/lib/lumeos/lume-update-helper' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop places update helper in /usr/lib/lumeos/"
 assert_not_grep '/usr/share/cosmic' "${PKG_COMP}" "PKGBUILD.lume-comp avoids file conflict with cosmic-comp"
 assert_grep 'pkgdir.*/usr/bin/lume-comp' "${PKG_COMP}" "PKGBUILD.lume-comp installs /usr/bin/lume-comp"
 
@@ -176,32 +202,24 @@ else
   fail "PKGBUILD.lumeos-desktop missing binaries: ${missing_bins[*]}"
 fi
 
-expected_launchers=(
-  lume-session-comp lume-greeter-session lume-doctor
-  lume-lock-session lume-firstboot-setup lume-update-helper
-)
-missing_launchers=()
-for l in "${expected_launchers[@]}"; do
-  if ! grep -Fq "${l}" "${PKG_DESKTOP}"; then
-    missing_launchers+=("${l}")
-  fi
-done
-if [[ ${#missing_launchers[@]} -eq 0 ]]; then
-  ok "PKGBUILD.lumeos-desktop covers all ${#expected_launchers[@]} session/helper launchers"
-else
-  fail "PKGBUILD.lumeos-desktop missing launchers: ${missing_launchers[*]}"
-fi
-
 # Verify lumeos-desktop.install hooks
 assert_grep '^post_install\(\)' "${INSTALL_HOOK}" "install hook defines post_install()"
 assert_grep '^post_upgrade\(\)' "${INSTALL_HOOK}" "install hook defines post_upgrade()"
 assert_grep '^pre_remove\(\)' "${INSTALL_HOOK}" "install hook defines pre_remove()"
-assert_grep '/var/cache/lume-greeter' "${INSTALL_HOOK}" "install hook creates /var/cache/lume-greeter"
-assert_grep 'id -u greeter' "${INSTALL_HOOK}" "install hook checks greeter user before chown"
-assert_grep 'systemctl --global enable lume-accent-sync\.path lume-cosmic-theme\.path' "${INSTALL_HOOK}" "install hook enables theme watchers globally"
+assert_grep '^post_remove\(\)' "${INSTALL_HOOK}" "install hook defines post_remove()"
+assert_grep 'systemctl --global preset' "${INSTALL_HOOK}" "install hook applies systemd user preset on post_install"
+assert_grep 'systemctl --global disable' "${INSTALL_HOOK}" "install hook disables global user units on pre_remove"
+assert_not_grep 'chown.*lume-greeter' "${INSTALL_HOOK}" "install hook delegates greeter cache ownership to tmpfiles.d"
 assert_not_grep '>[[:space:]]*/etc/greetd/config\.toml' "${INSTALL_HOOK}" "install hook never overwrites /etc/greetd/config.toml"
 
-# Dry-run package() for PKGBUILD.lume-comp with a stub binary (zero compilation)
+# Ensure post_upgrade does not re-enable/preset user units (preserves admin overrides)
+if awk '/^post_upgrade\(\)/,/^}/' "${INSTALL_HOOK}" | grep -Ev '^[[:space:]]*#' | grep -Eq 'systemctl|_preset_user_units'; then
+  fail "post_upgrade() must not re-enable/preset user units"
+else
+  ok "post_upgrade() preserves admin unit overrides"
+fi
+
+# 3a. Dry-run package() for PKGBUILD.lume-comp with a stub binary (zero compilation)
 comp_src="${TMP_ROOT}/dry-comp-src"
 comp_pkg="${TMP_ROOT}/dry-comp-pkg"
 mkdir -p "${comp_src}/lume-comp" "${comp_src}/target/release" "${comp_pkg}"
@@ -225,14 +243,14 @@ else
   fail "dry-run package() for PKGBUILD.lume-comp"
 fi
 
-# Dry-run package() for PKGBUILD.lumeos-desktop with stub binaries (zero compilation)
-desk_src="${TMP_ROOT}/dry-desk-src"
-desk_pkg="${TMP_ROOT}/dry-desk-pkg"
-mkdir -p "${desk_src}/target/release" "${desk_pkg}"
-ln -s "${REPO_ROOT}" "${desk_src}/lumeos"
+# 3b. Dry-run package() for PKGBUILD.lumeos-desktop on unmodified repo tree (pre-F27/F28/F29 merge)
+desk_base_src="${TMP_ROOT}/dry-desk-base-src"
+desk_base_pkg="${TMP_ROOT}/dry-desk-base-pkg"
+mkdir -p "${desk_base_src}/target/release" "${desk_base_pkg}"
+ln -s "${REPO_ROOT}" "${desk_base_src}/lumeos"
 for b in "${expected_bins[@]}"; do
-  printf '#!/bin/sh\nexit 0\n' > "${desk_src}/target/release/${b}"
-  chmod 755 "${desk_src}/target/release/${b}"
+  printf '#!/bin/sh\nexit 0\n' > "${desk_base_src}/target/release/${b}"
+  chmod 755 "${desk_base_src}/target/release/${b}"
 done
 if bash -c '
   set -euo pipefail
@@ -240,8 +258,94 @@ if bash -c '
   pkgdir="$3"
   source "$1"
   package
-' _ "${PKG_DESKTOP}" "${desk_src}" "${desk_pkg}"; then
-  ok "dry-run package() for PKGBUILD.lumeos-desktop"
+' _ "${PKG_DESKTOP}" "${desk_base_src}" "${desk_base_pkg}"; then
+  ok "dry-run package() for PKGBUILD.lumeos-desktop (base bc1a698 tree)"
+  assert_grep '^enable lume-accent-sync\.path$' "${desk_base_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
+    "base preset enables lume-accent-sync.path"
+  assert_grep '^enable lume-cosmic-theme\.path$' "${desk_base_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
+    "base preset enables lume-cosmic-theme.path"
+  if [[ ! -f "${REPO_ROOT}/data/xdg/lumeos-mimeapps.list" && -e "${desk_base_pkg}/etc/xdg/lumeos-mimeapps.list" ]]; then
+    fail "base tree unexpectedly emitted hardcoded fallback lumeos-mimeapps.list"
+  else
+    ok "base tree has no diverging hardcoded mimeapps fallback"
+  fi
+else
+  fail "dry-run package() for PKGBUILD.lumeos-desktop (base tree)"
+fi
+
+# 3c. Dry-run package() for PKGBUILD.lumeos-desktop with F27 + F28 + F29 sibling assets staged
+desk_full_src="${TMP_ROOT}/dry-desk-full-src"
+desk_full_pkg="${TMP_ROOT}/dry-desk-full-pkg"
+mkdir -p "${desk_full_src}/lumeos" "${desk_full_src}/target/release" "${desk_full_pkg}"
+for entry in apps assets LICENSE scripts systemd themes; do
+  cp -a "${REPO_ROOT}/${entry}" "${desk_full_src}/lumeos/${entry}"
+done
+mkdir -p "${desk_full_src}/lumeos/data/xdg" "${desk_full_src}/lumeos/data/polkit"
+# Mock F27
+printf '#!/usr/bin/env bash\nexit 0\n' > "${desk_full_src}/lumeos/scripts/lume-lock-session"
+chmod 755 "${desk_full_src}/lumeos/scripts/lume-lock-session"
+cat > "${desk_full_src}/lumeos/systemd/lume-lock.service" <<'EOF'
+[Unit]
+Description=LumeOS Lockscreen Daemon
+[Service]
+ExecStart=%h/.local/bin/lume-lock-session
+[Install]
+WantedBy=default.target
+EOF
+# Mock F28
+printf '#!/usr/bin/env bash\nexit 0\n' > "${desk_full_src}/lumeos/scripts/lume-firstboot-setup"
+chmod 755 "${desk_full_src}/lumeos/scripts/lume-firstboot-setup"
+cat > "${desk_full_src}/lumeos/data/xdg/lumeos-mimeapps.list" <<'EOF'
+[Default Applications]
+inode/directory=org.lumeos.Files.desktop;
+text/plain=org.lumeos.Edit.desktop;
+EOF
+cat > "${desk_full_src}/lumeos/data/xdg/lumeos-mimeapps.viewer.list" <<'EOF'
+[Default Applications]
+image/png=org.lumeos.Viewer.desktop;
+image/jpeg=org.lumeos.Viewer.desktop;
+EOF
+# Mock F29
+printf '#!/usr/bin/env bash\nexit 0\n' > "${desk_full_src}/lumeos/scripts/lume-update-helper"
+chmod 755 "${desk_full_src}/lumeos/scripts/lume-update-helper"
+cat > "${desk_full_src}/lumeos/data/polkit/org.lumeos.update.policy" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <action id="org.lumeos.update.apply">
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/lumeos/lume-update-helper</annotate>
+  </action>
+</policyconfig>
+EOF
+cat > "${desk_full_src}/lumeos/systemd/lume-update-check.service" <<'EOF'
+[Unit]
+Description=LumeOS Software Update Check
+[Service]
+Type=oneshot
+TimeoutStartSec=5min
+ExecStart=/usr/lib/lumeos/lume-update-helper --check
+EOF
+cat > "${desk_full_src}/lumeos/systemd/lume-update-check.timer" <<'EOF'
+[Unit]
+Description=Daily LumeOS Software Update Check
+[Timer]
+OnCalendar=daily
+[Install]
+WantedBy=timers.target
+EOF
+
+for b in "${expected_bins[@]}"; do
+  printf '#!/bin/sh\nexit 0\n' > "${desk_full_src}/target/release/${b}"
+  chmod 755 "${desk_full_src}/target/release/${b}"
+done
+
+if bash -c '
+  set -euo pipefail
+  srcdir="$2"
+  pkgdir="$3"
+  source "$1"
+  package
+' _ "${PKG_DESKTOP}" "${desk_full_src}" "${desk_full_pkg}"; then
+  ok "dry-run package() for PKGBUILD.lumeos-desktop (full F27+F28+F29 tree)"
 
   expected_pkg_files=(
     usr/bin/lume-bar
@@ -252,66 +356,110 @@ if bash -c '
     usr/bin/lume-session-comp
     usr/bin/lume-greeter-session
     usr/bin/lume-doctor
+    usr/bin/lume-lock-session
+    usr/bin/lume-firstboot-setup
+    usr/lib/lumeos/lume-update-helper
+    usr/share/polkit-1/actions/org.lumeos.update.policy
     usr/lib/systemd/user/lume.slice
     usr/lib/systemd/user/lume-ui.slice
     usr/lib/systemd/user/lume-accent-sync.service
     usr/lib/systemd/user/lume-accent-sync.path
     usr/lib/systemd/user/lume-cosmic-theme.service
     usr/lib/systemd/user/lume-cosmic-theme.path
+    usr/lib/systemd/user/lume-lock.service
+    usr/lib/systemd/user/lume-update-check.service
+    usr/lib/systemd/user/lume-update-check.timer
     usr/lib/systemd/user/xdg-desktop-portal-lume-files.service
+    usr/lib/systemd/user-preset/90-lumeos.preset
+    usr/lib/tmpfiles.d/lume-greeter.conf
     usr/share/wayland-sessions/lumeos-comp.desktop
     usr/share/xdg-desktop-portal/portals/lume-files.portal
     etc/xdg/xdg-desktop-portal/lumeos-portals.conf
     etc/xdg/lumeos-mimeapps.list
     usr/share/lumeos/wallpaper.jpg
     usr/share/lumeos/greeter/greetd.config.toml
+    usr/share/Kvantum/KvLibadwaita/KvLibadwaitaDark.kvconfig
     usr/share/licenses/lumeos-desktop/LICENSE
   )
   missing_pkg_files=()
   for pf in "${expected_pkg_files[@]}"; do
-    if [[ ! -f "${desk_pkg}/${pf}" ]]; then
+    if [[ ! -f "${desk_full_pkg}/${pf}" ]]; then
       missing_pkg_files+=("${pf}")
     fi
   done
   if [[ ${#missing_pkg_files[@]} -eq 0 ]]; then
-    ok "lumeos-desktop pkgdir contains all ${#expected_pkg_files[@]} expected packaged files"
+    ok "full pkgdir contains all ${#expected_pkg_files[@]} expected packaged files"
   else
-    fail "lumeos-desktop pkgdir missing files: ${missing_pkg_files[*]}"
+    fail "full pkgdir missing files: ${missing_pkg_files[*]}"
   fi
 
-  if [[ ! -e "${desk_pkg}/etc/systemd/user" ]]; then
-    ok "lumeos-desktop pkgdir has no /etc/systemd/user"
+  if [[ -L "${desk_full_pkg}/usr/bin/lume-update-helper" && "$(readlink "${desk_full_pkg}/usr/bin/lume-update-helper")" == "/usr/lib/lumeos/lume-update-helper" ]]; then
+    ok "/usr/bin/lume-update-helper symlinks to /usr/lib/lumeos/lume-update-helper"
   else
-    fail "lumeos-desktop pkgdir unexpectedly created /etc/systemd/user"
+    fail "/usr/bin/lume-update-helper symlink missing or wrong target"
   fi
 
-  if [[ ! -e "${desk_pkg}/etc/greetd/config.toml" ]]; then
-    ok "lumeos-desktop pkgdir does not own /etc/greetd/config.toml"
+  if [[ ! -e "${desk_full_pkg}/etc/systemd/user" ]]; then
+    ok "pkgdir has no /etc/systemd/user"
   else
-    fail "lumeos-desktop pkgdir must not own /etc/greetd/config.toml"
+    fail "pkgdir unexpectedly created /etc/systemd/user"
   fi
 
-  if [[ ! -e "${desk_pkg}/usr/share/lumeos/greeter/install-greeter.sh" ]]; then
-    ok "lumeos-desktop pkgdir omits broken install-greeter.sh"
+  if [[ ! -e "${desk_full_pkg}/etc/greetd/config.toml" ]]; then
+    ok "pkgdir does not own /etc/greetd/config.toml"
   else
-    fail "lumeos-desktop pkgdir unexpectedly shipped install-greeter.sh"
+    fail "pkgdir must not own /etc/greetd/config.toml"
   fi
 
-  assert_grep '^command = "/usr/bin/lume-greeter-session"$' "${desk_pkg}/usr/share/lumeos/greeter/greetd.config.toml" \
+  if [[ ! -e "${desk_full_pkg}/usr/share/lumeos/greeter/install-greeter.sh" ]]; then
+    ok "pkgdir omits broken install-greeter.sh"
+  else
+    fail "pkgdir unexpectedly shipped install-greeter.sh"
+  fi
+
+  if [[ ! -e "${desk_full_pkg}/usr/share/lumeos/themes/install-themes.sh" ]]; then
+    ok "pkgdir omits broken install-themes.sh"
+  else
+    fail "pkgdir unexpectedly shipped install-themes.sh"
+  fi
+
+  assert_grep '^command = "/usr/bin/lume-greeter-session"$' "${desk_full_pkg}/usr/share/lumeos/greeter/greetd.config.toml" \
     "packaged greetd.config.toml invokes /usr/bin/lume-greeter-session"
-  assert_grep '^Exec=/usr/bin/lume-session-comp$' "${desk_pkg}/usr/share/wayland-sessions/lumeos-comp.desktop" \
+  assert_grep '^Exec=/usr/bin/lume-session-comp$' "${desk_full_pkg}/usr/share/wayland-sessions/lumeos-comp.desktop" \
     "packaged lumeos-comp.desktop invokes /usr/bin/lume-session-comp"
-  assert_grep '^ExecStart=/usr/bin/lume-files --portal$' "${desk_pkg}/usr/lib/systemd/user/xdg-desktop-portal-lume-files.service" \
+  assert_grep '^ExecStart=/usr/bin/lume-files --portal$' "${desk_full_pkg}/usr/lib/systemd/user/xdg-desktop-portal-lume-files.service" \
     "packaged portal systemd service invokes /usr/bin/lume-files --portal"
+  assert_grep '^ExecStart=/usr/bin/lume-lock-session$' "${desk_full_pkg}/usr/lib/systemd/user/lume-lock.service" \
+    "packaged lume-lock.service invokes /usr/bin/lume-lock-session"
+  assert_grep '^ExecStart=/usr/lib/lumeos/lume-update-helper --check$' "${desk_full_pkg}/usr/lib/systemd/user/lume-update-check.service" \
+    "packaged lume-update-check.service invokes /usr/lib/lumeos/lume-update-helper --check"
+  assert_grep '^d /var/cache/lume-greeter 0750 greeter greeter -$' "${desk_full_pkg}/usr/lib/tmpfiles.d/lume-greeter.conf" \
+    "tmpfiles.d sets /var/cache/lume-greeter 0750 greeter:greeter"
+  assert_grep '^enable lume-lock\.service$' "${desk_full_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
+    "90-lumeos.preset enables lume-lock.service"
+  assert_grep '^enable lume-update-check\.timer$' "${desk_full_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
+    "90-lumeos.preset enables lume-update-check.timer"
+  assert_grep '^image/png=org\.lumeos\.Viewer\.desktop;$' "${desk_full_pkg}/etc/xdg/lumeos-mimeapps.list" \
+    "packaged lumeos-mimeapps.list merges F28 viewer fragment"
+
+  header_count="$(grep -Ec '^\[Default Applications\]$' "${desk_full_pkg}/etc/xdg/lumeos-mimeapps.list")"
+  if [[ "${header_count}" -eq 1 ]]; then
+    ok "packaged lumeos-mimeapps.list has a single [Default Applications] header"
+  else
+    fail "packaged lumeos-mimeapps.list has ${header_count} [Default Applications] headers"
+  fi
 
   leaks="$(grep -RnE '/usr/local/bin|/home/[^/]+/\.local/bin|%h/\.local/bin|@BINDIR@|@SCRIPTDIR@' \
-    "${desk_pkg}/usr/share/lumeos/greeter" \
-    "${desk_pkg}/usr/share/wayland-sessions" \
-    "${desk_pkg}/usr/share/applications" \
-    "${desk_pkg}/usr/share/dbus-1" \
-    "${desk_pkg}/usr/lib/systemd/user" \
-    "${desk_pkg}/etc/xdg" \
-    "${desk_pkg}/usr/share/xdg-desktop-portal" || true)"
+    "${desk_full_pkg}/usr/share/lumeos/greeter" \
+    "${desk_full_pkg}/usr/share/wayland-sessions" \
+    "${desk_full_pkg}/usr/share/applications" \
+    "${desk_full_pkg}/usr/share/dbus-1" \
+    "${desk_full_pkg}/usr/lib/systemd/user" \
+    "${desk_full_pkg}/usr/lib/systemd/user-preset" \
+    "${desk_full_pkg}/usr/lib/tmpfiles.d" \
+    "${desk_full_pkg}/usr/share/polkit-1" \
+    "${desk_full_pkg}/etc/xdg" \
+    "${desk_full_pkg}/usr/share/xdg-desktop-portal" || true)"
   if [[ -z "${leaks}" ]]; then
     ok "zero /usr/local/bin, /home/*/.local/bin, %h/.local/bin, or @BINDIR@ leaks in packaged configs/units"
   else
@@ -319,7 +467,7 @@ if bash -c '
     printf '%s\n' "${leaks}" >&2
   fi
 else
-  fail "dry-run package() for PKGBUILD.lumeos-desktop"
+  fail "dry-run package() for PKGBUILD.lumeos-desktop (full F27+F28+F29 tree)"
 fi
 
 printf '\n== 4. Optional linters (shellcheck / namcap) ==\n'
