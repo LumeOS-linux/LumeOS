@@ -851,6 +851,7 @@ impl SctkState {
                 );
             }
             wl_surface.set_input_region(Some(&region));
+            region.destroy();
         }
         let (toplevel, popup) = match &parent {
             PopupParent::LayerSurface(parent) => {
