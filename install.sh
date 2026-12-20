@@ -28,7 +28,7 @@ RUN_CHECK=0
 WITH_HYPR=0
 WITH_GREETER=0
 WITH_THEMES=0
-WITH_ICONS=0
+WITH_ICONS="auto"  # "auto", 1 (--with-icons), 0 (--no-icons)
 WITH_PLUGINS=0
 ENABLE_SERVICES=0
 ASSUME_YES=0
@@ -58,16 +58,17 @@ OPTIONAL_BINARIES=(
   lume-dived
 )
 
+# Explicit extensionless helper scripts; install_scripts() also installs every
+# *.py and *.sh script present under scripts/ automatically.
 HELPER_SCRIPTS=(
   lume-session-comp
   lume-doctor
   lume-dpms
-  pick-path.py
-  setup-icons.sh
-  normalize-theme-icons.py
-  fetch-app-icons.sh
   toggle-theme
   lume-accent-sync
+  lume-lock-session
+  lume-firstboot-setup
+  lume-update-helper
 )
 
 PATH_BIN_SCRIPTS=(
@@ -76,6 +77,9 @@ PATH_BIN_SCRIPTS=(
   lume-dpms
   toggle-theme
   lume-accent-sync
+  lume-lock-session
+  lume-firstboot-setup
+  lume-update-helper
 )
 
 SYSTEMD_UNITS=(
@@ -87,14 +91,19 @@ SYSTEMD_UNITS=(
   lume-accent-sync.path
   lume-cosmic-theme.service
   lume-cosmic-theme.path
+  lume-lock.service
+  lume-update-check.service
+  lume-update-check.timer
 )
 
-# Units enabled unconditionally; Hyprland mode also enables lume-bar.service
+# Units enabled when installed; Hyprland mode also enables lume-bar.service
 # and lume-launcherd.service after resolve_compositor (in lume-comp mode,
 # lume-session-comp launches them directly inside lume-ui.slice).
 ENABLE_UNITS=(
   lume-accent-sync.path
   lume-cosmic-theme.path
+  lume-lock.service
+  lume-update-check.timer
 )
 
 # --- Terminal formatting ----------------------------------------------------
@@ -167,9 +176,11 @@ Optional components:
       --with-hypr        Install Hyprland Lua preset to ~/.config/lumeos/hypr (never
                          overwrites ~/.config/hypr; prints include instructions)
       --with-themes      Run themes/install-themes.sh (GTK/Qt/Kvantum/xsettingsd)
-      --with-icons       Run scripts/setup-icons.sh (MacTahoe + lume-tahoe-dark overlay)
+      --with-icons       Force scripts/setup-icons.sh (MacTahoe + lume-tahoe-dark overlay;
+                         runs automatically when dependencies are present unless --no-icons)
+      --no-icons         Skip automatic icon theme setup
       --with-plugins     Build optional Hyprland plugins (lume-winanim, hyprbars)
-      --enable-services  Reload and enable LumeOS systemd user units
+      --enable-services  Reload and enable LumeOS systemd user units (automatic for --prefix /usr*)
 
 Diagnostics & removal:
       --check            Run scripts/lume-doctor and exit
@@ -221,6 +232,7 @@ while [[ $# -gt 0 ]]; do
     --with-hypr)       WITH_HYPR=1 ;;
     --with-themes)     WITH_THEMES=1 ;;
     --with-icons)      WITH_ICONS=1 ;;
+    --no-icons)        WITH_ICONS=0 ;;
     --with-plugins)    WITH_PLUGINS=1 ;;
     --enable-services) ENABLE_SERVICES=1 ;;
     -y|--yes)          ASSUME_YES=1 ;;
@@ -246,10 +258,16 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lumeos"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 PORTAL_CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal"
-if [[ "$PREFIX" == "/usr" || "$PREFIX" == "/usr/local" ]]; then
-  SYSTEMD_USER_DIR="/etc/systemd/user"
-  PORTAL_CONF_DIR="/etc/xdg/xdg-desktop-portal"
-fi
+MIMEAPPS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+IS_SYSTEM_PREFIX=0
+case "$PREFIX" in
+  /usr|/usr/*)
+    IS_SYSTEM_PREFIX=1
+    SYSTEMD_USER_DIR="${PREFIX}/lib/systemd/user"
+    PORTAL_CONF_DIR="/etc/xdg/xdg-desktop-portal"
+    MIMEAPPS_DIR="/etc/xdg"
+    ;;
+esac
 
 resolve_compositor() {
   case "$COMPOSITOR" in
@@ -287,6 +305,11 @@ uninstall_lumeos() {
   step "Uninstalling LumeOS (prefix: ${PREFIX})"
 
   # Stop and disable user systemd units first
+  if [[ "$IS_SYSTEM_PREFIX" -eq 1 && $EUID -eq 0 ]] && has_cmd systemctl; then
+    for unit in "${SYSTEMD_UNITS[@]}" xdg-desktop-portal-lume-files.service; do
+      systemctl --global disable "$unit" 2>/dev/null || true
+    done
+  fi
   if has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
     for unit in "${SYSTEMD_UNITS[@]}" xdg-desktop-portal-lume-files.service; do
       if systemctl --user list-unit-files "$unit" --no-legend 2>/dev/null | grep -q .; then
@@ -334,9 +357,30 @@ uninstall_lumeos() {
     rm -f "${PORTAL_CONF_DIR}/lumeos-portals.conf"
     ok "removed ${PORTAL_CONF_DIR}/lumeos-portals.conf"
   fi
+  if [[ -e "${MIMEAPPS_DIR}/lumeos-mimeapps.list" || -L "${MIMEAPPS_DIR}/lumeos-mimeapps.list" ]]; then
+    rm -f "${MIMEAPPS_DIR}/lumeos-mimeapps.list"
+    ok "removed ${MIMEAPPS_DIR}/lumeos-mimeapps.list"
+  fi
   if [[ -e "${SHARE_DIR}/lumeos/wallpaper.jpg" ]]; then
     rm -f "${SHARE_DIR}/lumeos/wallpaper.jpg"
     ok "removed ${SHARE_DIR}/lumeos/wallpaper.jpg"
+  fi
+  if [[ -e "${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop" || -L "${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop" ]]; then
+    rm -f "${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop"
+    ok "removed ${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop"
+  fi
+  if [[ -e "/usr/share/wayland-sessions/lumeos-comp.desktop" || -L "/usr/share/wayland-sessions/lumeos-comp.desktop" ]]; then
+    if [[ "$IS_SYSTEM_PREFIX" -eq 1 || $EUID -eq 0 ]]; then
+      if [[ $EUID -eq 0 || -w "/usr/share/wayland-sessions" ]]; then
+        rm -f "/usr/share/wayland-sessions/lumeos-comp.desktop"
+        ok "removed /usr/share/wayland-sessions/lumeos-comp.desktop"
+      else
+        warn "could not remove /usr/share/wayland-sessions/lumeos-comp.desktop (run with sudo)"
+      fi
+    elif [[ -w "/usr/share/wayland-sessions" ]] && grep -q "${BIN_DIR}/lume-session-comp" "/usr/share/wayland-sessions/lumeos-comp.desktop" 2>/dev/null; then
+      rm -f "/usr/share/wayland-sessions/lumeos-comp.desktop"
+      ok "removed /usr/share/wayland-sessions/lumeos-comp.desktop"
+    fi
   fi
 
   # Remove helper scripts directory
@@ -345,11 +389,16 @@ uninstall_lumeos() {
     ok "removed ${LUME_SCRIPTS_DIR}"
   fi
 
-  # Remove systemd user units
+  # Remove systemd user units (including legacy /etc/systemd/user copies on system installs)
   for unit in "${SYSTEMD_UNITS[@]}" xdg-desktop-portal-lume-files.service; do
     if [[ -e "${SYSTEMD_USER_DIR}/${unit}" || -L "${SYSTEMD_USER_DIR}/${unit}" ]]; then
       rm -f "${SYSTEMD_USER_DIR}/${unit}"
       ok "removed ${SYSTEMD_USER_DIR}/${unit}"
+    fi
+    if [[ "$IS_SYSTEM_PREFIX" -eq 1 && "${SYSTEMD_USER_DIR}" != "/etc/systemd/user" ]] \
+       && [[ -e "/etc/systemd/user/${unit}" || -L "/etc/systemd/user/${unit}" ]]; then
+      rm -f "/etc/systemd/user/${unit}"
+      ok "removed legacy /etc/systemd/user/${unit}"
     fi
   done
 
@@ -698,6 +747,17 @@ install_binaries() {
   fi
 }
 
+_exec_bin() {
+  local file="$1" line first rest
+  line="$(awk -F= '/^Exec=/{sub(/^[^=]*=/, ""); print; exit}' "$file")"
+  read -r first rest <<< "$line"
+  if [[ "${first##*/}" == "env" ]]; then
+    read -r first _ <<< "$rest"
+  fi
+  first="${first##*/}"
+  printf '%s' "$first"
+}
+
 install_desktop_dbus_portal() {
   step "Installing desktop entries, D-Bus services, and XDG portal"
   mkdir -p "${APPS_DIR}" "${DBUS_DIR}" "${PORTALS_DIR}" "${SYSTEMD_USER_DIR}"
@@ -710,8 +770,14 @@ install_desktop_dbus_portal() {
     "${ASSETS_ROOT}"/share/applications/org.lumeos.*.desktop
   )
   for f in "${desktop_files[@]}"; do
-    local base
+    local base exec_bin
     base="$(basename "$f")"
+    exec_bin="$(_exec_bin "$f")"
+    if [[ "$exec_bin" == lume-* && ! -x "${BIN_DIR}/${exec_bin}" ]]; then
+      rm -f "${APPS_DIR}/${base}"
+      info "skip desktop: ${base} (${exec_bin} not installed in ${BIN_DIR})"
+      continue
+    fi
     rewrite_exec_prefix "$f" "${APPS_DIR}/${base}"
     chmod 644 "${APPS_DIR}/${base}"
     ok "desktop: ${base}"
@@ -723,13 +789,19 @@ install_desktop_dbus_portal() {
     "${ASSETS_ROOT}"/share/dbus-1/services/*.service
   )
   for f in "${service_files[@]}"; do
-    local base
+    local base exec_bin
     base="$(basename "$f")"
     if [[ "$base" == xdg-desktop-portal-*.service ]]; then
       rewrite_exec_prefix "$f" "${SYSTEMD_USER_DIR}/${base}"
       chmod 644 "${SYSTEMD_USER_DIR}/${base}"
       ok "portal systemd unit: ${base}"
     else
+      exec_bin="$(_exec_bin "$f")"
+      if [[ "$exec_bin" == lume-* && ! -x "${BIN_DIR}/${exec_bin}" ]]; then
+        rm -f "${DBUS_DIR}/${base}"
+        info "skip D-Bus service: ${base} (${exec_bin} not installed in ${BIN_DIR})"
+        continue
+      fi
       rewrite_exec_prefix "$f" "${DBUS_DIR}/${base}"
       chmod 644 "${DBUS_DIR}/${base}"
       ok "D-Bus service: ${base}"
@@ -759,6 +831,19 @@ install_desktop_dbus_portal() {
     mkdir -p "${PORTAL_CONF_DIR}"
     install -Dm644 "$portal_conf_src" "${PORTAL_CONF_DIR}/lumeos-portals.conf"
     ok "portal config: ${PORTAL_CONF_DIR}/lumeos-portals.conf"
+  fi
+
+  # Default MIME associations for XDG_CURRENT_DESKTOP=LumeOS
+  local mimeapps_src=""
+  if [[ -f "${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.list" ]]; then
+    mimeapps_src="${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.list"
+  elif [[ -f "${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.list" ]]; then
+    mimeapps_src="${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.list"
+  fi
+  if [[ -n "$mimeapps_src" ]]; then
+    mkdir -p "${MIMEAPPS_DIR}"
+    install -Dm644 "$mimeapps_src" "${MIMEAPPS_DIR}/lumeos-mimeapps.list"
+    ok "mimeapps: ${MIMEAPPS_DIR}/lumeos-mimeapps.list"
   fi
 
   # Bundled default wallpaper (used by lume-greeter and lume-session-comp fallback)
@@ -801,22 +886,41 @@ install_scripts() {
   mkdir -p "${LUME_SCRIPTS_DIR}" "${BIN_DIR}"
 
   local found_any=0
-  for s in "${HELPER_SCRIPTS[@]}"; do
-    local src=""
-    if [[ -f "${ASSETS_ROOT}/scripts/${s}" ]]; then
-      src="${ASSETS_ROOT}/scripts/${s}"
-    elif [[ -f "${ASSETS_ROOT}/share/lumeos/scripts/${s}" ]]; then
-      src="${ASSETS_ROOT}/share/lumeos/scripts/${s}"
-    elif [[ -f "${ASSETS_ROOT}/themes/bin/${s}" ]]; then
-      src="${ASSETS_ROOT}/themes/bin/${s}"
-    fi
+  declare -A seen_scripts=()
 
-    if [[ -n "$src" ]]; then
-      install -Dm755 "$src" "${LUME_SCRIPTS_DIR}/${s}"
-      ok "script: ${s}"
-      found_any=1
+  _install_one_script() {
+    local src="$1" base
+    [[ -f "$src" ]] || return 0
+    base="$(basename "$src")"
+    [[ -z "${seen_scripts[$base]:-}" ]] || return 0
+    seen_scripts["$base"]=1
+    install -Dm755 "$src" "${LUME_SCRIPTS_DIR}/${base}"
+    ok "script: ${base}"
+    found_any=1
+  }
+
+  for s in "${HELPER_SCRIPTS[@]}"; do
+    if [[ -f "${ASSETS_ROOT}/scripts/${s}" ]]; then
+      _install_one_script "${ASSETS_ROOT}/scripts/${s}"
+    elif [[ -f "${ASSETS_ROOT}/share/lumeos/scripts/${s}" ]]; then
+      _install_one_script "${ASSETS_ROOT}/share/lumeos/scripts/${s}"
+    elif [[ -f "${ASSETS_ROOT}/themes/bin/${s}" ]]; then
+      _install_one_script "${ASSETS_ROOT}/themes/bin/${s}"
     fi
   done
+
+  # Automatically install all *.py and *.sh helper scripts present in scripts/
+  shopt -s nullglob
+  for f in \
+    "${ASSETS_ROOT}"/scripts/*.py \
+    "${ASSETS_ROOT}"/scripts/*.sh \
+    "${ASSETS_ROOT}"/share/lumeos/scripts/*.py \
+    "${ASSETS_ROOT}"/share/lumeos/scripts/*.sh \
+    "${ASSETS_ROOT}"/themes/bin/*.py \
+    "${ASSETS_ROOT}"/themes/bin/*.sh; do
+    _install_one_script "$f"
+  done
+  shopt -u nullglob
 
   # Expose CLI helpers on PATH
   for s in "${PATH_BIN_SCRIPTS[@]}"; do
@@ -1008,6 +1112,26 @@ install_themes() {
   fi
 }
 
+_icon_theme_installed() {
+  local d
+  for d in \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/icons" \
+    "/usr/local/share/icons" \
+    "/usr/share/icons"; do
+    [[ -f "${d}/lume-tahoe-dark/index.theme" ]] && return 0
+  done
+  if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    local sudo_home=""
+    sudo_home="$(getent passwd "${SUDO_USER}" 2>/dev/null | cut -d: -f6 || true)"
+    [[ -n "$sudo_home" && -f "${sudo_home}/.local/share/icons/lume-tahoe-dark/index.theme" ]] && return 0
+  fi
+  return 1
+}
+
+_icons_deps_ready() {
+  has_cmd git && has_cmd python3 && has_cmd rsvg-convert && python3 -c 'import PIL' >/dev/null 2>&1
+}
+
 install_icons() {
   step "Setting up LumeOS icons"
   local icon_script=""
@@ -1017,12 +1141,17 @@ install_icons() {
     icon_script="${LUME_SCRIPTS_DIR}/setup-icons.sh"
   fi
 
-  if [[ -n "$icon_script" ]]; then
-    "$icon_script"
-    ok "icons configured"
-  else
+  if [[ -z "$icon_script" ]]; then
     warn "scripts/setup-icons.sh not found"
+    return 0
   fi
+
+  if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && has_cmd sudo; then
+    sudo -u "${SUDO_USER}" "$icon_script"
+  else
+    "$icon_script"
+  fi
+  ok "icons configured"
 }
 
 build_hypr_plugins() {
@@ -1054,7 +1183,24 @@ build_hypr_plugins() {
 
 enable_systemd_services() {
   step "Enabling LumeOS systemd user services"
-  if ! has_cmd systemctl || ! systemctl --user show-environment >/dev/null 2>&1; then
+  if ! has_cmd systemctl; then
+    warn "systemctl not found; skipping service enablement."
+    return 0
+  fi
+
+  if [[ $EUID -eq 0 ]]; then
+    local unit
+    for unit in "${ENABLE_UNITS[@]}"; do
+      if [[ -f "${SYSTEMD_USER_DIR}/${unit}" ]]; then
+        systemctl --global enable "$unit" 2>/dev/null \
+          && ok "enabled globally: ${unit}" \
+          || warn "could not enable globally: ${unit}"
+      fi
+    done
+    return 0
+  fi
+
+  if ! systemctl --user show-environment >/dev/null 2>&1; then
     warn "systemd --user session unavailable; skipping service enablement."
     return 0
   fi
@@ -1111,9 +1257,23 @@ seed_default_config
 [[ "$WITH_GREETER" -eq 1 ]]    && install_greeter
 [[ "$WITH_HYPR" -eq 1 ]]       && install_hypr_preset
 [[ "$WITH_THEMES" -eq 1 ]]     && install_themes
-[[ "$WITH_ICONS" -eq 1 ]]      && install_icons
+if [[ "$WITH_ICONS" == "1" ]]; then
+  install_icons
+elif [[ "$WITH_ICONS" == "auto" ]]; then
+  if _icon_theme_installed; then
+    ok "icon theme (lume-tahoe-dark) already installed"
+  elif [[ $EUID -eq 0 && ( -z "${SUDO_USER:-}" || "${SUDO_USER}" == "root" ) ]]; then
+    info "Running as root without SUDO_USER; skipping per-user icon setup (run ./install.sh --with-icons as your user)."
+  elif _icons_deps_ready; then
+    install_icons || warn "Automatic icon setup failed (offline or missing network); re-run ./install.sh --with-icons later."
+  else
+    info "Skipping automatic icon setup (missing git/python-pillow/librsvg); run ./install.sh --with-icons once installed."
+  fi
+fi
 [[ "$WITH_PLUGINS" -eq 1 ]]    && build_hypr_plugins
-[[ "$ENABLE_SERVICES" -eq 1 ]] && enable_systemd_services
+if [[ "$ENABLE_SERVICES" -eq 1 || "$IS_SYSTEM_PREFIX" -eq 1 ]]; then
+  enable_systemd_services
+fi
 
 step "Running lume-doctor"
 if [[ -x "${BIN_DIR}/lume-doctor" ]]; then
@@ -1134,9 +1294,9 @@ esac
 
 printf '\n'
 info "Next steps:"
-[[ "$ENABLE_SERVICES" -eq 0 ]] && printf '  - Enable background services:  ./install.sh --enable-services\n'
+[[ "$ENABLE_SERVICES" -eq 0 && "$IS_SYSTEM_PREFIX" -eq 0 ]] && printf '  - Enable background services:  ./install.sh --enable-services\n'
 [[ "$WITH_HYPR" -eq 0 ]]       && printf '  - Install Hyprland preset:     ./install.sh --with-hypr\n'
 [[ "$WITH_THEMES" -eq 0 ]]     && printf '  - Install GTK/Qt themes:       ./install.sh --with-themes\n'
-[[ "$WITH_ICONS" -eq 0 ]]      && printf '  - Set up icon theme & fonts:   ./install.sh --with-icons\n'
+[[ "$WITH_ICONS" == "0" ]]     && printf '  - Set up icon theme & fonts:   ./install.sh --with-icons\n'
 [[ "$WITH_PLUGINS" -eq 0 ]]    && printf '  - Build Hyprland plugins:      ./install.sh --with-plugins\n'
 printf '  - Re-run diagnostics anytime:  lume-doctor (or lume-doctor --markdown for bug reports)\n'
