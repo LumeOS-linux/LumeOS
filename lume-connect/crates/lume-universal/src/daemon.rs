@@ -137,8 +137,14 @@ struct Daemon {
     on_cable: Vec<UsbDevice>,
 }
 
-/// Runs until the process ends.
+/// Runs until the process ends. Until a device is linked in the
+/// configuration it only waits for SIGHUP (nothing else runs, adb included).
 pub async fn run(opts: Options) -> std::io::Result<()> {
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    while !Config::load(&opts.config).is_ok_and(|c| c.universal_links().next().is_some()) {
+        info!(config = %opts.config.display(), "no device linked: waiting for SIGHUP");
+        hup.recv().await;
+    }
     let (dev_tx, mut dev_rx) = mpsc::unbounded_channel();
     adb::track_devices(dev_tx);
     let (tx, mut rx) = mpsc::channel(INTERNAL_QUEUE);
@@ -153,7 +159,6 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
         devs: HashMap::new(),
         on_cable: Vec::new(),
     };
-    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     info!(socket = %d.opts.comp_socket.display(), config = %d.opts.config.display(), "lume-universal ready");
     loop {
         let deadline = d.next_deadline();

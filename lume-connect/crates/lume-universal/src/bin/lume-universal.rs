@@ -39,6 +39,48 @@ enum Cmd {
     Unlink { serial: String },
 }
 
+/// Sends SIGHUP to the running service (`lumed`, or `lume-universal run`) of
+/// this user, so it picks the new configuration up.
+fn reload_running() -> String {
+    use std::os::unix::fs::MetadataExt;
+    let me = std::process::id();
+    let Ok(uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return "running service not reloaded".into();
+    };
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == me || entry.metadata().ok().map(|m| m.uid()) != Some(uid) {
+            continue;
+        }
+        let Ok(exe) = std::fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        let args = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let args: Vec<&[u8]> = args.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
+        let service = match exe.file_name().and_then(|n| n.to_str()) {
+            Some("lumed") => true,
+            // Only `lume-universal [run]`: the other commands die on SIGHUP.
+            Some("lume-universal") => args.len() == 1 || args.get(1) == Some(&&b"run"[..]),
+            _ => false,
+        };
+        if service {
+            pids.push(pid);
+        }
+    }
+    if pids.is_empty() {
+        return "no running service (lumed) to reload".into();
+    }
+    for pid in &pids {
+        let _ = std::process::Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status();
+    }
+    format!("reloaded the running service (pid {pids:?})")
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -83,13 +125,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pointer_speed,
             });
             cfg.save(&opts.config)?;
-            println!("saved {} (running service: send SIGHUP to reload)", opts.config.display());
+            println!("saved {}; {}", opts.config.display(), reload_running());
         }
         Cmd::Unlink { serial } => {
             let mut cfg = Config::load(&opts.config)?;
             cfg.devices.retain(|d| d.serial != serial);
             cfg.save(&opts.config)?;
-            println!("saved {}", opts.config.display());
+            println!("saved {}; {}", opts.config.display(), reload_running());
         }
     }
     Ok(())
