@@ -143,25 +143,30 @@ impl Locks {
         if let Some(conn) = locks.session.as_ref()
             && let Some(owner) = current_screensaver_owner(conn).await
         {
-            locks.sync_screensaver_owner(Some(&owner)).await;
+            locks.sync_screensaver_owner(None, Some(&owner)).await;
         }
         locks
     }
 
     /// Reconciles the ScreenSaver inhibitor against the current unique bus owner:
-    /// never asks the same owner twice, drops the stale cookie when an owner leaves,
-    /// and re-inhibits when a new owner (e.g. delayed or restarted hypridle) arrives.
-    async fn sync_screensaver_owner(&mut self, new_owner: Option<&str>) {
+    /// never asks the same owner twice, drops the cookie on "no owner" only when
+    /// `old_owner` matches the tracked owner (ignoring stale loss signals for an
+    /// earlier owner), and re-inhibits when a new owner arrives.
+    async fn sync_screensaver_owner(&mut self, old_owner: Option<&str>, new_owner: Option<&str>) {
         let Some(owner) = new_owner.filter(|s| !s.is_empty()) else {
-            self.screensaver = None;
+            if let Some(left) = old_owner.filter(|s| !s.is_empty())
+                && self.screensaver.as_ref().is_some_and(|(cur, _)| cur == left)
+            {
+                self.screensaver = None;
+            }
             return;
         };
         if self.screensaver.as_ref().is_some_and(|(cur, _)| cur == owner) {
             return;
         }
         let Some(conn) = self.session.clone() else { return };
-        if let Some((old_owner, old_cookie)) = self.screensaver.take() {
-            uninhibit_screensaver(&conn, &old_owner, old_cookie).await;
+        if let Some((prev_owner, prev_cookie)) = self.screensaver.take() {
+            uninhibit_screensaver(&conn, &prev_owner, prev_cookie).await;
         }
         if let Some(cookie) = inhibit_screensaver(&conn, owner).await {
             self.screensaver = Some((owner.to_string(), cookie));
@@ -232,8 +237,9 @@ where
                         continue;
                     };
                     if let Ok(args) = sig.args() {
-                        let owner = args.new_owner().as_ref().map(|o| o.to_string());
-                        locks.sync_screensaver_owner(owner.as_deref()).await;
+                        let old = args.old_owner().as_ref().map(|o| o.to_string());
+                        let new = args.new_owner().as_ref().map(|o| o.to_string());
+                        locks.sync_screensaver_owner(old.as_deref(), new.as_deref()).await;
                     }
                 }
             }
@@ -465,6 +471,35 @@ mod tests {
 
         drop(active_tx);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn stale_no_owner_signal_for_previous_owner_does_not_duplicate_inhibit() {
+        let Some(bus) = private_bus() else { return };
+        let seen_b = Arc::new(Mutex::new(Seen::default()));
+        let ss_b = zbus::connection::Builder::address(bus.1.as_str())
+            .unwrap()
+            .name(SCREENSAVER)
+            .unwrap()
+            .serve_at(SCREENSAVER_PATH, FakeScreenSaver { seen: seen_b.clone() })
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let owner_b = ss_b.unique_name().unwrap().to_string();
+        let session = connect(&bus.1).await;
+        let mut locks = Locks::take_on(None, Some(session)).await;
+        assert_eq!(seen_b.lock().unwrap().screensaver, vec!["inhibit lumeos Always Active"]);
+
+        // Stale "no owner" signal for an earlier owner A followed by delayed "B acquired":
+        // must keep B's cookie and NOT inhibit B a second time.
+        locks.sync_screensaver_owner(Some(":1.99999"), None).await;
+        locks.sync_screensaver_owner(None, Some(&owner_b)).await;
+        assert_eq!(seen_b.lock().unwrap().screensaver.len(), 1, "stale loss of owner A must not duplicate inhibit on B");
+
+        // Actual loss of tracked owner B clears the cookie.
+        locks.sync_screensaver_owner(Some(&owner_b), None).await;
+        assert!(locks.screensaver.is_none());
     }
 
     fn tmpdir(tag: &str) -> std::path::PathBuf {
