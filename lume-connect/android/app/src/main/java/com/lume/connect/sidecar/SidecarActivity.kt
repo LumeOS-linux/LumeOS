@@ -229,7 +229,30 @@ class SidecarActivity : ComponentActivity() {
         if (hasFocus) enterImmersiveMode()
     }
 
+    /**
+     * The pen hovering is taken here, before the views: Compose doesn't reliably hand hover to an
+     * Android view inside it, and a pen whose hover never arrives shows up on the desktop only
+     * when it touches, then stays near forever. Touches go the usual way, to the view.
+     */
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val view = videoContainerView
+        if (view != null && ::inputController.isInitialized && inputController.isStylusHover(ev)) {
+            val at = IntArray(2)
+            view.getLocationInWindow(at)
+            val local = MotionEvent.obtain(ev)
+            local.offsetLocation(-at[0].toFloat(), -at[1].toFloat())
+            try {
+                inputController.onHoverEvent(local)
+            } finally {
+                local.recycle()
+            }
+            return true
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
     override fun onDestroy() {
+        if (::inputController.isInitialized) inputController.release()
         client?.close()
         client = null
         casRenderer?.stop()

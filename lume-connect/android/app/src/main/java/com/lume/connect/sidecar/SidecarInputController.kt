@@ -1,6 +1,8 @@
 package com.lume.connect.sidecar
 
 import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import kotlin.math.PI
@@ -54,6 +56,15 @@ class SidecarInputController(
     // Palm rejection state
     private var stylusActiveUntilMs: Long = 0L
 
+    // Pen proximity. Android ends the hover with ACTION_HOVER_EXIT right before the pen touches
+    // down, and a pen lifted quickly out of range sends ACTION_UP and no hover at all. The desktop
+    // must see neither as the pen leaving and coming back, nor keep a pen that left as near: the
+    // leave waits a moment for what follows, and an UP without hover after it is a leave too.
+    private val main = Handler(Looper.getMainLooper())
+    private var penNear = false
+    private var lastStylus: SidecarProtocol.StylusPacket? = null
+    private val penLeave = Runnable { sendPenLeave() }
+
     // Slot allocator for multi-finger touch (pointerId -> slot 0..9)
     private val pointerSlots = HashMap<Int, Int>()
 
@@ -77,24 +88,50 @@ class SidecarInputController(
     private var dmDownY = 0f
     private var dmDownMs = 0L
 
-    fun onHoverEvent(event: MotionEvent): Boolean {
+    /** Whether [event] is a pen or its eraser hovering, as [onHoverEvent] takes it. */
+    fun isStylusHover(event: MotionEvent): Boolean {
         val tool = event.getToolType(0)
         if (tool != MotionEvent.TOOL_TYPE_STYLUS && tool != MotionEvent.TOOL_TYPE_ERASER) {
             return false
         }
-        val action = when (event.actionMasked) {
-            MotionEvent.ACTION_HOVER_ENTER -> SidecarProtocol.STYLUS_HOVER_ENTER
-            MotionEvent.ACTION_HOVER_MOVE -> SidecarProtocol.STYLUS_HOVER_MOVE
-            MotionEvent.ACTION_HOVER_EXIT -> SidecarProtocol.STYLUS_HOVER_EXIT
-            else -> return false
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> true
+            else -> false
         }
-        if (action == SidecarProtocol.STYLUS_HOVER_EXIT) {
+    }
+
+    fun onHoverEvent(event: MotionEvent): Boolean {
+        if (!isStylusHover(event)) {
+            return false
+        }
+        if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) {
             stylusActiveUntilMs = SystemClock.uptimeMillis() + 180L
-        } else {
-            stylusActiveUntilMs = SystemClock.uptimeMillis() + 500L
+            // Maybe the pen is touching down: the leave waits for that.
+            main.removeCallbacks(penLeave)
+            main.postDelayed(penLeave, HOVER_EXIT_GRACE_MS)
+            return true
         }
-        emitStylus(event, 0, action)
+        stylusActiveUntilMs = SystemClock.uptimeMillis() + 500L
+        main.removeCallbacks(penLeave)
+        emitStylus(event, 0, SidecarProtocol.STYLUS_HOVER_MOVE)
         return true
+    }
+
+    private fun sendPenLeave() {
+        main.removeCallbacks(penLeave)
+        if (!penNear) return
+        penNear = false
+        val last = lastStylus ?: return
+        sendStylus(
+            last.copy(
+                action = SidecarProtocol.STYLUS_HOVER_EXIT,
+                buttons = 0,
+                pressure = 0,
+                distance = 0
+            )
+        )
     }
 
     fun onTouchEvent(event: MotionEvent): Boolean {
@@ -120,63 +157,79 @@ class SidecarInputController(
     }
 
     private fun handleStylusTouch(event: MotionEvent, index: Int): Boolean {
+        // A finger (a palm) next to the pen going down or up is not the pen's tip.
+        val mine = event.actionIndex == index
         val action = when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                stylusActiveUntilMs = SystemClock.uptimeMillis() + 500L
-                SidecarProtocol.STYLUS_DOWN
-            }
-            MotionEvent.ACTION_MOVE -> {
-                stylusActiveUntilMs = SystemClock.uptimeMillis() + 500L
-                SidecarProtocol.STYLUS_MOVE
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
-                stylusActiveUntilMs = SystemClock.uptimeMillis() + 180L
-                SidecarProtocol.STYLUS_UP
-            }
+            MotionEvent.ACTION_DOWN -> SidecarProtocol.STYLUS_DOWN
+            MotionEvent.ACTION_POINTER_DOWN ->
+                if (mine) SidecarProtocol.STYLUS_DOWN else SidecarProtocol.STYLUS_MOVE
+            MotionEvent.ACTION_MOVE -> SidecarProtocol.STYLUS_MOVE
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> SidecarProtocol.STYLUS_UP
+            MotionEvent.ACTION_POINTER_UP ->
+                if (mine) SidecarProtocol.STYLUS_UP else SidecarProtocol.STYLUS_MOVE
             else -> return true
+        }
+        main.removeCallbacks(penLeave)
+        if (action == SidecarProtocol.STYLUS_UP) {
+            stylusActiveUntilMs = SystemClock.uptimeMillis() + 180L
+            emitStylus(event, index, action)
+            // Still near, it hovers right away; if no hover comes, it left with the lift.
+            main.postDelayed(penLeave, LIFT_WITHOUT_HOVER_MS)
+            return true
+        }
+        stylusActiveUntilMs = SystemClock.uptimeMillis() + 500L
+        // The history of a move goes too: a stroke follows the pen, not one point a frame.
+        if (action == SidecarProtocol.STYLUS_MOVE) {
+            for (h in 0 until event.historySize) {
+                emitStylus(event, index, action, h)
+            }
         }
         emitStylus(event, index, action)
         return true
     }
 
-    private fun emitStylus(event: MotionEvent, index: Int, action: Byte) {
-        val (nx, ny) = toNormalized(event.getX(index), event.getY(index))
+    /** Sends where the pen is now, or its [historyPos]-th earlier sample of this move. */
+    private fun emitStylus(event: MotionEvent, index: Int, action: Byte, historyPos: Int = -1) {
+        fun axis(a: Int): Float =
+            if (historyPos < 0) event.getAxisValue(a, index) else event.getHistoricalAxisValue(a, index, historyPos)
+        val (nx, ny) = toNormalized(axis(MotionEvent.AXIS_X), axis(MotionEvent.AXIS_Y))
         val tool = if (event.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER) {
             SidecarProtocol.TOOL_ERASER
         } else {
             SidecarProtocol.TOOL_PEN
         }
         val pressure = if (action == SidecarProtocol.STYLUS_DOWN || action == SidecarProtocol.STYLUS_MOVE) {
-            (event.getPressure(index).coerceIn(0f, 1f) * 4095f).roundToInt()
+            (axis(MotionEvent.AXIS_PRESSURE).coerceIn(0f, 1f) * 4095f).roundToInt()
         } else {
             0
         }
 
         // Convert Android polar tilt (radians from vertical) + orientation into Linux ABS_TILT_X/Y degrees.
-        val tiltRad = event.getAxisValue(MotionEvent.AXIS_TILT, index).toDouble()
-        val orientRad = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, index).toDouble()
+        val tiltRad = axis(MotionEvent.AXIS_TILT).toDouble()
+        val orientRad = axis(MotionEvent.AXIS_ORIENTATION).toDouble()
         val tiltDeg = tiltRad * (180.0 / PI)
         val tiltX = (sin(orientRad) * tiltDeg).roundToInt().coerceIn(-90, 90)
         val tiltY = (-cos(orientRad) * tiltDeg).roundToInt().coerceIn(-90, 90)
 
-        val dist = (event.getAxisValue(MotionEvent.AXIS_DISTANCE, index).coerceIn(0f, 1f) * 1024f).roundToInt()
+        val dist = (axis(MotionEvent.AXIS_DISTANCE).coerceIn(0f, 1f) * 1024f).roundToInt()
         var buttons = 0
         if ((event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) buttons = buttons or 0x01
         if ((event.buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0) buttons = buttons or 0x02
 
-        sendStylus(
-            SidecarProtocol.StylusPacket(
-                action = action,
-                tool = tool,
-                buttons = buttons.toByte(),
-                xNorm = nx,
-                yNorm = ny,
-                pressure = pressure,
-                tiltX = tiltX,
-                tiltY = tiltY,
-                distance = dist
-            )
+        val packet = SidecarProtocol.StylusPacket(
+            action = action,
+            tool = tool,
+            buttons = buttons.toByte(),
+            xNorm = nx,
+            yNorm = ny,
+            pressure = pressure,
+            tiltX = tiltX,
+            tiltY = tiltY,
+            distance = dist
         )
+        lastStylus = packet
+        penNear = true
+        sendStylus(packet)
     }
 
     private fun handleNativeTouch(event: MotionEvent): Boolean {
@@ -370,6 +423,12 @@ class SidecarInputController(
         return null
     }
 
+    /** The activity is going away: a pen that was near leaves with it. */
+    fun release() {
+        sendPenLeave()
+        main.removeCallbacksAndMessages(null)
+    }
+
     private fun toNormalized(x: Float, y: Float): Pair<Int, Int> {
         val r = videoRect
         val w = r.width().coerceAtLeast(1f)
@@ -377,5 +436,12 @@ class SidecarInputController(
         val nx = (((x - r.left) / w).coerceIn(0f, 1f) * 65535f).roundToInt()
         val ny = (((y - r.top) / h).coerceIn(0f, 1f) * 65535f).roundToInt()
         return nx to ny
+    }
+
+    private companion object {
+        /** Android sends HOVER_EXIT just before the pen touches down: that is not a leave. */
+        const val HOVER_EXIT_GRACE_MS = 60L
+        /** After a lift, a pen still near hovers within this; if not, it left. */
+        const val LIFT_WITHOUT_HOVER_MS = 250L
     }
 }
