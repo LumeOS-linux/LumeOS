@@ -1,8 +1,8 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path, fs_safe};
-use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
+use super::{Controller, ControllerPhase, OperationSelection, ReplaceResult, copy_unique_path, fs_safe};
+use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk_with_controller};
 use anyhow::Context as AnyhowContext;
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
@@ -298,9 +298,14 @@ fn restore_backup_to_dest(
 fn rollback_journal(
     entries: &mut Vec<RollbackEntry>,
     assume_unstable_inodes: bool,
+    controller: &Controller,
 ) -> Vec<String> {
+    if !entries.is_empty() {
+        controller.set_phase(ControllerPhase::RollingBack);
+    }
     let mut failures = Vec::new();
     for entry in entries.drain(..).rev() {
+        controller.bump_activity();
         match entry {
             RollbackEntry::CreatedNew {
                 to,
@@ -438,7 +443,11 @@ fn format_rollback_failures(prefix: &str, failures: &[String]) -> String {
 /// Removes saved Replace backups once the operation has committed past the
 /// point of no return (verified by entry id, with metadata fallback on
 /// vfat/exfat for this process's `.cosmic-bak-<pid>-<seq>` names).
-fn delete_replace_backups(backups: &mut Vec<ReplaceBackup>, assume_unstable_inodes: bool) {
+fn delete_replace_backups(
+    backups: &mut Vec<ReplaceBackup>,
+    assume_unstable_inodes: bool,
+    controller: &Controller,
+) {
     for ReplaceBackup { path, id } in backups.drain(..) {
         match id {
             Some(entry_id) => {
@@ -448,6 +457,7 @@ fn delete_replace_backups(backups: &mut Vec<ReplaceBackup>, assume_unstable_inod
                 let _ = fs::remove_file(&path);
             }
         }
+        controller.bump_activity();
     }
 }
 
@@ -625,7 +635,7 @@ impl Context {
         rollback_log: &mut Vec<RollbackEntry>,
         state: Option<super::ControllerState>,
     ) -> Result<OpFlow, OperationError> {
-        let failures = rollback_journal(rollback_log, self.assume_unstable_inodes);
+        let failures = rollback_journal(rollback_log, self.assume_unstable_inodes, &self.controller);
         if !failures.is_empty() {
             return Err(OperationError::from_err(
                 format_rollback_failures(
@@ -646,7 +656,7 @@ impl Context {
         rollback_log: &mut Vec<RollbackEntry>,
         base_err: String,
     ) -> OperationError {
-        let failures = rollback_journal(rollback_log, self.assume_unstable_inodes);
+        let failures = rollback_journal(rollback_log, self.assume_unstable_inodes, &self.controller);
         if !failures.is_empty() {
             OperationError::from_err(
                 format!(
@@ -907,10 +917,16 @@ impl Context {
                 // are in place and synced. Enter the non-cancellable finishing
                 // phase, remove saved Replace backups, and clean up source.
                 self.controller.set_finishing();
-                delete_replace_backups(&mut replace_backups, self.assume_unstable_inodes);
+                delete_replace_backups(
+                    &mut replace_backups,
+                    self.assume_unstable_inodes,
+                    &self.controller,
+                );
                 rollback_log.clear();
                 cleanup_started = true;
             }
+
+            self.controller.bump_activity();
 
             if op.is_cleanup
                 && matches!(op.kind, OpKind::Rmdir)
@@ -1040,7 +1056,11 @@ impl Context {
             // Commit point for operations without source cleanup (Copy,
             // cross-device Move in copy mode, etc.).
             self.controller.set_finishing();
-            delete_replace_backups(&mut replace_backups, self.assume_unstable_inodes);
+            delete_replace_backups(
+                &mut replace_backups,
+                self.assume_unstable_inodes,
+                &self.controller,
+            );
             rollback_log.clear();
         } else if cleanup_failed > 0 {
             return Err(OperationError::from_err(
@@ -1095,9 +1115,15 @@ impl Context {
                 &self.controller,
             ));
         }
-        sync_to_disk(fds)
+        let prev_phase = self.controller.phase();
+        self.controller.set_phase(ControllerPhase::Syncing);
+        let res = sync_to_disk_with_controller(fds, Some(&self.controller))
             .await
-            .map_err(|e| OperationError::from_err(e, &self.controller))
+            .map_err(|e| OperationError::from_err(e, &self.controller));
+        if self.controller.phase() == ControllerPhase::Syncing {
+            self.controller.set_phase(prev_phase);
+        }
+        res
     }
 
     pub fn on_progress<F: OnProgress>(mut self, f: F) -> Self {

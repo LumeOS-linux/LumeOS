@@ -18,7 +18,7 @@ use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
 
-pub use self::controller::{Controller, ControllerState};
+pub use self::controller::{Controller, ControllerPhase, ControllerState};
 pub mod controller;
 
 pub mod fs_safe;
@@ -208,8 +208,10 @@ async fn copy_or_move(
                     if let Err(s) = controller.check().await {
                         // Roll back any quick renames already completed before
                         // this cancellation, reporting every item that fails to return.
+                        controller.set_phase(ControllerPhase::RollingBack);
                         let mut failures = Vec::new();
                         for (q_from, q_dest, q_id) in quick_moves.into_iter().rev() {
+                            controller.bump_activity();
                             let moved_back = match q_id {
                                 Some(id) => fs_safe::rename_noreplace_if_entry_id(&q_dest, &q_from, id)
                                     .unwrap_or(false),
@@ -339,17 +341,31 @@ pub const SYNC_BATCH: usize = 64;
 
 /// Sync file descriptor wrappers to disk.
 pub async fn sync_to_disk(fds: Vec<(compio::fs::File, PathBuf)>) -> Result<(), SyncError> {
+    sync_to_disk_with_controller(fds, None).await
+}
+
+pub async fn sync_to_disk_with_controller(
+    fds: Vec<(compio::fs::File, PathBuf)>,
+    controller: Option<&Controller>,
+) -> Result<(), SyncError> {
     // Sync files and dirs to disk.
     // Each future is attempted to be driven to conclusion which is why the results are collected
     // rather than using try_collect(). try_collect() short circuits.
     let errors: Vec<_> = stream::iter(fds.into_iter().map(|(fd, path)| async move {
         // See write(2) which recommends fsync before closing to ensure write errors propagate.
         if let Err(e) = fd.sync_all().await {
+            if let Some(ctrl) = controller {
+                ctrl.bump_activity();
+            }
             // Slightly ugly because borrowck wants path to be cloned.
             return Some((e, path));
         }
         // close(2) is unlikely to fail after fsync.
-        fd.close().await.err().map(|e| (e, path))
+        let res = fd.close().await.err().map(|e| (e, path));
+        if let Some(ctrl) = controller {
+            ctrl.bump_activity();
+        }
+        res
     }))
     .buffer_unordered(32)
     .filter_map(futures::future::ready)
@@ -612,6 +628,15 @@ impl std::fmt::Display for OperationError {
 }
 
 impl Operation {
+    /// Progress line for UI display, honoring slow/finishing phases
+    /// (`Syncing`, `RollingBack`, `Finishing` -> `"Finishing…"`).
+    pub fn pending_text_for(&self, ratio: f32, controller: &Controller) -> String {
+        if controller.is_slow_phase() {
+            return "Finishing…".to_string();
+        }
+        self.pending_text(ratio, controller.state())
+    }
+
     pub fn pending_text(&self, ratio: f32, state: ControllerState) -> String {
         if state == ControllerState::Finishing {
             return "Finishing…".to_string();
@@ -1224,12 +1249,34 @@ impl Operation {
                         .map_err(|s| OperationError::from_state(s, &controller))?;
 
                     controller.set_progress((idx as f32) / (total as f32));
+                    let ctrl = controller.clone();
 
-                    tokio::task::spawn_blocking(|| {
-                        if path.is_symlink() || path.is_file() {
-                            fs::remove_file(path)
-                        } else if path.is_dir() {
-                            fs::remove_dir_all(path)
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        let meta = fs::symlink_metadata(&path)?;
+                        if meta.file_type().is_symlink() || meta.is_file() {
+                            fs::remove_file(&path)?;
+                            ctrl.bump_activity();
+                            Ok(())
+                        } else if meta.is_dir() {
+                            for entry in WalkDir::new(&path)
+                                .contents_first(true)
+                                .follow_root_links(false)
+                            {
+                                if ctrl.is_cancelled() {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::Interrupted,
+                                        "Cancelled",
+                                    ));
+                                }
+                                let entry = entry.map_err(std::io::Error::other)?;
+                                if entry.file_type().is_dir() {
+                                    fs::remove_dir(entry.path())?;
+                                } else {
+                                    fs::remove_file(entry.path())?;
+                                }
+                                ctrl.bump_activity();
+                            }
+                            Ok(())
                         } else {
                             Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -1239,7 +1286,13 @@ impl Operation {
                     })
                     .await
                     .map_err(|e| OperationError::from_err(e, &controller))?
-                    .map_err(|e| OperationError::from_err(e, &controller))?;
+                    .map_err(|e| {
+                        if controller.is_cancelled() {
+                            OperationError::from_state(ControllerState::Cancelled, &controller)
+                        } else {
+                            OperationError::from_err(e, &controller)
+                        }
+                    })?;
                 }
 
                 Ok(OperationSelection::default())

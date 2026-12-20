@@ -1,7 +1,7 @@
 use atomic_float::AtomicF32;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicU16};
+use std::sync::atomic::{self, AtomicU8, AtomicU16, AtomicU64};
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
@@ -14,10 +14,24 @@ pub enum ControllerState {
     Finishing,
 }
 
+/// Execution phase of a file operation, used by UIs to choose honest status
+/// text ("Finishing…") and an appropriate stall ceiling (longer during disk
+/// flush/sync, rollback, and post-commit cleanup than during active streaming).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum ControllerPhase {
+    Transfer = 0,
+    Syncing = 1,
+    RollingBack = 2,
+    Finishing = 3,
+}
+
 #[derive(Debug)]
 struct ControllerInner {
     state: AtomicU16,
+    phase: AtomicU8,
     progress: AtomicF32,
+    activity: AtomicU64,
     notify: Notify,
 }
 
@@ -33,7 +47,9 @@ impl Default for Controller {
             primary: true,
             inner: Arc::new(ControllerInner {
                 state: AtomicU16::new(ControllerState::Running.into()),
+                phase: AtomicU8::new(ControllerPhase::Transfer.into()),
                 progress: AtomicF32::new(0.0),
+                activity: AtomicU64::new(0),
                 notify: Notify::new(),
             }),
         }
@@ -76,6 +92,36 @@ impl Controller {
         self.inner.notify.notify_waiters();
     }
 
+    pub fn activity(&self) -> u64 {
+        self.inner.activity.load(atomic::Ordering::Relaxed)
+    }
+
+    /// Records forward work that may not move the coarse progress bar (e.g. a
+    /// file synced to disk, a rollback step, or an entry removed).
+    pub fn bump_activity(&self) {
+        self.inner.activity.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+
+    pub fn phase(&self) -> ControllerPhase {
+        ControllerPhase::try_from(self.inner.phase.load(atomic::Ordering::Relaxed))
+            .unwrap_or(ControllerPhase::Transfer)
+    }
+
+    pub fn set_phase(&self, phase: ControllerPhase) {
+        self.inner.phase.store(phase.into(), atomic::Ordering::Relaxed);
+        self.bump_activity();
+    }
+
+    /// Returns `true` during `Syncing`, `RollingBack`, or `Finishing` phases
+    /// where individual filesystem calls can legitimately take many seconds on
+    /// slow removable media (e.g. `fsync` of a large file on a 10 MB/s USB stick).
+    pub fn is_slow_phase(&self) -> bool {
+        matches!(
+            self.phase(),
+            ControllerPhase::Syncing | ControllerPhase::RollingBack | ControllerPhase::Finishing
+        )
+    }
+
     pub fn is_finishing(&self) -> bool {
         matches!(self.state(), ControllerState::Finishing)
     }
@@ -84,6 +130,7 @@ impl Controller {
     /// cleanup after destination files are safely synced). Subsequent cancel
     /// and pause requests become no-ops.
     pub fn set_finishing(&self) {
+        self.set_phase(ControllerPhase::Finishing);
         self.set_state(ControllerState::Finishing);
     }
 

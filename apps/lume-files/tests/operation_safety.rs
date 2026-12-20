@@ -2924,4 +2924,90 @@ fn round3_finishing_state_ignores_cancel_and_pause_and_shows_finishing_text() {
         cross_device_copy: false,
     };
     assert_eq!(op.pending_text(0.55, ctrl.state()), "Finishing…");
+    assert_eq!(op.pending_text_for(0.55, &ctrl), "Finishing…");
+}
+
+#[test]
+fn round3_controller_activity_advances_in_sync_rollback_cleanup_and_permanent_delete() {
+    use cosmic_files::operation::ControllerPhase;
+
+    let root_dir = TempDir::new("r3-activity");
+    let root = root_dir.path();
+
+    // 1. Slow phases report `is_slow_phase()` and `"Finishing…"`.
+    let op = Operation::Copy {
+        paths: vec![root.join("a")],
+        to: root.join("b"),
+    };
+    let ctrl_p = Controller::default();
+    assert!(!ctrl_p.is_slow_phase());
+    ctrl_p.set_phase(ControllerPhase::Syncing);
+    assert!(ctrl_p.is_slow_phase());
+    assert_eq!(op.pending_text_for(0.99, &ctrl_p), "Finishing…");
+    ctrl_p.set_phase(ControllerPhase::RollingBack);
+    assert!(ctrl_p.is_slow_phase());
+    assert_eq!(op.pending_text_for(0.40, &ctrl_p), "Finishing…");
+
+    // 2. Rollback bumps activity on every reverted item and enters RollingBack phase.
+    let src_rb = root.join("rb/src");
+    let dst_rb = root.join("rb/dst");
+    fs::create_dir_all(&src_rb).unwrap();
+    fs::create_dir_all(&dst_rb).unwrap();
+    let pairs_rb: Vec<_> = (0..12)
+        .map(|i| {
+            let n = format!("f{i:02}.txt");
+            fs::write(src_rb.join(&n), format!("new-{i}\n")).unwrap();
+            fs::write(dst_rb.join(&n), format!("old-{i}\n")).unwrap();
+            (src_rb.join(&n), dst_rb.join(&n))
+        })
+        .collect();
+    let ctrl_rb = Controller::default();
+    let ctrl_rb_cb = ctrl_rb.clone();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_cb = seen.clone();
+    let act_before_cancel = Arc::new(AtomicU64::new(0));
+    let act_before_cb = act_before_cancel.clone();
+    let res_rb = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl_rb.clone()).on_replace(move |_, _| {
+            let n = seen_cb.fetch_add(1, Ordering::SeqCst);
+            let ans = if n == 10 {
+                act_before_cb.store(ctrl_rb_cb.activity(), Ordering::SeqCst);
+                ReplaceResult::Cancel
+            } else {
+                ReplaceResult::Replace(false)
+            };
+            Box::pin(async move { ans })
+        });
+        ctx.recursive_copy_or_move(pairs_rb, CopyMethod::Copy).await
+    });
+    assert!(res_rb.is_ok());
+    assert_eq!(ctrl_rb.phase(), ControllerPhase::RollingBack);
+    assert!(
+        ctrl_rb.activity() >= act_before_cancel.load(Ordering::SeqCst) + 10,
+        "rollback must bump controller activity on every reverted item"
+    );
+
+    // 3. PermanentlyDelete of a single directory with 25 files bumps activity per entry.
+    let del_dir = root.join("huge_del");
+    fs::create_dir_all(del_dir.join("nested")).unwrap();
+    for i in 0..25 {
+        fs::write(del_dir.join("nested").join(format!("x{i:02}.txt")), b"data").unwrap();
+    }
+    let ctrl_del = Controller::default();
+    let ctrl_del_run = ctrl_del.clone();
+    let del_res = run_compio(async move {
+        let (tx, _rx) = futures_mpsc::channel::<BackendMessage>(4);
+        let msg_tx = Arc::new(tokio::sync::Mutex::new(tx));
+        Operation::PermanentlyDelete {
+            paths: Box::new([del_dir.clone()]),
+        }
+        .perform(&msg_tx, ctrl_del_run)
+        .await
+    });
+    assert!(del_res.is_ok(), "PermanentlyDelete failed: {del_res:?}");
+    assert!(
+        ctrl_del.activity() >= 27,
+        "PermanentlyDelete of 25 files + 2 dirs should bump activity >= 27, got {}",
+        ctrl_del.activity()
+    );
 }
