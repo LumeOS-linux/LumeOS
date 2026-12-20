@@ -1316,16 +1316,25 @@ fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
+/// The folder's watch. It runs inside the subscription, not as a task of
+/// its own: when the desktop or its files are turned off, the subscription
+/// is dropped and the watch (its inotify descriptor) with it.
 fn folder_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        tokio::spawn(files::watch(files::desktop_dir(), move || tx.send(()).is_ok()));
-        while rx.recv().await.is_some() {
-            while rx.try_recv().is_ok() {}
-            if out.send(Message::FolderChanged).await.is_err() {
-                return;
+        let watch = files::watch(files::desktop_dir(), move || tx.send(()).is_ok());
+        let tell = async {
+            while rx.recv().await.is_some() {
+                while rx.try_recv().is_ok() {}
+                if out.send(Message::FolderChanged).await.is_err() {
+                    return;
+                }
             }
+        };
+        tokio::select! {
+            () = watch => {}
+            () = tell => {}
         }
     })
 }

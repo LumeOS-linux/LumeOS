@@ -226,83 +226,140 @@ fn folder_flags() -> WatchFlags {
 /// rescan.
 const SETTLE: Duration = Duration::from_millis(150);
 
+/// The nearest of `dir`'s ancestors that is there, to wait in for it.
+fn nearest_there(dir: &Path) -> PathBuf {
+    dir.ancestors().skip(1).find(|p| p.is_dir()).map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
+}
+
+/// Mount changes: `/proc/self/mountinfo` is ready (priority) whenever the
+/// mount table changes. A filesystem mounted over the folder, or taken off
+/// it, changes what is there with no event in the folder itself.
+fn mounts() -> Option<AsyncFd<std::fs::File>> {
+    let f = std::fs::File::open("/proc/self/mountinfo").ok()?;
+    // SAFETY: `AsyncFd` owns `f` for its entire lifetime.
+    unsafe { AsyncFd::register_with_interest(f, tokio::io::Interest::PRIORITY) }.ok()
+}
+
+async fn mount_changed(m: &Option<AsyncFd<std::fs::File>>) {
+    match m {
+        Some(m) => match m.ready(tokio::io::Interest::PRIORITY).await {
+            Ok(mut g) => g.clear_ready(),
+            // Not pollable after all: never again.
+            Err(_) => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
+}
+
+fn identity(dir: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()))
+}
+
+/// The events that mean the watched folder itself is gone: watch it anew.
+fn lost() -> inotify::ReadFlags {
+    inotify::ReadFlags::DELETE_SELF | inotify::ReadFlags::MOVE_SELF | inotify::ReadFlags::IGNORED | inotify::ReadFlags::UNMOUNT
+}
+
 /// Calls `changed` once at the start and after every change to `dir`, with
-/// no timer while nothing happens. If `dir` does not exist, waits for it to
-/// appear in its parent.
+/// no timer while nothing happens; stops when `changed` says false (or when
+/// it is dropped). If `dir` is not there, waits for it in its nearest
+/// ancestor that is; if it is mounted over or unmounted, or deleted and made
+/// again, it is watched anew and `changed` called.
 pub async fn watch(dir: PathBuf, mut changed: impl FnMut() -> bool) {
     let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+    let mounts = mounts();
+    let mut told: Option<Option<(u64, u64)>> = None;
     loop {
-        let (target, flags, waiting) = if dir.is_dir() {
-            (dir.clone(), folder_flags(), false)
+        let now = identity(&dir);
+        let waiting = now.is_none();
+        let (target, flags) = if waiting {
+            (nearest_there(&dir), WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::ONLYDIR)
         } else {
-            let parent = dir.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
-            (parent, WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::ONLYDIR, true)
+            (dir.clone(), folder_flags())
         };
         let Ok(raw) = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK) else { return };
-        if inotify::add_watch(&raw, &target, flags).is_err() {
-            log::warn!("cannot watch {}", target.display());
-            return;
+        if let Err(e) = inotify::add_watch(&raw, &target, flags) {
+            // Gone between the look and the watch, or not ours to read: look again
+            // after a while rather than never.
+            log::warn!("cannot watch {}: {e}", target.display());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
         }
         // SAFETY: `AsyncFd` owns `raw` for its entire lifetime.
         let Ok(fd) = (unsafe { AsyncFd::register(raw) }) else { return };
-        if !waiting && !changed() {
-            return;
+        // It may have appeared, or changed, between the look and the watch.
+        if identity(&dir) != now {
+            continue;
         }
-        let name = dir.file_name().map(OsStr::to_owned).unwrap_or_default();
+        // Told at the start, and whenever the folder became another one (made
+        // again, mounted over, unmounted, gone).
+        if told != Some(now) {
+            told = Some(now);
+            if !changed() {
+                return;
+            }
+        }
+        if waiting {
+            // Anything in the ancestor (a part of the path made) or a mount: look again.
+            tokio::select! {
+                r = fd.readable() => { if let Ok(mut g) = r { g.clear_ready(); } }
+                () = mount_changed(&mounts) => {}
+            }
+            continue;
+        }
         'events: loop {
-            let Ok(mut ready) = fd.readable().await else { return };
             let mut again = false;
-            let mut hit = false;
-            let mut reader = inotify::Reader::new(fd.get_ref(), &mut buf);
-            loop {
-                match reader.next() {
-                    Ok(event) => {
-                        let flags = event.events();
-                        if waiting {
-                            again |= event.file_name().is_some_and(|n| n.to_bytes() == name.as_bytes());
-                        } else {
-                            again |= flags.intersects(inotify::ReadFlags::DELETE_SELF | inotify::ReadFlags::MOVE_SELF | inotify::ReadFlags::IGNORED);
-                            hit = true;
+            tokio::select! {
+                r = fd.readable() => {
+                    let Ok(mut ready) = r else { return };
+                    let mut reader = inotify::Reader::new(fd.get_ref(), &mut buf);
+                    loop {
+                        match reader.next() {
+                            Ok(event) => again |= event.events().intersects(lost()),
+                            Err(rustix::io::Errno::AGAIN) => break,
+                            Err(_) => return,
                         }
                     }
-                    Err(rustix::io::Errno::AGAIN) => break,
-                    Err(_) => return,
+                    ready.clear_ready();
+                }
+                () = mount_changed(&mounts) => {
+                    if identity(&dir) == now {
+                        // Some other mount.
+                        continue 'events;
+                    }
+                    again = true;
                 }
             }
-            ready.clear_ready();
-            if again && !hit {
+            // Let a burst settle: drain whatever comes in the meantime.
+            loop {
+                tokio::time::sleep(SETTLE).await;
+                let mut more = false;
+                if let Ok(Ok(mut ready)) = tokio::time::timeout(Duration::ZERO, fd.readable()).await {
+                    let mut reader = inotify::Reader::new(fd.get_ref(), &mut buf);
+                    while let Ok(event) = reader.next() {
+                        more = true;
+                        again |= event.events().intersects(lost());
+                    }
+                    ready.clear_ready();
+                }
+                if !more {
+                    break;
+                }
+            }
+            if again {
+                // Watched anew; told there if it became another folder.
                 break 'events;
             }
-            if hit {
-                // Let a burst settle: drain whatever comes in the meantime.
-                loop {
-                    tokio::time::sleep(SETTLE).await;
-                    let mut more = false;
-                    if let Ok(Ok(mut ready)) = tokio::time::timeout(Duration::ZERO, fd.readable()).await {
-                        let mut reader = inotify::Reader::new(fd.get_ref(), &mut buf);
-                        while let Ok(event) = reader.next() {
-                            more = true;
-                            again |= event.events().intersects(inotify::ReadFlags::DELETE_SELF | inotify::ReadFlags::MOVE_SELF);
-                        }
-                        ready.clear_ready();
-                    }
-                    if !more {
-                        break;
-                    }
-                }
-                if !changed() {
-                    return;
-                }
-                if again {
-                    break 'events;
-                }
+            if !changed() {
+                return;
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -367,8 +424,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The tests that count inotify descriptors run one at a time.
+    pub static INOTIFY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub fn inotify_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .map(|d| d.filter_map(Result::ok).filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.as_os_str() == "anon_inode:inotify")).count())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_watch_waits_under_a_missing_parent_and_follows_a_folder_made_again() {
+        let _one = INOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+        let base = temp("deep");
+        // Neither the folder nor its parent is there.
+        let d = base.join("a").join("Mesa");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let w = tokio::spawn(watch(d.clone(), move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!w.is_finished(), "a missing parent does not end the watch");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "told once at the start, with nothing there");
+        std::fs::create_dir_all(&d).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the folder appeared");
+        // Deleted and made again: another folder, watched anew.
+        std::fs::remove_dir(&d).unwrap();
+        tokio::time::sleep(SETTLE * 3).await;
+        std::fs::create_dir(&d).unwrap();
+        tokio::time::sleep(SETTLE * 3).await;
+        std::fs::write(d.join("novo"), "x").unwrap();
+        tokio::time::sleep(SETTLE * 4).await;
+        assert!(calls.load(Ordering::SeqCst) >= 4, "gone, back, and a file in the new one: {}", calls.load(Ordering::SeqCst));
+        w.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn the_watch_tells_a_burst_once_and_follows_the_folder_coming_back() {
+        let _one = INOTIFY.lock().unwrap_or_else(|e| e.into_inner());
         let d = temp("watch");
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
@@ -377,15 +474,15 @@ mod tests {
             true
         }));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "no folder yet");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "told at the start: no folder yet");
         std::fs::create_dir_all(&d).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "the folder appeared");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the folder appeared");
         for i in 0..20 {
             std::fs::write(d.join(format!("f{i}")), "x").unwrap();
         }
         tokio::time::sleep(SETTLE * 4).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "a burst is one change");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "a burst is one change");
         w.abort();
         let _ = std::fs::remove_dir_all(&d);
     }
