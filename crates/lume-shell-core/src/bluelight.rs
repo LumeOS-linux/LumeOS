@@ -276,6 +276,25 @@ impl SunsetRunner {
     }
 }
 
+fn make_schedule_tick(enabled: bool) -> Option<tokio::time::Interval> {
+    if !enabled {
+        return None;
+    }
+    let start = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut iv = tokio::time::interval_at(start, Duration::from_secs(60));
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(iv)
+}
+
+async fn next_schedule_tick(iv: &mut Option<tokio::time::Interval>) {
+    match iv.as_mut() {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Starts the `bluelight.json` watcher, publishes state on every change, and
 /// drives `wlsunset`/`hyprsunset` (evaluating schedule windows every 60 s).
 ///
@@ -312,12 +331,11 @@ pub fn spawn() -> watch::Receiver<State> {
         let mut runner = SunsetRunner::new();
         runner.sync(effective_temperature(&current, local_minutes_since_midnight())).await;
 
-        let mut schedule_tick = tokio::time::interval(Duration::from_secs(60));
-        schedule_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        schedule_tick.tick().await;
+        let mut schedule_tick = make_schedule_tick(current.schedule_enabled);
 
         loop {
             tokio::select! {
+                _ = tx.closed() => break,
                 ev = ev_rx.recv() => {
                     if ev.is_none() {
                         break;
@@ -328,20 +346,22 @@ pub fn spawn() -> watch::Receiver<State> {
                     }
                     match st.reload() {
                         Ok(()) => {
+                            let prev_sched = current.schedule_enabled;
                             current = state_from_store(&st);
+                            if current.schedule_enabled != prev_sched {
+                                schedule_tick = make_schedule_tick(current.schedule_enabled);
+                            }
                             publish(&tx, current.clone());
                             runner.sync(effective_temperature(&current, local_minutes_since_midnight())).await;
                         }
                         Err(e) => log::warn!("bluelight: reload failed: {e}"),
                     }
                 }
-                _ = schedule_tick.tick() => {
+                () = next_schedule_tick(&mut schedule_tick) => {
                     if tx.is_closed() {
                         break;
                     }
-                    if current.schedule_enabled {
-                        runner.sync(effective_temperature(&current, local_minutes_since_midnight())).await;
-                    }
+                    runner.sync(effective_temperature(&current, local_minutes_since_midnight())).await;
                 }
             }
         }
@@ -525,5 +545,11 @@ mod tests {
 
         let manual = State { enabled: true, schedule_enabled: false, ..scheduled };
         assert_eq!(effective_temperature(&manual, 14 * 60), Some(4150));
+    }
+
+    #[tokio::test]
+    async fn schedule_timer_is_disarmed_when_schedule_disabled() {
+        assert!(make_schedule_tick(false).is_none());
+        assert!(make_schedule_tick(true).is_some());
     }
 }
