@@ -30,7 +30,7 @@ use std::{
     fs, io, mem,
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Instant,
@@ -59,6 +59,15 @@ fn url_regex_search() -> RegexSearch {
     let url_regex = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)\
                          [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`]+";
     RegexSearch::new(url_regex).unwrap()
+}
+
+/// Process-wide lazily compiled URL regex shared by all terminal tabs.
+///
+/// The URL pattern is constant, while `RegexSearch::new` compiles four
+/// hybrid DFAs and caches that would otherwise be duplicated in every tab.
+fn shared_url_regex_search() -> &'static Mutex<RegexSearch> {
+    static URL_REGEX_SEARCH: OnceLock<Mutex<RegexSearch>> = OnceLock::new();
+    URL_REGEX_SEARCH.get_or_init(|| Mutex::new(url_regex_search()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -567,10 +576,10 @@ fn collect_visible_url_matches<T>(
 
 fn refresh_regex_matches_if_needed<T>(
     term: &Term<T>,
-    url_regex_search: &mut RegexSearch,
     regex_matches: &mut Vec<alacritty_terminal::term::search::Match>,
     dirty: &AtomicBool,
     cached_viewport: &mut Option<RegexViewportKey>,
+    scan: impl FnOnce(&Term<T>, &mut Vec<alacritty_terminal::term::search::Match>),
 ) -> bool {
     let grid = term.grid();
     let viewport = (
@@ -581,7 +590,7 @@ fn refresh_regex_matches_if_needed<T>(
         term.mode().contains(TermMode::ALT_SCREEN),
     );
     if dirty.swap(false, Ordering::Relaxed) || *cached_viewport != Some(viewport) {
-        collect_visible_url_matches(term, url_regex_search, regex_matches);
+        scan(term, regex_matches);
         *cached_viewport = Some(viewport);
         true
     } else {
@@ -846,7 +855,6 @@ pub struct Terminal {
     pub profile_id_opt: Option<ProfileId>,
     pub tab_title_override: Option<String>,
     pub term: Arc<FairMutex<Term<EventProxy>>>,
-    pub url_regex_search: RegexSearch,
     pub regex_matches: Vec<alacritty_terminal::term::search::Match>,
     pub active_regex_match: Option<alacritty_terminal::term::search::Match>,
     pub active_hyperlink_id: Option<String>,
@@ -959,7 +967,6 @@ impl Terminal {
         Ok(Self {
             active_regex_match: None,
             active_hyperlink_id: None,
-            url_regex_search: url_regex_search(),
             regex_matches: Vec::new(),
             bold_font_weight: Weight(bold_font_weight),
             buffer: Arc::new(buffer),
@@ -1250,6 +1257,13 @@ impl Terminal {
         self.update();
     }
 
+    /// Drop compiled search DFAs when the find bar closes or is cleared.
+    pub fn clear_search(&mut self) {
+        self.search_regex_opt = None;
+        self.search_value.clear();
+        self.search_value.shrink_to_fit();
+    }
+
     pub fn select_all(&mut self) {
         {
             let mut term = self.term.lock();
@@ -1408,10 +1422,13 @@ impl Terminal {
         let term = self.term.lock();
         refresh_regex_matches_if_needed(
             &term,
-            &mut self.url_regex_search,
             &mut self.regex_matches,
             &self.regex_matches_dirty,
             &mut self.regex_matches_viewport,
+            |term, out| {
+                let mut regex = shared_url_regex_search().lock().unwrap();
+                collect_visible_url_matches(term, &mut regex, out);
+            },
         );
         &self.regex_matches
     }
@@ -2197,24 +2214,44 @@ mod tests {
             let line = format!("row {i:02} https://example.com/item/{i} end\r\n");
             h.feed(line.as_bytes());
         }
-        let mut url_search = url_regex_search();
+        let mut scan_calls = 0usize;
         let mut matches = Vec::new();
         let dirty = AtomicBool::new(true);
         let mut viewport_key = None;
 
-        // Syncing viewport does not populate URL matches until queried.
+        // Multiple tabs share one lazily compiled process-wide URL regex.
+        assert!(std::ptr::eq(
+            shared_url_regex_search(),
+            shared_url_regex_search(),
+        ));
+
+        let run_scan = |h: &TestHarness,
+                        matches: &mut Vec<alacritty_terminal::term::search::Match>,
+                        dirty: &AtomicBool,
+                        viewport_key: &mut Option<RegexViewportKey>,
+                        scan_calls: &mut usize| {
+            refresh_regex_matches_if_needed(&h.term, matches, dirty, viewport_key, |term, out| {
+                *scan_calls += 1;
+                let mut regex = shared_url_regex_search().lock().unwrap();
+                collect_visible_url_matches(term, &mut regex, out);
+            })
+        };
+
+        // Syncing viewport does not scan URLs until queried.
         let sync = h.sync();
         assert!(sync.text_changed);
+        assert_eq!(scan_calls, 0);
         assert!(matches.is_empty());
 
-        // First link lookup (e.g., Ctrl+hover) scans once and populates matches.
-        assert!(refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        // First link lookup (e.g., Ctrl+hover) scans once using the shared DFA.
+        assert!(run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 1);
         assert!(!matches.is_empty());
         let first_url = h
             .term
@@ -2222,36 +2259,39 @@ mod tests {
         assert!(first_url.starts_with("https://example.com/item/"));
 
         // Repeated hover queries on the same screen reuse cached matches.
-        assert!(!refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        assert!(!run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 1);
 
         // Underlining the hovered URL changes attributes only, not text, so
         // the cached matches stay valid.
         h.active_regex_match = Some(matches[0].clone());
         let underline_sync = h.sync();
         assert!(!underline_sync.text_changed);
-        assert!(!refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        assert!(!run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 1);
 
         // Scrolling invalidates the viewport key and rescans on next query.
         h.term.scroll_display(Scroll::Delta(5));
-        assert!(refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        assert!(run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 2);
         let scrolled_url = h
             .term
             .bounds_to_string(*matches[0].start(), *matches[0].end());
@@ -2264,13 +2304,14 @@ mod tests {
         let output_sync = h.sync();
         assert!(output_sync.text_changed);
         dirty.store(true, Ordering::Relaxed);
-        assert!(refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        assert!(run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 3);
         let urls: Vec<String> = matches
             .iter()
             .map(|m| h.term.bounds_to_string(*m.start(), *m.end()))

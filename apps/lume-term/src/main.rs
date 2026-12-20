@@ -1954,6 +1954,9 @@ impl App {
                 } else {
                     self.find_value.clear();
                     self.find_count = None;
+                    if let Some(t) = self.active_terminal() {
+                        t.lock().unwrap().clear_search();
+                    }
                 }
                 return self.focus_terminal();
             }
@@ -1963,6 +1966,7 @@ impl App {
                     self.find_count = None;
                     if let Some(t) = self.active_terminal() {
                         let mut terminal = t.lock().unwrap();
+                        terminal.clear_search();
                         terminal.term.lock().selection = None;
                         terminal.needs_update = true;
                     }
