@@ -258,8 +258,9 @@ impl Surface for Clipboard {
         self.open = false;
         self.idle_gen = self.idle_gen.wrapping_add(1);
         let epoch = self.idle_gen;
+        let delay = idle_evict_after();
         cosmic::task::future(async move {
-            tokio::time::sleep(IDLE_EVICT_AFTER).await;
+            tokio::time::sleep(delay).await;
             Msg::IdleEvict(epoch)
         })
     }
@@ -446,14 +447,26 @@ impl Clipboard {
     }
 
     /// Releases heavy in-memory caches (detail previews, decoded texts, and
-    /// thumbnails past the first screenful) after `IDLE_EVICT_AFTER` closed.
+    /// thumbnails past the first screenful) after `IDLE_EVICT_AFTER` closed,
+    /// while sparing item 0's preview and text so reopening never flashes a
+    /// placeholder or truncated stats on the right pane.
     /// Returns GPU image cache ids to evict.
     fn evict_idle_caches(&mut self) -> Vec<image_cache::Id> {
-        let mut evicted: Vec<image_cache::Id> = self.previews.drain().map(|(_, h)| h.id()).collect();
-        self.preview_order.clear();
+        let lead_id = self.items.first().map(|i| i.id.clone());
+        let mut evicted = Vec::new();
+        let mut kept_previews = HashMap::new();
+        for (id, handle) in self.previews.drain() {
+            if lead_id.as_deref() == Some(id.as_str()) {
+                kept_previews.insert(id, handle);
+            } else {
+                evicted.push(handle.id());
+            }
+        }
+        self.previews = kept_previews;
+        self.preview_order.retain(|id| self.previews.contains_key(id));
         self.preview_loading = None;
         self.preview_failed.clear();
-        self.texts.clear();
+        self.texts.retain(|id, _| lead_id.as_deref() == Some(id.as_str()));
         self.reading = None;
         self.queue.clear();
         self.queued.clear();
@@ -1013,6 +1026,16 @@ impl Clipboard {
         ])
         .into()
     }
+}
+
+/// Returns `IDLE_EVICT_AFTER`, or `LUME_BAR_IDLE_EVICT_MS` when overridden by
+/// automated tests so idle eviction can be exercised without waiting 3 minutes.
+fn idle_evict_after() -> Duration {
+    std::env::var("LUME_BAR_IDLE_EVICT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(IDLE_EVICT_AFTER)
 }
 
 // ===== model helpers =====
@@ -1577,19 +1600,38 @@ mod tests {
         assert_eq!(c.texts.len(), 1);
         assert_eq!(c.thumbs.len(), 20);
 
-        // Once closed for 3 minutes (matching generation), previews/texts clear
-        // and thumbs shrink to the first screenful (WARM_THUMBS_KEEP = 12).
+        // Once closed for 3 minutes (matching generation), item 0's preview
+        // stays warm so reopening does not flash a placeholder, other previews
+        // and texts clear, and thumbs shrink to the first screenful (WARM_THUMBS_KEEP = 12).
         c.open = false;
         c.idle_gen = 3;
         let evicted = c.evict_idle_caches();
-        assert!(c.previews.is_empty());
-        assert!(c.preview_order.is_empty());
+        assert_eq!(c.previews.len(), 1);
+        assert!(c.previews.contains_key("0"));
+        assert!(!c.previews.contains_key("1"));
+        assert_eq!(c.preview_order.iter().map(String::as_str).collect::<Vec<_>>(), vec!["0"]);
         assert!(c.texts.is_empty());
         assert_eq!(c.thumbs.len(), WARM_THUMBS_KEEP);
         assert!(c.thumbs.contains_key("0"));
         assert!(!c.thumbs.contains_key("19"));
-        // 2 previews + 8 excess thumbs = 10 GPU ids evicted.
-        assert_eq!(evicted.len(), 2 + (20 - WARM_THUMBS_KEEP));
+        // 1 non-lead preview + 8 excess thumbs = 9 GPU ids evicted (item 0 preview spared).
+        assert_eq!(evicted.len(), 1 + (20 - WARM_THUMBS_KEEP));
         assert_eq!(IDLE_EVICT_AFTER, Duration::from_secs(180));
+
+        // When item 0 is text, idle eviction spares its decoded text and stats
+        // while dropping all other cached texts and image previews.
+        let mut text_lead = Clipboard {
+            items: parse_list("100\tfirst text entry\n101\tsecond text entry\n102\t[[ binary data 12 KiB png 100x100 ]]"),
+            ..Clipboard::default()
+        };
+        let dummy_img = widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        text_lead.texts.insert("100".into(), CachedText::from_raw("full lead body".into(), 14));
+        text_lead.texts.insert("101".into(), CachedText::from_raw("older body".into(), 10));
+        text_lead.insert_preview("102".into(), dummy_img);
+        let evicted_text = text_lead.evict_idle_caches();
+        assert!(text_lead.texts.contains_key("100"), "item 0 decoded text must survive idle eviction");
+        assert!(!text_lead.texts.contains_key("101"), "non-lead texts must be evicted");
+        assert!(text_lead.previews.is_empty(), "non-lead image preview must be evicted");
+        assert_eq!(evicted_text.len(), 1);
     }
 }
