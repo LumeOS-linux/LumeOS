@@ -1400,7 +1400,9 @@ impl App {
                 // Only show dialog if not cancelled
                 if !controller.is_cancelled() {
                     match err.kind {
-                        OperationErrorType::Generic(_) => failed.push(id),
+                        OperationErrorType::Generic(_) | OperationErrorType::Incomplete(_) => {
+                            failed.push(id)
+                        }
                         OperationErrorType::PasswordRequired => {
                             tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                                 id,

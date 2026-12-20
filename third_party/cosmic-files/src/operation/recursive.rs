@@ -12,7 +12,7 @@ use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
 use futures::{FutureExt, StreamExt};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -26,6 +26,260 @@ use std::time::Instant;
 use walkdir::WalkDir;
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Default per-chunk data flush interval (16 MiB) for large streaming copies.
+/// Bounds dirty page buildup on slow removable drives so progress reflects
+/// real disk writes, cancellation reacts within ~1.6 s at 10 MB/s (~3.2 s at
+/// 5 MB/s, safely under the 6 s normal stall threshold), and `CloseStallTracker`
+/// receives frequent liveness without hurting fast NVMe.
+pub const CHUNK_SYNC_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Minimum file size eligible for Linux `FICLONE` reflink.
+///
+/// Measured on btrfs (kernel 7.3.9, test VM, 3 alternated repetitions per
+/// point, source at rest and freshly written): cloning was faster than the
+/// streaming copy at every size from 200 B to 4 MiB (-10% at 1-2 KB, -27% at
+/// 4 KiB, -41% at 128 KiB, -84% at 4 MiB), and 5,000 x 1 KB went from 10.3 s
+/// to 8.7 s. Any cutoff above 1 byte only made copies slower there, so every
+/// non-empty file is tried.
+///
+/// This gain is specific to kernel 7.x, which LumeOS ships. On kernel 6.8
+/// (Ubuntu build VM, real disk) the review measured the opposite for small
+/// files: `FICLONE` plus the per-file `fsync` cost +14% to +48% up to 16 KiB
+/// and up to +13% at 128 KiB. Raise this knob (`reflink_min_bytes_for_test`
+/// in tests) if the target kernel changes.
+pub const REFLINK_MIN_BYTES: u64 = 1;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflinkErrorClass {
+    /// Filesystem/device pair does not support reflink (cache in `no_reflink_devs`).
+    UnsupportedFs,
+    /// Transient or per-file error: fall back to streaming copy without caching.
+    Fallback,
+    /// Fatal storage/memory error (`EIO`, `ENOMEM`, `ENOSPC`, `EDQUOT`): abort op.
+    Fatal,
+}
+
+/// Classifies a Linux `ioctl(FICLONE)` errno:
+/// - `EOPNOTSUPP`/`EXDEV`/`ENOTTY`/`ENOSYS`: filesystem pair unsupported (cache + fallback);
+/// - `EIO`/`ENOMEM`/`ENOSPC`/`EDQUOT`: hard I/O/space/memory error (abort);
+/// - everything else (`EINTR`, `EAGAIN`, `EBUSY`, `EROFS`, `ETIMEDOUT`, `ESTALE`,
+///   `EINVAL`, `EPERM`, `EACCES`, `ETXTBSY`, `EBADF`, `EISDIR`, etc.): fall back
+///   to regular streaming copy without blacklisting the device pair.
+#[cfg(target_os = "linux")]
+pub const fn classify_reflink_errno(errno: Option<i32>) -> ReflinkErrorClass {
+    match errno {
+        Some(libc::EOPNOTSUPP | libc::EXDEV | libc::ENOTTY | libc::ENOSYS) => {
+            ReflinkErrorClass::UnsupportedFs
+        }
+        Some(libc::EIO | libc::ENOMEM | libc::ENOSPC | libc::EDQUOT) => ReflinkErrorClass::Fatal,
+        _ => ReflinkErrorClass::Fallback,
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum ReflinkOutcome {
+    Cloned,
+    /// Filesystem/device pair does not support reflink (cache in `no_reflink_devs`).
+    UnsupportedFs,
+    /// Only this file/attempt could not be reflinked (fall back to streaming copy).
+    UnsupportedFile,
+    Err(std::io::Error),
+}
+
+#[cfg(target_os = "linux")]
+async fn try_reflink(
+    from_file: &compio::fs::File,
+    to_file: &compio::fs::File,
+    test_delay: Option<std::time::Duration>,
+) -> ReflinkOutcome {
+    use std::os::fd::{AsRawFd, BorrowedFd};
+
+    // Clone the source fd (`F_DUPFD_CLOEXEC`) into a `Send + 'static` `OwnedFd`
+    // so the blocking `FICLONE` ioctl keeps the source alive safely across threads.
+    let from_owned = match unsafe { BorrowedFd::borrow_raw(from_file.as_raw_fd()) }
+        .try_clone_to_owned()
+    {
+        Ok(fd) => fd,
+        Err(_) => return ReflinkOutcome::UnsupportedFile,
+    };
+    let op = AsyncifyFd::new(to_file.to_shared_fd(), move |dst: &std::fs::File| {
+        if let Some(delay) = test_delay {
+            std::thread::sleep(delay);
+        }
+        let src_fd = from_owned.as_raw_fd();
+        let dst_fd = dst.as_raw_fd();
+        let rc = unsafe { libc::ioctl(dst_fd, libc::FICLONE, src_fd as libc::c_int) };
+        if rc == 0 {
+            BufResult(Ok(0), ())
+        } else {
+            BufResult(Err(std::io::Error::last_os_error()), ())
+        }
+    });
+    match compio::runtime::submit(op).await.0 {
+        Ok(_) => ReflinkOutcome::Cloned,
+        Err(err) => match classify_reflink_errno(err.raw_os_error()) {
+            ReflinkErrorClass::UnsupportedFs => ReflinkOutcome::UnsupportedFs,
+            ReflinkErrorClass::Fallback => ReflinkOutcome::UnsupportedFile,
+            ReflinkErrorClass::Fatal => ReflinkOutcome::Err(err),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum ChunkFlushOutcome {
+    Synced,
+    Unsupported,
+    Err(std::io::Error),
+}
+
+#[cfg(target_os = "linux")]
+async fn sync_file_range_async(
+    file: &compio::fs::File,
+    offset: u64,
+    nbytes: u64,
+    flags: libc::c_uint,
+) -> ChunkFlushOutcome {
+    use std::os::fd::AsRawFd;
+
+    let op = AsyncifyFd::new(file.to_shared_fd(), move |f: &std::fs::File| {
+        let rc = unsafe { libc::sync_file_range(f.as_raw_fd(), offset as _, nbytes as _, flags) };
+        if rc == 0 {
+            BufResult(Ok(0), ())
+        } else {
+            BufResult(Err(std::io::Error::last_os_error()), ())
+        }
+    });
+    match compio::runtime::submit(op).await.0 {
+        Ok(_) => ChunkFlushOutcome::Synced,
+        Err(err) => match err.raw_os_error() {
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::ESPIPE) => {
+                ChunkFlushOutcome::Unsupported
+            }
+            _ => ChunkFlushOutcome::Err(err),
+        },
+    }
+}
+
+/// Starts asynchronous kernel writeback for `range` when Linux
+/// `sync_file_range` is available. Returns `Ok(true)` if writeback was kicked
+/// asynchronously, or `Ok(false)` if the caller should fall back to
+/// `sync_data()`.
+async fn kick_chunk_writeback(
+    to_file: &compio::fs::File,
+    range: (u64, u64),
+    use_sync_file_range: &mut bool,
+) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        if *use_sync_file_range {
+            match sync_file_range_async(to_file, range.0, range.1, libc::SYNC_FILE_RANGE_WRITE)
+                .await
+            {
+                ChunkFlushOutcome::Synced => return Ok(true),
+                ChunkFlushOutcome::Unsupported => {
+                    *use_sync_file_range = false;
+                    return Ok(false);
+                }
+                ChunkFlushOutcome::Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (to_file, range, use_sync_file_range);
+    Ok(false)
+}
+
+/// Waits for `range` to reach the backing block device (falling back to
+/// `sync_data()` if `sync_file_range` is unsupported), temporarily marking
+/// `ControllerPhase::Syncing` so very slow drives use the 60 s slow-phase
+/// stall ceiling while keeping the normal progress text, and bumps
+/// `Controller::activity()` when done.
+async fn wait_chunk_sync(
+    to_file: &compio::fs::File,
+    range: (u64, u64),
+    use_sync_file_range: &mut bool,
+    controller: &Controller,
+) -> std::io::Result<()> {
+    let prev_phase = controller.phase();
+    controller.set_phase(ControllerPhase::Syncing);
+    let res = {
+        #[cfg(target_os = "linux")]
+        {
+            if *use_sync_file_range {
+                let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                    | libc::SYNC_FILE_RANGE_WRITE
+                    | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+                match sync_file_range_async(to_file, range.0, range.1, flags).await {
+                    ChunkFlushOutcome::Synced => Ok(()),
+                    ChunkFlushOutcome::Unsupported => {
+                        *use_sync_file_range = false;
+                        to_file.sync_data().await
+                    }
+                    ChunkFlushOutcome::Err(err) => Err(err),
+                }
+            } else {
+                to_file.sync_data().await
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (range, use_sync_file_range);
+            to_file.sync_data().await
+        }
+    };
+    if controller.phase() == ControllerPhase::Syncing {
+        controller.set_phase(prev_phase);
+    }
+    controller.bump_activity();
+    res
+}
+
+/// Closes both descriptors and removes the operation-private staging file
+/// `.cosmic-tmp-*` when a copy is cancelled mid-transfer. If the staging file
+/// cannot be removed (for example because the destination directory became
+/// read-only), returns a typed `OperationError::incomplete` warning naming the
+/// leftover path instead of silently reporting clean cancellation.
+async fn cleanup_staged_on_cancel(
+    from_file: compio::fs::File,
+    to_file: compio::fs::File,
+    write_path: &Path,
+    state: super::ControllerState,
+    controller: &Controller,
+) -> Box<dyn Error> {
+    _ = futures::future::join(from_file.close(), to_file.close()).await;
+    if let Err(rm_err) = compio::fs::remove_file(write_path).await
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        // Build the typed error WITHOUT `OperationError::incomplete`, which
+        // flips the controller to `Failed`: the caller must still see
+        // `is_cancelled()` so it takes the cancel rollback path (which keeps
+        // this warning typed) instead of `rollback_on_err` (which would wrap
+        // it as a plain string and lose `Incomplete`).
+        return OperationError {
+            kind: super::OperationErrorType::Incomplete(format!(
+                "Operation cancelled, but temporary file could not be removed: {} ({rm_err})",
+                write_path.display()
+            )),
+        }
+        .into();
+    }
+    OperationError::from_state(state, controller).into()
+}
+
+/// A moved source file left in place on purpose because its filesystem
+/// (`vfat`/`exfat`) cannot prove it was not edited during the move.
+#[derive(Debug)]
+struct SourceKeptUnverifiable(PathBuf);
+
+impl std::fmt::Display for SourceKeptUnverifiable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "source file {} kept: FAT/exFAT cannot prove it unchanged", self.0.display())
+    }
+}
+
+impl Error for SourceKeptUnverifiable {}
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -189,13 +443,15 @@ enum RollbackEntry {
         backup: PathBuf,
         new_id: Option<fs_safe::EntryId>,
         backup_id: Option<fs_safe::EntryId>,
+        /// `ctime` observed on `to` right BEFORE moving it into `backup`.
+        pre_backup_ctime: Option<(i64, i64)>,
         move_source: Option<PathBuf>,
     },
     /// An entry moved directly by rename (quick-rename or no-hardlink fallback).
     MovedDirect {
         from: PathBuf,
         to: PathBuf,
-        backup: Option<(PathBuf, Option<fs_safe::EntryId>)>,
+        backup: Option<(PathBuf, Option<fs_safe::EntryId>, Option<(i64, i64)>)>,
         new_id: Option<fs_safe::EntryId>,
     },
     /// A newly created destination directory, recorded in exact chronological
@@ -249,18 +505,20 @@ fn publish_staged_with_backup(
         ));
     }
 
+    let pre_backup_ctime = fs_safe::entry_id(to).and_then(|id| id.ctime);
     let backup = unique_backup_path(to);
     let backup_info = match fs_safe::rename_noreplace(to, &backup) {
         Ok(()) => Some((
             backup.clone(),
             fs_safe::entry_id(&backup).map(|id| id.without_ctime()),
+            pre_backup_ctime,
         )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
 
     if let Err(err) = fs_safe::rename_noreplace(staged, to) {
-        if let Some((ref bak, bak_id)) = backup_info {
+        if let Some((ref bak, bak_id, _)) = backup_info {
             let _ = match bak_id {
                 Some(id) => fs_safe::rename_noreplace_backup_if_matches(bak, to, id, false).map(|_| ()),
                 None => fs_safe::rename_noreplace(bak, to),
@@ -270,12 +528,13 @@ fn publish_staged_with_backup(
     }
 
     match backup_info {
-        Some((bak, backup_id)) => Ok((
+        Some((bak, backup_id, pre_backup_ctime)) => Ok((
             RollbackEntry::Replaced {
                 to: to.to_path_buf(),
                 backup: bak.clone(),
                 new_id,
                 backup_id,
+                pre_backup_ctime,
                 move_source,
             },
             Some(ReplaceBackup {
@@ -318,18 +577,20 @@ fn rename_direct_with_backup(
         ));
     }
 
+    let pre_backup_ctime = fs_safe::entry_id(to).and_then(|id| id.ctime);
     let backup = unique_backup_path(to);
     let backup_info = match fs_safe::rename_noreplace(to, &backup) {
         Ok(()) => Some((
             backup.clone(),
             fs_safe::entry_id(&backup).map(|id| id.without_ctime()),
+            pre_backup_ctime,
         )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
 
     if let Err(err) = fs_safe::rename_noreplace(from, to) {
-        if let Some((ref bak, bak_id)) = backup_info {
+        if let Some((ref bak, bak_id, _)) = backup_info {
             let _ = match bak_id {
                 Some(id) => fs_safe::rename_noreplace_backup_if_matches(bak, to, id, false).map(|_| ()),
                 None => fs_safe::rename_noreplace(bak, to),
@@ -338,7 +599,7 @@ fn rename_direct_with_backup(
         return Err(err);
     }
 
-    let backup_record = backup_info.as_ref().map(|(bak, bid)| ReplaceBackup {
+    let backup_record = backup_info.as_ref().map(|(bak, bid, _)| ReplaceBackup {
         path: bak.clone(),
         id: *bid,
     });
@@ -371,6 +632,73 @@ fn restore_backup_to_dest(
     }
 }
 
+/// Tracks exact `ctime` transitions for an inode we ourselves moved into a
+/// `.cosmic-bak-*` backup during an intra-batch Replace and just renamed back
+/// via `restore_backup_to_dest`. Instead of dropping `ctime` checking on the
+/// earlier entry, we verify both that `ctime` had not changed BEFORE the
+/// backup rename and that it still matches the `ctime` observed immediately
+/// AFTER the restore rename.
+#[derive(Clone, Copy)]
+struct RestoredInode {
+    pre_backup_ctime: Option<(i64, i64)>,
+    post_restore_ctime: Option<(i64, i64)>,
+}
+
+/// Records `ctime` transitions for an inode restored from a `.cosmic-bak-*`
+/// backup during rollback. When `nlink > 1`, another hard link to the same
+/// inode may be renamed or unlinked later during the same rollback (updating
+/// the shared inode's `ctime`), so `ctime` tracking is cleared while strict
+/// `(dev, ino, file_type, size, mtime)` verification stays enforced.
+fn record_restored_inode(
+    restored_inodes: &mut HashMap<(u64, u64), RestoredInode>,
+    to: &Path,
+    backup_id: Option<fs_safe::EntryId>,
+    pre_backup_ctime: Option<(i64, i64)>,
+) {
+    let cur = fs_safe::entry_id_and_nlink(to);
+    let info = match cur {
+        Some((_, nlink)) if nlink > 1 => RestoredInode {
+            pre_backup_ctime: None,
+            post_restore_ctime: None,
+        },
+        Some((c, _)) => RestoredInode {
+            pre_backup_ctime,
+            post_restore_ctime: c.ctime,
+        },
+        None => RestoredInode {
+            pre_backup_ctime,
+            post_restore_ctime: None,
+        },
+    };
+    if let Some(bid) = backup_id {
+        restored_inodes.insert((bid.dev, bid.ino), info);
+    }
+    if let Some((c, _)) = cur {
+        restored_inodes.insert((c.dev, c.ino), info);
+    }
+}
+
+/// Adjusts `new_id` when `(dev, ino)` was just restored from an intra-batch
+/// backup. Returns `None` if an edit was already detected before the backup
+/// rename (`id.ctime != pre_backup_ctime`), refusing to delete/move the file.
+fn expected_id_after_restore(
+    new_id: Option<fs_safe::EntryId>,
+    restored_inodes: &HashMap<(u64, u64), RestoredInode>,
+) -> Option<Option<fs_safe::EntryId>> {
+    let Some(id) = new_id else {
+        return Some(None);
+    };
+    let Some(restored) = restored_inodes.get(&(id.dev, id.ino)) else {
+        return Some(Some(id));
+    };
+    if let (Some(orig), Some(pre_bak)) = (id.ctime, restored.pre_backup_ctime)
+        && orig != pre_bak
+    {
+        return None;
+    }
+    Some(Some(id.with_ctime(restored.post_restore_ctime)))
+}
+
 /// Rolls back all changes recorded before the point of no return in reverse
 /// order and returns descriptions (with paths) of every item that could not be
 /// cleanly restored so callers report an explicit error instead of silent `Ok`.
@@ -383,11 +711,7 @@ fn rollback_journal(
         controller.set_phase(ControllerPhase::RollingBack);
     }
     let mut failures = Vec::new();
-    // Inodes we ourselves just renamed back via `restore_backup_to_dest`
-    // (from an intra-batch Replace). That rename legitimately updates `ctime`
-    // on the inode, so an earlier entry for the same `(dev, ino)` still checks
-    // `(dev, ino, file_type, size, mtime)` strictly while ignoring `ctime`.
-    let mut restored_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut restored_inodes: HashMap<(u64, u64), RestoredInode> = HashMap::new();
     for entry in entries.drain(..).rev() {
         controller.bump_activity();
         match entry {
@@ -399,21 +723,19 @@ fn rollback_journal(
                 if !fs_safe::path_exists_no_follow(&to) {
                     continue;
                 }
-                let expected = new_id.map(|id| {
-                    if restored_inodes.contains(&(id.dev, id.ino)) {
-                        id.without_ctime()
-                    } else {
-                        id
+                let removed = match expected_id_after_restore(new_id, &restored_inodes) {
+                    None => false,
+                    Some(expected) => {
+                        if let Some(ref src) = move_source {
+                            fs_safe::unlink_duplicate_hard_link(src, &to, expected)
+                        } else if let Some(id) = expected {
+                            // Strict identity + content metadata match on user-visible
+                            // destination name: on doubt, do not delete and report.
+                            fs_safe::unlink_if_entry_id(&to, id)
+                        } else {
+                            false
+                        }
                     }
-                });
-                let removed = if let Some(ref src) = move_source {
-                    fs_safe::unlink_duplicate_hard_link(src, &to, expected)
-                } else if let Some(id) = expected {
-                    // Strict identity + content metadata match on user-visible
-                    // destination name: on doubt, do not delete and report.
-                    fs_safe::unlink_if_entry_id(&to, id)
-                } else {
-                    false
                 };
                 if !removed {
                     failures.push(format!("{} (could not remove new file)", to.display()));
@@ -424,34 +746,35 @@ fn rollback_journal(
                 backup,
                 new_id,
                 backup_id,
+                pre_backup_ctime,
                 move_source,
             } => {
-                let expected = new_id.map(|id| {
-                    if restored_inodes.contains(&(id.dev, id.ino)) {
-                        id.without_ctime()
-                    } else {
-                        id
-                    }
-                });
                 let to_cleared = if !fs_safe::path_exists_no_follow(&to) {
                     true
-                } else if let Some(ref src) = move_source {
-                    fs_safe::unlink_duplicate_hard_link(src, &to, expected)
-                } else if let Some(id) = expected {
-                    // Strict identity + content metadata match on user-visible
-                    // destination name: on doubt, keep it and report the backup.
-                    fs_safe::unlink_if_entry_id(&to, id)
                 } else {
-                    false
+                    match expected_id_after_restore(new_id, &restored_inodes) {
+                        None => false,
+                        Some(expected) => {
+                            if let Some(ref src) = move_source {
+                                fs_safe::unlink_duplicate_hard_link(src, &to, expected)
+                            } else if let Some(id) = expected {
+                                // Strict identity + content metadata match on user-visible
+                                // destination name: on doubt, keep it and report the backup.
+                                fs_safe::unlink_if_entry_id(&to, id)
+                            } else {
+                                false
+                            }
+                        }
+                    }
                 };
                 if to_cleared {
                     if restore_backup_to_dest(&backup, &to, backup_id, assume_unstable_inodes) {
-                        if let Some(bid) = backup_id {
-                            restored_inodes.insert((bid.dev, bid.ino));
-                        }
-                        if let Some(cur) = fs_safe::entry_id(&to) {
-                            restored_inodes.insert((cur.dev, cur.ino));
-                        }
+                        record_restored_inode(
+                            &mut restored_inodes,
+                            &to,
+                            backup_id,
+                            pre_backup_ctime,
+                        );
                     } else {
                         failures.push(format!(
                             "{} (previous file saved at {})",
@@ -473,18 +796,13 @@ fn rollback_journal(
                 backup,
                 new_id,
             } => {
-                let expected = new_id.map(|id| {
-                    if restored_inodes.contains(&(id.dev, id.ino)) {
-                        id.without_ctime()
-                    } else {
-                        id
-                    }
-                });
                 // Strict identity + content metadata match on user-visible destination name.
-                let moved_back = match expected {
-                    Some(id) => fs_safe::rename_noreplace_if_entry_id(&to, &from, id)
-                        .unwrap_or(false),
-                    None => fs_safe::rename_noreplace(&to, &from).is_ok(),
+                let moved_back = match expected_id_after_restore(new_id, &restored_inodes) {
+                    None => false,
+                    Some(Some(id)) => {
+                        fs_safe::rename_noreplace_if_entry_id(&to, &from, id).unwrap_or(false)
+                    }
+                    Some(None) => fs_safe::rename_noreplace(&to, &from).is_ok(),
                 };
                 if moved_back || !fs_safe::path_exists_no_follow(&to) {
                     if !moved_back {
@@ -494,14 +812,14 @@ fn rollback_journal(
                             from.display()
                         ));
                     }
-                    if let Some((bak, bak_id)) = backup {
+                    if let Some((bak, bak_id, pre_backup_ctime)) = backup {
                         if restore_backup_to_dest(&bak, &to, bak_id, assume_unstable_inodes) {
-                            if let Some(bid) = bak_id {
-                                restored_inodes.insert((bid.dev, bid.ino));
-                            }
-                            if let Some(cur) = fs_safe::entry_id(&to) {
-                                restored_inodes.insert((cur.dev, cur.ino));
-                            }
+                            record_restored_inode(
+                                &mut restored_inodes,
+                                &to,
+                                bak_id,
+                                pre_backup_ctime,
+                            );
                         } else {
                             failures.push(format!(
                                 "{} (previous file saved at {})",
@@ -510,7 +828,7 @@ fn rollback_journal(
                             ));
                         }
                     }
-                } else if let Some((bak, _)) = backup {
+                } else if let Some((bak, _, _)) = backup {
                     failures.push(format!(
                         "{} (could not return to {}; previous file saved at {})",
                         to.display(),
@@ -701,6 +1019,23 @@ pub struct Context {
     cancel_on_flush_batch: Option<usize>,
     /// Test-only override to exercise vfat/exfat unstable-inode fallback on tmpfs/ext4.
     assume_unstable_inodes: bool,
+    /// Per-chunk data sync cadence during large-file copies (`0` disables chunked sync).
+    chunk_sync_bytes: u64,
+    /// When `true` (test-only), bypasses the fast-disk probe so chunked sync
+    /// always runs even on fast local tmpfs/NVMe test filesystems.
+    force_chunk_sync: bool,
+    /// Cached chunk-sync policy per destination `st_dev` (`AlwaysChunk`, `Fast`, or `Probe`).
+    chunk_sync_devs: HashMap<u64, fs_safe::DevSyncPolicy>,
+    /// `(from_dev, to_dev)` pairs already known not to support Linux `FICLONE`.
+    #[cfg(target_os = "linux")]
+    no_reflink_devs: HashSet<(u64, u64)>,
+    /// Minimum file size eligible for `FICLONE` reflink (`REFLINK_MIN_BYTES` by default).
+    #[cfg(target_os = "linux")]
+    reflink_min_bytes: u64,
+    /// Test-only artificial delay injected inside `try_reflink` to simulate
+    /// a slow `FICLONE` flush on a newly written large file.
+    #[cfg(target_os = "linux")]
+    reflink_delay: Option<std::time::Duration>,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -733,7 +1068,25 @@ impl Context {
             fail_flush_on_batch: None,
             cancel_on_flush_batch: None,
             assume_unstable_inodes: false,
+            chunk_sync_bytes: CHUNK_SYNC_BYTES,
+            force_chunk_sync: false,
+            chunk_sync_devs: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            no_reflink_devs: HashSet::new(),
+            #[cfg(target_os = "linux")]
+            reflink_min_bytes: REFLINK_MIN_BYTES,
+            #[cfg(target_os = "linux")]
+            reflink_delay: None,
         }
+    }
+
+    /// Test helper: overrides the per-chunk data flush size used during `Op::copy`
+    /// and forces chunked writeback regardless of destination disk speed.
+    #[doc(hidden)]
+    pub fn chunk_sync_bytes_for_test(mut self, bytes: u64) -> Self {
+        self.chunk_sync_bytes = bytes;
+        self.force_chunk_sync = bytes > 0;
+        self
     }
 
     /// Test helper: injects an I/O error on the given 0-based `flush` call
@@ -760,6 +1113,24 @@ impl Context {
         self
     }
 
+    /// Test helper: overrides the minimum file size threshold for attempting
+    /// Linux `FICLONE` reflink (`u64::MAX` disables reflink altogether).
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn reflink_min_bytes_for_test(mut self, bytes: u64) -> Self {
+        self.reflink_min_bytes = bytes;
+        self
+    }
+
+    /// Test helper: injects a sleep inside `try_reflink` to simulate a slow
+    /// `FICLONE` flushing dirty pages on a slow filesystem.
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn reflink_delay_for_test(mut self, delay: std::time::Duration) -> Self {
+        self.reflink_delay = Some(delay);
+        self
+    }
+
     fn rollback_on_cancel(
         &self,
         rollback_log: &mut Vec<RollbackEntry>,
@@ -767,7 +1138,7 @@ impl Context {
     ) -> Result<OpFlow, OperationError> {
         let failures = rollback_journal(rollback_log, self.assume_unstable_inodes, &self.controller);
         if !failures.is_empty() {
-            return Err(OperationError::from_err(
+            return Err(OperationError::incomplete(
                 format_rollback_failures(
                     "Operation cancelled, but some items could not be restored",
                     &failures,
@@ -788,7 +1159,7 @@ impl Context {
     ) -> OperationError {
         let failures = rollback_journal(rollback_log, self.assume_unstable_inodes, &self.controller);
         if !failures.is_empty() {
-            OperationError::from_err(
+            OperationError::incomplete(
                 format!(
                     "{base_err}; {}",
                     format_rollback_failures("could not fully restore destination", &failures)
@@ -1018,6 +1389,8 @@ impl Context {
         let mut cleanup_started = false;
         let mut cleanup_failed: usize = 0;
         let mut first_cleanup_err: Option<String> = None;
+        let mut kept_unverifiable: usize = 0;
+        let mut first_kept_unverifiable: Option<PathBuf> = None;
 
         let total_ops = ops.len();
         for (current_ops, mut op) in ops.into_iter().enumerate() {
@@ -1083,10 +1456,15 @@ impl Context {
                     if cleanup_started {
                         // Continue cleaning the remaining source items and
                         // report the failure count at the end.
-                        cleanup_failed += 1;
-                        first_cleanup_err.get_or_insert_with(|| {
-                            format!("failed to {:?} {}: {err}", op.kind, op.from.display())
-                        });
+                        if let Some(kept) = err.downcast_ref::<SourceKeptUnverifiable>() {
+                            kept_unverifiable += 1;
+                            first_kept_unverifiable.get_or_insert_with(|| kept.0.clone());
+                        } else {
+                            cleanup_failed += 1;
+                            first_cleanup_err.get_or_insert_with(|| {
+                                format!("failed to {:?} {}: {err}", op.kind, op.from.display())
+                            });
+                        }
                         if matches!(op.kind, OpKind::Remove) {
                             for anc in op.from.ancestors().skip(1) {
                                 if !preserved_source_dirs.insert(anc.to_path_buf()) {
@@ -1097,7 +1475,34 @@ impl Context {
                         continue;
                     }
                     dirty_fds.clear();
-                    return Err(self.rollback_on_err(
+                    if self.controller.is_cancelled() {
+                        self.op_sel.selected.clear();
+                        self.op_sel.ignored.clear();
+                        let incomplete_msg = err
+                            .downcast_ref::<OperationError>()
+                            .filter(|oe| oe.is_incomplete())
+                            .map(ToString::to_string);
+                        let res = self.rollback_on_cancel(
+                            &mut rollback_log,
+                            Some(super::ControllerState::Cancelled),
+                        );
+                        if let Some(msg) = incomplete_msg {
+                            return match res {
+                                Err(rb_err) if rb_err.is_incomplete() => {
+                                    Err(OperationError::incomplete(
+                                        format!("{rb_err}; {msg}"),
+                                        &self.controller,
+                                    ))
+                                }
+                                _ => Err(OperationError::incomplete(msg, &self.controller)),
+                            };
+                        }
+                        return res;
+                    }
+                    let op_incomplete = err
+                        .downcast_ref::<OperationError>()
+                        .is_some_and(OperationError::is_incomplete);
+                    let rb_err = self.rollback_on_err(
                         &mut rollback_log,
                         format!(
                             "failed to {:?} {} to {}: {}",
@@ -1106,7 +1511,14 @@ impl Context {
                             op.to.display(),
                             err
                         ),
-                    ));
+                    );
+                    // A leftover reported by the failing op itself (e.g. an
+                    // unremovable `.cosmic-tmp-*`) must stay typed `Incomplete`
+                    // even when the rollback that follows is clean.
+                    if op_incomplete && !rb_err.is_incomplete() {
+                        return Err(OperationError::incomplete(rb_err, &self.controller));
+                    }
+                    return Err(rb_err);
                 }
             };
             let OpResult {
@@ -1212,14 +1624,23 @@ impl Context {
                 &self.controller,
             );
             rollback_log.clear();
-        } else if cleanup_failed > 0 {
-            return Err(OperationError::from_err(
-                format!(
+        } else if cleanup_failed > 0 || kept_unverifiable > 0 {
+            let mut parts = Vec::new();
+            if let Some(first) = first_kept_unverifiable {
+                parts.push(format!(
+                    "Copied to destination; {kept_unverifiable} original file(s) were kept on the \
+                     source drive (first: {}) because FAT/exFAT cannot prove a file was not \
+                     edited during the move. Delete them yourself once you have checked the copy.",
+                    first.display()
+                ));
+            }
+            if cleanup_failed > 0 {
+                parts.push(format!(
                     "Moved files to destination, but failed to remove {cleanup_failed} source item(s): {}",
                     first_cleanup_err.unwrap_or_default()
-                ),
-                &self.controller,
-            ));
+                ));
+            }
+            return Err(OperationError::incomplete(parts.join(" "), &self.controller));
         }
 
         Ok(OpFlow::Continue)
@@ -1383,9 +1804,9 @@ pub struct Op {
     pub from: PathBuf,
     pub to: PathBuf,
     pub skipped: Rc<Skip>,
-    /// Source entry identity captured while reading/linking `from`, shared with
-    /// the paired `OpKind::Remove` cleanup op so source files edited during or
-    /// after copy are never silently deleted during cleanup.
+    /// Source entry identity captured while reading/linking `from`, shared with the paired
+    /// `OpKind::Remove` cleanup op so source files edited during or after copy
+    /// are never silently deleted during cleanup.
     source_id: Rc<Cell<Option<fs_safe::EntryId>>>,
     pub is_cleanup: bool,
 }
@@ -1583,18 +2004,27 @@ impl Op {
                 } else {
                     let expected = self.source_id.get();
                     let rem = self.from.clone();
-                    let removed = compio::runtime::spawn_blocking(move || match expected {
-                        Some(id) => fs_safe::unlink_if_entry_id(&rem, id),
-                        None => false,
+                    let assume_unstable = ctx.assume_unstable_inodes;
+                    let outcome = compio::runtime::spawn_blocking(move || match expected {
+                        Some(id) => fs_safe::unlink_source_if_matches(&rem, id, assume_unstable),
+                        None => fs_safe::SourceUnlink::Changed,
                     })
                     .await
                     .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-                    if !removed && fs_safe::path_exists_no_follow(&self.from) {
-                        return Err(std::io::Error::other(format!(
-                            "source file {} changed after copy and was kept",
-                            self.from.display()
-                        ))
-                        .into());
+                    match outcome {
+                        fs_safe::SourceUnlink::Removed => {}
+                        fs_safe::SourceUnlink::Unverifiable => {
+                            return Err(Box::new(SourceKeptUnverifiable(self.from.clone())));
+                        }
+                        fs_safe::SourceUnlink::Changed => {
+                            if fs_safe::path_exists_no_follow(&self.from) {
+                                return Err(std::io::Error::other(format!(
+                                    "source file {} changed after copy and was kept",
+                                    self.from.display()
+                                ))
+                                .into());
+                            }
+                        }
                     }
                 }
             }
@@ -1754,98 +2184,554 @@ impl Op {
             }
         }
 
-        // Prevent spamming the progress callbacks.
-        let mut last_progress_update = Instant::now();
-        // io_uring/IOCP requires transferring ownership of the buffer to the kernel.
-        let mut buf_in = std::mem::take(&mut ctx.buf);
-        // Track where the current read/write position is at.
-        let mut pos = 0;
+        let to_open_dev = file_entry_id(&to_file).map(|(id, _)| id.dev);
 
-        loop {
-            let BufResult(result, buf_out) = from_file.read_at(buf_in, pos).await;
-
-            let count = match result {
-                Ok(0) => {
-                    buf_in = buf_out;
-                    break;
+        // Try O(1) server/filesystem CoW reflink first (`FICLONE` on Linux,
+        // e.g. btrfs / xfs / bcachefs, including across btrfs subvolumes) so
+        // chunked writeback never degrades a reflink into a regular copy.
+        let mut reflinked = false;
+        #[cfg(target_os = "linux")]
+        {
+            let skip_gvfs = {
+                #[cfg(feature = "gvfs")]
+                {
+                    is_gvfs_fuse_path(&self.from) || is_gvfs_fuse_path(&self.to)
                 }
-                Ok(count) => count,
-                Err(why) => {
-                    ctx.buf = buf_out;
-                    _ = futures::future::join(from_file.close(), to_file.close()).await;
-                    _ = compio::fs::remove_file(&write_path).await;
+                #[cfg(not(feature = "gvfs"))]
+                {
+                    false
+                }
+            };
+            if !skip_gvfs
+                && progress
+                    .total_bytes
+                    .is_some_and(|t| t > 0 && t >= ctx.reflink_min_bytes)
+            {
+                let reflink_pair = from_pre.map(|(id, _)| id.dev).zip(to_open_dev);
+                if reflink_pair.is_none_or(|pair| !ctx.no_reflink_devs.contains(&pair)) {
+                    // `FICLONE` on btrfs flushes dirty source pages before
+                    // sharing extents, which can hold progress at 0% for tens
+                    // of seconds on a slow drive. Mark `Syncing` so the UI
+                    // stall detector uses its 60 s slow-phase threshold while
+                    // keeping normal progress text.
+                    let prev_phase = ctx.controller.phase();
+                    ctx.controller.set_phase(ControllerPhase::Syncing);
+                    let outcome = try_reflink(&from_file, &to_file, ctx.reflink_delay).await;
+                    if ctx.controller.phase() == ControllerPhase::Syncing {
+                        ctx.controller.set_phase(prev_phase);
+                    }
+                    ctx.controller.bump_activity();
+                    match outcome {
+                        ReflinkOutcome::Cloned => {
+                            reflinked = true;
+                            if let Some(total) = progress.total_bytes {
+                                progress.current_bytes = total;
+                            }
+                            (ctx.on_progress)(self, &progress);
+                        }
+                        ReflinkOutcome::UnsupportedFs => {
+                            if let Some(pair) = reflink_pair {
+                                ctx.no_reflink_devs.insert(pair);
+                            }
+                        }
+                        ReflinkOutcome::UnsupportedFile => {}
+                        ReflinkOutcome::Err(why) => {
+                            _ = futures::future::join(from_file.close(), to_file.close()).await;
+                            _ = compio::fs::remove_file(&write_path).await;
+                            return Err(why).context("failed to clone file")?;
+                        }
+                    }
+                    // A clone that failed part-way may have changed the
+                    // staging file's size; stream into an empty file.
+                    if !reflinked && let Err(why) = to_file.set_len(0).await {
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(why).context("failed to reset staging file")?;
+                    }
+                }
+            }
+        }
 
+        // A cancel requested while a slow `FICLONE` was running is honoured
+        // here, before publishing a clone or starting the streaming copy.
+        {
+            if let Err(state) = ctx.controller.check().await {
+                tracing::warn!(
+                    "operation to copy from {:?} to {:?} cancelled",
+                    self.from,
+                    self.to
+                );
+                return Err(cleanup_staged_on_cancel(
+                    from_file,
+                    to_file,
+                    &write_path,
+                    state,
+                    &ctx.controller,
+                )
+                .await);
+            }
+        }
+        if !reflinked {
+            // Prevent spamming the progress callbacks.
+            let mut last_progress_update = Instant::now();
+            // io_uring/IOCP requires transferring ownership of the buffer to the kernel.
+            let mut buf_in = std::mem::take(&mut ctx.buf);
+            // Track where the current read/write position is at.
+            let mut pos: u64 = 0;
+
+            let chunk_bytes = ctx.chunk_sync_bytes;
+            let mut dev_policy = if chunk_bytes == 0 {
+                fs_safe::DevSyncPolicy::Fast
+            } else if ctx.force_chunk_sync {
+                fs_safe::DevSyncPolicy::AlwaysChunk
+            } else if progress.total_bytes.is_some_and(|t| t < chunk_bytes) {
+                // Small files never hit the chunk threshold; skip mountinfo/sysfs lookup.
+                fs_safe::DevSyncPolicy::Fast
+            } else if let Some(dev) = to_open_dev {
+                if let Some(&cached) = ctx.chunk_sync_devs.get(&dev) {
+                    cached
+                } else {
+                    #[cfg(target_os = "linux")]
+                    let detected = {
+                        use std::os::fd::AsRawFd;
+                        fs_safe::initial_dev_sync_policy_for_fd(to_file.as_raw_fd(), dev)
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let detected = fs_safe::DevSyncPolicy::Probe;
+                    ctx.chunk_sync_devs.insert(dev, detected);
+                    detected
+                }
+            } else {
+                fs_safe::DevSyncPolicy::AlwaysChunk
+            };
+            let mut fast_probe_streak: u8 = 0;
+            let mut use_sync_file_range = cfg!(target_os = "linux");
+            let mut synced_bytes: u64 = 0;
+            let mut next_kick_start: u64 = 0;
+            let mut in_flight: Option<(u64, u64, Instant)> = None;
+            let mut chunked_active = false;
+
+            loop {
+                let BufResult(result, buf_out) = from_file.read_at(buf_in, pos).await;
+
+                let count = match result {
+                    Ok(0) => {
+                        buf_in = buf_out;
+                        break;
+                    }
+                    Ok(count) => count,
+                    Err(why) => {
+                        ctx.buf = buf_out;
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+
+                        #[cfg(feature = "gvfs")]
+                        if is_gvfs_fuse_path(&self.from) {
+                            tracing::warn!(
+                                ?why,
+                                "read failed on gvfs FUSE path {}, falling back to gio copy",
+                                self.from.display()
+                            );
+                            return self
+                                .gio_file_copy_tracked(ctx, progress, replace_existing)
+                                .await
+                                .map(|()| OpResult::continue_with(None))
+                                .map_err(Into::into);
+                        }
+
+                        tracing::error!("failed to read: {:?}", why);
+                        return Err(why).context("failed to read")?;
+                    }
+                };
+
+                let BufResult(result, buf_out_slice) =
+                    to_file.write_all_at(buf_out.slice(..count), pos).await;
+                let buf_out = buf_out_slice.into_inner();
+
+                if let Err(why) = result {
                     #[cfg(feature = "gvfs")]
-                    if is_gvfs_fuse_path(&self.from) {
-                        tracing::warn!(
-                            ?why,
-                            "read failed on gvfs FUSE path {}, falling back to gio copy",
-                            self.from.display()
-                        );
+                    if let std::io::ErrorKind::Unsupported = why.kind() {
+                        ctx.buf = buf_out;
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        // XXX: Needs updating for flushing data to disk.
                         return self
                             .gio_file_copy_tracked(ctx, progress, replace_existing)
                             .await
-                            .map(|()| OpResult::continue_with(None))
+                            .map(|_| OpResult::continue_with(None))
                             .map_err(Into::into);
                     }
 
-                    tracing::error!("failed to read: {:?}", why);
-                    return Err(why).context("failed to read")?;
-                }
-            };
-
-            let BufResult(result, buf_out_slice) =
-                to_file.write_all_at(buf_out.slice(..count), pos).await;
-            let buf_out = buf_out_slice.into_inner();
-
-            if let Err(why) = result {
-                #[cfg(feature = "gvfs")]
-                if let std::io::ErrorKind::Unsupported = why.kind() {
+                    tracing::error!("failed to write: {:?}", why);
                     ctx.buf = buf_out;
                     _ = futures::future::join(from_file.close(), to_file.close()).await;
                     _ = compio::fs::remove_file(&write_path).await;
-                    // XXX: Needs updating for flushing data to disk.
-                    return self
-                        .gio_file_copy_tracked(ctx, progress, replace_existing)
+                    return Err(why).context("failed to write")?;
+                }
+
+                pos += count as u64;
+                let honest_progress = chunk_bytes > 0
+                    && dev_policy != fs_safe::DevSyncPolicy::Fast
+                    && (progress.total_bytes.is_some_and(|t| t >= chunk_bytes) || chunked_active);
+                let reported = if honest_progress {
+                    synced_bytes.saturating_add(pos) / 2
+                } else {
+                    pos
+                };
+                progress.current_bytes = progress.current_bytes.max(reported);
+
+                // Avoid spamming progress messages too early.
+                let current = Instant::now();
+                if current.duration_since(last_progress_update).as_millis() > 49 {
+                    last_progress_update = current;
+                    (ctx.on_progress)(self, &progress);
+
+                    // Also check if the progress was cancelled.
+                    if let Err(state) = ctx.controller.check().await {
+                        ctx.buf = buf_out;
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        return Err(cleanup_staged_on_cancel(
+                            from_file,
+                            to_file,
+                            &write_path,
+                            state,
+                            &ctx.controller,
+                        )
+                        .await);
+                    }
+                }
+
+                buf_in = buf_out;
+
+                // Double-buffered chunked writeback for large files on removable
+                // or slow drives: keeps dirty pages bounded to <= 2 chunks so
+                // progress is truthful, cancel reacts within one chunk, and
+                // `CloseStallTracker` gets periodic liveness. On fast non-removable
+                // NVMe/SSD (`Probe`), 2 consecutive chunks >= 150 MiB/s promote
+                // the device to `Fast` so 4 GB copies stay within <= 3% of baseline.
+                if chunk_bytes > 0
+                    && dev_policy != fs_safe::DevSyncPolicy::Fast
+                    && pos.saturating_sub(next_kick_start) >= chunk_bytes
+                {
+                    if let Err(state) = ctx.controller.check().await {
+                        ctx.buf = buf_in;
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        return Err(cleanup_staged_on_cancel(
+                            from_file,
+                            to_file,
+                            &write_path,
+                            state,
+                            &ctx.controller,
+                        )
+                        .await);
+                    }
+
+                    let cur_range = (next_kick_start, pos - next_kick_start);
+
+                    // On the 2nd probe chunk, wait for the already-kicked chunk
+                    // BEFORE kicking another so a fast NVMe/btrfs drive promotes
+                    // straight to `Fast` with zero extra in-flight writeback.
+                    if dev_policy == fs_safe::DevSyncPolicy::Probe
+                        && fast_probe_streak >= 1
+                        && let Some((prev_off, prev_len, prev_kicked_at)) = in_flight.take()
+                    {
+                        if let Err(why) = wait_chunk_sync(
+                            &to_file,
+                            (prev_off, prev_len),
+                            &mut use_sync_file_range,
+                            &ctx.controller,
+                        )
                         .await
-                        .map(|_| OpResult::continue_with(None))
-                        .map_err(Into::into);
-                }
+                        {
+                            ctx.buf = buf_in;
+                            _ = futures::future::join(from_file.close(), to_file.close()).await;
+                            _ = compio::fs::remove_file(&write_path).await;
+                            return Err(why).context("failed to sync copied chunk")?;
+                        }
+                        let chunk_elapsed = prev_kicked_at.elapsed();
+                        synced_bytes = if use_sync_file_range {
+                            prev_off + prev_len
+                        } else {
+                            pos
+                        };
+                        if fs_safe::is_fast_chunk_sync(prev_len, chunk_elapsed) {
+                            dev_policy = fs_safe::DevSyncPolicy::Fast;
+                            if let Some(dev) = to_open_dev {
+                                ctx.chunk_sync_devs.insert(dev, fs_safe::DevSyncPolicy::Fast);
+                            }
+                            chunked_active = false;
+                            next_kick_start = pos;
+                            progress.current_bytes = progress.current_bytes.max(pos);
+                            last_progress_update = Instant::now();
+                            (ctx.on_progress)(self, &progress);
+                            if let Err(state) = ctx.controller.check().await {
+                                ctx.buf = buf_in;
+                                tracing::warn!(
+                                    "operation to copy from {:?} to {:?} cancelled",
+                                    self.from,
+                                    self.to
+                                );
+                                return Err(cleanup_staged_on_cancel(
+                                    from_file,
+                                    to_file,
+                                    &write_path,
+                                    state,
+                                    &ctx.controller,
+                                )
+                                .await);
+                            }
+                            continue;
+                        }
+                        // Slow disk detected on 2nd probe chunk: lock into AlwaysChunk
+                        // and kick `cur_range` below.
+                        dev_policy = fs_safe::DevSyncPolicy::AlwaysChunk;
+                        if let Some(dev) = to_open_dev {
+                            ctx.chunk_sync_devs
+                                .insert(dev, fs_safe::DevSyncPolicy::AlwaysChunk);
+                        }
+                        progress.current_bytes =
+                            progress.current_bytes.max(synced_bytes.saturating_add(pos) / 2);
+                        last_progress_update = Instant::now();
+                        (ctx.on_progress)(self, &progress);
+                        if let Err(state) = ctx.controller.check().await {
+                            ctx.buf = buf_in;
+                            tracing::warn!(
+                                "operation to copy from {:?} to {:?} cancelled",
+                                self.from,
+                                self.to
+                            );
+                            return Err(cleanup_staged_on_cancel(
+                                from_file,
+                                to_file,
+                                &write_path,
+                                state,
+                                &ctx.controller,
+                            )
+                            .await);
+                        }
+                    }
 
-                tracing::error!("failed to write: {:?}", why);
-                ctx.buf = buf_out;
-                _ = futures::future::join(from_file.close(), to_file.close()).await;
-                _ = compio::fs::remove_file(&write_path).await;
-                return Err(why).context("failed to write")?;
+                    let kicked_at = Instant::now();
+                    let kicked =
+                        match kick_chunk_writeback(&to_file, cur_range, &mut use_sync_file_range)
+                            .await
+                        {
+                            Ok(kicked) => kicked,
+                            Err(why) => {
+                                ctx.buf = buf_in;
+                                _ = futures::future::join(from_file.close(), to_file.close()).await;
+                                _ = compio::fs::remove_file(&write_path).await;
+                                return Err(why).context("failed to start chunk writeback")?;
+                            }
+                        };
+
+                    chunked_active = true;
+                    next_kick_start = pos;
+
+                    if kicked {
+                        if let Some((prev_off, prev_len, prev_kicked_at)) =
+                            in_flight.replace((cur_range.0, cur_range.1, kicked_at))
+                        {
+                            if let Err(why) = wait_chunk_sync(
+                                &to_file,
+                                (prev_off, prev_len),
+                                &mut use_sync_file_range,
+                                &ctx.controller,
+                            )
+                            .await
+                            {
+                                ctx.buf = buf_in;
+                                _ = futures::future::join(from_file.close(), to_file.close()).await;
+                                _ = compio::fs::remove_file(&write_path).await;
+                                return Err(why).context("failed to sync copied chunk")?;
+                            }
+                            let chunk_elapsed = prev_kicked_at.elapsed();
+                            if use_sync_file_range {
+                                synced_bytes = prev_off + prev_len;
+                            } else {
+                                in_flight = None;
+                                synced_bytes = pos;
+                            }
+                            if dev_policy == fs_safe::DevSyncPolicy::Probe {
+                                if fs_safe::is_fast_chunk_sync(prev_len, chunk_elapsed) {
+                                    fast_probe_streak = fast_probe_streak.saturating_add(1);
+                                } else {
+                                    dev_policy = fs_safe::DevSyncPolicy::AlwaysChunk;
+                                    if let Some(dev) = to_open_dev {
+                                        ctx.chunk_sync_devs
+                                            .insert(dev, fs_safe::DevSyncPolicy::AlwaysChunk);
+                                    }
+                                }
+                            }
+                            progress.current_bytes =
+                                progress.current_bytes.max(synced_bytes.saturating_add(pos) / 2);
+                            last_progress_update = Instant::now();
+                            (ctx.on_progress)(self, &progress);
+
+                            if let Err(state) = ctx.controller.check().await {
+                                ctx.buf = buf_in;
+                                tracing::warn!(
+                                    "operation to copy from {:?} to {:?} cancelled",
+                                    self.from,
+                                    self.to
+                                );
+                                return Err(cleanup_staged_on_cancel(
+                                    from_file,
+                                    to_file,
+                                    &write_path,
+                                    state,
+                                    &ctx.controller,
+                                )
+                                .await);
+                            }
+                        }
+                    } else {
+                        in_flight = None;
+                        let t_sync = Instant::now();
+                        if let Err(why) = wait_chunk_sync(
+                            &to_file,
+                            cur_range,
+                            &mut use_sync_file_range,
+                            &ctx.controller,
+                        )
+                        .await
+                        {
+                            ctx.buf = buf_in;
+                            _ = futures::future::join(from_file.close(), to_file.close()).await;
+                            _ = compio::fs::remove_file(&write_path).await;
+                            return Err(why).context("failed to sync copied chunk")?;
+                        }
+                        let chunk_elapsed = t_sync.elapsed();
+                        synced_bytes = pos;
+                        if dev_policy == fs_safe::DevSyncPolicy::Probe {
+                            if fs_safe::is_fast_chunk_sync(cur_range.1, chunk_elapsed) {
+                                fast_probe_streak = fast_probe_streak.saturating_add(1);
+                                if fast_probe_streak >= 2 {
+                                    dev_policy = fs_safe::DevSyncPolicy::Fast;
+                                    if let Some(dev) = to_open_dev {
+                                        ctx.chunk_sync_devs
+                                            .insert(dev, fs_safe::DevSyncPolicy::Fast);
+                                    }
+                                    chunked_active = false;
+                                }
+                            } else {
+                                dev_policy = fs_safe::DevSyncPolicy::AlwaysChunk;
+                                if let Some(dev) = to_open_dev {
+                                    ctx.chunk_sync_devs
+                                        .insert(dev, fs_safe::DevSyncPolicy::AlwaysChunk);
+                                }
+                            }
+                        }
+                        progress.current_bytes =
+                            progress.current_bytes.max(synced_bytes.saturating_add(pos) / 2);
+                        last_progress_update = Instant::now();
+                        (ctx.on_progress)(self, &progress);
+
+                        if let Err(state) = ctx.controller.check().await {
+                            ctx.buf = buf_in;
+                            tracing::warn!(
+                                "operation to copy from {:?} to {:?} cancelled",
+                                self.from,
+                                self.to
+                            );
+                            return Err(cleanup_staged_on_cancel(
+                                from_file,
+                                to_file,
+                                &write_path,
+                                state,
+                                &ctx.controller,
+                            )
+                            .await);
+                        }
+                    }
+                }
             }
 
-            progress.current_bytes += count as u64;
-            pos += count as u64;
+            ctx.buf = buf_in;
 
-            // Avoid spamming progress messages too early.
-            let current = Instant::now();
-            if current.duration_since(last_progress_update).as_millis() > 49 {
-                last_progress_update = current;
-                (ctx.on_progress)(self, &progress);
+            if chunked_active {
+                if let Some((prev_off, prev_len, _)) = in_flight.take() {
+                    if let Err(why) = wait_chunk_sync(
+                        &to_file,
+                        (prev_off, prev_len),
+                        &mut use_sync_file_range,
+                        &ctx.controller,
+                    )
+                    .await
+                    {
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(why).context("failed to sync copied chunk")?;
+                    }
+                    synced_bytes = if use_sync_file_range {
+                        prev_off + prev_len
+                    } else {
+                        pos
+                    };
+                    progress.current_bytes =
+                        progress.current_bytes.max(synced_bytes.saturating_add(pos) / 2);
+                    (ctx.on_progress)(self, &progress);
 
-                // Also check if the progress was cancelled.
-                if let Err(state) = ctx.controller.check().await {
-                    ctx.buf = buf_out;
-                    tracing::warn!(
-                        "operation to copy from {:?} to {:?} cancelled",
-                        self.from,
-                        self.to
-                    );
-                    _ = futures::future::join(from_file.close(), to_file.close()).await;
-                    _ = compio::fs::remove_file(&write_path).await;
-                    return Err(OperationError::from_state(state, &ctx.controller).into());
+                    if let Err(state) = ctx.controller.check().await {
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        return Err(cleanup_staged_on_cancel(
+                            from_file,
+                            to_file,
+                            &write_path,
+                            state,
+                            &ctx.controller,
+                        )
+                        .await);
+                    }
+                }
+
+                if synced_bytes < pos {
+                    let tail = (synced_bytes, pos - synced_bytes);
+                    if let Err(why) = wait_chunk_sync(
+                        &to_file,
+                        tail,
+                        &mut use_sync_file_range,
+                        &ctx.controller,
+                    )
+                    .await
+                    {
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(why).context("failed to sync final copy chunk")?;
+                    }
+                    progress.current_bytes = progress.current_bytes.max(pos);
+                    (ctx.on_progress)(self, &progress);
+
+                    if let Err(state) = ctx.controller.check().await {
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        return Err(cleanup_staged_on_cancel(
+                            from_file,
+                            to_file,
+                            &write_path,
+                            state,
+                            &ctx.controller,
+                        )
+                        .await);
+                    }
                 }
             }
-
-            buf_in = buf_out;
         }
-
-        ctx.buf = buf_in;
 
         // Verify source file did not change while we were reading it and record
         // its identity for source cleanup (`OpKind::Remove`). Single-link files
@@ -1855,11 +2741,12 @@ impl Op {
         let from_post = file_entry_id(&from_file);
         let verified_src = match (from_pre, from_post) {
             (Some((pre_id, _)), Some((post_id, nlink))) if pre_id.same_exact_content(post_id) => {
-                Some(if nlink <= 1 {
+                let id = if nlink <= 1 {
                     post_id
                 } else {
                     post_id.without_ctime()
-                })
+                };
+                Some(id)
             }
             _ => None,
         };
@@ -2032,6 +2919,7 @@ impl Op {
                 value = progress_rx.recv().fuse() => {
                     if let Some(current_bytes) = value {
                         progress.current_bytes = current_bytes as u64;
+                        ctx.controller.bump_activity();
                         let current = Instant::now();
                         if current.duration_since(last_progress_update).as_millis() > 49 {
                             last_progress_update = current;

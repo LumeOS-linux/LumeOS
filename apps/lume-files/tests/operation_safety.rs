@@ -3099,7 +3099,9 @@ fn round3_controller_activity_advances_in_sync_rollback_cleanup_and_permanent_de
     let root_dir = TempDir::new("r3-activity");
     let root = root_dir.path();
 
-    // 1. Slow phases report `is_slow_phase()` and `"Finishing…"`.
+    // 1. Slow phases report `is_slow_phase()` for the 60 s stall ceiling,
+    //    while keeping honest labels (`Syncing` -> normal text with percentage,
+    //    `RollingBack` -> `"Restoring files…"`, `Finishing` -> `"Finishing…"`).
     let op = Operation::Copy {
         paths: vec![root.join("a")],
         to: root.join("b"),
@@ -3108,10 +3110,16 @@ fn round3_controller_activity_advances_in_sync_rollback_cleanup_and_permanent_de
     assert!(!ctrl_p.is_slow_phase());
     ctrl_p.set_phase(ControllerPhase::Syncing);
     assert!(ctrl_p.is_slow_phase());
-    assert_eq!(op.pending_text_for(0.99, &ctrl_p), "Finishing…");
+    assert_eq!(
+        op.pending_text_for(0.40, &ctrl_p),
+        op.pending_text(0.40, ctrl_p.state())
+    );
     ctrl_p.set_phase(ControllerPhase::RollingBack);
     assert!(ctrl_p.is_slow_phase());
-    assert_eq!(op.pending_text_for(0.40, &ctrl_p), "Finishing…");
+    assert_eq!(op.pending_text_for(0.40, &ctrl_p), "Restoring files…");
+    ctrl_p.set_finishing();
+    assert!(ctrl_p.is_slow_phase());
+    assert_eq!(op.pending_text_for(0.99, &ctrl_p), "Finishing…");
 
     // 2. Rollback bumps activity on every reverted item and enters RollingBack phase.
     let src_rb = root.join("rb/src");
@@ -3683,4 +3691,1137 @@ fn round4_defect5_backup_name_preserves_extension_and_own_name_check() {
     assert!(!fs_safe::is_own_backup_name(OsStr::new(&format!(
         "IMG_0228.cosmic-bak-{pid}-abc.jpg"
     ))));
+}
+
+fn leftover_temp_or_backup(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".cosmic-tmp-") || n.contains(".cosmic-bak-"))
+        .collect()
+}
+
+/// Copying a large file in chunks must:
+/// 1. Advance `Controller::activity()` on every flushed chunk (preventing false
+///    "No progress" / `Close Anyway` stalls on slow drives);
+/// 2. Emit monotonically non-decreasing progress that reflects real chunk
+///    flushing (never jumping to 100% before syncing);
+/// 3. Copy byte-identically and cleanly remove any Replace backup on completion.
+#[test]
+fn chunked_copy_syncs_in_parts_bumps_activity_and_reports_honest_progress() {
+    use std::sync::Mutex;
+
+    let root_dir = TempDir::new("chunked-copy-ok");
+    let root = root_dir.path();
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    // 4 MiB deterministic payload with 256 KiB test chunks -> 16 chunks.
+    let chunk: u64 = 256 * 1024;
+    let total: usize = 4 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total).map(|i| ((i.wrapping_mul(31) ^ (i >> 9)) & 0xff) as u8).collect();
+    let src_file = src_dir.join("movie.bin");
+    let dst_file = dst_dir.join("movie.bin");
+    fs::write(&src_file, &payload).unwrap();
+    fs::write(&dst_file, b"old-destination-file").unwrap();
+
+    let ctrl = Controller::default();
+    let ctrl_cb = ctrl.clone();
+    let samples: Arc<Mutex<Vec<(u64, Option<u64>, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let samples_cb = samples.clone();
+
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone())
+            .chunk_sync_bytes_for_test(chunk)
+            .on_progress(move |_op, progress| {
+                samples_cb.lock().unwrap().push((
+                    progress.current_bytes,
+                    progress.total_bytes,
+                    ctrl_cb.activity(),
+                ));
+            })
+            .on_replace(|_op, _| Box::pin(async { ReplaceResult::Replace(false) }));
+        ctx.recursive_copy_or_move(vec![(src_file.clone(), dst_file.clone())], CopyMethod::Copy)
+            .await
+    });
+    assert!(res.is_ok(), "chunked copy failed: {:?}", res.err());
+
+    assert_eq!(fs::read(&dst_file).unwrap(), payload);
+    let leftovers = leftover_temp_or_backup(&dst_dir);
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging/backup after chunked copy: {leftovers:?}"
+    );
+
+    let trace = samples.lock().unwrap();
+    let byte_samples: Vec<(u64, u64)> = trace
+        .iter()
+        .filter(|(_, tot, _)| *tot == Some(total as u64))
+        .map(|(cur, _, act)| (*cur, *act))
+        .collect();
+    assert!(
+        !byte_samples.is_empty(),
+        "expected progress callbacks for the large file"
+    );
+    for w in byte_samples.windows(2) {
+        assert!(
+            w[1].0 >= w[0].0,
+            "progress moved backwards: {} -> {}",
+            w[0].0,
+            w[1].0
+        );
+        assert!(
+            w[1].1 >= w[0].1,
+            "activity moved backwards: {} -> {}",
+            w[0].1,
+            w[1].1
+        );
+    }
+    assert_eq!(
+        byte_samples.last().unwrap().0,
+        total as u64,
+        "final chunked progress must reach total_bytes"
+    );
+
+    // On a non-reflink filesystem (ext4/tmpfs), all 16 chunks run `wait_chunk_sync`,
+    // bumping activity >= 16 times. On a CoW reflink filesystem (btrfs/xfs),
+    // `FICLONE` completes in O(1) with a single instant activity bump and full bytes.
+    let total_activity = ctrl.activity();
+    if byte_samples.len() > 2 {
+        assert!(
+            total_activity >= 16,
+            "expected at least 16 chunk activity bumps for 16 chunks, got {total_activity}"
+        );
+        // Intermediate progress callbacks must exist strictly between 0 and total.
+        let mid_count = byte_samples
+            .iter()
+            .filter(|(b, _)| *b > 0 && *b < total as u64)
+            .count();
+        assert!(
+            mid_count >= 8,
+            "expected honest intermediate progress across chunks, got {mid_count} samples"
+        );
+    } else {
+        assert!(
+            total_activity >= 1,
+            "reflink fast path must still bump controller activity"
+        );
+    }
+}
+
+/// Cancelling mid-way through a chunked copy must abort promptly between chunks,
+/// remove the `.cosmic-tmp-*` staging file, and leave any replaced destination
+/// untouched with zero leftover `.cosmic-bak-*` artifacts.
+#[test]
+fn chunked_copy_cancel_mid_transfer_restores_backup_and_cleans_staging() {
+    use cosmic_files::operation::recursive::OpFlow;
+
+    let root_dir = TempDir::new("chunked-copy-cancel");
+    let root = root_dir.path();
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let chunk: u64 = 256 * 1024;
+    let total: usize = 6 * 1024 * 1024;
+    let src_file = src_dir.join("big.bin");
+    let dst_file = dst_dir.join("big.bin");
+    fs::write(&src_file, vec![0xA5u8; total]).unwrap();
+    fs::write(&dst_file, b"precious-original-data").unwrap();
+
+    let ctrl = Controller::default();
+    let ctrl_cb = ctrl.clone();
+    let max_bytes = Arc::new(AtomicU64::new(0));
+    let max_cb = max_bytes.clone();
+
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone())
+            .chunk_sync_bytes_for_test(chunk)
+            .on_progress(move |_op, progress| {
+                max_cb.fetch_max(progress.current_bytes, Ordering::SeqCst);
+                if progress.current_bytes >= 2 * chunk && progress.total_bytes == Some(total as u64) {
+                    ctrl_cb.cancel();
+                }
+            })
+            .on_replace(|_op, _| Box::pin(async { ReplaceResult::Replace(false) }));
+        ctx.recursive_copy_or_move(vec![(src_file.clone(), dst_file.clone())], CopyMethod::Copy)
+            .await
+    });
+
+    assert!(
+        res.is_err() || matches!(res, Ok(OpFlow::Cancelled)),
+        "expected cancellation error/flow"
+    );
+    assert!(
+        ctrl.is_cancelled(),
+        "mid-copy cancel must preserve ControllerState::Cancelled (not overwrite with Failed, which would block Cancel & Close)"
+    );
+    assert_eq!(
+        fs::read(&dst_file).unwrap(),
+        b"precious-original-data",
+        "original destination must remain intact after mid-copy cancellation"
+    );
+    let leftovers = leftover_temp_or_backup(&dst_dir);
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging/backup after mid-copy cancel: {leftovers:?}"
+    );
+    assert_eq!(fs::metadata(&src_file).unwrap().len(), total as u64);
+}
+
+/// Edge-case file sizes around `chunk_sync_bytes` (`0`, `chunk - 1`, `chunk`,
+/// `chunk + 1`, `2 * chunk`, `2 * chunk + 13`) must copy byte-identically and
+/// preserve permissions & timestamps without off-by-one tail bugs.
+#[test]
+fn chunked_copy_zero_and_exact_chunk_boundaries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root_dir = TempDir::new("chunked-copy-edges");
+    let root = root_dir.path();
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let chunk: usize = 256 * 1024;
+    let sizes = [0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk, 2 * chunk + 13];
+    let mut pairs = Vec::new();
+    let mut expected = Vec::new();
+    for (idx, &sz) in sizes.iter().enumerate() {
+        let name = format!("case_{idx}_{sz}.bin");
+        let data: Vec<u8> = (0..sz).map(|i| ((i.wrapping_mul(17) + idx * 7) & 0xff) as u8).collect();
+        let src = src_dir.join(&name);
+        let dst = dst_dir.join(&name);
+        fs::write(&src, &data).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        pairs.push((src, dst));
+        expected.push(data);
+    }
+
+    let ctrl = Controller::default();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone()).chunk_sync_bytes_for_test(chunk as u64);
+        ctx.recursive_copy_or_move(pairs.clone(), CopyMethod::Copy).await
+    });
+    assert!(res.is_ok(), "edge-size chunked copies failed: {:?}", res.err());
+
+    for ((src, dst), want) in pairs.iter().zip(expected.iter()) {
+        assert_eq!(fs::read(dst).unwrap(), *want, "mismatch for {}", dst.display());
+        let src_meta = fs::metadata(src).unwrap();
+        let dst_meta = fs::metadata(dst).unwrap();
+        assert_eq!(dst_meta.permissions().mode() & 0o777, 0o640);
+        assert_eq!(dst_meta.modified().unwrap(), src_meta.modified().unwrap());
+    }
+    let leftovers = leftover_temp_or_backup(&dst_dir);
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging/backup: {leftovers:?}"
+    );
+}
+
+/// Unit tests for the slow/removable-drive classifier (`fs_safe`) that gates
+/// chunked writeback so fast NVMe `btrfs`/`ext4` stays within <= 3% while
+/// removable USB/MMC drives, FAT/exFAT/NTFS/FUSE/network FS, and slow local
+/// drives always sync in 32 MiB chunks.
+#[test]
+fn chunk_sync_device_policy_classifies_removable_slow_and_fast_targets() {
+    use cosmic_files::operation::fs_safe;
+    use std::time::Duration;
+
+    // Removable / slow filesystem magics always chunk.
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::MSDOS_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::EXFAT_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::NTFS3_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::FUSE_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::CIFS_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::SMB2_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::NFS_SUPER_MAGIC));
+    // Local fast filesystems (ext4 = 0xef53, btrfs = 0x9123683e, xfs = 0x58465342) probe.
+    assert!(!fs_safe::is_always_chunk_fs_magic(0xef53));
+    assert!(!fs_safe::is_always_chunk_fs_magic(0x9123_683e));
+    assert!(!fs_safe::is_always_chunk_fs_magic(0x5846_5342));
+
+    // Throughput probe threshold (150 MiB/s for a 16 MiB chunk ≈ 106.7 ms).
+    let chunk = 16 * 1024 * 1024u64;
+    assert!(fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(32))); // ~500 MiB/s NVMe
+    assert!(fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(100))); // ~160 MiB/s SSD
+    assert!(!fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(160))); // ~100 MiB/s HDD
+    assert!(!fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(1600))); // ~10 MiB/s USB/throttled
+
+    // Sysfs USB / MMC path detection (catches USB enclosures even with removable == 0).
+    assert!(fs_safe::is_removable_sysfs_realpath(Path::new(
+        "/sys/devices/pci0000:00/0000:00:14.0/usb2/2-3/host4/block/sdb/sdb1"
+    )));
+    assert!(fs_safe::is_removable_sysfs_realpath(Path::new(
+        "/sys/devices/pci0000:00/mmc_host/mmc0/mmc0:aaaa/block/mmcblk0/mmcblk0p1"
+    )));
+    assert!(!fs_safe::is_removable_sysfs_realpath(Path::new(
+        "/sys/devices/pci0000:00/0000:00:02.1/0000:01:00.0/nvme/nvme1/nvme1n1/nvme1n1p2"
+    )));
+    assert!(!fs_safe::is_removable_sysfs_realpath(Path::new(
+        "/sys/devices/virtual/block/loop0"
+    )));
+
+    // `/proc/self/mountinfo` resolution for anonymous btrfs superblock `0:37`.
+    let sample_mountinfo = "\
+43 1 0:37 /@ / rw,noatime shared:1 - btrfs /dev/nvme1n1p2 rw,compress=zstd:1
+55 43 0:51 / /run/media/u/USB rw,relatime shared:2 - btrfs /dev/sdb1 rw,space_cache=v2
+";
+    assert_eq!(
+        fs_safe::parse_mountinfo_device_for_dev(sample_mountinfo, 0, 37).as_deref(),
+        Some("/dev/nvme1n1p2")
+    );
+    assert_eq!(
+        fs_safe::parse_mountinfo_device_for_dev(sample_mountinfo, 0, 51).as_deref(),
+        Some("/dev/sdb1")
+    );
+    assert_eq!(
+        fs_safe::parse_mountinfo_device_for_dev(sample_mountinfo, 0, 99),
+        None
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        // Linux makedev(259, 3) = (259 << 8) | 3 = 0x10303
+        assert_eq!(fs_safe::dev_major(0x10303), 259);
+        assert_eq!(fs_safe::dev_minor(0x10303), 3);
+        // Extended minor > 255: makedev(8, 257) = (8 << 8) | 1 | (1 << 20)
+        let dev = (8u64 << 8) | 1u64 | (1u64 << 20);
+        assert_eq!(fs_safe::dev_major(dev), 8);
+        assert_eq!(fs_safe::dev_minor(dev), 257);
+    }
+}
+
+/// Move out of an unstable-inode filesystem (`vfat`/`exfat`): neither the
+/// synthetic inode numbers nor the 2 s / 10 ms timestamps (where `ctime` equals
+/// `mtime`) can prove a source was not edited during the move, so the move
+/// copies everything and keeps every original, with ONE typed `Incomplete`
+/// warning that names FAT/exFAT. Nothing on the card is ever deleted: untouched
+/// files, files whose inode was renumbered, files edited in place or replaced
+/// atomically with the same size and mtime, and the folders holding them.
+#[test]
+fn fat_exfat_move_copies_and_keeps_every_source_with_typed_warning() {
+    use cosmic_files::operation::fs_safe;
+    use std::io::{Seek, Write};
+    use std::sync::atomic::AtomicBool;
+
+    let (src_dev, dst_dev) = two_device_tempdirs("fat-keep");
+    let card = src_dev.path().join("DCIM");
+    let disk = dst_dev.path().join("Fotos");
+    fs::create_dir_all(card.join("sub")).unwrap();
+    fs::create_dir_all(&disk).unwrap();
+    let mut originals = Vec::new();
+    for i in 0..12usize {
+        let rel = if i % 3 == 0 { format!("sub/p{i:02}.jpg") } else { format!("p{i:02}.jpg") };
+        let bytes = format!("photo-bytes-{i:02}-xxxxxxxx").into_bytes();
+        fs::write(card.join(&rel), &bytes).unwrap();
+        originals.push((rel, bytes));
+    }
+    let card_cb = card.clone();
+    let edited = Arc::new(AtomicBool::new(false));
+    let edited_cb = edited.clone();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default())
+            .assume_unstable_inodes_for_test(true)
+            .on_progress(move |op, _| {
+                if op.is_cleanup && !edited_cb.swap(true, Ordering::SeqCst) {
+                    // p01: in place, same size, old mtime put back.
+                    let p = card_cb.join("p01.jpg");
+                    let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+                    let mut h = fs::OpenOptions::new().write(true).open(&p).unwrap();
+                    h.seek(std::io::SeekFrom::Start(0)).unwrap();
+                    h.write_all(b"PHOTO").unwrap();
+                    h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+                    // p02: atomic replace, same size and mtime (new inode).
+                    let p = card_cb.join("p02.jpg");
+                    let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+                    let tmp = card_cb.join("p02.tmp");
+                    fs::write(&tmp, b"PHOTO-bytes-02-xxxxxxxx").unwrap();
+                    fs::File::options()
+                        .write(true)
+                        .open(&tmp)
+                        .unwrap()
+                        .set_times(fs::FileTimes::new().set_modified(mtime))
+                        .unwrap();
+                    fs::rename(&tmp, &p).unwrap();
+                    // p04: untouched bytes, renumbered inode (cache eviction).
+                    replace_file_with_new_inode_same_metadata(&card_cb.join("p04.jpg"));
+                }
+            });
+        ctx.recursive_copy_or_move(
+            vec![(card.clone(), disk.join("DCIM"))],
+            CopyMethod::Move { cross_device_copy: false },
+        )
+        .await
+    });
+    assert!(edited.load(Ordering::SeqCst), "cleanup hook must have run");
+    let Err(err) = res else {
+        panic!("keeping originals on FAT/exFAT must be reported");
+    };
+    assert!(err.is_incomplete(), "warning must be typed Incomplete: {err}");
+    let msg = err.to_string();
+    assert!(msg.contains("FAT/exFAT") && msg.contains("12 original"), "message: {msg}");
+    for (rel, bytes) in &originals {
+        let on_card = fs::read(card.join(rel)).unwrap_or_else(|e| panic!("{rel} deleted: {e}"));
+        let copied = fs::read(disk.join("DCIM").join(rel)).unwrap();
+        assert_eq!(&copied, bytes, "{rel}: destination must hold the copied bytes");
+        match rel.as_str() {
+            "p01.jpg" => assert_eq!(&on_card[..5], b"PHOTO"),
+            "p02.jpg" => assert_eq!(on_card, b"PHOTO-bytes-02-xxxxxxxx"),
+            _ => assert_eq!(&on_card, bytes),
+        }
+    }
+    assert!(card.join("sub").is_dir(), "folders holding kept originals stay");
+    assert!(leftover_temp_or_backup(&disk.join("DCIM")).is_empty());
+
+    // Direct call: unverifiable even when nothing changed, and the file stays.
+    let lone = card.join("lone.txt");
+    fs::write(&lone, b"x").unwrap();
+    let id = fs_safe::entry_id(&lone).unwrap();
+    assert_eq!(
+        fs_safe::unlink_source_if_matches(&lone, id, true),
+        fs_safe::SourceUnlink::Unverifiable
+    );
+    assert!(lone.exists());
+}
+
+/// Stable-inode filesystems keep the base rule: the source is removed only if
+/// `fstatat`, taken right before `unlinkat`, still shows the same `(dev, ino)`
+/// with the same type, size, mtime and ctime. An atomic replace with the same
+/// size and mtime (new inode) and an in-place edit with the old mtime put back
+/// (new ctime) are both kept with a typed warning; untouched files are moved.
+#[test]
+fn stable_fs_move_cleanup_requires_same_inode_and_unchanged_ctime() {
+    use cosmic_files::operation::fs_safe;
+    use std::io::{Seek, Write};
+    use std::sync::atomic::AtomicBool;
+
+    // Direct calls.
+    let dir = TempDir::new("stable-unlink");
+    let f = dir.path().join("a.txt");
+    fs::write(&f, b"same-bytes").unwrap();
+    let id = fs_safe::entry_id(&f).unwrap();
+    replace_file_with_new_inode_same_metadata(&f);
+    assert_eq!(fs_safe::unlink_source_if_matches(&f, id, false), fs_safe::SourceUnlink::Changed);
+    assert!(f.exists(), "swapped inode must be kept");
+    let id = fs_safe::entry_id(&f).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    {
+        let mtime = fs::metadata(&f).unwrap().modified().unwrap();
+        let mut h = fs::OpenOptions::new().write(true).open(&f).unwrap();
+        h.write_all(b"EDIT").unwrap();
+        h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+    }
+    assert_eq!(fs_safe::unlink_source_if_matches(&f, id, false), fs_safe::SourceUnlink::Changed);
+    assert_eq!(fs::read(&f).unwrap(), b"EDIT-bytes");
+    let id = fs_safe::entry_id(&f).unwrap();
+    assert_eq!(fs_safe::unlink_source_if_matches(&f, id, false), fs_safe::SourceUnlink::Removed);
+    assert!(!f.exists());
+
+    // End to end across two devices.
+    let (src_dev, dst_dev) = two_device_tempdirs("stable-move");
+    let src = src_dev.path().join("s");
+    let dst = dst_dev.path().join("d");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    let names = ["keep-swap.txt", "keep-inplace.txt", "move-a.txt", "move-b.txt"];
+    for n in names {
+        fs::write(src.join(n), b"0123456789").unwrap();
+    }
+    let src_cb = src.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_cb = done.clone();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default()).on_progress(move |op, _| {
+            if op.is_cleanup && !done_cb.swap(true, Ordering::SeqCst) {
+                let p = src_cb.join("keep-swap.txt");
+                let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+                let tmp = src_cb.join("swap.tmp");
+                fs::write(&tmp, b"ABCDEFGHIJ").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&tmp)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(mtime))
+                    .unwrap();
+                fs::rename(&tmp, &p).unwrap();
+                let p = src_cb.join("keep-inplace.txt");
+                let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+                let mut h = fs::OpenOptions::new().write(true).open(&p).unwrap();
+                h.seek(std::io::SeekFrom::Start(0)).unwrap();
+                h.write_all(b"ZZ").unwrap();
+                h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+            }
+        });
+        ctx.recursive_copy_or_move(
+            names.iter().map(|n| (src.join(n), dst.join(n))).collect::<Vec<_>>(),
+            CopyMethod::Move { cross_device_copy: false },
+        )
+        .await
+    });
+    let Err(err) = res else {
+        panic!("edited sources must be reported");
+    };
+    assert!(err.is_incomplete() && err.to_string().contains("2 source item"), "{err}");
+    assert!(!err.to_string().contains("FAT/exFAT"), "{err}");
+    assert_eq!(fs::read(src.join("keep-swap.txt")).unwrap(), b"ABCDEFGHIJ");
+    assert_eq!(fs::read(src.join("keep-inplace.txt")).unwrap(), b"ZZ23456789");
+    assert!(!src.join("move-a.txt").exists() && !src.join("move-b.txt").exists());
+    for n in names {
+        assert_eq!(fs::read(dst.join(n)).unwrap(), b"0123456789");
+    }
+}
+
+/// Regression test for `restored_inodes` ctime tracking: if a file created in
+/// the current batch is edited in place with the exact same byte size AND
+/// restored `mtime`, then replaced by another twin file in the same batch, and
+/// the user cancels, rollback must detect the ctime mismatch and PRESERVE the
+/// edited file instead of silently deleting it with `Ok`. Meanwhile an unedited
+/// intra-batch Replace still rolls back cleanly with `Ok`.
+#[test]
+fn restored_inodes_preserves_same_size_same_mtime_edit_in_intra_batch_replace() {
+    let root_dir = TempDir::new("restored-inodes-ctime");
+    let root = root_dir.path();
+    let src1 = root.join("src1");
+    let src2 = root.join("src2");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src1).unwrap();
+    fs::create_dir_all(&src2).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    fs::write(src1.join("twin.txt"), b"first--10!").unwrap();
+    fs::write(src2.join("twin.txt"), b"second-10!").unwrap();
+    fs::write(src2.join("stop.txt"), b"trigger-cancel").unwrap();
+    fs::write(dst.join("stop.txt"), b"existing-stop").unwrap();
+
+    // 1. Edited case: edit dst/twin.txt (same 10 bytes, same mtime) right before
+    //    src2/twin.txt replaces it, then cancel on dst/stop.txt.
+    let dst_twin = dst.join("twin.txt");
+    let dst_twin_cb = dst_twin.clone();
+    let ctrl_edit = Controller::default();
+    let res_edit = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl_edit.clone()).on_replace(move |op, _| {
+            let name = op.to.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let ans = if name == "twin.txt" {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                let orig_mtime = fs::metadata(&dst_twin_cb).unwrap().modified().unwrap();
+                {
+                    use std::io::Write;
+                    let mut f = fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&dst_twin_cb)
+                        .unwrap();
+                    f.write_all(b"EDITED-10!").unwrap();
+                    f.set_times(fs::FileTimes::new().set_modified(orig_mtime))
+                        .unwrap();
+                }
+                ReplaceResult::Replace(false)
+            } else {
+                ReplaceResult::Cancel
+            };
+            Box::pin(async move { ans })
+        });
+        ctx.recursive_copy_or_move(
+            vec![
+                (src1.join("twin.txt"), dst.join("twin.txt")),
+                (src2.join("twin.txt"), dst.join("twin.txt")),
+                (src2.join("stop.txt"), dst.join("stop.txt")),
+            ],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    assert!(
+        res_edit.is_err(),
+        "rollback must report failure instead of silently deleting edited twin.txt"
+    );
+    assert!(
+        res_edit.err().unwrap().is_incomplete(),
+        "incomplete rollback must carry typed OperationErrorType::Incomplete"
+    );
+    assert_eq!(
+        fs::read(&dst_twin).unwrap(),
+        b"EDITED-10!",
+        "in-place same-size + restored-mtime edit before intra-batch Replace must survive rollback"
+    );
+
+    // 2. Unedited control: identical intra-batch Replace + cancel with NO edit
+    //    must still roll back cleanly with Ok and zero leftovers.
+    let dst_clean = root.join("dst_clean");
+    fs::create_dir_all(&dst_clean).unwrap();
+    fs::write(dst_clean.join("stop.txt"), b"existing-stop").unwrap();
+    let ctrl_ok = Controller::default();
+    let res_ok = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl_ok.clone()).on_replace(|op, _| {
+            let name = op.to.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let ans = if name == "twin.txt" {
+                ReplaceResult::Replace(false)
+            } else {
+                ReplaceResult::Cancel
+            };
+            Box::pin(async move { ans })
+        });
+        ctx.recursive_copy_or_move(
+            vec![
+                (src1.join("twin.txt"), dst_clean.join("twin.txt")),
+                (src2.join("twin.txt"), dst_clean.join("twin.txt")),
+                (src2.join("stop.txt"), dst_clean.join("stop.txt")),
+            ],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    assert!(
+        res_ok.is_ok(),
+        "unedited intra-batch Replace must roll back cleanly: {:?}",
+        res_ok.err()
+    );
+    assert!(!dst_clean.join("twin.txt").exists());
+    assert!(leftover_temp_or_backup(&dst_clean).is_empty());
+}
+
+/// Regression test for Defect 3 (`restored_inodes` with `nlink > 1`):
+/// two hard links to the same inode moved individually in one batch, both
+/// subsequently replaced by twin files in the same batch, then cancelled.
+/// Unwinding the second hard link updates the shared inode's `ctime`;
+/// `restored_inodes` must not record `ctime` when `nlink > 1` so unwinding
+/// the first hard link succeeds cleanly with zero leftovers (even across a
+/// coarse clock tick on kernel 6.8 and multigrain ctime on kernel 7.3.9).
+#[test]
+fn cancel_after_replacing_two_moved_hard_links_restores_both_cleanly() {
+    let root_dir = TempDir::new("hardlink-restore-cancel");
+    let root = root_dir.path();
+    let src_a = root.join("src_a");
+    let src_b = root.join("src_b");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src_a).unwrap();
+    fs::create_dir_all(&src_b).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    let h1 = src_a.join("link1.txt");
+    let h2 = src_a.join("link2.txt");
+    fs::write(&h1, b"shared-hardlink-content").unwrap();
+    fs::hard_link(&h1, &h2).unwrap();
+
+    // Padding files between the moved hard links and the intra-batch replaces
+    // ensure rollback spends enough time between restoring the backups and
+    // moving `link2` back to cross even a 4 ms coarse ctime tick on kernel 6.8.
+    let mut paths = vec![h1.clone(), h2.clone()];
+    for i in 0..80usize {
+        let p = src_a.join(format!("pad_{i:02}.txt"));
+        fs::write(&p, format!("pad-{i}")).unwrap();
+        paths.push(p);
+    }
+
+    let b1 = src_b.join("link1.txt");
+    let b2 = src_b.join("link2.txt");
+    let b_stop = src_b.join("stop.txt");
+    fs::write(&b1, b"replacement-1").unwrap();
+    fs::write(&b2, b"replacement-2").unwrap();
+    fs::write(&b_stop, b"trigger-cancel").unwrap();
+    fs::write(dst.join("stop.txt"), b"existing-stop").unwrap();
+    paths.push(b1.clone());
+    paths.push(b2.clone());
+    paths.push(b_stop.clone());
+
+    let (res, _) = run_operation(
+        Operation::Move {
+            paths,
+            to: dst.clone(),
+            cross_device_copy: false,
+        },
+        |_from, to, _count| {
+            let name = to.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "stop.txt" {
+                ReplaceResult::Cancel
+            } else {
+                ReplaceResult::Replace(false)
+            }
+        },
+    );
+    assert!(
+        res.is_ok(),
+        "cancelling after replacing two moved hard links must restore cleanly, got {:?}",
+        res.as_ref().err()
+    );
+    assert_eq!(fs::read(&h1).unwrap(), b"shared-hardlink-content");
+    assert_eq!(fs::read(&h2).unwrap(), b"shared-hardlink-content");
+    assert_eq!(fs::metadata(&h1).unwrap().ino(), fs::metadata(&h2).unwrap().ino());
+    assert_eq!(fs::read(&b1).unwrap(), b"replacement-1");
+    assert_eq!(fs::read(&b2).unwrap(), b"replacement-2");
+    assert!(!dst.join("link1.txt").exists(), "link1 must not remain in dst after cancel");
+    assert!(!dst.join("link2.txt").exists(), "link2 must not remain in dst after cancel");
+    assert!(leftover_temp_or_backup(&dst).is_empty());
+}
+
+/// Regression test for Item 6: if the destination folder becomes read-only
+/// while a copy is in progress and the user cancels, failing to remove the
+/// leftover `.cosmic-tmp-*` staging file must return a typed `Incomplete`
+/// error naming that leftover file instead of silent cancellation.
+#[test]
+fn cancel_copy_in_locked_dest_reports_leftover_tmp_file_as_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    if running_as_root() {
+        return;
+    }
+
+    let root_dir = TempDir::new("locked-tmp-cancel");
+    let root = root_dir.path();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    // 4 MiB file with 512 KiB chunks ensures mid-transfer cancellation runs
+    // while `write_path` (`.cosmic-tmp-*`) is already created in `dst`.
+    let src_file = src.join("big.bin");
+    let dst_file = dst.join("big.bin");
+    fs::write(&src_file, vec![0xABu8; 4 * 1024 * 1024]).unwrap();
+
+    let ctrl = Controller::default();
+    let ctrl_cb = ctrl.clone();
+    let dst_cb = dst.clone();
+    let triggered = Arc::new(AtomicBool::new(false));
+    let triggered_cb = triggered.clone();
+
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone())
+            .chunk_sync_bytes_for_test(512 * 1024)
+            .on_progress(move |_op, p| {
+                if p.current_bytes >= 512 * 1024 && !triggered_cb.swap(true, Ordering::SeqCst) {
+                    fs::set_permissions(&dst_cb, fs::Permissions::from_mode(0o555)).unwrap();
+                    ctrl_cb.cancel();
+                }
+            });
+        ctx.recursive_copy_or_move(vec![(src_file.clone(), dst_file.clone())], CopyMethod::Copy)
+            .await
+    });
+
+    let leftovers = leftover_temp_or_backup(&dst);
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(triggered.load(Ordering::SeqCst), "cancellation hook must fire mid-copy");
+    assert!(
+        !leftovers.is_empty(),
+        "expected leftover .cosmic-tmp-* in locked destination"
+    );
+    let err = res
+        .err()
+        .expect("cancelling with locked dest leaving .cosmic-tmp-* must return Err");
+    assert!(
+        err.is_incomplete(),
+        "leftover .cosmic-tmp-* on cancel must return typed Incomplete error, got: {err}"
+    );
+    assert!(
+        err.to_string().contains(".cosmic-tmp-"),
+        "error message must name the leftover .cosmic-tmp-* path, got: {err}"
+    );
+    assert!(!dst_file.exists(), "final destination name must not exist");
+}
+
+/// Regression tests for Defects 2, 4, and 5 (`FICLONE` reflink):
+/// - Defect 2: `try_reflink` enters `ControllerPhase::Syncing` while running
+///   so slow dirty-page flushes during `FICLONE` use the 60 s slow-phase stall
+///   threshold instead of triggering a false 6 s stall alarm at 0%;
+/// - Defect 4: only `EIO`, `ENOMEM`, `ENOSPC`, and `EDQUOT` are fatal;
+///   transient errors (`EINTR`, `EAGAIN`, `EBUSY`, `EROFS`, `ETIMEDOUT`,
+///   `ESTALE`, etc.) fall back to regular streaming copy without blacklisting
+///   the device pair;
+/// - Defect 5: files below the minimum size (`reflink_min_bytes_for_test`;
+///   `REFLINK_MIN_BYTES` is 1 byte, as measured) skip `FICLONE` completely.
+#[cfg(target_os = "linux")]
+#[test]
+fn reflink_syncing_phase_errno_classification_and_small_file_cutoff() {
+    use cosmic_files::operation::ControllerPhase;
+    use cosmic_files::operation::recursive::{
+        REFLINK_MIN_BYTES, ReflinkErrorClass, classify_reflink_errno,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    // Defect 4: errno classification table.
+    // Linux errno numbers (x86_64/aarch64): EOPNOTSUPP=95, EXDEV=18, ENOTTY=25, ENOSYS=38
+    for e in [95, 18, 25, 38] {
+        assert_eq!(
+            classify_reflink_errno(Some(e)),
+            ReflinkErrorClass::UnsupportedFs,
+            "errno {e} should classify as UnsupportedFs"
+        );
+    }
+    // Fatal only: EIO=5, ENOMEM=12, ENOSPC=28, EDQUOT=122.
+    for e in [5, 12, 28, 122] {
+        assert_eq!(
+            classify_reflink_errno(Some(e)),
+            ReflinkErrorClass::Fatal,
+            "errno {e} should classify as Fatal"
+        );
+    }
+    // Transient / per-file errors must fall back to regular copy (never abort):
+    // EINTR=4, EAGAIN=11, EBUSY=16, EROFS=30, ETIMEDOUT=110, ESTALE=116, EINVAL=22, EPERM=1, EACCES=13
+    for e in [4, 11, 16, 30, 110, 116, 22, 1, 13] {
+        assert_eq!(
+            classify_reflink_errno(Some(e)),
+            ReflinkErrorClass::Fallback,
+            "transient/per-file errno {e} must fall back to streaming copy, not abort"
+        );
+    }
+    assert_eq!(classify_reflink_errno(None), ReflinkErrorClass::Fallback);
+
+    let root_dir = TempDir::new("reflink-phase-and-cutoff");
+    let root = root_dir.path();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    // Defect 2: a file eligible for reflink enters `ControllerPhase::Syncing`
+    // while `try_reflink` is in flight, then restores `Transfer` afterwards.
+    let big_src = src.join("big.bin");
+    let big_dst = dst.join("big.bin");
+    let big_src2 = src.join("big2.bin");
+    let big_dst2 = dst.join("big2.bin");
+    const BIG: usize = 256 * 1024;
+    assert!(REFLINK_MIN_BYTES <= BIG as u64);
+    fs::write(&big_src, vec![0x5Au8; BIG]).unwrap();
+    fs::write(&big_src2, vec![0x5Bu8; BIG]).unwrap();
+
+    let ctrl = Controller::default();
+    let ctrl_obs = ctrl.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_obs = done.clone();
+    let saw_syncing = Arc::new(AtomicBool::new(false));
+    let saw_syncing_obs = saw_syncing.clone();
+
+    let obs = std::thread::spawn(move || {
+        while !done_obs.load(Ordering::Relaxed) {
+            if ctrl_obs.phase() == ControllerPhase::Syncing {
+                saw_syncing_obs.store(true, Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    });
+
+    let saw_transfer_after_reflink = Arc::new(AtomicBool::new(false));
+    let saw_transfer_cb = saw_transfer_after_reflink.clone();
+    let ctrl_cb = ctrl.clone();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone())
+            .reflink_delay_for_test(Duration::from_millis(80))
+            .on_progress(move |op, _p| {
+                if op.from.file_name().and_then(|n| n.to_str()) == Some("big2.bin")
+                    && ctrl_cb.phase() == ControllerPhase::Transfer
+                {
+                    saw_transfer_cb.store(true, Ordering::SeqCst);
+                }
+            });
+        ctx.recursive_copy_or_move(
+            vec![
+                (big_src.clone(), big_dst.clone()),
+                (big_src2.clone(), big_dst2.clone()),
+            ],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    done.store(true, Ordering::SeqCst);
+    obs.join().unwrap();
+
+    assert!(res.is_ok(), "copy must succeed: {:?}", res.as_ref().err());
+    assert!(
+        saw_syncing.load(Ordering::SeqCst),
+        "try_reflink must set ControllerPhase::Syncing while in flight (Defect 2)"
+    );
+    assert!(
+        saw_transfer_after_reflink.load(Ordering::SeqCst),
+        "phase must return to Transfer after try_reflink finishes"
+    );
+    assert_eq!(fs::read(&big_dst).unwrap().len(), BIG);
+    assert_eq!(fs::read(&big_dst2).unwrap().len(), BIG);
+
+    // Defect 5: a file below the minimum skips try_reflink completely
+    // (finishes in a few ms despite an 80 ms reflink delay), whereas setting
+    // `reflink_min_bytes_for_test(0)` enters try_reflink and pays the 80 ms delay.
+    let small_src = src.join("small.txt");
+    let small_dst = dst.join("small.txt");
+    fs::write(&small_src, vec![0x33u8; 4096]).unwrap();
+
+    let t0 = Instant::now();
+    let res_s = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default())
+            .reflink_min_bytes_for_test(8 * 1024)
+            .reflink_delay_for_test(Duration::from_millis(80));
+        ctx.recursive_copy_or_move(
+            vec![(small_src.clone(), small_dst.clone())],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    let elapsed_s = t0.elapsed();
+    assert!(res_s.is_ok(), "small file copy failed: {:?}", res_s.as_ref().err());
+    assert!(
+        elapsed_s < Duration::from_millis(60),
+        "4 KiB file below an 8 KiB minimum must skip try_reflink (elapsed={elapsed_s:?})"
+    );
+    assert_eq!(fs::read(&small_dst).unwrap(), vec![0x33u8; 4096]);
+
+    // Control: with threshold lowered to 0, the exact same 4 KiB file enters try_reflink.
+    let small_dst2 = dst.join("small2.txt");
+    let t1 = Instant::now();
+    let res_s2 = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default())
+            .reflink_min_bytes_for_test(0)
+            .reflink_delay_for_test(Duration::from_millis(80));
+        ctx.recursive_copy_or_move(
+            vec![(small_src.clone(), small_dst2.clone())],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    let elapsed_s2 = t1.elapsed();
+    assert!(res_s2.is_ok(), "control copy failed: {:?}", res_s2.as_ref().err());
+    assert!(
+        elapsed_s2 >= Duration::from_millis(75),
+        "control with min=0 must enter try_reflink (elapsed={elapsed_s2:?})"
+    );
+}
+
+/// Manual benchmark harness (run on VM3 over real btrfs via `LUME_BTRFS_BENCH_DIR`)
+/// comparing `CopyContext` copy times for small and medium file batches across
+/// `REFLINK_MIN_BYTES` candidates (`u64::MAX` = baseline no-reflink, `0` = c3af713,
+/// and `REFLINK_MIN_BYTES`).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn bench_btrfs_copy_context_reflink_cutoff() {
+    use std::time::Instant;
+
+    let base_dir = PathBuf::from(
+        std::env::var("LUME_BTRFS_BENCH_DIR").expect("set LUME_BTRFS_BENCH_DIR to a btrfs mount"),
+    );
+    let mode = std::env::var("LUME_BTRFS_BENCH_MODE").unwrap_or_else(|_| "default".into());
+    let min_bytes: u64 = match mode.as_str() {
+        "none" => u64::MAX,
+        "all" => 0,
+        "default" => cosmic_files::operation::recursive::REFLINK_MIN_BYTES,
+        other => other.parse().expect("invalid LUME_BTRFS_BENCH_MODE"),
+    };
+    let src_dir = base_dir.join("src");
+    let dst_dir = base_dir.join("dst");
+    let _ = fs::remove_dir_all(&dst_dir);
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let mut pairs: Vec<(PathBuf, PathBuf)> = fs::read_dir(&src_dir)
+        .unwrap()
+        .map(|e| {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_os_string();
+            (p, dst_dir.join(name))
+        })
+        .collect();
+    pairs.sort();
+
+    let t0 = Instant::now();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default()).reflink_min_bytes_for_test(min_bytes);
+        ctx.recursive_copy_or_move(pairs, CopyMethod::Copy).await
+    });
+    let elapsed = t0.elapsed();
+    assert!(res.is_ok(), "bench copy failed: {:?}", res.as_ref().err());
+    println!("BENCH mode={mode} min={min_bytes} secs={:.3}", elapsed.as_secs_f64());
+}
+
+/// Manual randomized harness for a REAL `vfat` source (run on the test VM with
+/// `LUME_FAT_SRC` on a vfat mount and `LUME_FAT_DST` on another filesystem):
+/// files are saved right before each move, so their mtime sits in FAT's 2 s
+/// window, and then edited with the same size at cleanup time (in place, by
+/// atomic replace, in place with the old mtime put back) or in the middle of
+/// the copy. With `LUME_FAT_DROP=1` some rounds drop the inode cache before
+/// cleanup so vfat renumbers inodes. Prints one `FATROUND` summary line; an
+/// edit or an untouched file found nowhere is a loss.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn fat_real_random_edit_rounds() {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::io::{Seek, Write};
+    use std::rc::Rc;
+
+    let src_root = PathBuf::from(std::env::var("LUME_FAT_SRC").expect("LUME_FAT_SRC"));
+    let dst_root = PathBuf::from(std::env::var("LUME_FAT_DST").expect("LUME_FAT_DST"));
+    let rounds: u64 = std::env::var("LUME_FAT_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let mut seed: u64 = std::env::var("LUME_FAT_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let drop_caches = std::env::var("LUME_FAT_DROP").is_ok_and(|v| v == "1");
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Act {
+        None,
+        InPlace,
+        Replace,
+        InPlaceOldMtime,
+        MidCopy,
+    }
+    const SIZES: [usize; 4] = [4 * 1024, 64 * 1024, 1024 * 1024, 6 * 1024 * 1024];
+
+    let mut losses: HashMap<(Act, bool), u64> = HashMap::new();
+    let mut edits: HashMap<(Act, bool), u64> = HashMap::new();
+    let (mut false_keeps, mut errs, mut mid_fired, mut files_total) = (0u64, 0u64, 0u64, 0u64);
+
+    for round in 0..rounds {
+        let src = src_root.join(format!("r{round}"));
+        let dst = dst_root.join(format!("r{round}"));
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let k = 1 + (next() % 5) as usize;
+        // (path, original bytes, action, old file?)
+        let mut plan = Vec::new();
+        for i in 0..k {
+            let size = SIZES[(next() % SIZES.len() as u64) as usize];
+            let fill = (next() & 0xff) as u8;
+            let bytes: Vec<u8> = (0..size).map(|j| fill.wrapping_add((j % 251) as u8)).collect();
+            let p = src.join(format!("f{i}.bin"));
+            fs::write(&p, &bytes).unwrap();
+            let old = next() % 5 == 0;
+            if old {
+                let t = std::time::SystemTime::now() - std::time::Duration::from_secs(20);
+                fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(t))
+                    .unwrap();
+            }
+            let act = match next() % 6 {
+                0 | 1 => Act::None,
+                2 => Act::InPlace,
+                3 => Act::Replace,
+                4 => Act::InPlaceOldMtime,
+                _ => Act::MidCopy,
+            };
+            plan.push((p, bytes, act, old));
+        }
+        files_total += plan.len() as u64;
+        let edited: Rc<RefCell<HashMap<PathBuf, Vec<u8>>>> = Rc::default();
+        let dropped = Rc::new(std::cell::Cell::new(!(drop_caches && next() % 3 == 0)));
+        let plan_cb = plan.clone();
+        let edited_cb = edited.clone();
+        let mid_cb = Rc::new(std::cell::Cell::new(0u64));
+        let mid_out = mid_cb.clone();
+        let edit = move |path: &Path, orig: &[u8], act: Act, edited: &RefCell<HashMap<PathBuf, Vec<u8>>>| {
+            let mut new = orig.to_vec();
+            let off = new.len() / 3;
+            for b in &mut new[off..off + 16] {
+                *b = !*b;
+            }
+            let mtime = fs::metadata(path).unwrap().modified().unwrap();
+            match act {
+                Act::Replace => {
+                    let tmp = path.with_extension("swp");
+                    fs::write(&tmp, &new).unwrap();
+                    fs::rename(&tmp, path).unwrap();
+                }
+                _ => {
+                    let mut h = fs::OpenOptions::new().write(true).open(path).unwrap();
+                    h.seek(std::io::SeekFrom::Start(off as u64)).unwrap();
+                    h.write_all(&new[off..off + 16]).unwrap();
+                    if act == Act::InPlaceOldMtime {
+                        h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+                    }
+                }
+            }
+            edited.borrow_mut().insert(path.to_path_buf(), new);
+        };
+        let pairs: Vec<(PathBuf, PathBuf)> = plan
+            .iter()
+            .map(|(p, ..)| (p.clone(), dst.join(p.file_name().unwrap())))
+            .collect();
+        let res = run_compio(async {
+            let mut ctx = CopyContext::new(Controller::default()).on_progress(move |op, p| {
+                let Some((path, orig, act, _)) = plan_cb.iter().find(|(f, ..)| *f == op.from) else {
+                    return;
+                };
+                if edited_cb.borrow().contains_key(path) {
+                    return;
+                }
+                if op.is_cleanup {
+                    if !dropped.replace(true) {
+                        let _ = std::process::Command::new("sudo")
+                            .args(["-n", "sh", "-c", "echo 2 > /proc/sys/vm/drop_caches"])
+                            .status();
+                    }
+                    if *act != Act::None && *act != Act::MidCopy {
+                        edit(path, orig, *act, &edited_cb);
+                    } else if *act == Act::MidCopy {
+                        // Never fired mid-copy: edit in place at cleanup instead.
+                        edit(path, orig, Act::InPlace, &edited_cb);
+                    }
+                } else if *act == Act::MidCopy
+                    && p.current_bytes > 0
+                    && p.total_bytes.is_some_and(|t| p.current_bytes < t)
+                {
+                    mid_cb.set(mid_cb.get() + 1);
+                    edit(path, orig, Act::InPlace, &edited_cb);
+                }
+            });
+            ctx.recursive_copy_or_move(pairs, CopyMethod::Move { cross_device_copy: false })
+                .await
+        });
+        mid_fired += mid_out.get();
+        if res.is_err() {
+            errs += 1;
+        }
+        let edited = edited.borrow();
+        for (p, orig, act, old) in &plan {
+            let d = dst.join(p.file_name().unwrap());
+            let want = edited.get(p).unwrap_or(orig);
+            let on_src = fs::read(p).ok();
+            let on_dst = fs::read(&d).ok();
+            let found = on_src.as_deref() == Some(want.as_slice()) || on_dst.as_deref() == Some(want.as_slice());
+            if edited.contains_key(p) {
+                *edits.entry((*act, *old)).or_default() += 1;
+            }
+            if !found {
+                *losses.entry((*act, *old)).or_default() += 1;
+            } else if !edited.contains_key(p) && on_src.is_some() {
+                false_keeps += 1;
+            }
+        }
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+    let mut keys: Vec<_> = edits.keys().chain(losses.keys()).copied().collect();
+    keys.sort_by_key(|k| format!("{k:?}"));
+    keys.dedup();
+    let detail: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            format!(
+                "{:?}{}:{}/{}",
+                k.0,
+                if k.1 { "-old" } else { "" },
+                losses.get(k).copied().unwrap_or(0),
+                edits.get(k).copied().unwrap_or(0)
+            )
+        })
+        .collect();
+    let lost: u64 = losses.values().sum();
+    println!(
+        "FATROUND rounds={rounds} files={files_total} lost={lost} false_keeps={false_keeps} errs={errs} mid_copy_edits={mid_fired} lost/edited={}",
+        detail.join(",")
+    );
 }

@@ -5311,6 +5311,24 @@ mod args_tests {
             task.units() > 0,
             "Defect 6: Message::Op(Event::Activity) must re-arm stall check timer"
         );
+
+        // CloseStallCheck in slow phase must honor the 60 s ceiling (NOT 6 s!).
+        let gen1 = app.close_stall.generation;
+        app.close_stall.last_activity = Some(Instant::now() - Duration::from_secs(12));
+        let rearm_task = app.update(Message::CloseStallCheck(gen1));
+        assert!(
+            !app.close_stall.stalled,
+            "CloseStallCheck at 12 s in slow phase must NOT trip 6 s stall"
+        );
+        assert!(rearm_task.units() > 0, "CloseStallCheck must re-arm for remaining slow window");
+
+        let gen2 = app.close_stall.generation;
+        app.close_stall.last_activity = Some(Instant::now() - Duration::from_secs(61));
+        let _ = app.update(Message::CloseStallCheck(gen2));
+        assert!(
+            app.close_stall.stalled,
+            "CloseStallCheck past 60 s in slow phase must surface Close Anyway"
+        );
     }
 
     #[test]
