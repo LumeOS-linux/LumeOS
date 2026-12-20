@@ -367,6 +367,9 @@ pub enum Message {
     WindowFocused,
     /// The window lost the keyboard: a focus-out report for the terminals.
     WindowUnfocused,
+    /// Window-level unfocus event from the subscription (still fires while
+    /// `TerminalBox` is disabled under the open `⋯` menu).
+    SurfaceUnfocused(iced::window::Id),
     WindowResized(iced::window::Id, iced::Size),
     Drag,
     Lights(lume_ui::lights::Event),
@@ -1801,6 +1804,7 @@ fn subscription_event_message(event: Event, status: event::Status, window: iced:
             Some(Message::Key(modifiers, physical_key, key))
         }
         Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
+        Event::Window(iced::window::Event::Unfocused) => Some(Message::SurfaceUnfocused(window)),
         Event::Window(iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size)) => {
             Some(Message::WindowResized(window, size))
         }
@@ -2080,6 +2084,17 @@ impl App {
                 return blur_task;
             }
             Message::WindowUnfocused => {
+                self.window_focused = false;
+                self.pane_model.unfocus_all_terminals();
+                return self.sync_blur_region();
+            }
+            Message::SurfaceUnfocused(id) => {
+                if self.core.main_window_id().is_some_and(|main_id| main_id != id)
+                    || (!self.window_focused && !self.menu_active())
+                {
+                    cosmic::iced::runtime::window::changed(None);
+                    return Task::none();
+                }
                 self.window_focused = false;
                 self.pane_model.unfocus_all_terminals();
                 let blur_task = self.sync_blur_region();
@@ -2773,6 +2788,16 @@ mod tests {
         assert!(matches!(
             subscription_event_message(resized, event::Status::Ignored, popup_id),
             Some(Message::WindowResized(id, s)) if id == popup_id && s == sz
+        ));
+    }
+
+    #[test]
+    fn window_unfocused_subscription_event_carries_window_id() {
+        let win_id = iced::window::Id::unique();
+        let ev = Event::Window(iced::window::Event::Unfocused);
+        assert!(matches!(
+            subscription_event_message(ev, event::Status::Ignored, win_id),
+            Some(Message::SurfaceUnfocused(id)) if id == win_id
         ));
     }
 }
