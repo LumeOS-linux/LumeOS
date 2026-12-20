@@ -20,6 +20,7 @@ pub mod storage;
 pub mod store;
 pub mod sysinfo;
 pub mod tied;
+pub mod updates;
 pub mod wallpapers;
 pub mod watch;
 pub mod wifi;
