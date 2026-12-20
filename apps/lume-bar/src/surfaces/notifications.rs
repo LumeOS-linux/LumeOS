@@ -160,14 +160,7 @@ impl Surface for NotificationCenter {
         }
         self.hovered = None;
         // Prune screenshot thumbnails whose notifications have left history/toasts.
-        let live: HashSet<PathBuf> = shared
-            .notifications
-            .list
-            .iter()
-            .chain(shared.notifications.popups.iter().flat_map(|p| p.members.iter()))
-            .filter_map(|n| pill::shot_thumbs::path_for(n))
-            .collect();
-        let evicted = pill::shot_thumbs::prune(&live);
+        let evicted = pill::shot_thumbs::prune(&live_shot_paths(&shared.sv.notifications));
         if evicted.is_empty() { Task::none() } else { image_cache::evict(evicted) }
     }
 
@@ -376,16 +369,9 @@ impl Surface for NotificationCenter {
             Msg::ThumbReady => return Task::none(),
             Msg::IdleEvict(epoch) => {
                 if !self.open && epoch == self.idle_gen {
-                    let live: HashSet<PathBuf> = cx
-                        .shared
-                        .sv
-                        .notifications
-                        .popups
-                        .iter()
-                        .flat_map(|p| p.members.iter())
-                        .filter_map(|n| pill::shot_thumbs::path_for(n))
-                        .collect();
-                    let evicted = pill::shot_thumbs::prune(&live);
+                    // Keep thumbnails for both active toasts and history so reopening
+                    // the Notification Center does not re-decode full screenshots.
+                    let evicted = pill::shot_thumbs::prune(&live_shot_paths(&cx.shared.sv.notifications));
                     if !evicted.is_empty() {
                         return image_cache::evict(evicted);
                     }
@@ -1028,6 +1014,16 @@ fn nc_ctrl_style(bg: Color, fg: Color) -> widget::button::Style {
     }
 }
 
+/// Screenshot paths still referenced by either history or live toasts.
+fn live_shot_paths(state: &notifications::State) -> HashSet<PathBuf> {
+    state
+        .list
+        .iter()
+        .chain(state.popups.iter().flat_map(|p| p.members.iter()))
+        .filter_map(|n| pill::shot_thumbs::path_for(n))
+        .collect()
+}
+
 /// Whether a body wraps past two lines at the card's width (12 px Callout text,
 /// ~6.3 px a character): the QML measured a hidden twin; iced lays out in
 /// the view, so the estimate decides only whether the expand chevron shows.
@@ -1062,5 +1058,43 @@ mod tests {
         assert_eq!(body_width(540.0), 475.0);
         assert_eq!(center_width(320.0) - 2.0 * PAD_H, 320.0);
         assert_eq!(body_width(320.0), 255.0);
+    }
+
+    #[test]
+    fn live_shot_paths_keeps_both_history_and_toasts() {
+        use std::sync::Arc;
+        use lume_shell_core::notifications::{Hint, Image, Popup};
+
+        let make_shot = |id: Id, path: &str| {
+            let mut n = Notification {
+                id,
+                app_name: "Screenshot".into(),
+                image: Image::File(PathBuf::from(path)),
+                ..Notification::default()
+            };
+            n.hints.insert("x-lume-shot".into(), Hint::Str("image".into()));
+            n.hints.insert("image-path".into(), Hint::Str(path.into()));
+            Arc::new(n)
+        };
+
+        let state = notifications::State {
+            list: vec![
+                make_shot(1, "/tmp/hist-shot.png"),
+                Arc::new(Notification { id: 2, app_name: "Mail".into(), ..Notification::default() }),
+            ],
+            popups: vec![Popup {
+                key: "screenshot".into(),
+                screen: "eDP-1".into(),
+                members: vec![make_shot(3, "/tmp/toast-shot.png")],
+                count: 1,
+                touched: 0,
+            }],
+            ..notifications::State::default()
+        };
+
+        let live = live_shot_paths(&state);
+        assert!(live.contains(&PathBuf::from("/tmp/hist-shot.png")), "history screenshot must stay live on idle evict");
+        assert!(live.contains(&PathBuf::from("/tmp/toast-shot.png")), "toast screenshot must stay live on idle evict");
+        assert_eq!(live.len(), 2);
     }
 }
