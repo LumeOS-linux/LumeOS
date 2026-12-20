@@ -2911,15 +2911,15 @@ where
             ),
         ) => {
             let window = window_manager.get(id).map(|window| &window.raw);
+            let handle = window.map(|raw| raw.rwh_06_window_handle());
 
-            if platform_specific.start_motion(
-                id,
-                window.map(|raw| raw.rwh_06_window_handle()),
-                motion,
-                arrived,
-            ) && let Some(raw) = window
-            {
+            let (wants_frame, draw_now) =
+                platform_specific.start_motion(id, handle, motion, arrived);
+            if wants_frame && let Some(raw) = window {
                 raw.request_redraw();
+                if draw_now {
+                    platform_specific.draw_now(id, raw.rwh_06_window_handle());
+                }
             }
         }
         Action::PlatformSpecific(a) => {

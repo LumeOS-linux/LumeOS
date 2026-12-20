@@ -110,7 +110,7 @@ pub(crate) struct WaylandSpecific {
     surface_ids: HashMap<ObjectId, SurfaceIdWrapper>,
     subsurface_state: Option<SubsurfaceState>,
     surface_subsurfaces: HashMap<window::Id, Vec<SubsurfaceInstance>>,
-    popup_toplevels: HashMap<ObjectId, window::Id>,
+    popup_toplevels: HashMap<ObjectId, (window::Id, bool)>,
     pub(super) motions: HashMap<window::Id, motion::Motions>,
 }
 
@@ -182,9 +182,14 @@ impl WaylandSpecific {
         self.conn.as_ref()
     }
 
-    /// Whether a popup opened from `toplevel` is alive.
+    /// Whether a grabbing popup opened from `toplevel` is alive.
+    /// Non-grabbing popups (tooltips, parked or hover menus) do not steal
+    /// keyboard focus from the toplevel, so clearing modifiers on key release
+    /// must not be suppressed for them.
     pub(crate) fn has_popup(&self, toplevel: window::Id) -> bool {
-        self.popup_toplevels.values().any(|id| *id == toplevel)
+        self.popup_toplevels
+            .values()
+            .any(|(id, grab)| *id == toplevel && *grab)
     }
 
     pub(crate) async fn handle_event<'a, 'b, P>(
@@ -242,13 +247,14 @@ impl WaylandSpecific {
         } = &e
         {
             match variant {
-                PopupEventVariant::Created(..) => {
-                    // A nested popup's parent is itself a popup so inhreit its toplevel
-                    let toplevel = popup_toplevels
+                PopupEventVariant::Created(.., grab) => {
+                    // A nested popup's parent is itself a popup so inherit its toplevel
+                    let (toplevel, parent_grab) = popup_toplevels
                         .get(&parent_id.id())
                         .copied()
-                        .unwrap_or(*parent_window);
-                    _ = popup_toplevels.insert(id.id(), toplevel);
+                        .unwrap_or((*parent_window, false));
+                    _ = popup_toplevels
+                        .insert(id.id(), (toplevel, *grab || parent_grab));
                 }
                 PopupEventVariant::Done { .. } => {
                     _ = popup_toplevels.remove(&id.id());

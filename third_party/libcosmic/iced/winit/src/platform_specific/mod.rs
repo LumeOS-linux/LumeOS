@@ -115,8 +115,10 @@ impl PlatformSpecific {
         }
     }
 
-    /// lume: sends a surface on its way. Returns `true` if it goes with the
-    /// window's next frame, which is then wanted.
+    /// lume: sends a surface on its way. Returns `(wants_frame, draw_now)`:
+    /// `wants_frame` means it goes with the window's next frame, and
+    /// `draw_now` means the surface was parked at opacity 0 (where the
+    /// compositor may throttle its last frame callback) and is waking up.
     #[cfg(wayland_platform)]
     pub(crate) fn start_motion(
         &mut self,
@@ -124,17 +126,19 @@ impl PlatformSpecific {
         window: Option<&dyn HasWindowHandle>,
         motion: iced_runtime::platform_specific::wayland::motion::Motion,
         arrived: iced_futures::futures::channel::oneshot::Sender<()>,
-    ) -> bool {
+    ) -> (bool, bool) {
         // Nobody to ask: dropping `arrived` says so.
         if !wayland::motion::is_supported() {
-            return false;
+            return (false, false);
         }
 
         let surface = window.and_then(|window| self.wl_surface(id, window));
         let motions = self.wayland.motions.entry(id).or_default();
+        let draw_now = motions.was_gone()
+            && motion.to.opacity.is_some_and(|opacity| opacity > 0.0);
 
         if !motions.push(motion, arrived) {
-            return true;
+            return (true, draw_now);
         }
 
         if let Some(surface) = surface {
@@ -145,7 +149,7 @@ impl PlatformSpecific {
             }
         }
 
-        false
+        (false, false)
     }
 
     /// lume: the program closes a window, a popup or a layer surface.

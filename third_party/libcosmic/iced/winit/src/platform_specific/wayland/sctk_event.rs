@@ -265,6 +265,7 @@ pub enum PopupEventVariant {
         SurfaceId,
         Arc<Mutex<Common>>,
         WlDisplay,
+        bool,
     ),
     /// <https://wayland.app/protocols/xdg-shell#xdg_popup:event:popup_done>
     Done {
@@ -1020,6 +1021,7 @@ impl SctkEvent {
                         surface_id,
                         common,
                         display,
+                        _,
                     ) => {
                         let wl_surface = surface.wl_surface();
                         let wrapper = SurfaceIdWrapper::Popup(surface_id);

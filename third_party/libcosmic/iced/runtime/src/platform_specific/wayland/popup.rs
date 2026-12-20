@@ -131,6 +131,14 @@ pub enum Action {
         /// positioner of the popup
         positioner: SctkPositioner,
     },
+    /// set the input region of the popup (`None` accepts all input;
+    /// `Some(vec![])` makes it click-through)
+    InputZone {
+        /// id of the popup
+        id: Id,
+        /// input zone
+        zone: Option<Vec<Rectangle>>,
+    },
 }
 
 impl fmt::Debug for Action {
@@ -151,6 +159,11 @@ impl fmt::Debug for Action {
                 f,
                 "Action::Reposition {{ id: {:?}, positioner: {:?} }}",
                 id, positioner
+            ),
+            Action::InputZone { id, zone } => write!(
+                f,
+                "Action::PopupAction::InputZone {{ id: {:?}, zone: {:?} }}",
+                id, zone
             ),
         }
     }
