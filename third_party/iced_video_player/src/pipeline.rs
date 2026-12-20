@@ -380,6 +380,14 @@ impl Pipeline for VideoPipeline {
     {
         VideoPipeline::new(device, format, queue)
     }
+
+    fn trim(&mut self) {
+        // Drop dead entries without calling `.destroy()`: `Engine::trim` runs
+        // before `queue.submit`, so wgpu must keep textures used by the current
+        // frame alive until the submitted command buffer finishes.
+        self.videos
+            .retain(|_, entry| entry.alive.load(Ordering::SeqCst));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -444,5 +452,105 @@ impl Primitive for VideoPrimitive {
         clip_bounds: &Rectangle<u32>,
     ) {
         pipeline.draw(target, encoder, &clip_bounds, self.video_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_trim_drops_dead_videos_without_invalidating_in_flight_submit() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            flags: wgpu::InstanceFlags::empty(),
+            ..Default::default()
+        });
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: true,
+                compatible_surface: None,
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut pipeline = VideoPipeline::new(&device, format, &queue);
+
+        let alive_1 = Arc::new(AtomicBool::new(true));
+        let alive_2 = Arc::new(AtomicBool::new(true));
+        let nv12 = vec![0u8; 4 * 4 + 4 * 2];
+        pipeline.upload(&device, &queue, 1, &alive_1, (4, 4), &nv12);
+        pipeline.upload(&device, &queue, 2, &alive_2, (4, 4), &nv12);
+        assert_eq!(pipeline.videos.len(), 2);
+
+        // Record a draw of video 1, then mark it dead and call Pipeline::trim()
+        // before queue.submit() (matching Engine::trim order).
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("video_trim_test_target"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        pipeline.draw(
+            &view,
+            &mut encoder,
+            &iced::Rectangle {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            1,
+        );
+
+        alive_1.store(false, Ordering::SeqCst);
+        <VideoPipeline as Pipeline>::trim(&mut pipeline);
+
+        assert!(!pipeline.videos.contains_key(&1), "dead video must be removed by trim");
+        assert!(pipeline.videos.contains_key(&2), "live video must remain after trim");
+
+        // Submitting after trim must not hit a destroyed-texture validation error.
+        queue.submit([encoder.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
     }
 }
