@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Fake speaker: silent, but it takes as long as the sound does, and stops at once when killed."""
+import sys, time
+
+args = sys.argv[1:]
+option = lambda name, default: int(next((v for k, v in zip(args, args[1:]) if k == name), default))
+pace = option("--rate", 24000) * option("--channels", 1) * 2
+clock = 0
+while data := sys.stdin.buffer.read(pace // 50):
+    clock = max(clock, time.time()) + len(data) / pace
+    time.sleep(max(0, clock - time.time()))

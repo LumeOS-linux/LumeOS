@@ -1,0 +1,146 @@
+# Lume Dive benches
+
+Gates that run without touching the user's session. Run them before shipping a change to
+`lume-dived`, `lume-dive` or the Dive part of `lume-comp`.
+
+| Question | Command | Time |
+|---|---|---|
+| Does a spoken request still do the right thing, fast enough? Can it be interrupted? | `lab/run.py` | ~2.5 min |
+| Does it notice what its own steps did? | `lab/steps.py` | ~30 s |
+| Do clicks land on the target in every kind of window, at every scale? | `lab/places.py` | ~30 s |
+| Does it scroll gradually, as far as asked, and stop when told? | `lab/scroll.py` | ~45 s |
+| Is the pill light on the GPU, and does it follow the pointer? | `lab/hud.py` | ~30 s |
+| Does it cross from one monitor to the other? | `lab/monitors.py` | ~15 s |
+| Which model can point at things? (a study from 2026-12-19, not a gate) | `aim.py capture`, then `aim.py coords elements haiku terra` | ~1 min |
+
+`run.py` calls Eleven Realtime and the Claude CLI with the keys Dive already uses. Keys are read from
+their files and never printed or stored. `aim.py` still needs an OpenAI key, which Dive itself no
+longer uses.
+
+## `lab/run.py`: voice in, effect on the page out
+
+Each case starts headless weston, a nested `lume-comp`, a real browser and `lume-dived` with a fake
+microphone, then reads the window title to see what really happened. `/dev/uinput` is masked, so no
+click can reach the real desktop.
+
+```sh
+lab/run.py                                    # installed binaries
+lab/run.py --dived target/release/lume-dived  # a candidate daemon
+lab/run.py --comp path/to/lume-comp           # a candidate compositor
+```
+
+It exits 1 when a case misses its effect or its latency budget, and keeps the logs and the trace of
+failed cases. Results are appended to `~/.local/state/lumeos/dive/bench.jsonl`.
+
+The voice is Scribe + Claude, with the spoken reply on: Scribe writes down the sentence and Claude
+decides every step. `LAB_VOICE=realtime` uses Eleven Realtime instead (`LAB_MODEL=eleven_realtime_v1_max`
+for its other model). Eleven bills Realtime by the seconds it stayed connected, about 7.3 credits a
+second, and Scribe by the seconds of speech it got; the table shows the one in use. A case also fails
+when the voice asks for a shortcut (a key with Ctrl, Alt or Super, or typing a search in the address bar).
+
+| Column | Meaning |
+|---|---|
+| tool | ms from the end of speech to the first tool call |
+| input | ms from the end of speech to the first click or key in the nested compositor |
+| sound | ms from the end of speech to the first audio of the answer |
+| billed | Eleven Realtime credits, or seconds of speech sent to Scribe |
+| think | mean ms Claude took to pick a step (Scribe + Claude only) |
+| moves, looks | `dive_act` batches and `dive_look` questions |
+
+The Electron cases use the system Electron and are skipped when there is none. They exist because
+Electron answers hit tests with an empty host view, which once made every button look covered.
+
+Compositors without `dive_*` IPC run through the app's own actions and `wtype`; the case that needs
+a real pointer is skipped there.
+
+Most cases run at 150%, like a 4K monitor does. When they all ran at 100%, every case passed while the
+real desktop missed half of the clicks.
+
+**Its own voice.** Cases with a `room` get a private PipeWire (`room.py`) where the microphone hears
+the speaker through a simulated room. `notebook` is an ordinary one. In `bad` the echo is 14 dB louder
+than the person and distorted. Nothing plays on the real speakers.
+
+| Case | Fails when |
+|---|---|
+| `ff-echo`, `ff-long`, `ff-calm` | Dive takes its own voice for a request, cuts its answer or keeps pausing |
+| `ff-interrupt` | it does not stop for someone talking over it, or does not do what they asked |
+
+On 2026-12-19 it went quiet 330 to 590 ms after the person began to talk. A reply may pause once for
+nobody. The simulated room is not the real notebook: `echo.checked` in the trace has the real levels.
+
+**A conversation that went wrong.** On 2026-12-19 a real one had 27 requests, and 14 of them ended badly.
+These cases come from it. `game.html` draws its board on a canvas, as real games do, and every level link
+starts the game again.
+
+| Case | Fails when |
+|---|---|
+| `ff-enter` | the first Enter does nothing and Dive neither notices nor believes the user who says so |
+| `ff-solve`, `ff-play` | it does not finish the board move by move, starts the game again, or does not tell the result |
+| `ff-stop` | anything still moves 1.5 s after "pode parar" |
+| `ff-menu` | it takes a level that looks like the one asked for, or the old one of two equal names |
+| `ff-look` | it cannot read a number that is only in the picture |
+
+There is no agent behind the voice: the model that decides plays the game itself, a few moves per
+batch, and asks `dive_look` (the real Claude CLI) to read the board and the moves. That keeps it
+stoppable between any two moves. `LAB_KEEP=1` keeps the traces and pictures of good runs.
+
+**Adding a case:** when a real turn goes wrong, put the sentence in `SAY`, the expected effect in
+`CASES` and, if needed, the widget in `shop.html`. That is how a failure stays fixed.
+
+## `lab/steps.py`: what its own steps did
+
+A batch that must wait for the next page, a menu that opens, a field with a list behind it and text
+typed on something that is no field. No voice. One visual aim with Claude Haiku.
+
+## `lab/places.py`: where clicks land
+
+Firefox, Chrome and Electron, at 100% and 150%, with the window floating, tiled and full screen: two
+clicks and one search each. The page says what was hit. No voice and no paid API. On 2026-12-19 it
+went from 27/54 to 54/54. Positions are not in the same unit everywhere on a scaled monitor:
+
+| | Positions it reports | Hit test expects |
+|---|---|---|
+| Firefox | logical pixels, plus the frame's own offset when the window floats | device pixels |
+| Chromium toolbar | logical pixels | device pixels |
+| Chromium and Electron pages | device pixels | device pixels |
+
+## `lab/scroll.py`: how it scrolls
+
+Reads from the page how far it went, for how long and the biggest jump between two frames. One unit
+of `pointer_scroll` moves 8.8 px in Firefox and 8 px in Chromium, and the compositor makes a wheel
+notch of 15. Ten steps of 60 used to move 4752 px in 167 ms; now they move 600 px in about 0.8 s.
+
+## `lab/hud.py`: what the pill costs
+
+Moves, clicks and drags the pill on a 4K output and reads the GPU time of each process from the
+kernel. GPU milliseconds per second, `lume-dive` + `lume-comp` (2026-12-19):
+
+| | One full screen surface | A surface of its own size |
+|---|---|---|
+| Pointer over the pill | 135 + 83 | 0.3 + 4.3 |
+| Dragging it | 139 + 86 | 3.7 + 6.7 |
+| Dragging it with the settings open | 151 + 91 | 6.2 + 14.0 |
+| Listening | 268 + 84 | 4.0 + 6.1 |
+| Drawing guides | 137 + 84 | 88 + 82 |
+| Video memory, pill alone | 309 MB | 15 MB |
+
+It also fails when the pill disappears for a frame, gets doubled or stops short of the pointer.
+
+`lab/monitors.py` drags it across two monitors. A nested `lume-comp` has a single output, so it uses
+a headless sway: the installed one, or the Arch packages `sway` and `wlroots0.20` unpacked in
+`~/.cache/lume-dive-bench/sway/root`.
+
+## `aim.py`: who should aim
+
+12 targets on 4 real pages, scored against the DOM (2026-12-19):
+
+| Way of aiming | Hits | Typical error | Time |
+|---|---|---|---|
+| `gpt-realtime-2.1` answers coordinates | 0/12 | 392 px | 1.96 s |
+| `gpt-realtime-2.1` picks from the element list | 12/12 | 0 px | 0.72 s |
+| Claude Haiku (CLI) looks at the screenshot | 11/12 | 20 px | 1.02 s |
+| `gpt-6.1-terra` looks at the screenshot | 11/12 | 2 px | 2.11 s |
+
+An earlier run with 24 targets also tried a coordinate grid drawn on the image (1/24), a larger
+image (0/24) and a second zoomed look (5/24). None of them fixes a model that cannot point, so the
+realtime model never emits coordinates.

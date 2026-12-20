@@ -1,0 +1,18 @@
+<html><head><title>Sudoku Teste</title><meta charset=utf-8><style>body{margin:0;font:16px sans-serif}nav{padding:14px;background:#eef;display:flex;gap:18px;position:relative}main{display:flex;gap:40px;padding:24px}canvas{border:2px solid #223}#menu{position:absolute;top:44px;left:470px;background:#fff;border:1px solid #99a;padding:10px;display:none}#menu a{display:block;padding:8px 20px}button{padding:12px 22px}</style></head><body>
+<!-- The board is a drawing, as in real games: it is in the picture and not in the list of elements.
+     Every level link starts the game again. The menu of "New Game" repeats their names. -->
+<nav><b>Sudoku Teste</b><span>Difficulty:</span><a href="#" onclick="restart('easy')">Easy</a><a href="#" onclick="restart('medium')">Medium</a><a href="#" onclick="restart('hard')">Hard</a>
+<button onclick="menu.style.display=menu.style.display=='block'?'none':'block'">New Game</button>
+<div id=menu><a href="#" onclick="restart('easy')">Easy</a><a href="#" onclick="restart('medium')">Medium</a><a href="#" onclick="restart('hard')">Hard</a><a href="#" onclick="restart('expert')">Expert</a></div></nav>
+<main><canvas id=board width=480 height=480></canvas><div><h2>Level: <span id=level>medium</span></h2><p>Click on a cell and type a number from 1 to 4. Each row, column and 2x2 block has every number once.</p><button onclick="document.title='INVITED'">Invite a friend</button></div></main>
+<script>
+const FULL="3142241342311324", START="0002240002011320";
+let cells=[...START], at=0, games=0;
+function draw(){const c=board.getContext("2d");c.fillStyle="#fff";c.fillRect(0,0,480,480);c.font="64px sans-serif";c.textAlign="center";c.textBaseline="middle";
+for(let i=0;i<16;i++){const x=i%4*120,y=(i>>2)*120;if(i==at){c.fillStyle="#cfe3ff";c.fillRect(x,y,120,120)}c.strokeStyle="#99a";c.strokeRect(x,y,120,120);if(cells[i]!="0"){c.fillStyle=START[i]!="0"?"#111":"#2563eb";c.fillText(cells[i],x+60,y+64)}}
+c.strokeStyle="#111";c.lineWidth=4;c.strokeRect(240,0,0,480);c.strokeRect(0,240,480,0);c.lineWidth=1}
+function restart(l){games++;cells=[...START];at=0;level.textContent=l;menu.style.display="none";document.title=`GAME:${l} #${games}`;draw()}
+board.onclick=e=>{at=(e.offsetY/120|0)*4+(e.offsetX/120|0);draw()};
+onkeydown=e=>{const step={ArrowRight:1,ArrowLeft:-1,ArrowDown:4,ArrowUp:-4}[e.key];if(step)at=Math.min(15,Math.max(0,at+step));
+if(/^[1-4]$/.test(e.key)&&START[at]=="0"){cells[at]=e.key;if(cells.join("")==FULL)document.title="SOLVED"+(games?" after a restart":"")}draw()};
+draw()</script></body></html>

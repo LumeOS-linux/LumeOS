@@ -1,0 +1,8 @@
+<html><head><title>Loja Teste</title><meta charset=utf-8><style>body{margin:0;font:15px sans-serif}header{background:#ffe600;padding:14px;display:flex;gap:16px;align-items:center}input{width:420px;height:34px}a,button{margin:4px}</style></head><body>
+<header><b>Loja Teste</b><form onsubmit="send();return false"><input id=q name=q placeholder="Buscar produtos, marcas e muito mais..." value="fone antigo"><button aria-label="Buscar">🔍</button></form><a href="#conta" onclick="document.title='CLICK:conta'">Crie a sua conta</a><a href="#entre" onclick="document.title='CLICK:entre'">Entre</a><a href="#compras" onclick="document.title='CLICK:compras'">Compras</a></header>
+<div style="padding:20px"><button onclick="document.title='CLICK:nota'" style="background:#2563eb;color:#fff;padding:10px">+ Nova nota</button> <button onclick="document.title='CLICK:pasta'">Nova pasta</button><h2 id=news>Ofertas</h2><a href="#" onclick="document.title='CLICK:wrong'">Webcam Full HD R$ 199</a><br><a href="#" onclick="document.title='CLICK:wrong'">Webcams em oferta</a></div><script>
+let deaf=location.hash=="#deaf"; // the first Enter does nothing, as on pages that are still starting
+// A page that shows nothing after a click would make anyone click again.
+const pages={"CLICK:conta":"Criar a sua conta: escreva seu nome e e-mail","CLICK:nota":"Nova nota criada","CLICK:pasta":"Nova pasta criada"};
+new MutationObserver(()=>{const t=document.title;news.textContent=pages[t]||(t.startsWith("SEARCH:")?"Resultados da busca por "+t.slice(7):t)}).observe(document.querySelector("title"),{childList:true});
+function send(){if(deaf)deaf=false;else document.title="SEARCH:"+q.value}</script></body></html>
