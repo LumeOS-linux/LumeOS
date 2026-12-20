@@ -143,8 +143,11 @@ impl CursorAnim {
         mode: CursorAnimation,
         focused: bool,
     ) -> Option<RedrawRequest> {
-        let trail = self.step_trail(now, frame, mode == CursorAnimation::Full);
+        let trail = self.step_trail(now, frame, mode == CursorAnimation::Full && focused);
         let blink = self.step_blink(now, mode, focused);
+        if !focused {
+            return None;
+        }
         if trail {
             Some(RedrawRequest::NextFrame)
         } else {
@@ -371,5 +374,49 @@ mod tests {
 
         assert!(anim.key_pressed(t_off + Duration::from_millis(10)));
         assert_eq!(anim.alpha(), 1.0);
+    }
+
+    #[test]
+    fn unfocused_cancels_fade_blink_and_returns_none() {
+        let mut anim = CursorAnim::default();
+        let t0 = Instant::now();
+        anim.step(t0, sample_frame(), CursorAnimation::Full, true);
+
+        // Mid fade-out while focused: requests 16 ms fade frames.
+        let t_fade = t0 + Duration::from_millis(750);
+        assert!(anim.step(t_fade, sample_frame(), CursorAnimation::Full, true).is_some());
+        assert!(anim.alpha() < 1.0);
+
+        // Losing focus cancels scheduled frames immediately and restores opacity.
+        let t_blur = t_fade + Duration::from_millis(10);
+        assert_eq!(anim.step(t_blur, sample_frame(), CursorAnimation::Full, false), None);
+        assert_eq!(anim.alpha(), 1.0);
+    }
+
+    #[test]
+    fn unfocused_snaps_trail_and_returns_none() {
+        let mut anim = CursorAnim::default();
+        let t0 = Instant::now();
+        anim.step(t0, sample_frame(), CursorAnimation::Full, true);
+
+        // Jump cursor far across the screen while focused to start a trail.
+        let mut jumped = sample_frame();
+        jumped.rect = Some(Rectangle::new(Point::new(320.0, 240.0), Size::new(8.0, 16.0)));
+        let t1 = t0 + Duration::from_millis(16);
+        assert_eq!(
+            anim.step(t1, jumped, CursorAnimation::Full, true),
+            Some(RedrawRequest::NextFrame)
+        );
+        assert!(anim.trail().is_some());
+
+        // Losing focus mid-trail snaps the trail and schedules no further frames.
+        let mut jumped_again = sample_frame();
+        jumped_again.rect = Some(Rectangle::new(Point::new(400.0, 320.0), Size::new(8.0, 16.0)));
+        let t2 = t1 + Duration::from_millis(16);
+        assert_eq!(
+            anim.step(t2, jumped_again, CursorAnimation::Full, false),
+            None
+        );
+        assert!(anim.trail().is_none());
     }
 }
