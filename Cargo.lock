@@ -3827,6 +3827,7 @@ dependencies = [
  "cosmic-client-toolkit",
  "dnd",
  "glam",
+ "iced_accessibility",
  "lilt",
  "log",
  "mime 0.1.0",
@@ -3911,6 +3912,7 @@ dependencies = [
  "bytes",
  "cosmic-client-toolkit",
  "dnd",
+ "iced_accessibility",
  "iced_core",
  "iced_futures",
  "raw-window-handle",
@@ -3989,6 +3991,7 @@ dependencies = [
  "build_helpers",
  "cosmic-client-toolkit",
  "dnd",
+ "iced_accessibility",
  "iced_renderer",
  "iced_runtime",
  "log",
@@ -4008,6 +4011,7 @@ dependencies = [
  "cosmic-client-toolkit",
  "cursor-icon",
  "dnd",
+ "iced_accessibility",
  "iced_debug",
  "iced_futures",
  "iced_graphics",
@@ -5312,6 +5316,7 @@ dependencies = [
  "i18n-embed",
  "i18n-embed-fl",
  "iced",
+ "iced_accessibility",
  "iced_core",
  "iced_futures",
  "iced_renderer",
@@ -5533,6 +5538,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lume-a11y"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "lume-wm",
+ "serde",
+ "tokio",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "lume-bar"
 version = "0.1.0"
 dependencies = [
@@ -5638,6 +5654,20 @@ dependencies = [
  "tokio",
  "url",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "lume-hints"
+version = "0.1.0"
+dependencies = [
+ "libcosmic",
+ "lume-a11y",
+ "lume-shell-core",
+ "lume-ui",
+ "lume-wm",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
