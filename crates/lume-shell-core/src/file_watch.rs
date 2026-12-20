@@ -60,9 +60,10 @@ pub async fn watch_file(path: PathBuf, mut on_change: impl FnMut() -> bool) -> i
 /// Convenience helper: runs [`watch_file`] until `tx` is closed or an I/O error
 /// occurs (logging a warning with `tag`).
 pub async fn watch_to_channel<T>(tag: &'static str, path: PathBuf, tx: tokio::sync::mpsc::UnboundedSender<T>, mut make: impl FnMut() -> T) {
+    let send_tx = tx.clone();
     let res = tokio::select! {
         _ = tx.closed() => Ok(()),
-        r = watch_file(path.clone(), move || tx.send(make()).is_ok()) => r,
+        r = watch_file(path.clone(), move || send_tx.send(make()).is_ok()) => r,
     };
     if let Err(e) = res {
         log::warn!("{tag}: watching {}: {e}", path.display());
