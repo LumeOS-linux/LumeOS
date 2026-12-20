@@ -15,6 +15,8 @@
 //!   lume-settings --status    "shown <section>" of a running one
 
 mod color_picker;
+#[cfg(test)]
+mod harness;
 mod icons;
 mod instance;
 mod look;
@@ -133,7 +135,6 @@ enum Message {
     WindowMenu,
     SelectOpen(select::OpenRequest),
     SelectHover(Option<usize>),
-    SidebarScroll(lume_ui::shell::fast_wheel::Viewport),
     SelectPick(usize),
     SelectClose,
     Resized(window::Id, Size),
@@ -170,8 +171,6 @@ struct App {
     /// The account row: the user's name (passwd) and initials.
     account: (String, String),
     lights: lume_ui::lights::State,
-    /// Sidebar scroll viewport for top/bottom edge fade below the profile card.
-    sidebar_vp: Option<lume_ui::shell::fast_wheel::Viewport>,
 }
 
 static PAGE_SCROLL: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(|| widget::Id::new("settings-page"));
@@ -339,12 +338,6 @@ fn store_changes() -> impl iced::futures::Stream<Item = Message> {
 }
 
 impl App {
-    /// Whether the sidebar lists `section` itself (General's pages only
-    /// while a search finds them).
-    fn listed(&self, section: Section) -> bool {
-        sections::filtered(&self.query).iter().any(|(_, v)| v.iter().any(|i| i.section == section))
-    }
-
     fn animating(&self) -> bool {
         self.demo_scroll.is_some() || self.select_flush > 0
     }
@@ -570,9 +563,9 @@ impl App {
     /// A sidebar row (matches settings-lume.html `.s-nav-item`): 22 px squircle
     /// icon (translucent white plate when active), 13 px Medium/Semibold label,
     /// subtle hover plate on inactive items, accent pill with soft shadow when active.
-    fn sidebar_item(&self, info: &'static Info) -> Element<'_, Message> {
+    fn sidebar_item(&self, info: &'static Info, active_listed: bool) -> Element<'_, Message> {
         let look = self.ctx.look;
-        let active = info.section == self.section || (info.section == self.section.sidebar_row() && !self.listed(self.section));
+        let active = info.section == self.section || (info.section == self.section.sidebar_row() && !active_listed);
         let ink = if active { Color::WHITE } else { look.fg };
         let weight = if active { Weight::Semibold } else { Weight::Medium };
         let label = text::<Message>(info.label, 13.0, ink, weight).wrapping(iced::widget::text::Wrapping::None);
@@ -729,6 +722,7 @@ impl App {
         }
 
         let groups = sections::filtered(&self.query);
+        let active_listed = groups.iter().any(|(_, v)| v.iter().any(|i| i.section == self.section));
         let mut nav = widget::column::with_capacity(groups.len() * 2 + 1).spacing(2);
         if groups.is_empty() {
             nav = nav.push(
@@ -747,7 +741,7 @@ impl App {
                 );
             }
             for item in items {
-                nav = nav.push(self.sidebar_item(item));
+                nav = nav.push(self.sidebar_item(item, active_listed));
             }
         }
         // Keep the sidebar fully opaque (`alpha = 1.0`) while the window uses
@@ -755,15 +749,14 @@ impl App {
         // semi-transparent pixels over cycling swapchain garbage.
         let bg = Color { a: 1.0, ..look.sidebar_bg };
 
-        let list = lume_ui::shell::fast_wheel::fast_wheel(
+        let faded_list = widgets::edge_fade_scroll(
             widget::container(nav).padding([4.0, NAV_PAD_X, 12.0, NAV_PAD_X]).width(Length::Fill),
-        )
-        .locked(self.select_popup.is_some() || self.pages.has_modal(self.section))
-        .on_scroll(Message::SidebarScroll)
-        .height(Length::Fill);
-        let top_fade = self.sidebar_vp.map_or(0.0, |vp| vp.above(22.0));
-        let bottom_fade = self.sidebar_vp.map_or(0.0, |vp| vp.below(18.0));
-        let faded_list = lume_ui::shell::edge_fade::edge_fade_strength(list, bg, top_fade, bottom_fade, 20.0);
+            self.select_popup.is_some() || self.pages.has_modal(self.section),
+            bg,
+            22.0,
+            18.0,
+            20.0,
+        );
         col = col.push(faded_list);
 
         widget::container(col.height(Length::Fill))
@@ -963,7 +956,6 @@ impl Application for App {
             demo_scroll: None,
             account: account(),
             lights: lume_ui::lights::State::default(),
-            sidebar_vp: None,
         };
         app.set_status();
         icons::warm_named();
@@ -1275,9 +1267,6 @@ impl Application for App {
                     return iced::exit();
                 }
             },
-            Message::SidebarScroll(vp) => {
-                self.sidebar_vp = Some(vp);
-            }
             Message::Nop => {}
         }
         Task::none()
