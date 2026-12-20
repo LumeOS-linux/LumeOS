@@ -143,7 +143,10 @@ follow the pointer past the edge, as on macOS:
 2. **Daemon.** The button the desktop pressed is not pressed on the device
    yet. If Lume Connect is installed **and signed with its release
    certificate** (the SHA-256 of the certificate in its APK signature block,
-   v3.1, v3 or v2, read over adb, must match the expected one), the daemon
+   read over adb the way Android finds it, must match the expected one; the
+   block is refused unless every v2, v3 and v3.1 scheme in it has one signer
+   with that same certificate, a v2 or a v3 for the device's SDK level is
+   there, and no scheme appears twice), the daemon
    opens a one-time token on its drag bridge (TCP, 127.0.0.1 only), maps a
    device port to it with `adb reverse` and starts
    `com.lume.connect/.universal.DragActivity` with `am start` (the activity

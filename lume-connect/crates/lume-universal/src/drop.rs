@@ -780,18 +780,22 @@ pub fn apk_targets(release: Option<&str>, dev: Option<&str>) -> Vec<(&'static st
 }
 
 /// The SHA-256 (hex) of the certificate `package` is signed with on the
-/// device, read from its APK's signature block (v3.1, v3 or v2: the one
-/// Android verified at install). `None`: not installed.
+/// device, read from its APK's signature block the way Android finds it.
+/// `None`: not installed.
 pub async fn package_cert(serial: &str, package: &str) -> Result<Option<String>, String> {
     let shell = |cmd: String| async move {
-        Command::new(adb())
+        let out = Command::new(adb())
             .args(["-s", serial, "exec-out", &cmd])
             .output()
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("adb failed: {cmd}"));
+        }
+        Ok::<_, String>(out.stdout)
     };
-    let out = shell(format!("pm path {}", sh_quote(package))).await?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = shell(format!("pm path {}", sh_quote(package))).await.unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
     let Some(apk) = text
         .lines()
         .filter_map(|l| l.trim().strip_prefix("package:"))
@@ -800,52 +804,78 @@ pub async fn package_cert(serial: &str, package: &str) -> Result<Option<String>,
         return Ok(None);
     };
     let q = sh_quote(apk);
-    let tail = shell(format!("tail -c {EOCD_SEARCH} {q}")).await?.stdout;
-    let size = shell(format!("stat -c %s {q}")).await?.stdout;
-    let size: u64 = String::from_utf8_lossy(&size)
+    let sdk: u32 = String::from_utf8_lossy(&shell("getprop ro.build.version.sdk".into()).await?)
+        .trim()
+        .parse()
+        .map_err(|_| "no SDK level")?;
+    let size: u64 = String::from_utf8_lossy(&shell(format!("stat -c %s {q}")).await?)
         .trim()
         .parse()
         .map_err(|_| "no size")?;
-    let cd = central_dir_offset(&tail).ok_or("no zip end record")?;
-    if cd > size || cd < 32 {
+    let tail = shell(format!("tail -c {EOCD_SEARCH} {q}")).await?;
+    if tail.len() as u64 != size.min(EOCD_SEARCH as u64) {
+        return Err("short read of the zip end".into());
+    }
+    let cd = central_dir_offset(&tail, size).ok_or("no valid zip end record")?;
+    if cd < 32 {
         return Err("bad central directory offset".into());
     }
-    // The footer (block size, magic) sits right before the central directory.
-    let foot = shell(format!("tail -c +{} {q} | head -c 24", cd - 24 + 1)).await?.stdout;
-    let len = signing_block_len(&foot).ok_or("no APK signing block")?;
+    // The footer (block size, magic) sits right before the central directory,
+    // which starts with its own signature.
+    let foot = shell(format!("tail -c +{} {q} | head -c 28", cd - 24 + 1)).await?;
+    if foot.len() != 28 || foot[24..] != CD_SIGNATURE {
+        return Err("no central directory where the end record says".into());
+    }
+    let len = signing_block_len(&foot[..24]).ok_or("no APK signing block")?;
     let start = cd.checked_sub(len + 8).ok_or("bad signing block")?;
-    let block = shell(format!("tail -c +{} {q} | head -c {}", start + 1, len + 8))
-        .await?
-        .stdout;
-    signer_cert_sha256(&block).map(Some)
+    let block = shell(format!("tail -c +{} {q} | head -c {}", start + 1, len + 8)).await?;
+    signer_cert_sha256(&block, sdk).map(Some)
 }
 
 /// The end-of-central-directory record is in the last 64 KiB + 22 bytes.
 const EOCD_SEARCH: usize = 65_557;
+const EOCD_SIGNATURE: [u8; 4] = *b"PK\x05\x06";
+const CD_SIGNATURE: [u8; 4] = *b"PK\x01\x02";
+const SIGNING_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
 /// A signing block larger than this is not ours.
 const MAX_SIGNING_BLOCK: u64 = 1 << 20;
+/// Signature scheme ids in the signing block.
+const SCHEME_V2: u32 = 0x7109_871a;
+const SCHEME_V3: u32 = 0xf053_68c0;
+const SCHEME_V31: u32 = 0x1b93_ad61;
 
-/// Offset of the central directory, from the tail of a zip file.
-pub fn central_dir_offset(tail: &[u8]) -> Option<u64> {
-    let at = (0..tail.len().checked_sub(21)?)
+/// Offset of the central directory, from the last `tail` bytes of a zip file
+/// of `size` bytes. The end record is the one Android takes: the nearest the
+/// end whose comment ends exactly at the end of the file (a record inside a
+/// comment does not), and the central directory must end where it begins.
+pub fn central_dir_offset(tail: &[u8], size: u64) -> Option<u64> {
+    let base = size.checked_sub(tail.len() as u64)?;
+    let u16_at = |i: usize| u16::from_le_bytes([tail[i], tail[i + 1]]) as usize;
+    let u32_at = |i: usize| u32::from_le_bytes(tail[i..i + 4].try_into().unwrap()) as u64;
+    let at = (0..=tail.len().checked_sub(22)?)
         .rev()
-        .find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])?;
-    Some(u32::from_le_bytes(tail[at + 16..at + 20].try_into().ok()?) as u64)
+        .find(|&i| tail[i..i + 4] == EOCD_SIGNATURE && i + 22 + u16_at(i + 20) == tail.len())?;
+    let (cd_size, cd) = (u32_at(at + 12), u32_at(at + 16));
+    (cd + cd_size == base + at as u64).then_some(cd)
 }
 
 /// Size of the signing block (without its first 8 bytes) from its 24-byte
 /// footer.
 pub fn signing_block_len(foot: &[u8]) -> Option<u64> {
-    if foot.len() != 24 || &foot[8..] != b"APK Sig Block 42" {
+    if foot.len() != 24 || &foot[8..] != SIGNING_BLOCK_MAGIC {
         return None;
     }
     let len = u64::from_le_bytes(foot[..8].try_into().ok()?);
     (24..=MAX_SIGNING_BLOCK).contains(&len).then_some(len)
 }
 
-/// The SHA-256 of the one signer's certificate in an APK signing block,
-/// from the newest scheme present.
-pub fn signer_cert_sha256(block: &[u8]) -> Result<String, String> {
+/// The SHA-256 of the certificate an APK signing block holds, if Android
+/// (at SDK level `sdk`) can only have verified that one: every v2, v3 and
+/// v3.1 scheme present has exactly one signer, all with the same
+/// certificate; v2 is there, or v3 applies to this device (a v3.1 alone, or
+/// a v3 Android skips, would leave the check to a scheme not read here); and
+/// no scheme appears twice (Android reads the first, a map the last).
+pub fn signer_cert_sha256(block: &[u8], sdk: u32) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
         if b.len() < n {
@@ -855,41 +885,82 @@ pub fn signer_cert_sha256(block: &[u8]) -> Result<String, String> {
         *b = t;
         Ok(h)
     }
+    fn u32_of(b: &mut &[u8]) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()))
+    }
     fn u32_prefixed<'a>(b: &mut &'a [u8]) -> Result<&'a [u8], String> {
-        let n = u32::from_le_bytes(take(b, 4)?.try_into().unwrap()) as usize;
+        let n = u32_of(b)? as usize;
         take(b, n)
     }
-    if block.len() < 32 {
-        return Err("short signing block".into());
+    /// The one signer's certificate, and the SDK levels it is for (v3).
+    fn one_signer(mut v: &[u8], v3: bool) -> Result<(&[u8], u32, u32), String> {
+        let mut signers = u32_prefixed(&mut v)?;
+        let mut signer = u32_prefixed(&mut signers)?;
+        if !signers.is_empty() {
+            return Err("more than one signer".into());
+        }
+        let mut signed = u32_prefixed(&mut signer)?;
+        let _digests = u32_prefixed(&mut signed)?;
+        let mut certs = u32_prefixed(&mut signed)?;
+        let cert = u32_prefixed(&mut certs)?;
+        if cert.is_empty() {
+            return Err("no certificate".into());
+        }
+        if !v3 {
+            return Ok((cert, 0, u32::MAX));
+        }
+        let (signed_min, signed_max) = (u32_of(&mut signed)?, u32_of(&mut signed)?);
+        let (min, max) = (u32_of(&mut signer)?, u32_of(&mut signer)?);
+        if (min, max) != (signed_min, signed_max) {
+            return Err("signer SDK range not the signed one".into());
+        }
+        Ok((cert, min, max))
+    }
+
+    if sdk < 24 {
+        return Err("Android too old for v2 signatures".into());
     }
     // size (8) | pairs | size (8) | magic (16)
+    if block.len() < 32 || block[block.len() - 16..] != *SIGNING_BLOCK_MAGIC {
+        return Err("not a signing block".into());
+    }
+    let head = u64::from_le_bytes(block[..8].try_into().unwrap());
+    let foot = u64::from_le_bytes(block[block.len() - 24..block.len() - 16].try_into().unwrap());
+    if head != foot || usize::try_from(head).ok().and_then(|h| h.checked_add(8)) != Some(block.len()) {
+        return Err("signing block size does not match".into());
+    }
     let mut pairs = &block[8..block.len() - 24];
+    let mut seen = HashSet::new();
     let mut schemes = HashMap::new();
     while !pairs.is_empty() {
         let n = u64::from_le_bytes(take(&mut pairs, 8)?.try_into().unwrap());
         let n = usize::try_from(n).map_err(|_| "bad pair")?;
         let mut pair = take(&mut pairs, n)?;
-        let id = u32::from_le_bytes(take(&mut pair, 4)?.try_into().unwrap());
-        schemes.insert(id, pair);
+        let id = u32_of(&mut pair)?;
+        if !seen.insert(id) {
+            return Err("a scheme appears twice".into());
+        }
+        if [SCHEME_V2, SCHEME_V3, SCHEME_V31].contains(&id) {
+            schemes.insert(id, pair);
+        }
     }
-    // v3.1, v3, v2.
-    let value = [0x1b93_ad61u32, 0xf053_68c0, 0x7109_871a]
-        .iter()
-        .find_map(|id| schemes.get(id).copied())
-        .ok_or("no v2/v3 signature")?;
-    let mut v = value;
-    let mut signers = u32_prefixed(&mut v)?;
-    let mut signer = u32_prefixed(&mut signers)?;
-    if !signers.is_empty() {
-        return Err("more than one signer".into());
+    let mut cert: Option<&[u8]> = None;
+    let mut v3_applies = false;
+    for id in [SCHEME_V2, SCHEME_V3, SCHEME_V31] {
+        let Some(value) = schemes.get(&id) else { continue };
+        let (c, min, max) = one_signer(value, id != SCHEME_V2)?;
+        if cert.is_some_and(|other| other != c) {
+            return Err("schemes signed with different certificates".into());
+        }
+        cert = Some(c);
+        if id == SCHEME_V3 {
+            v3_applies = sdk >= 28 && (min..=max).contains(&sdk);
+        }
     }
-    let mut signed = u32_prefixed(&mut signer)?;
-    let _digests = u32_prefixed(&mut signed)?;
-    let mut certs = u32_prefixed(&mut signed)?;
-    let cert = u32_prefixed(&mut certs)?;
-    if cert.is_empty() {
-        return Err("no certificate".into());
+    if !schemes.contains_key(&SCHEME_V2) && !v3_applies {
+        return Err("no v2 or v3 signature this device checks".into());
     }
+    let cert = cert.ok_or("no v2/v3 signature")?;
     Ok(Sha256::digest(cert).iter().map(|x| format!("{x:02x}")).collect())
 }
 
@@ -1008,58 +1079,176 @@ mod tests {
         assert!(apk_targets(Some("1"), Some("yes")).is_empty(), "not a SHA-256");
     }
 
+    fn pre(b: &[u8]) -> Vec<u8> {
+        let mut v = (b.len() as u32).to_le_bytes().to_vec();
+        v.extend_from_slice(b);
+        v
+    }
+
+    /// A scheme value with `signers` signers of `cert`; v3 ones (with an SDK
+    /// range) when `sdk` is given.
+    fn scheme(cert: &[u8], signers: usize, sdk: Option<(u32, u32)>) -> Vec<u8> {
+        let range = |(a, b): (u32, u32)| [a.to_le_bytes(), b.to_le_bytes()].concat();
+        let mut signed = [pre(&pre(b"digest")), pre(&pre(cert))].concat();
+        let mut signer = Vec::new();
+        if let Some(r) = sdk {
+            signed.extend(range(r));
+            signed.extend(pre(b""));
+            signer = [pre(&signed), range(r), pre(b"sigs"), pre(b"key")].concat();
+        } else {
+            signed.extend(pre(b""));
+            signer.extend([pre(&signed), pre(b"sigs"), pre(b"key")].concat());
+        }
+        pre(&vec![pre(&signer); signers].concat())
+    }
+
+    fn pair(id: u32, v: Vec<u8>) -> Vec<u8> {
+        let mut p = ((v.len() + 4) as u64).to_le_bytes().to_vec();
+        p.extend_from_slice(&id.to_le_bytes());
+        p.extend_from_slice(&v);
+        p
+    }
+
+    fn block_of(pairs: Vec<u8>) -> Vec<u8> {
+        let len = (pairs.len() + 24) as u64;
+        [len.to_le_bytes().to_vec(), pairs, len.to_le_bytes().to_vec(), b"APK Sig Block 42".to_vec()].concat()
+    }
+
+    fn sha(b: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// An end record pointing at a central directory of `cd_len` bytes at
+    /// `cd_at`, with `comment`.
+    fn eocd(cd_at: u32, cd_len: u32, comment: &[u8]) -> Vec<u8> {
+        let mut e = vec![0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0];
+        e.extend_from_slice(&cd_len.to_le_bytes());
+        e.extend_from_slice(&cd_at.to_le_bytes());
+        e.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        e.extend_from_slice(comment);
+        e
+    }
+
+    const SDK: u32 = 34;
+
     /// A zip with an APK signing block built by hand: the certificate of its
-    /// one signer is found, from the newest scheme present.
+    /// one signer is found.
     #[test]
     fn the_signing_certificate_is_read_from_the_apk() {
-        fn pre(b: &[u8]) -> Vec<u8> {
-            let mut v = (b.len() as u32).to_le_bytes().to_vec();
-            v.extend_from_slice(b);
-            v
-        }
-        let scheme = |cert: &[u8], signers: usize| {
-            let signed = [pre(&pre(b"digest")), pre(&pre(cert))].concat();
-            let signer = [pre(&signed), pre(b"sigs"), pre(b"key")].concat();
-            pre(&vec![pre(&signer); signers].concat())
-        };
-        let pair = |id: u32, v: Vec<u8>| {
-            let mut p = ((v.len() + 4) as u64).to_le_bytes().to_vec();
-            p.extend_from_slice(&id.to_le_bytes());
-            p.extend_from_slice(&v);
-            p
-        };
-        let block_of = |pairs: Vec<u8>| {
-            let len = (pairs.len() + 24) as u64;
-            [len.to_le_bytes().to_vec(), pairs, len.to_le_bytes().to_vec(), b"APK Sig Block 42".to_vec()].concat()
-        };
-        let sha = |b: &[u8]| {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect::<String>()
-        };
-        let block = block_of([pair(0x7109_871a, scheme(b"old", 1)), pair(0xf053_68c0, scheme(b"new", 1))].concat());
-        assert_eq!(signer_cert_sha256(&block).unwrap(), sha(b"new"), "v3 wins over v2");
-        let v2 = block_of(pair(0x7109_871a, scheme(b"only", 1)));
-        assert_eq!(signer_cert_sha256(&v2).unwrap(), sha(b"only"));
-        assert!(signer_cert_sha256(&block_of(pair(0x7109_871a, scheme(b"x", 2)))).is_err(), "two signers");
-        assert!(signer_cert_sha256(&block_of(pair(0x42, scheme(b"x", 1)))).is_err(), "v1 only");
-        assert!(signer_cert_sha256(&block[..block.len() - 30]).is_err());
+        let any = Some((24, u32::MAX));
+        let both = block_of([pair(SCHEME_V2, scheme(b"lume", 1, None)), pair(SCHEME_V3, scheme(b"lume", 1, any))].concat());
+        assert_eq!(signer_cert_sha256(&both, SDK).unwrap(), sha(b"lume"));
+        let v2 = block_of(pair(SCHEME_V2, scheme(b"only", 1, None)));
+        assert_eq!(signer_cert_sha256(&v2, SDK).unwrap(), sha(b"only"));
+        let v3 = block_of(pair(SCHEME_V3, scheme(b"v3", 1, any)));
+        assert_eq!(signer_cert_sha256(&v3, SDK).unwrap(), sha(b"v3"));
+        // An unknown pair (padding, other data) is left alone.
+        let padded = block_of([pair(0x4242_4242, vec![0; 8]), pair(SCHEME_V2, scheme(b"only", 1, None))].concat());
+        assert_eq!(signer_cert_sha256(&padded, SDK).unwrap(), sha(b"only"));
+        assert!(signer_cert_sha256(&block_of(pair(SCHEME_V2, scheme(b"x", 2, None))), SDK).is_err(), "two signers");
+        assert!(signer_cert_sha256(&block_of(pair(0x42, scheme(b"x", 1, None))), SDK).is_err(), "v1 only");
+        assert!(signer_cert_sha256(&v2, 23).is_err(), "Android without v2");
+        assert!(signer_cert_sha256(&v2[..v2.len() - 30], SDK).is_err());
 
         // Placed in a zip: the footer and the end record lead to it.
         let entries = b"PK\x03\x04 some entries".to_vec();
         let cd = b"PK\x01\x02 central".to_vec();
         let cd_at = (entries.len() + v2.len()) as u32;
-        let mut eocd = vec![0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0];
-        eocd.extend_from_slice(&(cd.len() as u32).to_le_bytes());
-        eocd.extend_from_slice(&cd_at.to_le_bytes());
-        eocd.extend_from_slice(&[0, 0]);
-        let zip = [entries, v2.clone(), cd, eocd].concat();
-        let cd_off = central_dir_offset(&zip).unwrap();
+        let zip = [entries, v2.clone(), cd.clone(), eocd(cd_at, cd.len() as u32, b"")].concat();
+        let cd_off = central_dir_offset(&zip, zip.len() as u64).unwrap();
         assert_eq!(cd_off, cd_at as u64);
         let foot = &zip[cd_off as usize - 24..cd_off as usize];
         let len = signing_block_len(foot).unwrap();
         let start = cd_off - len - 8;
         assert_eq!(&zip[start as usize..cd_off as usize], &v2[..]);
         assert!(signing_block_len(&[0u8; 24]).is_none());
+        // Only the end of a larger file: offsets still from its start.
+        let tail = &zip[10..];
+        assert_eq!(central_dir_offset(tail, zip.len() as u64), Some(cd_at as u64));
+    }
+
+    /// B1, vector 1: an end record hidden in the zip comment, pointing at a
+    /// signing block of someone else's certificate, is not the one taken.
+    #[test]
+    fn an_end_record_in_the_comment_is_not_taken() {
+        let real = block_of(pair(SCHEME_V2, scheme(b"attacker", 1, None)));
+        let fake = block_of(pair(SCHEME_V2, scheme(b"lume", 1, None)));
+        let entries = [b"PK\x03\x04 data ".to_vec(), fake.clone(), b"PK\x01\x02 fake cd".to_vec()].concat();
+        let fake_cd_at = (b"PK\x03\x04 data ".len() + fake.len()) as u32;
+        let cd = b"PK\x01\x02 central".to_vec();
+        let cd_at = (entries.len() + real.len()) as u32;
+        // The fake record claims a comment that does not end at the end of the file.
+        let comment = eocd(fake_cd_at, 9, b"")[..20].iter().copied().chain([5, 0]).collect::<Vec<u8>>();
+        let zip = [entries, real, cd.clone(), eocd(cd_at, cd.len() as u32, &comment)].concat();
+        assert_eq!(central_dir_offset(&zip, zip.len() as u64), Some(cd_at as u64));
+        let foot = &zip[cd_at as usize - 24..cd_at as usize];
+        let len = signing_block_len(foot).unwrap();
+        let block = &zip[(cd_at as u64 - len - 8) as usize..cd_at as usize];
+        assert_eq!(signer_cert_sha256(block, SDK).unwrap(), sha(b"attacker"));
+
+        // An end record whose central directory does not end where it
+        // begins is no end record at all.
+        let zip = [b"PK\x03\x04 x".to_vec(), cd.clone(), eocd(3, cd.len() as u32, b"")].concat();
+        assert_eq!(central_dir_offset(&zip, zip.len() as u64), None);
+        // A comment running past the end: none either.
+        let mut cut = [b"PK\x03\x04 x".to_vec(), cd.clone(), eocd(10, cd.len() as u32, b"abc")].concat();
+        cut.truncate(cut.len() - 1);
+        assert_eq!(central_dir_offset(&cut, cut.len() as u64), None);
+    }
+
+    /// B1, vector 2: a scheme twice (Android reads the first) is refused.
+    #[test]
+    fn a_scheme_twice_is_refused() {
+        let twice = block_of([pair(SCHEME_V2, scheme(b"attacker", 1, None)), pair(SCHEME_V2, scheme(b"lume", 1, None))].concat());
+        assert!(signer_cert_sha256(&twice, SDK).is_err());
+        let any = Some((24, u32::MAX));
+        let v3_twice = block_of(
+            [pair(SCHEME_V2, scheme(b"lume", 1, None)), pair(SCHEME_V3, scheme(b"attacker", 1, any)), pair(SCHEME_V3, scheme(b"lume", 1, any))].concat(),
+        );
+        assert!(signer_cert_sha256(&v3_twice, SDK).is_err());
+    }
+
+    /// B1, vector 3: every scheme present must name the same certificate, and
+    /// one Android checks must be there.
+    #[test]
+    fn every_scheme_names_the_same_certificate() {
+        let any = Some((24, u32::MAX));
+        // v3.1 alone: Android 12 ignores it.
+        let v31 = block_of(pair(SCHEME_V31, scheme(b"lume", 1, Some((33, u32::MAX)))));
+        assert!(signer_cert_sha256(&v31, SDK).is_err());
+        // v3.1 of one certificate over a v2 of another.
+        let split = block_of([pair(SCHEME_V2, scheme(b"attacker", 1, None)), pair(SCHEME_V31, scheme(b"lume", 1, any))].concat());
+        assert!(signer_cert_sha256(&split, SDK).is_err());
+        let split = block_of([pair(SCHEME_V2, scheme(b"lume", 1, None)), pair(SCHEME_V3, scheme(b"attacker", 1, any))].concat());
+        assert!(signer_cert_sha256(&split, SDK).is_err());
+        // A v3 for other SDK levels alone: Android would skip it.
+        let other = block_of(pair(SCHEME_V3, scheme(b"lume", 1, Some((40, u32::MAX)))));
+        assert!(signer_cert_sha256(&other, SDK).is_err());
+        assert!(signer_cert_sha256(&block_of(pair(SCHEME_V3, scheme(b"lume", 1, any))), 27).is_err(), "no v3 before 28");
+        // The same with a v2 of the same certificate: fine.
+        let ok = block_of([pair(SCHEME_V2, scheme(b"lume", 1, None)), pair(SCHEME_V3, scheme(b"lume", 1, Some((40, u32::MAX))))].concat());
+        assert_eq!(signer_cert_sha256(&ok, SDK).unwrap(), sha(b"lume"));
+        let all = block_of(
+            [pair(SCHEME_V2, scheme(b"lume", 1, None)), pair(SCHEME_V3, scheme(b"lume", 1, any)), pair(SCHEME_V31, scheme(b"lume", 1, any))].concat(),
+        );
+        assert_eq!(signer_cert_sha256(&all, SDK).unwrap(), sha(b"lume"));
+    }
+
+    /// The block's sizes and magic agree with each other.
+    #[test]
+    fn a_signing_block_is_whole() {
+        let good = block_of(pair(SCHEME_V2, scheme(b"lume", 1, None)));
+        let mut head = good.clone();
+        head[0] ^= 1;
+        assert!(signer_cert_sha256(&head, SDK).is_err(), "header size");
+        let mut magic = good.clone();
+        let n = magic.len();
+        magic[n - 1] = b'3';
+        assert!(signer_cert_sha256(&magic, SDK).is_err(), "magic");
+        let mut longer = good.clone();
+        longer.insert(8, 0);
+        assert!(signer_cert_sha256(&longer, SDK).is_err(), "length");
     }
 
     #[test]
