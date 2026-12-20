@@ -138,6 +138,12 @@ impl Meta {
     pub fn title_or_name(&self) -> Option<String> {
         self.title.clone().or_else(|| self.name.clone())
     }
+
+    /// The window's title, in the header and for the compositor: the tag's
+    /// title, else the file's name, else the app's.
+    pub fn window_title(&self) -> String {
+        self.title_or_name().unwrap_or_else(|| "Player".into())
+    }
 }
 
 /// The view for an audio file. `player` is the (zero-size) VideoPlayer
@@ -581,6 +587,16 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn window_title_is_the_tag_then_the_name_then_the_app() {
+        let mut meta = Meta::default();
+        assert_eq!(meta.window_title(), "Player");
+        meta.name = Some("clip".into());
+        assert_eq!(meta.window_title(), "clip");
+        meta.title = Some("Song".into());
+        assert_eq!(meta.window_title(), "Song");
+    }
 
     fn cover_files(dir: &Path) -> Vec<PathBuf> {
         std::fs::read_dir(dir)

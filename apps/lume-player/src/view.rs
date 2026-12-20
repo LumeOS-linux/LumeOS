@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The window: the video under its controls (they float over the bottom and
-//! hide with the pointer), or the music view. No header of our own: the
-//! compositor's title bar (hyprbars) shows the title and has the window
-//! controls.
+//! The window: a header with the window's frame (the compositor leaves
+//! `org.lumeos.*` windows to the app: the lights, the title, the window
+//! menu's `⌄`), and under it the video under its controls (they float over
+//! the bottom and hide with the pointer), or the music view. Full screen
+//! shows no header.
 //!
 //! Every pane paints an opaque fill: libcosmic's window is transparent, and
 //! the window's transparency is Hyprland's opacity rule, never ours.
@@ -86,7 +87,40 @@ pub fn view(app: &App) -> Element<'_, Message> {
         None => empty(app),
     };
 
-    widget::container(body).width(Length::Fill).height(Length::Fill).class(fill(window_bg)).into()
+    let mut page = widget::column::with_capacity(2);
+    if let Some(header) = header(app) {
+        page = page.push(header);
+    }
+    widget::container(page.push(body)).width(Length::Fill).height(Length::Fill).class(fill(window_bg)).into()
+}
+
+/// Room at the header's right end so the title sits in the window's middle:
+/// the lights' side is this much wider than the `⌄`'s.
+const TITLE_BALANCE: f32 =
+    lume_ui::framed::LEFT + lume_ui::framed::LIGHTS_SLOT - lume_ui::framed::WINDOW_MENU_W - lume_ui::framed::END;
+
+/// The header: the lights, the title and the window menu's `⌄`; none in
+/// full screen.
+fn header(app: &App) -> Option<Element<'_, Message>> {
+    if app.fullscreen {
+        return None;
+    }
+    let dark = app.look.dark;
+    let title = widget::container(
+        lume_ui::text::emphasized(app.meta.window_title(), lume_ui::text::Style::Title3)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .clip(true);
+    Some(lume_ui::header_bar_framed(
+        lume_ui::lights::view(app.lights, dark, Message::Lights),
+        widget::Space::new().width(0.0).into(),
+        title.into(),
+        widget::Space::new().width(TITLE_BALANCE).into(),
+        lume_ui::lights::window_menu_button(dark, Message::WindowMenu),
+        Message::Drag,
+    ))
 }
 
 /// Nothing open (or it failed): a hint, and the error if any.
@@ -354,4 +388,20 @@ fn menu_item_owned<'a>(label: String, accel: String, on_press: Message) -> Eleme
         .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_POPOVER - 6.0))
         .on_press(on_press)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TITLE_BALANCE;
+    use lume_ui::framed;
+    use lume_ui::tokens::header::SPACING;
+
+    #[test]
+    fn title_sits_in_the_window_middle() {
+        // Left of the title: the lights' side, an empty start and two gaps.
+        let left = framed::LEFT + framed::LIGHTS_SLOT + SPACING + 0.0 + SPACING;
+        // Right of it: the balance, the `⌄` and its end, and two gaps.
+        let right = SPACING + TITLE_BALANCE + SPACING + framed::WINDOW_MENU_W + framed::END;
+        assert_eq!(left, right);
+    }
 }
