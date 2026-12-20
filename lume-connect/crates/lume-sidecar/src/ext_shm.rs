@@ -438,4 +438,86 @@ mod tests {
         assert_eq!(slot.push(dummy_frame(3)), Err(()));
         assert!(slot.take_timeout(Duration::from_millis(5)).is_err());
     }
+
+    #[test]
+    fn latest_frame_slot_wakes_blocked_consumer_on_push() {
+        let slot = LatestFrameSlot::new();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let slot_c = slot.clone();
+        let bar_c = barrier.clone();
+
+        let consumer = std::thread::spawn(move || {
+            bar_c.wait();
+            let res = slot_c.take_timeout(Duration::from_secs(1));
+            (res, Instant::now())
+        });
+
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(15));
+        let pushed_at = Instant::now();
+        assert_eq!(slot.push(dummy_frame(42)), Ok(false));
+
+        let (res, woke_at) = consumer.join().unwrap();
+        let frame = res.unwrap().unwrap();
+        assert_eq!(frame.pts_us, 42);
+        assert!(
+            woke_at.saturating_duration_since(pushed_at) < Duration::from_millis(100),
+            "consumer took too long after push: {:?}",
+            woke_at.saturating_duration_since(pushed_at)
+        );
+    }
+
+    #[test]
+    fn latest_frame_slot_wakes_blocked_consumer_on_close() {
+        let slot = LatestFrameSlot::new();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let slot_c = slot.clone();
+        let bar_c = barrier.clone();
+
+        let consumer = std::thread::spawn(move || {
+            bar_c.wait();
+            let res = slot_c.take_timeout(Duration::from_secs(1));
+            (res, Instant::now())
+        });
+
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(15));
+        let closed_at = Instant::now();
+        slot.close();
+
+        let (res, woke_at) = consumer.join().unwrap();
+        assert!(res.is_err());
+        assert!(
+            woke_at.saturating_duration_since(closed_at) < Duration::from_millis(100),
+            "consumer took too long after close: {:?}",
+            woke_at.saturating_duration_since(closed_at)
+        );
+    }
+
+    #[test]
+    fn latest_frame_slot_wakes_blocked_consumer_on_wake() {
+        let slot = LatestFrameSlot::new();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let slot_c = slot.clone();
+        let bar_c = barrier.clone();
+
+        let consumer = std::thread::spawn(move || {
+            bar_c.wait();
+            let res = slot_c.take_timeout(Duration::from_secs(1));
+            (res, Instant::now())
+        });
+
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(15));
+        let woken_at = Instant::now();
+        slot.wake();
+
+        let (res, done_at) = consumer.join().unwrap();
+        assert!(res.unwrap().is_none());
+        assert!(
+            done_at.saturating_duration_since(woken_at) < Duration::from_millis(100),
+            "consumer took too long after wake: {:?}",
+            done_at.saturating_duration_since(woken_at)
+        );
+    }
 }

@@ -688,6 +688,21 @@ fn configure_encoder(enc: &gst::Element, name: &str, bitrate_kbps: u32, fps: u32
     }
 }
 
+/// Extracts an encoded buffer's PTS in microseconds in running-time space.
+///
+/// `GstVideoEncoder`-based encoders (notably `x264enc`) shift output buffer PTS by a large
+/// `min_pts` offset (e.g. +1000 h) while shifting `segment.start` by the same amount.
+/// Converting via `segment.to_running_time` strips that offset cleanly even if upstream
+/// drops frames, without needing a fragile FIFO rewrite.
+fn sample_pts_us(sample: &gst::Sample, buffer: &gst::BufferRef) -> u64 {
+    let raw_pts = buffer.pts();
+    let running = sample
+        .segment()
+        .and_then(|seg| seg.downcast_ref::<gst::ClockTime>())
+        .and_then(|seg| seg.to_running_time(raw_pts));
+    running.or(raw_pts).map(|t| t.useconds()).unwrap_or(0)
+}
+
 pub fn pull_unit_from_sink(
     appsink: &gst_app::AppSink,
     timeout: std::time::Duration,
@@ -696,7 +711,7 @@ pub fn pull_unit_from_sink(
     let sample = appsink.try_pull_sample(gst_timeout)?;
     let buffer = sample.buffer()?;
     let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
-    let pts_us = buffer.pts().map(|t| t.useconds()).unwrap_or(0);
+    let pts_us = sample_pts_us(&sample, buffer);
     let map = buffer.map_readable().ok()?;
     Some(EncodedUnit {
         pts_us,
@@ -808,5 +823,42 @@ mod tests {
         assert!(gate.take_if_ready(t0 + KEYFRAME_MIN_INTERVAL));
         assert_eq!(gate.request_count(), 3);
         assert_eq!(gate.forced_count(), 2);
+    }
+
+    #[test]
+    fn sample_pts_us_strips_segment_running_time_offset() {
+        ensure_gst_init().unwrap();
+
+        // Simulate x264enc shifting both segment.start and buffer PTS by +1000 hours.
+        let offset = gst::ClockTime::from_seconds(3_600_000);
+        let orig_us = 123_456u64;
+        let mut seg = gst::FormattedSegment::<gst::ClockTime>::new();
+        seg.set_start(offset);
+        let mut buf = gst::Buffer::new();
+        buf.get_mut()
+            .unwrap()
+            .set_pts(offset + gst::ClockTime::from_useconds(orig_us));
+        let sample = gst::Sample::builder().buffer(&buf).segment(&seg).build();
+        assert_eq!(sample_pts_us(&sample, sample.buffer().unwrap()), orig_us);
+
+        // Unshifted time segment preserves PTS directly.
+        let zero_seg = gst::FormattedSegment::<gst::ClockTime>::new();
+        let mut buf2 = gst::Buffer::new();
+        buf2.get_mut()
+            .unwrap()
+            .set_pts(gst::ClockTime::from_useconds(55_000));
+        let sample2 = gst::Sample::builder()
+            .buffer(&buf2)
+            .segment(&zero_seg)
+            .build();
+        assert_eq!(sample_pts_us(&sample2, sample2.buffer().unwrap()), 55_000);
+
+        // Missing segment falls back to raw buffer PTS.
+        let mut buf3 = gst::Buffer::new();
+        buf3.get_mut()
+            .unwrap()
+            .set_pts(gst::ClockTime::from_useconds(77_000));
+        let sample3 = gst::Sample::builder().buffer(&buf3).build();
+        assert_eq!(sample_pts_us(&sample3, sample3.buffer().unwrap()), 77_000);
     }
 }

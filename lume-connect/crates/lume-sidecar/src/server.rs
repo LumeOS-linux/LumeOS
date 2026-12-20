@@ -844,6 +844,18 @@ async fn next_comp_event(
     }
 }
 
+/// Matches an encoded unit's running-time PTS against the queue of pushed frames,
+/// discarding entries for any frames dropped earlier in the pipeline (e.g. leaky
+/// `appsrc`) while keeping subsequent frames aligned. Leaves the queue untouched if
+/// `unit_pts_us` is not present.
+fn match_pushed_pts(queue: &mut VecDeque<(u64, Instant)>, unit_pts_us: u64) -> Option<Instant> {
+    let pos = queue.iter().position(|(pts, _)| *pts == unit_pts_us)?;
+    for _ in 0..pos {
+        queue.pop_front();
+    }
+    queue.pop_front().map(|(_, pushed_at)| pushed_at)
+}
+
 /// Computes a strictly monotonic microsecond PTS for either a newly captured frame
 /// or an idle IDR replay of the last frame.
 fn next_monotonic_pts_us(
@@ -1012,6 +1024,7 @@ fn encode_worker(
                         .name("sidecar-enc-pull".into())
                         .spawn(move || {
                             let mut total_aus = 0u64;
+                            let mut pts_misses = 0u64;
                             let mut win_aus = 0u64;
                             let mut win_enc_sum_ms = 0.0f64;
                             let mut win_enc_max_ms = 0.0f64;
@@ -1019,29 +1032,19 @@ fn encode_worker(
                             while !pflag_bg.load(Ordering::Relaxed)
                                 && !stop_bg.load(Ordering::Relaxed)
                             {
-                                let Some(mut unit) =
+                                let Some(unit) =
                                     pull_unit_from_sink(&sink, Duration::from_millis(100))
                                 else {
                                     continue;
                                 };
                                 let enc_ms = {
                                     let mut q = times_bg.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(pos) = q.iter().position(|(pts, _)| *pts == unit.pts_us) {
-                                        for _ in 0..pos {
-                                            q.pop_front();
-                                        }
-                                        q.pop_front().map(|(_, t)| t.elapsed().as_secs_f64() * 1000.0)
-                                    } else if software_pref.is_some() {
-                                        // x264enc shifts output PTS by +1000h internally even with
-                                        // bframes=0; in zero-latency FIFO mode, restore original PTS.
-                                        q.pop_front().map(|(orig_pts, t)| {
-                                            unit.pts_us = orig_pts;
-                                            t.elapsed().as_secs_f64() * 1000.0
-                                        })
-                                    } else {
-                                        None
-                                    }
+                                    match_pushed_pts(&mut q, unit.pts_us)
+                                        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
                                 };
+                                if enc_ms.is_none() {
+                                    pts_misses += 1;
+                                }
                                 total_aus += 1;
                                 if total_aus == 1 {
                                     info!(
@@ -1063,6 +1066,7 @@ fn encode_worker(
                                             encoder = %enc_name,
                                             aus = win_aus,
                                             total_aus,
+                                            pts_misses,
                                             enc_avg_ms = format!("{:.2}", win_enc_sum_ms / win_aus as f64),
                                             enc_max_ms = format!("{:.2}", win_enc_max_ms),
                                             "encoder stats"
@@ -1078,7 +1082,7 @@ fn encode_worker(
                                     break;
                                 }
                             }
-                            info!(encoder = %enc_name, total_aus, "encoder puller ended");
+                            info!(encoder = %enc_name, total_aus, pts_misses, "encoder puller ended");
                         })
                         .ok();
                     pull_stop = Some(pflag);
@@ -1221,5 +1225,30 @@ mod tests {
         // Normal incoming frame ahead of previous PTS keeps its own timestamp.
         let p4 = next_monotonic_pts_us(Some((p3, t1)), Some(800_000), t1);
         assert_eq!(p4, 800_000);
+    }
+
+    #[test]
+    fn match_pushed_pts_handles_drops_and_unknown_pts() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1);
+        let t2 = t0 + Duration::from_millis(2);
+        let t3 = t0 + Duration::from_millis(3);
+        let t4 = t0 + Duration::from_millis(4);
+        let mut q = VecDeque::from([(100, t1), (200, t2), (300, t3), (400, t4)]);
+
+        assert_eq!(match_pushed_pts(&mut q, 100), Some(t1));
+        assert_eq!(q.len(), 3);
+
+        // Simulate frame 200 dropped inside leaky appsrc: matching 300 discards 200 and aligns.
+        assert_eq!(match_pushed_pts(&mut q, 300), Some(t3));
+        assert_eq!(q.len(), 1);
+
+        // Unknown PTS leaves remaining queue entries intact.
+        assert_eq!(match_pushed_pts(&mut q, 999), None);
+        assert_eq!(q.len(), 1);
+
+        assert_eq!(match_pushed_pts(&mut q, 400), Some(t4));
+        assert!(q.is_empty());
+        assert_eq!(match_pushed_pts(&mut q, 500), None);
     }
 }
