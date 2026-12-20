@@ -79,14 +79,17 @@ fn main() -> cosmic::iced::Result {
     };
 
     let lume_prefs = TermPrefs::load();
-    let settings = Settings::default()
-        .theme(config.app_theme.theme())
+    let lume_settings = StartupLumeSettings::load();
+    let mut settings = Settings::default()
         // Keep opaque while blur & transparency are locked OFF so winit emits a
         // full-window wl_surface opaque_region and Hyprland can occlusion-cull.
         .transparent(false)
         .size_limits(Limits::NONE.min_width(420.0).min_height(220.0));
+    if config.app_theme != AppTheme::System {
+        settings = settings.theme(config.app_theme.theme());
+    }
     // Text the size of GNOME's, interface at its own size.
-    let settings = lume_ui::settings(settings);
+    let settings = apply_lume_settings(settings, lume_settings.text_scale);
     let flags = Flags {
         config,
         config_handler,
@@ -97,6 +100,7 @@ fn main() -> cosmic::iced::Result {
             ..Default::default()
         },
         lume_prefs,
+        lume_settings,
     };
     cosmic::app::run::<App>(settings, flags)
 }
@@ -189,21 +193,120 @@ fn term_font(name: &str) -> iced::Font {
     iced::Font::with_name(name)
 }
 
-/// The cursor's animations: kitty's trail and a fading blink, or with the
-/// shell's animations off (settings.json `shell_animations`) a plain blink.
-/// Read once, at start.
-fn cursor_animation() -> CursorAnimation {
-    let path = format!("{}/.config/lumeos/settings.json", std::env::var("HOME").unwrap_or_default());
-    let animations = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|settings| settings.get("shell_animations")?.as_bool())
-        .unwrap_or(true);
-    if animations { CursorAnimation::Full } else { CursorAnimation::Blink }
+/// Startup values read once from `~/.config/lumeos/settings.json` so
+/// `lume-term` avoids re-opening and re-parsing the file multiple times before
+/// the first window appears.
+#[derive(Clone, Debug, PartialEq)]
+struct StartupLumeSettings {
+    text_scale: Option<f32>,
+    accent: Option<Color>,
+    shell_opacity: f32,
+    blur_enabled: bool,
+    shell_animations: bool,
+}
+
+impl Default for StartupLumeSettings {
+    fn default() -> Self {
+        Self {
+            text_scale: None,
+            accent: None,
+            shell_opacity: 1.0,
+            blur_enabled: false,
+            shell_animations: true,
+        }
+    }
+}
+
+impl StartupLumeSettings {
+    fn path() -> PathBuf {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+            .join("lumeos/settings.json")
+    }
+
+    fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .map(|raw| Self::parse(&raw))
+            .unwrap_or_default()
+    }
+
+    fn parse(raw: &str) -> Self {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Self::default();
+        };
+        let text_scale = val
+            .get("ui_font_size")
+            .and_then(|v| v.as_f64())
+            .filter(|px| px.is_finite())
+            .map(|px| (px.clamp(10.5, 18.0) as f32) / 13.0);
+        let accent = val.get("accent").and_then(|v| v.as_str()).and_then(parse_hex_color);
+        let shell_opacity =
+            val.get("shell_opacity").and_then(|v| v.as_f64()).map_or(1.0, |o| o.clamp(0.5, 1.0) as f32);
+        let blur_enabled = val.get("blur_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let shell_animations = val.get("shell_animations").and_then(|v| v.as_bool()).unwrap_or(true);
+        Self { text_scale, accent, shell_opacity, blur_enabled, shell_animations }
+    }
+
+    fn cursor_animation(&self) -> CursorAnimation {
+        if self.shell_animations { CursorAnimation::Full } else { CursorAnimation::Blink }
+    }
+
+    fn initial_palette(&self, dark: bool, fallback_accent: Color) -> lume_ui::palette::Palette {
+        let accent = self.accent.unwrap_or(fallback_accent);
+        lume_ui::palette::Palette::new_with_blur(dark, accent, self.shell_opacity, self.blur_enabled)
+    }
+}
+
+fn parse_hex_color(s: &str) -> Option<Color> {
+    let h = s.trim().strip_prefix('#')?;
+    if !h.is_ascii() {
+        return None;
+    }
+    let v = |i: usize, n: usize| u8::from_str_radix(h.get(i..i + n)?, 16).ok();
+    match h.len() {
+        6 => Some(Color::from_rgb8(v(0, 2)?, v(2, 2)?, v(4, 2)?)),
+        3 => Some(Color::from_rgb8(v(0, 1)? * 17, v(1, 1)? * 17, v(2, 1)? * 17)),
+        _ => None,
+    }
+}
+
+/// Same text-scale setup as `lume_ui::settings()`, reusing the `ui_font_size`
+/// already parsed by [`StartupLumeSettings::load`] instead of re-reading
+/// `settings.json`.
+fn apply_lume_settings(settings: Settings, saved_scale: Option<f32>) -> Settings {
+    if let Some(scale) = saved_scale {
+        cosmic::font::set_text_scale(scale * 13.0 / 14.0);
+        lume_ui::text::set_scale(scale);
+    } else if let Some(cosmic_scale) = lume_ui::gnome_text_scale() {
+        cosmic::font::set_text_scale(cosmic_scale);
+        lume_ui::text::set_scale(cosmic_scale * 14.0 / 13.0);
+    }
+    settings.scale_factor(1.0)
+}
+
+fn set_monospace_family_if_changed(
+    fs: &mut cosmic::iced::advanced::graphics::text::cosmic_text::FontSystem,
+    name: &str,
+) -> bool {
+    use cosmic::iced::advanced::graphics::text::cosmic_text::Family;
+    if fs.db().family_name(&Family::Monospace) == name {
+        return false;
+    }
+    fs.db_mut().set_monospace_family(name);
+    true
 }
 
 fn set_monospace_family(name: &str) {
-    font_system().write().unwrap().raw().db_mut().set_monospace_family(name);
+    use cosmic::iced::advanced::graphics::text::cosmic_text::Family;
+    let fs = font_system();
+    if fs.read().unwrap().db().family_name(&Family::Monospace) == name {
+        return;
+    }
+    let mut guard = fs.write().unwrap();
+    set_monospace_family_if_changed(guard.raw(), name);
 }
 
 pub struct Flags {
@@ -212,6 +315,7 @@ pub struct Flags {
     startup_options: Option<tty::Options>,
     term_config: term::Config,
     lume_prefs: TermPrefs,
+    lume_settings: StartupLumeSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -1426,18 +1530,22 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
-        set_monospace_family(&flags.config.font_name);
         let all_palettes = palettes::all(&flags.config);
         let pane_model = TerminalPaneGrid::new(segmented_button::ModelBuilder::default().build());
         let mut terminal_ids = HashMap::new();
         terminal_ids.insert(pane_model.focused(), widget::Id::unique());
+        let look = flags
+            .lume_settings
+            .initial_palette(core.system_is_dark(), cosmic::theme::active().cosmic().accent_color().into());
+        let cursor_animation = flags.lume_settings.cursor_animation();
+        let tab_motion = lume_ui::TabMotion::new(0, 1, flags.lume_settings.shell_animations);
 
         let mut app = App {
             core,
             key_binds: key_binds(&flags.config),
             term_font: term_font(&flags.config.font_name),
             config: flags.config,
-            look: lume_ui::theme::current(),
+            look,
             lume: flags.lume_prefs,
             pane_model,
             terminal_ids,
@@ -1449,7 +1557,7 @@ impl Application for App {
             draft: None,
             startup_options: flags.startup_options,
             term_config: flags.term_config,
-            cursor_animation: cursor_animation(),
+            cursor_animation,
             window_focused: true,
             lights: lume_ui::lights::State::default(),
             title: NEW_TAB_TITLE.to_string(),
@@ -1463,11 +1571,11 @@ impl Application for App {
             menu_anim: None,
             config_handler: flags.config_handler,
             prefs: None,
-            font_names: prefs::monospace_families(),
+            font_names: Vec::new(),
             prefs_anim: None,
             prefs_close_hover: false,
             find_anim: None,
-            tab_motion: lume_ui::TabMotion::new(0, 1, lume_ui::anim::shell_animations()),
+            tab_motion,
             win_size: iced::Size::new(960.0, 640.0),
             applied_blur: None,
             tab_dragging: None,
@@ -1689,6 +1797,7 @@ impl App {
                 let first = self.term_tx.is_none();
                 self.term_tx = Some(tx);
                 if first {
+                    set_monospace_family(&self.config.font_name);
                     return self.new_tab();
                 }
             }
@@ -2414,5 +2523,38 @@ mod tests {
             modifiers: ctrl_shift,
         });
         assert!(subscription_event_message(released, event::Status::Ignored).is_none());
+    }
+
+    #[test]
+    fn startup_lume_settings_parses_all_fields_from_single_json() {
+        let parsed = StartupLumeSettings::parse(
+            r##"{"ui_font_size":15.0,"accent":"#0a84ff","shell_opacity":0.85,"blur_enabled":true,"shell_animations":false}"##,
+        );
+        assert_eq!(parsed.text_scale, Some(15.0 / 13.0));
+        assert_eq!(parsed.accent, Some(Color::from_rgb8(0x0a, 0x84, 0xff)));
+        assert!((parsed.shell_opacity - 0.85).abs() < 1e-6);
+        assert!(parsed.blur_enabled);
+        assert!(!parsed.shell_animations);
+        assert_eq!(parsed.cursor_animation(), CursorAnimation::Blink);
+
+        let short_hex = StartupLumeSettings::parse(r##"{"accent":"#0f8","ui_font_size":99.0}"##);
+        assert_eq!(short_hex.accent, Some(Color::from_rgb8(0x00, 0xff, 0x88)));
+        assert_eq!(short_hex.text_scale, Some(18.0 / 13.0));
+        assert_eq!(short_hex.cursor_animation(), CursorAnimation::Full);
+
+        assert_eq!(StartupLumeSettings::parse("not json"), StartupLumeSettings::default());
+    }
+
+    #[test]
+    fn set_monospace_family_if_changed_skips_when_already_matching() {
+        use cosmic::iced::advanced::graphics::text::cosmic_text::{Family, FontSystem, fontdb};
+        let mut db = fontdb::Database::new();
+        db.set_monospace_family("JetBrains Mono");
+        let mut fs = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+
+        assert!(!set_monospace_family_if_changed(&mut fs, "JetBrains Mono"));
+        assert!(set_monospace_family_if_changed(&mut fs, "Fira Code"));
+        assert_eq!(fs.db().family_name(&Family::Monospace), "Fira Code");
+        assert!(!set_monospace_family_if_changed(&mut fs, "Fira Code"));
     }
 }
