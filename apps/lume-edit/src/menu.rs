@@ -115,7 +115,8 @@ impl App {
         let card = lume_ui::appear(card, p, -6.0, 0.96);
         widget::mouse_area(
             widget::container(card)
-                .padding([lume_ui::tokens::HEADER_H - 2.0, 6.0, 0.0, 0.0])
+                // Under the ⋯, the last control before the `⌄`.
+                .padding([lume_ui::framed::STRIP_H - 2.0, lume_ui::framed::END_X + 1.0, 0.0, 0.0])
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::End),

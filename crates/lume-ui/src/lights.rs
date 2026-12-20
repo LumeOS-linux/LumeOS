@@ -83,6 +83,7 @@ pub enum Event {
     Hover(bool),
     /// The window gained (true) or lost the keyboard focus.
     Focus(bool),
+    /// A light clicked: pressed and released on it (the release sends it).
     Press(Light),
 }
 
@@ -153,7 +154,7 @@ pub fn view<'a, M: Clone + 'a>(state: State, dark: bool, on: impl Fn(Event) -> M
                     ..Default::default()
                 },
             )));
-            widget::mouse_area(dot).on_press(on(Event::Press(light))).into()
+            Element::new(Press { content: dot.into(), on_release: on(Event::Press(light)) })
         })
         .collect();
     let row = widget::row::with_children(lights).spacing(PITCH - SIZE).align_y(Alignment::Center);
@@ -161,6 +162,122 @@ pub fn view<'a, M: Clone + 'a>(state: State, dark: bool, on: impl Fn(Event) -> M
         .on_enter(on(Event::Hover(true)))
         .on_exit(on(Event::Hover(false)))
         .into()
+}
+
+/// A press and a release on the same light, as a button has them and as the
+/// compositor's own lights and the window menu's `⌄` do: the release, not
+/// the press, acts. On a window without the focus, the compositor moves the
+/// focus to it on the release; the light's request (`minimize_focused`,
+/// `toggle_maximize_focused`) then reaches this window, not the one that had
+/// the focus at the press.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Click {
+    pressed: bool,
+}
+
+impl Click {
+    /// A press, on the light (`over`) or elsewhere: whether it is the light's.
+    fn press(&mut self, over: bool) -> bool {
+        self.pressed = over;
+        over
+    }
+
+    /// The release: whether the light acts (it was pressed there too).
+    fn release(&mut self, over: bool) -> bool {
+        std::mem::take(&mut self.pressed) && over
+    }
+}
+
+/// One light: its dot, `on_release` for a [`Click`] on it.
+struct Press<'a, M> {
+    content: Element<'a, M>,
+    on_release: M,
+}
+
+mod press {
+    use super::{Click, Press};
+    use cosmic::iced::advanced::layout::{self, Layout};
+    use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
+    use cosmic::iced::advanced::{Clipboard, Shell, mouse, renderer};
+    use cosmic::iced::{Event, Length, Rectangle, Size};
+
+    impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Press<'_, M> {
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<Click>()
+        }
+        fn state(&self) -> tree::State {
+            tree::State::new(Click::default())
+        }
+        fn children(&self) -> Vec<Tree> {
+            vec![Tree::new(&self.content)]
+        }
+        fn diff(&mut self, tree: &mut Tree) {
+            tree.diff_children(std::slice::from_mut(&mut self.content));
+        }
+        fn size(&self) -> Size<Length> {
+            self.content.as_widget().size()
+        }
+        fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+            self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+        }
+        fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+            self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+        }
+        fn update(
+            &mut self,
+            tree: &mut Tree,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &cosmic::Renderer,
+            clipboard: &mut dyn Clipboard,
+            shell: &mut Shell<'_, M>,
+            viewport: &Rectangle,
+        ) {
+            self.content
+                .as_widget_mut()
+                .update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+            let click = tree.state.downcast_mut::<Click>();
+            let over = cursor.is_over(layout.bounds());
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                    // The press is the light's: the strip under it must not drag.
+                    if click.press(over) {
+                        shell.capture_event();
+                    }
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    if click.release(over) {
+                        shell.capture_event();
+                        shell.publish(self.on_release.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn mouse_interaction(
+            &self,
+            tree: &Tree,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+            renderer: &cosmic::Renderer,
+        ) -> mouse::Interaction {
+            self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+        }
+        fn draw(
+            &self,
+            tree: &Tree,
+            renderer: &mut cosmic::Renderer,
+            theme: &cosmic::Theme,
+            style: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+        ) {
+            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        }
+    }
 }
 
 /// Super+M's minimize: on `lume-comp` sends `minimize_focused`; on Hyprland runs
@@ -221,8 +338,8 @@ pub fn window_menu_button<'a, M: Clone + 'a>(dark: bool, on_press: M) -> Element
     };
     let glyph = crate::symbol::symbol(crate::symbol::sym::CHEVRON_DOWN, 8.5, cosmic::iced::font::Weight::Medium);
     let content = widget::container(glyph)
-        .width(20)
-        .height(20)
+        .width(crate::framed::WINDOW_MENU_W)
+        .height(crate::framed::WINDOW_MENU_W)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
     widget::button::custom(content)
@@ -394,6 +511,28 @@ fn hypr(req: &str) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_light_acts_on_the_release_of_a_press_on_it() {
+        let mut c = Click::default();
+        // The press alone does nothing yet: the compositor moves the focus
+        // only on the release, so a request now would reach another window.
+        assert!(c.press(true));
+        assert!(c.release(true));
+        // Pressed on the light, released off it: nothing (as a button).
+        assert!(c.press(true));
+        assert!(!c.release(false));
+        // Pressed elsewhere (a drag from the strip), released on it: nothing,
+        // and the press is not taken from the strip.
+        assert!(!c.press(false));
+        assert!(!c.release(true));
+        // A release with no press before it: nothing.
+        assert!(!Click::default().release(true));
+        // One click acts once.
+        c.press(true);
+        assert!(c.release(true));
+        assert!(!c.release(true));
+    }
 
     #[test]
     fn the_active_window_is_read_off_activewindow() {

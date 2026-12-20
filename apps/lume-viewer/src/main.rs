@@ -55,7 +55,7 @@ fn main() -> cosmic::iced::Result {
     }
     let settings = Settings::default()
         .size(Size::new(1100.0, 760.0))
-        .size_limits(Limits::NONE.min_width(360.0).min_height(260.0));
+        .size_limits(Limits::NONE.min_width(view::MIN_WIDTH).min_height(260.0));
     let settings = lume_ui::settings(settings);
     cosmic::app::run::<App>(settings, Flags { path })
 }
@@ -120,6 +120,15 @@ pub enum Message {
     WindowSize(Size),
     Drag,
     Close,
+    /// The window's traffic lights (`lume_ui::lights`): the pointer over
+    /// them, the window's focus, a light pressed.
+    Lights(lume_ui::lights::Event),
+    /// The `⌄` at the strip's right end: the compositor's window menu.
+    WindowMenu,
+    /// A double-click on the strip: maximized ↔ not.
+    ToggleMaximize,
+    /// The window's state, as the compositor says it (every configure).
+    WindowMode(lume_ui::window_state::Mode),
     /// The shell's palette changed (light/dark, accent).
     Look(lume_ui::palette::Palette),
     Nop,
@@ -144,6 +153,8 @@ pub struct App {
     mtimes: watch::Mtimes,
     /// The shell's palette, live (`lume_ui::theme::subscription`).
     look: lume_ui::palette::Palette,
+    /// The traffic lights' state: the window's focus, the pointer on them.
+    lights: lume_ui::lights::State,
 }
 
 impl App {
@@ -295,13 +306,7 @@ impl App {
     /// stage's size comes from the window's (minus header and pane), since
     /// the canvas learns its bounds only when drawn, after this view.
     fn percent(&self) -> f32 {
-        let mut stage = self.window;
-        if !self.fullscreen {
-            stage.height -= lume_ui::tokens::HEADER_H;
-            if self.props.open {
-                stage.width -= props::PANE_WIDTH + 1.0;
-            }
-        }
+        let mut stage = stage_room(self.window, self.fullscreen, self.props.open);
         if stage.width <= 0.0 || stage.height <= 0.0 {
             stage = self.stage_size();
         }
@@ -371,14 +376,17 @@ impl App {
         })
     }
 
+    /// Asks the compositor for full screen `on`. `fullscreen` follows its
+    /// answer ([`Message::WindowMode`]), as it follows Super+F and the window
+    /// menu: one request, from whatever state the window is really in.
     fn set_fullscreen(&mut self, on: bool) -> Task<Message> {
-        if self.fullscreen == on {
+        let now = lume_ui::window_state::Mode { fullscreen: self.fullscreen, maximized: false };
+        let Some(mode) = now.fullscreen_request(on) else {
             return Task::none();
-        }
-        self.fullscreen = on;
+        };
         self.menu_open = false;
         match self.core.main_window_id() {
-            Some(id) => window::set_mode(id, if on { window::Mode::Fullscreen } else { window::Mode::Windowed }),
+            Some(id) => window::set_mode(id, mode),
             None => Task::none(),
         }
     }
@@ -548,6 +556,7 @@ impl Application for App {
             props: props::State::default(),
             mtimes: watch::Mtimes::default(),
             look: lume_ui::palette::Palette::current(),
+            lights: lume_ui::lights::State::default(),
         };
         let task = match flags.path {
             Some(path) => app.open(path),
@@ -718,6 +727,28 @@ impl Application for App {
             Message::WindowSize(size) => self.window = size,
             Message::Drag => return self.core.drag(None),
             Message::Close => return self.close(),
+            Message::Lights(event) => match self.lights.update(event) {
+                Some(lume_ui::lights::Light::Close) => return self.close(),
+                Some(lume_ui::lights::Light::Minimize) => {
+                    // Gone from under the pointer: its glyphs off for when it comes back.
+                    self.lights.hovered = false;
+                    lume_ui::lights::minimize();
+                }
+                Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
+                None => {}
+            },
+            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::ToggleMaximize => {
+                if let Some(id) = self.core.main_window_id() {
+                    return window::toggle_maximize(id);
+                }
+            }
+            Message::WindowMode(mode) => {
+                if mode.fullscreen != self.fullscreen {
+                    self.fullscreen = mode.fullscreen;
+                    self.menu_open = false;
+                }
+            }
             Message::Look(look) => self.look = look,
             Message::Nop => {}
         }
@@ -738,6 +769,8 @@ impl Application for App {
         });
         let mut subs = vec![keys, actions::subscription(&self.actions), dbus::subscription().map(Message::Dbus),
             lume_ui::theme::subscription().map(Message::Look),
+            lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
+            lume_ui::window_state::subscription().map(Message::WindowMode),
         ];
         if let Some(dir) = self.nav.dir() {
             subs.push(watch::subscription(dir).map(|()| Message::FolderChanged));
@@ -754,9 +787,33 @@ impl Application for App {
     }
 }
 
+/// The stage's room in a window of `window`: all of it in full screen;
+/// else less the strip and its hairline, and the properties pane and its
+/// line when open.
+fn stage_room(window: Size, fullscreen: bool, props_open: bool) -> Size {
+    let mut stage = window;
+    if !fullscreen {
+        stage.height -= view::STRIP_H + 1.0;
+        if props_open {
+            stage.width -= props::PANE_WIDTH + 1.0;
+        }
+    }
+    stage
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stage_is_the_window_less_the_strip_and_the_pane() {
+        let w = Size::new(1100.0, 760.0);
+        assert_eq!(stage_room(w, false, false), Size::new(1100.0, 760.0 - 53.0));
+        assert_eq!(stage_room(w, false, true), Size::new(1100.0 - props::PANE_WIDTH - 1.0, 760.0 - 53.0));
+        // Full screen: no strip, and the pane is not shown there.
+        assert_eq!(stage_room(w, true, true), w);
+        assert_eq!(stage_room(w, true, false), w);
+    }
     use cosmic::widget::image::Handle;
 
     fn make_cached(w: u32, h: u32) -> (CachedImage, Arc<DynamicImage>) {
