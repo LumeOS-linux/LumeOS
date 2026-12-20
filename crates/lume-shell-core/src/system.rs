@@ -2,14 +2,81 @@
 //! and RAM use, the GPU's busy percent, the ThinkPad fan's level; and the
 //! Clipsync hub's state (its JSON in $XDG_RUNTIME_DIR).
 
+use std::ffi::OsStr;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
+use rustix::fs::inotify;
+use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, watch};
 
 use crate::hypr::publish;
+
+const DETAILED_INTERVAL: Duration = Duration::from_secs(2);
+const QUIET_INTERVAL: Duration = Duration::from_secs(30);
+
+const RUNTIME_FILES: [&[u8]; 3] = [
+    b"clipsync-hub.json",
+    b"screenrecord-toggle.pid",
+    b"lume-voice.wav",
+];
+
+fn is_runtime_marker(name: &[u8]) -> bool {
+    RUNTIME_FILES.contains(&name)
+}
+
+fn sample_interval(detailed: bool, active_recording: bool) -> Duration {
+    if detailed || active_recording {
+        DETAILED_INTERVAL
+    } else {
+        QUIET_INTERVAL
+    }
+}
+
+fn open_runtime_watch(rt: &str) -> Option<AsyncFd<rustix::fd::OwnedFd>> {
+    let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK).ok()?;
+    inotify::add_watch(
+        &fd,
+        OsStr::new(rt),
+        inotify::WatchFlags::CLOSE_WRITE
+            | inotify::WatchFlags::MOVED_TO
+            | inotify::WatchFlags::CREATE
+            | inotify::WatchFlags::DELETE,
+    )
+    .ok()?;
+    // SAFETY: `AsyncFd` owns `fd` for its entire lifetime.
+    unsafe { AsyncFd::register(fd).ok() }
+}
+
+async fn wait_runtime_marker(fd: &AsyncFd<rustix::fd::OwnedFd>) -> bool {
+    let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+    loop {
+        let Ok(mut ready) = fd.readable().await else {
+            return false;
+        };
+        let mut hit = false;
+        let mut reader = inotify::Reader::new(fd.get_ref(), &mut buf);
+        loop {
+            match reader.next() {
+                Ok(event) => {
+                    if event.file_name().is_some_and(|n| is_runtime_marker(n.to_bytes())) {
+                        hit = true;
+                    }
+                }
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(_) => return false,
+            }
+        }
+        ready.clear_ready();
+        if hit {
+            return true;
+        }
+    }
+}
 
 /// Whether any UI surface is currently displaying live CPU/GPU percentages
 /// (expanded topbar load pill, Notification Center, Procs popover, or FPS HUD).
@@ -154,16 +221,19 @@ fn clipsync(rt: &str) -> bool {
     v["aparelhos"]["lume"]["clip"].as_bool() == Some(true)
 }
 
-/// Samples every 2 s when live CPU/GPU metrics are visible, and every 4 s in
-/// quiet idle (preserving `gpu.is_some()` capability without publishing noisy
-/// 1% CPU/GPU jitter while hidden).
+/// Samples every 2 s when live CPU/GPU metrics (or screenrec/voice) are active,
+/// and every 30 s in quiet idle for RAM + fan while watching `$XDG_RUNTIME_DIR`
+/// marker files (`clipsync-hub.json`, `screenrecord-toggle.pid`, `lume-voice.wav`)
+/// via `inotify` for zero-polling instant updates.
 pub fn spawn() -> watch::Receiver<State> {
     let (tx, rx) = watch::channel(State::default());
     tokio::spawn(async move {
         let rt = runtime_dir();
         let gpu = gpu_path();
         let has_gpu = gpu.is_some();
-        let mut last = cpu_times();
+        let has_fan = Path::new("/proc/acpi/ibm/fan").exists();
+        let mut rt_watch = open_runtime_watch(&rt);
+        let mut last = None;
         let mut last_cpu: u8 = 0;
         let mut last_gpu: Option<u8> = if has_gpu { Some(0) } else { None };
         loop {
@@ -181,30 +251,64 @@ pub fn spawn() -> watch::Receiver<State> {
                     .as_ref()
                     .and_then(|p| std::fs::read_to_string(p).ok()?.trim().parse::<u8>().ok());
             } else {
-                // Keep a fresh baseline for when detailed mode turns on, without
-                // publishing noisy per-tick CPU/GPU changes while hidden.
-                last = cpu_times();
+                // Do not read `/proc/stat` while CPU is hidden; re-seed baseline
+                // only when detailed sampling turns back on.
+                last = None;
             }
             let (voice, transcribing) = voice_and_transcribing(&rt);
+            let rec = screenrec(&rt);
+            let active_recording = rec.is_some() || voice.is_some() || transcribing;
             publish(
                 &tx,
                 State {
                     cpu: last_cpu,
                     mem: mem(),
                     gpu: last_gpu,
-                    fan: fan(),
+                    fan: if has_fan { fan() } else { None },
                     clipsync: clipsync(&rt),
-                    screenrec: screenrec(&rt),
+                    screenrec: rec,
                     voice,
                     transcribing,
                 },
             );
-            let wait = if detailed { Duration::from_secs(2) } else { Duration::from_secs(4) };
+            let wait = sample_interval(detailed, active_recording);
             tokio::select! {
+                _ = tx.closed() => return,
                 _ = tokio::time::sleep(wait) => {}
                 _ = wake().notified() => {}
+                ok = async {
+                    match rt_watch.as_ref() {
+                        Some(fd) => wait_runtime_marker(fd).await,
+                        None => std::future::pending::<bool>().await,
+                    }
+                } => {
+                    if !ok {
+                        rt_watch = None;
+                    }
+                }
             }
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_interval_stays_within_idle_budget_and_wakes_fast_when_detailed() {
+        assert_eq!(sample_interval(false, false), Duration::from_secs(30));
+        assert_eq!(sample_interval(true, false), Duration::from_secs(2));
+        assert_eq!(sample_interval(false, true), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn runtime_file_filter_matches_only_system_marker_files() {
+        assert!(is_runtime_marker(b"clipsync-hub.json"));
+        assert!(is_runtime_marker(b"screenrecord-toggle.pid"));
+        assert!(is_runtime_marker(b"lume-voice.wav"));
+        assert!(!is_runtime_marker(b"wayland-0"));
+        assert!(!is_runtime_marker(b"lume-bar.sock"));
+    }
 }
