@@ -192,6 +192,38 @@ impl PlatformSpecific {
         false
     }
 
+    /// lume: draws the window without a frame callback, after a frame that
+    /// could not be presented. A redraw has to be requested first.
+    pub(crate) fn draw_now(
+        &mut self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+    ) {
+        #[cfg(wayland_platform)]
+        if let Some(wl_surface) = self.wl_surface(id, window) {
+            use cctk::sctk::reexports::client::Proxy;
+
+            self.send_wayland(wayland::Action::DrawNow(wl_surface.id()));
+        }
+    }
+
+    /// lume: gives up on a window that never had a frame on screen, if it is a
+    /// layer surface that took the keyboard: nobody sees who has it.
+    pub(crate) fn give_up(
+        &mut self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+    ) {
+        #[cfg(wayland_platform)]
+        if !wayland::commands::layer_surface::keeps_undrawn()
+            && let Some(wl_surface) = self.wl_surface(id, window)
+        {
+            use cctk::sctk::reexports::client::Proxy;
+
+            self.send_wayland(wayland::Action::GiveUp(wl_surface.id()));
+        }
+    }
+
     #[cfg(wayland_platform)]
     fn wl_surface(
         &self,

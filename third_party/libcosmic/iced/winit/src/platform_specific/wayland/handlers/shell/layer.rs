@@ -20,20 +20,7 @@ impl LayerShellHandler for SctkState {
         _qh: &cctk::sctk::reexports::client::QueueHandle<Self>,
         layer: &cctk::sctk::shell::wlr_layer::LayerSurface,
     ) {
-        let layer = match self.layer_surfaces.iter().position(|s| {
-            s.surface.wl_surface().id() == layer.wl_surface().id()
-        }) {
-            Some(w) => self.layer_surfaces.remove(w),
-            None => return,
-        };
-
-        _ = self.close_popups(layer.surface.wl_surface());
-        self.forget_surface(layer.id, layer.surface.wl_surface());
-
-        self.sctk_events.push(SctkEvent::LayerSurfaceEvent {
-            variant: LayerSurfaceEventVariant::Done { asked: false },
-            id: layer.surface.wl_surface().clone(),
-        })
+        self.close_layer(&layer.wl_surface().id());
     }
 
     fn configure(

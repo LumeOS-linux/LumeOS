@@ -36,6 +36,8 @@ pub(crate) enum Action {
     SetCursor(ObjectId, CursorIcon),
     SetCursorVisible(ObjectId, bool),
     RequestRedraw(ObjectId),
+    DrawNow(ObjectId),
+    GiveUp(ObjectId),
     TrackWindow(Arc<dyn winit::window::Window>, window::Id),
     ResizeWindow(window::Id),
     RemoveWindow(window::Id),
@@ -61,6 +63,10 @@ impl std::fmt::Debug for Action {
             Self::RequestRedraw(arg0) => {
                 f.debug_tuple("RequestRedraw").field(arg0).finish()
             }
+            Self::DrawNow(arg0) => {
+                f.debug_tuple("DrawNow").field(arg0).finish()
+            }
+            Self::GiveUp(arg0) => f.debug_tuple("GiveUp").field(arg0).finish(),
             Self::TrackWindow(_arg0, arg1) => {
                 f.debug_tuple("TrackWindow").field(arg1).finish()
             }

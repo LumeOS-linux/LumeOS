@@ -907,6 +907,28 @@ async fn run_instance<P>(
         };
     }
 
+    // lume: the frame did not get through. The clock brings the next one, see
+    // `Retry`.
+    macro_rules! retry {
+        ($id:expr, $window:expr, $error:expr) => {
+            let now = Instant::now();
+            let at = $window
+                .retry
+                .failed(now, $error == compositor::SurfaceError::Timeout);
+
+            if $window.retry.is_first() {
+                log::error!("Error {:?} when presenting surface.", $error);
+            }
+            if $window.retry.is_hopeless(now) {
+                platform_specific_handler
+                    .give_up($id, $window.raw.rwh_06_window_handle());
+            }
+            let _ = control_sender.start_send(Control::ChangeFlow(
+                winit::event_loop::ControlFlow::WaitUntil(at),
+            ));
+        };
+    }
+
     'next_event: loop {
         // Empty the queue if possible
         let event = if let Ok(event) = event_receiver.try_recv() {
@@ -1069,7 +1091,12 @@ async fn run_instance<P>(
             }) => {
                 let now = Instant::now();
 
-                for (_id, window) in window_manager.iter_mut() {
+                for (id, window) in window_manager.iter_mut() {
+                    if window.retry.take_due(now) {
+                        window.raw.request_redraw();
+                        platform_specific_handler
+                            .draw_now(id, window.raw.rwh_06_window_handle());
+                    }
                     if let Some(redraw_at) = window.redraw_at
                         && redraw_at <= now
                     {
@@ -1113,6 +1140,10 @@ async fn run_instance<P>(
                     continue;
                 };
                 window.redraw_requested = false;
+                // lume: the last frame failed, see `Retry`.
+                if window.retry.is_waiting(Instant::now()) {
+                    continue;
+                }
                 wake!(id, window);
 
                 if !window.state.is_ready() {
@@ -1369,30 +1400,26 @@ async fn run_instance<P>(
                     if platform_specific_handler
                         .commit_unchanged(id, window.raw.rwh_06_window_handle())
                     {
+                        window.retry.presented();
                         continue;
                     }
                 }
 
                 let present_span = debug::present(id);
-                let presented = current_compositor.present(
+                let mut is_sent = false;
+                match current_compositor.present(
                     &mut window.renderer,
                     &mut window.surface,
                     window.state.viewport(),
                     window.state.background_color(),
-                    || window.raw.pre_present_notify(),
-                );
-
-                // lume: nothing may have been committed, and only a commit
-                // brings the frame callback that has it tried again.
-                if presented.is_err() && window.keeps_frames {
-                    window.raw.pre_present_notify();
-                    _ = platform_specific_handler
-                        .commit_unchanged(id, window.raw.rwh_06_window_handle());
-                }
-
-                match presented {
+                    || {
+                        is_sent = true;
+                        window.raw.pre_present_notify();
+                    },
+                ) {
                     Ok(()) => {
                         present_span.finish();
+                        window.retry.presented();
 
                         if current_compositor.is_provisional(&window.renderer) {
                             window.request_redraw(
@@ -1427,20 +1454,21 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            window.raw.request_redraw();
+                            // lume: this one was presented, though it did not
+                            // fit. Its frame callback is on the way.
+                            if is_sent
+                                && error == compositor::SurfaceError::Outdated
+                            {
+                                window.retry.presented();
+                                window.raw.request_redraw();
+                            } else {
+                                retry!(id, window, error);
+                            }
                         }
                         _ => {
                             present_span.finish();
 
-                            log::error!(
-                                "Error {error:?} when \
-                                        presenting surface."
-                            );
-
-                            // Try rendering all windows again next frame.
-                            for (_id, window) in window_manager.iter_mut() {
-                                window.raw.request_redraw();
-                            }
+                            retry!(id, window, error);
                         }
                     },
                 }
@@ -1764,7 +1792,12 @@ async fn run_instance<P>(
                     }
                 }
 
-                for (_id, window) in window_manager.iter_mut() {
+                for (id, window) in window_manager.iter_mut() {
+                    if window.retry.take_due(Instant::now()) {
+                        window.raw.request_redraw();
+                        platform_specific_handler
+                            .draw_now(id, window.raw.rwh_06_window_handle());
+                    }
                     if let Some(redraw_at) = window.redraw_at
                         && redraw_at <= Instant::now()
                     {

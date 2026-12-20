@@ -37,7 +37,7 @@ use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
 };
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
-    set_keyboard_interactivity,
+    keep_undrawn_layers, set_keyboard_interactivity,
 };
 use cosmic::iced::platform_specific::shell::commands::session_lock::{
     destroy_lock_surface, get_lock_surface, lock as request_session_lock,
@@ -222,6 +222,8 @@ fn main() -> cosmic::iced::Result {
             .transparent(false),
     };
 
+    // There is nothing else on the screen to go back to.
+    keep_undrawn_layers();
     cosmic::app::run::<GreeterApp>(settings, flags)
 }
 

@@ -321,6 +321,15 @@ impl SctkEventLoop {
                                     *e = FrameStatus::Ready;
                                 }
                             }
+                            crate::platform_specific::Action::DrawNow(id) => {
+                                state::draw_now(
+                                    &mut state.frame_status,
+                                    &id,
+                                );
+                            }
+                            crate::platform_specific::Action::GiveUp(id) => {
+                                state.give_up_layer(&id);
+                            }
                             crate::platform_specific::Action::Dropped(surface) => {
                                 state.surface_dropped(&surface);
                             }

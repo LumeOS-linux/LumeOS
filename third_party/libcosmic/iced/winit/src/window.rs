@@ -12,7 +12,7 @@ use crate::core::mouse;
 use crate::core::renderer;
 use crate::core::text;
 use crate::core::theme::{self, Base};
-use crate::core::time::Instant;
+use crate::core::time::{Duration, Instant};
 use crate::core::{
     Color, Element, InputMethod, Padding, Point, Rectangle, Size, Text, Vector,
 };
@@ -93,6 +93,7 @@ where
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
                 redraw_at: None,
+                retry: Retry::default(),
                 preedit: None,
                 ime_state: None,
                 prev_dnd_destination_rectangles_count: 0,
@@ -115,14 +116,17 @@ where
 
     pub fn is_idle(&self) -> bool {
         self.entries.values().all(|window| {
-            window.redraw_at.is_none() && !window.autosize.is_due()
+            window.redraw_at.is_none()
+                && window.retry.at.is_none()
+                && !window.autosize.is_due()
         })
     }
 
     pub fn redraw_at(&self) -> Option<Instant> {
         self.entries
             .values()
-            .filter_map(|window| window.redraw_at)
+            .flat_map(|window| [window.redraw_at, window.retry.at])
+            .flatten()
             .min()
     }
 
@@ -245,6 +249,74 @@ impl Autosize {
     }
 }
 
+/// lume: when to draw again after a frame could not be presented.
+///
+/// Nothing but a clock can tell: there may be no commit that would bring a frame
+/// callback, and one without a buffer brings none.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Retry {
+    at: Option<Instant>,
+    /// Since when it fails, and how many times it did.
+    failing: Option<(Instant, u32)>,
+    /// Whether it ever had a frame on screen.
+    shown: bool,
+}
+
+impl Retry {
+    /// The first time it is tried again at once: most of the time only the
+    /// surface has to be configured. Twice as long each time after that.
+    const SECOND: Duration = Duration::from_millis(16);
+    /// For as long as it fails: a GPU that is gone must not keep the CPU busy.
+    const SLOWEST: Duration = Duration::from_secs(1);
+    /// How long a window may go without its first frame.
+    const HOPELESS: Duration = Duration::from_secs(2);
+
+    /// There is a frame on screen, the one that was drawn last.
+    pub fn presented(&mut self) {
+        *self = Self {
+            shown: true,
+            ..Self::default()
+        };
+    }
+
+    /// The frame did not get through. Returns when the next one is due.
+    ///
+    /// Who `waited` for a free buffer held up the program all that time.
+    pub fn failed(&mut self, now: Instant, waited: bool) -> Instant {
+        let (since, times) = self.failing.unwrap_or((now, 0));
+        let wait = match times {
+            _ if waited => Self::SLOWEST,
+            0 => Duration::ZERO,
+            _ => (Self::SECOND * (1 << (times - 1).min(6))).min(Self::SLOWEST),
+        };
+        self.failing = Some((since, times.saturating_add(1)));
+
+        *self.at.insert(now + wait)
+    }
+
+    /// Whether nothing is to be drawn yet, whoever asks.
+    pub fn is_waiting(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| at > now)
+    }
+
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        self.at.take_if(|at| *at <= now).is_some()
+    }
+
+    /// Whether this is the first failure in a row.
+    pub fn is_first(&self) -> bool {
+        self.failing.is_some_and(|(_, times)| times == 1)
+    }
+
+    /// Whether it was never seen, and should have been long ago.
+    pub fn is_hopeless(&self, now: Instant) -> bool {
+        !self.shown
+            && self.failing.is_some_and(|(since, _)| {
+                now.saturating_duration_since(since) >= Self::HOPELESS
+            })
+    }
+}
+
 pub struct Window<P, C>
 where
     P: Program,
@@ -270,6 +342,8 @@ where
     pub surface_version: u64,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
+    /// lume: what becomes of a frame that could not be presented.
+    pub(crate) retry: Retry,
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
@@ -692,5 +766,69 @@ mod tests {
         }
 
         assert_eq!(requests, [500.0, 450.0, 300.0]);
+    }
+
+    /// Every time it is tried until `until`, with an error each time.
+    fn tries(retry: &mut Retry, start: Instant, until: Duration) -> Vec<u128> {
+        let mut tries = Vec::new();
+        let mut now = start;
+
+        while now - start <= until {
+            tries.push((now - start).as_millis());
+            let at = retry.failed(now, false);
+            assert!(!retry.take_due(at - Duration::from_nanos(1)) || at == now);
+            now = at;
+            assert!(!retry.is_waiting(now));
+        }
+
+        tries
+    }
+
+    #[test]
+    fn a_frame_that_failed_is_tried_again_and_less_and_less_often() {
+        let start = Instant::now();
+        let mut retry = Retry::default();
+
+        assert_eq!(
+            tries(&mut retry, start, Duration::from_secs(5)),
+            [0, 0, 16, 48, 112, 240, 496, 1008, 2008, 3008, 4008]
+        );
+
+        // It starts over with the next frame that gets through.
+        retry.presented();
+        assert!(!retry.is_waiting(start) && retry.at.is_none());
+        assert_eq!(retry.failed(start, false), start);
+
+        // A minute of a buffer that does not come free is not spent waiting.
+        assert_eq!(retry.failed(start, true), start + Retry::SLOWEST);
+    }
+
+    #[test]
+    fn nothing_is_drawn_until_the_next_try() {
+        let now = Instant::now();
+        let mut retry = Retry::default();
+        assert!(!retry.is_waiting(now) && !retry.take_due(now));
+
+        _ = retry.failed(now, false);
+        let at = retry.failed(now, false);
+        assert!(retry.is_waiting(now) && !retry.take_due(now));
+        assert!(!retry.is_waiting(at) && retry.take_due(at));
+        assert!(!retry.take_due(at), "once");
+    }
+
+    #[test]
+    fn only_who_was_never_seen_is_given_up() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(60);
+
+        let mut unseen = Retry::default();
+        _ = tries(&mut unseen, start, Duration::from_millis(1500));
+        assert!(!unseen.is_hopeless(start + Duration::from_millis(1999)));
+        assert!(unseen.is_hopeless(start + Duration::from_secs(2)));
+
+        let mut seen = Retry::default();
+        seen.presented();
+        _ = tries(&mut seen, start, Duration::from_secs(60));
+        assert!(!seen.is_hopeless(end));
     }
 }

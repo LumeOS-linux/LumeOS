@@ -1092,34 +1092,41 @@ impl Registry {
             self.reach.extend(flipped);
             task = Task::batch([sync, task]);
         }
-        // As the last event left it, not as it is when this one comes: what
-        // fades is gone with the time, its last frame still on screen.
-        let showing = self.overlays.slots().iter().flat_map(|o| o.showing()).collect();
-        let before = std::mem::replace(&mut self.showing, showing);
+        let now = self.overlays.slots().iter().flat_map(|o| o.showing()).collect();
         match std::mem::take(&mut self.reach) {
-            Reach::Everything => window::all_changed(),
+            Reach::Everything => {
+                self.showing = now;
+                window::all_changed();
+            }
             Reach::Nothing => window::changed(None),
-            Reach::Only(names) => window::changed(self.windows_to_draw(&names, bar, &before)),
+            Reach::Only(names) => window::changed(self.windows_to_draw(&names, bar, now)),
         }
         task
     }
 
-    /// The windows that show any of `names`, but for the layers that had
-    /// nothing to show `before` the event and still have nothing. A redraw
+    /// The windows that show any of `names`, but for the layers whose last
+    /// frame was empty and that still have nothing to show `now`. A redraw
     /// commits the layer even when it looks the same, and that has its display
     /// composed again: the dock sliding on one kept every display awake.
     fn windows_to_draw(
-        &self,
+        &mut self,
         names: &[&'static str],
         bar: Option<window::Id>,
-        before: &[overlay::Showing],
+        mut now: Vec<overlay::Showing>,
     ) -> Vec<window::Id> {
         let mut ids = self.windows_of(names, bar);
-        for now in &self.showing {
-            if !now.draws && before.contains(now) {
-                ids.retain(|id| *id != now.id);
+        for layer in &mut now {
+            if !layer.draws && self.showing.contains(layer) {
+                ids.retain(|id| *id != layer.id);
             }
         }
+        // What fades is gone with the time, whatever event comes next: a layer
+        // that is not drawn for it still has its last frame on screen.
+        now.retain_mut(|layer| {
+            ids.contains(&layer.id)
+                || self.showing.iter().find(|last| last.id == layer.id).map(|last| *layer = *last).is_some()
+        });
+        self.showing = now;
         ids
     }
 
@@ -2150,7 +2157,7 @@ macro_rules! surfaces {
             press: Press,
             /// How far the event in hand reaches.
             reach: Reach,
-            /// What each overlay's layers show since the last event.
+            /// What each overlay's layers showed when they were drawn last.
             showing: Vec<overlay::Showing>,
             /// Bumped on every placement/close so rapid sequential clicks drop
             /// stale in-flight bounds measurements.
@@ -2569,6 +2576,72 @@ mod popover_tests {
         assert_eq!(drawn(&mut reg, step()), [b]);
         reg.overlays.dock.windows[1].hidden = false;
         assert_eq!(drawn(&mut reg, step()), [b]);
+        assert_eq!(drawn(&mut reg, step()), []);
+    }
+
+    /// The volume bar fades with the clock. Any event may come between its end
+    /// and the message that clears it, and none of them draws it.
+    #[test]
+    fn the_last_frame_of_what_faded_is_taken_off_whatever_came_before() {
+        let (a, b, other) = (window::Id::unique(), window::Id::unique(), window::Id::unique());
+        let mut reg = Registry::default();
+        reg.overlays.dock.overlay = dock::Dock::up_for_test(&["DP-1"]);
+        reg.overlays.dock.windows =
+            vec![overlay::OWin::dummy_for_test(a, "DP-1", false), overlay::OWin::dummy_for_test(b, "DP-2", false)];
+        let draw = |reg: &mut Registry, names: &[&'static str]| {
+            let now = reg.overlays.slots().iter().flat_map(|o| o.showing()).collect();
+            reg.windows_to_draw(names, Some(other), now)
+        };
+        assert_eq!(draw(&mut reg, &["dock"]), [a, b]);
+        assert_eq!(draw(&mut reg, &["dock"]), [a]);
+
+        reg.overlays.dock.overlay.gone_for_test();
+        // The topbar is drawn, for a service.
+        assert_eq!(draw(&mut reg, &[BAR_TARGET]), [other]);
+        assert_eq!(draw(&mut reg, &[BAR_TARGET]), [other]);
+        // Its own message comes at last.
+        assert_eq!(draw(&mut reg, &["dock"]), [a]);
+        assert_eq!(draw(&mut reg, &["dock"]), []);
+
+        // A layer that is gone is forgotten, a new one is not known yet.
+        reg.overlays.dock.windows.remove(1);
+        let c = window::Id::unique();
+        reg.overlays.dock.windows.push(overlay::OWin::dummy_for_test(c, "DP-3", false));
+        assert_eq!(draw(&mut reg, &[BAR_TARGET]), [other]);
+        assert_eq!(draw(&mut reg, &["dock"]), [c]);
+        assert_eq!(draw(&mut reg, &["dock"]), []);
+    }
+
+    /// The same through `handle`, with an event that draws nothing at all.
+    #[test]
+    fn an_event_that_draws_nothing_forgets_nothing() {
+        // The press waits for its release.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let a = window::Id::unique();
+        let mut reg = Registry::default();
+        reg.set_overlays_ready(false);
+        reg.overlays.dock.overlay = dock::Dock::up_for_test(&["DP-1"]);
+        reg.overlays.dock.windows = vec![overlay::OWin::dummy_for_test(a, "DP-1", false)];
+        let (sv, media) = (Services::default(), core_media::State::default());
+        let drawn = |reg: &mut Registry, event: Event| {
+            let shared = Shared {
+                look: Look::current(),
+                animations: true,
+                config: Default::default(),
+                sv: &sv,
+                media: &media,
+            };
+            let env = Env { bar: None, bar_window: None, focused: None, panel: WidgetId::unique(), screens: Vec::new() };
+            let _ = window::take_changed();
+            let _ = reg.handle(event, &shared, env);
+            window::take_changed().expect("only some windows")
+        };
+        let step = || Event::Overlay(OverlayMsg::dock(dock::Msg::Step("DP-1".into(), None)));
+        assert_eq!(drawn(&mut reg, step()), [a]);
+        reg.overlays.dock.overlay.gone_for_test();
+        assert_eq!(drawn(&mut reg, Event::Button(true)), []);
+        assert_eq!(drawn(&mut reg, step()), [a]);
         assert_eq!(drawn(&mut reg, step()), []);
     }
 
