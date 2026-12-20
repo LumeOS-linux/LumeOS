@@ -82,5 +82,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         enable_clipboard_watcher: true,
     };
 
+    // Universal Control runs inside lumed once a device has been linked
+    // (`lume-universal link ...`); without that file it costs nothing, and
+    // no adb server is started behind the user's back.
+    let universal = lume_universal::Options::default();
+    if universal.config.exists() && std::env::var("LUME_UNIVERSAL").as_deref() != Ok("0") {
+        tokio::spawn(async move {
+            if let Err(e) = lume_universal::run(universal).await {
+                tracing::warn!(error = %e, "universal control stopped");
+            }
+        });
+    }
+
     run_daemon(cfg).await
 }

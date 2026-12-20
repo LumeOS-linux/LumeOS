@@ -14,6 +14,7 @@ path = "src/bin/lume-ctl.rs"
 
 [dependencies]
 lume-protocol = { path = "../lume-protocol" }
+lume-universal = { path = "../lume-universal" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
