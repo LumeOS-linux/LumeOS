@@ -18,9 +18,10 @@ use chrono::{Datelike, Local, NaiveDate};
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::runtime::image as image_cache;
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Subscription, Vector};
+use cosmic::iced::{Alignment, Background, Color, Length, Padding, Shadow, Subscription, Vector};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::notifications::{self, Command, Group, Id, Notification, apps};
+use lume_ui::palette::FrameColors;
 use lume_ui::shell::fast_wheel::fast_wheel;
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 
@@ -466,10 +467,8 @@ impl Surface for NotificationCenter {
 
         let mut sections: Vec<Element<'a, Msg>> = vec![header.into()];
         if state.list.is_empty() {
-            let empty_bg = look.card.bg;
-            let empty_edge = look.card.edge;
             sections.push(
-                container(
+                container(lume_ui::frame::framed(
                     container(
                         ui_text::body("Nenhuma notificação pendente")
                             .class(cosmic::style::Text::Color(look.fg_subtle)),
@@ -477,14 +476,12 @@ impl Surface for NotificationCenter {
                     .width(Length::Fill)
                     .height(52)
                     .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(empty_bg.into()),
-                        border: Border { radius: pill::RADIUS.into(), width: 1.0, color: empty_edge },
-                        shadow: card_shadow,
-                        ..Default::default()
-                    }))),
-                )
+                    .align_y(Alignment::Center),
+                    look.card.bg,
+                    pill::RADIUS,
+                    look.card.frame,
+                    card_shadow,
+                ))
                 .padding(Padding { left: CLOSE_OVERHANG, ..Padding::ZERO })
                 .width(Length::Fill)
                 .into(),
@@ -884,19 +881,24 @@ impl NotificationCenter {
             week_rows.push(widget::row::with_children(row_els).width(Length::Fill).into());
         }
 
-        let card_bg = look.card.bg;
         let card_shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 6.0), blur_radius: 16.0 };
 
-        container(widget::column::with_children(vec![head.into(), widget::column::with_children(week_rows).spacing(4).into()]).spacing(10))
+        lume_ui::frame::framed(
+            container(
+                widget::column::with_children(vec![
+                    head.into(),
+                    widget::column::with_children(week_rows).spacing(4).into(),
+                ])
+                .spacing(10),
+            )
             .width(Length::Fill)
-            .padding([14, 15])
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(card_bg.into()),
-                border: Border { radius: 22.0.into(), width: 1.0, color: edge },
-                shadow: card_shadow,
-                ..Default::default()
-            })))
-            .into()
+            .padding([14, 15]),
+            look.card.bg,
+            22.0,
+            look.card.frame,
+            card_shadow,
+        )
+        .into()
     }
 }
 
@@ -985,22 +987,21 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
         })));
 
     let bg = Color::from_rgba(24.0 / 255.0, 62.0 / 255.0, 124.0 / 255.0, shared.look.card.bg.a);
-    let edge = Color::from_rgba(1.0, 1.0, 1.0, 0.22);
     let shadow = Shadow { color: shared.look.card.shadow, offset: Vector::new(0.0, 6.0), blur_radius: 16.0 };
 
-    container(
-        widget::column::with_children(vec![top.into(), sep.into(), strip.into()])
-            .spacing(10)
-            .width(Length::Fill),
-    )
-    .width(Length::Fill)
-    .padding(Padding { top: 14.0, right: 16.0, bottom: 13.0, left: 16.0 })
-    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-        background: Some(bg.into()),
-        border: Border { radius: 22.0.into(), width: 1.0, color: edge },
+    lume_ui::frame::framed(
+        container(
+            widget::column::with_children(vec![top.into(), sep.into(), strip.into()])
+                .spacing(10)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding(Padding { top: 14.0, right: 16.0, bottom: 13.0, left: 16.0 }),
+        bg,
+        22.0,
+        FrameColors::new(shared.look.dark, bg),
         shadow,
-        ..Default::default()
-    })))
+    )
     .into()
 }
 

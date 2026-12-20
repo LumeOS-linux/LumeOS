@@ -150,6 +150,12 @@ pub mod font;
 #[doc(inline)]
 pub use iced;
 
+/// lume: what a widget tells a screen reader
+/// ([`iced::advanced::Widget::a11y_nodes`]), for widgets outside libcosmic
+/// that wrap another one.
+#[cfg(feature = "a11y")]
+pub use iced_accessibility;
+
 pub mod icon_theme;
 pub mod keyboard_nav;
 

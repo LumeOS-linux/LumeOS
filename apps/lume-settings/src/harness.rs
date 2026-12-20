@@ -605,7 +605,9 @@ fn pages_stay_within_layer_budget_and_constant_with_list_size() {
         (Section::Displays, 6),
         (Section::Power, 6),
         (Section::Motion, 7),
-        (Section::Switcher, 7),
+        // The switcher's card is a shell card: its opaque frame is drawn over
+        // what it holds, in a layer of its own (`lume_ui::frame`).
+        (Section::Switcher, 8),
         (Section::Island, 7),
         (Section::Wifi, 6),
         (Section::Bluetooth, 6),

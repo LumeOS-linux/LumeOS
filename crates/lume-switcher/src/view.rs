@@ -142,19 +142,18 @@ pub fn fallback_color(look: &Palette, opacity: f32) -> Color {
     Color { a: c.a * opacity, ..c }
 }
 
-/// The card's frame: its glass, rim and shadow, clipping what is inside.
+/// The card's frame: its glass, the opaque frame every shell card has
+/// (`lume_ui::frame`) and its shadow, clipping what is inside.
 pub fn frame<'a, M: 'a>(width: f32, look: &Palette, content: Element<'a, M>) -> Element<'a, M> {
     let card = look.card;
-    container(content)
-        .width(width)
-        .clip(true)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(card.bg.into()),
-            border: Border { radius: CARD_RADIUS.into(), width: 1.0, color: card.edge },
-            shadow: Shadow { color: card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
-            ..Default::default()
-        })))
-        .into()
+    lume_ui::frame::framed(
+        container(content).width(width).clip(true),
+        card.bg,
+        CARD_RADIUS,
+        card.frame,
+        Shadow { color: card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
+    )
+    .into()
 }
 
 /// The card's content, in its style (the frame goes around it).

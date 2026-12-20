@@ -831,6 +831,10 @@ impl core::Renderer for Renderer {
         self.alpha()
     }
 
+    fn transformation(&self) -> Transformation {
+        self.layers.transformation()
+    }
+
     fn start_motion(&mut self, moving: bool) {
         self.motion.push(moving);
     }

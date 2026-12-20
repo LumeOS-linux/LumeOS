@@ -670,8 +670,12 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
 
             let visual_h = (b.height - CLOSE_OVERHANG).max(0.0) * s;
             let visual_top = (cy + dy) - visual_h;
-            let layer_clip = if visual_top < card0_visual_top && pi_clamped < 0.95 {
-                let top = card0_visual_top.max(viewport.y);
+            // Behind the lead card, only the band its rounded foot leaves
+            // open is drawn: through the lead card's glass, the older card's
+            // opaque frame would show.
+            let behind = (card0_bounds.y + card0_bounds.height - RADIUS).max(card0_visual_top);
+            let layer_clip = if visual_top < behind && pi_clamped < 0.95 {
+                let top = behind.max(viewport.y);
                 let bottom = viewport.y + viewport.height;
                 Rectangle { y: top, height: (bottom - top).max(0.0), ..*viewport }
             } else {
