@@ -29,6 +29,10 @@ pub const KEYBOARD_GRACE: Duration = Duration::from_secs(10);
 const REGISTER_DELAY_MS: u32 = 150;
 const COMP_RETRY: Duration = Duration::from_secs(3);
 const HID_SETTLE: Duration = Duration::from_millis(400);
+/// Events from the compositor waiting for the main loop. When `adb` stalls
+/// the queue fills, the reader stops reading, the compositor's backlog grows
+/// and it drops us past its own limit: memory stays bounded on both sides.
+const INTERNAL_QUEUE: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -107,7 +111,7 @@ struct Dev {
 struct Daemon {
     opts: Options,
     t0: Instant,
-    tx: mpsc::UnboundedSender<Internal>,
+    tx: mpsc::Sender<Internal>,
     comp: Option<(u64, OwnedWriteHalf)>,
     comp_gen: u64,
     comp_retry: Option<Instant>,
@@ -120,7 +124,7 @@ struct Daemon {
 pub async fn run(opts: Options) -> std::io::Result<()> {
     let (dev_tx, mut dev_rx) = mpsc::unbounded_channel();
     adb::track_devices(dev_tx);
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(INTERNAL_QUEUE);
     let mut d = Daemon {
         opts,
         t0: Instant::now(),
@@ -235,7 +239,7 @@ impl Daemon {
         let serial = serial.to_string();
         tokio::spawn(async move {
             let size = adb::display_size(&serial).await;
-            let _ = tx.send(Internal::Size { serial, size });
+            let _ = tx.send(Internal::Size { serial, size }).await;
         });
     }
 
@@ -291,12 +295,14 @@ impl Daemon {
                             break;
                         };
                         for (k, p) in frames {
-                            if let Some(m) = FromComp::decode(k, &p) {
-                                let _ = tx.send(Internal::Comp(gen_, m));
+                            if let Some(m) = FromComp::decode(k, &p)
+                                && tx.send(Internal::Comp(gen_, m)).await.is_err()
+                            {
+                                return;
                             }
                         }
                     }
-                    let _ = tx.send(Internal::CompClosed(gen_));
+                    let _ = tx.send(Internal::CompClosed(gen_)).await;
                 });
                 self.comp = Some((gen_, w));
                 info!("connected to the compositor");
