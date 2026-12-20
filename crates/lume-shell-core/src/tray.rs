@@ -643,29 +643,20 @@ pub async fn context_menu(service: &str, path: &str, x: i32, y: i32) {
     call(service, path, "ContextMenu", x, y).await;
 }
 
-/// Opens Mouseless's settings window on the running instance via its deep
-/// link (as Mouseless.qml does), falling back to `gtk-launch`.
-pub async fn open_mouseless() {
-    let ok = tokio::process::Command::new("gio")
-        .args(["open", "mouseless://settings"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+async fn open_mouseless_with(open_cmd: &str, open_args: &[&str], fallback_cmd: &str, fallback_args: &[&str]) {
+    let ok = crate::detached::run(open_cmd, open_args, b"")
         .await
-        .is_ok_and(|s| s.success());
+        .is_ok_and(|f| f.status.success());
     if !ok {
-        let r = tokio::process::Command::new("gtk-launch")
-            .arg(MOUSELESS_ID)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
-        if let Err(err) = r {
-            log::warn!("tray open mouseless: {err}");
-        }
+        crate::detached::launch(fallback_cmd, fallback_args.iter().copied());
     }
+}
+
+/// Opens Mouseless's settings window on the running instance via its deep
+/// link (as Mouseless.qml does), falling back to `gtk-launch`, detached in
+/// `app.slice` so Mouseless never inherits `lume-ui.slice`.
+pub async fn open_mouseless() {
+    open_mouseless_with("gio", &["open", "mouseless://settings"], "gtk-launch", &[MOUSELESS_ID]).await;
 }
 
 #[cfg(test)]
@@ -736,5 +727,31 @@ mod tests {
         let removed2 = st.remove_owner(":1.42");
         assert_eq!(removed2, vec![":1.42/StatusNotifierItem"]);
         assert_eq!(st.item_entries(), vec![":1.77/org/ayatana/NotificationItem/app"]);
+    }
+
+    #[tokio::test]
+    async fn open_mouseless_runs_both_primary_and_fallback_in_app_slice() {
+        let out_fb = std::env::temp_dir().join(format!("lume-tray-fb-{}.cg", std::process::id()));
+        let _ = std::fs::remove_file(&out_fb);
+        let out_str = out_fb.to_string_lossy().into_owned();
+        open_mouseless_with(
+            "false",
+            &[],
+            "sh",
+            &["-c", "cat /proc/self/cgroup > \"$1\"", "sh", &out_str],
+        )
+        .await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!out_fb.exists() || std::fs::metadata(&out_fb).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let cg = std::fs::read_to_string(&out_fb).unwrap_or_default();
+        let _ = std::fs::remove_file(&out_fb);
+        assert!(!cg.is_empty(), "tray fallback did not run");
+        if crate::detached::has_user_manager() {
+            assert!(cg.contains("/app.slice/") && !cg.contains("/lume-ui.slice/"), "tray fallback leaked cgroup: {cg}");
+        }
     }
 }

@@ -326,12 +326,7 @@ pub fn sync_idle(idle: Idle) -> std::io::Result<()> {
     if process_running("hypridle") {
         let _ = Command::new("pkill").args(["-x", "hypridle"]).status();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let _ = Command::new("setsid")
-            .args(["-f", "hypridle"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = crate::app_slice::spawn_reaped("hypridle", [] as [&str; 0], "hypridle-reap");
     } else if Command::new("systemctl")
         .args(["--user", "is-enabled", "hypridle.service"])
         .stdout(Stdio::null())

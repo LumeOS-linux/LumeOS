@@ -139,7 +139,7 @@ impl AppMenu {
             match action {
                 MenuAction::NewWindow => {
                     if !class.is_empty() {
-                        let _ = tokio::process::Command::new("gtk-launch").arg(&class).spawn();
+                        launch_new_window("gtk-launch", &class);
                     }
                 }
                 MenuAction::Window(act) => {
@@ -329,5 +329,44 @@ fn menu_row<'a>(
             .into()
     } else {
         body.into()
+    }
+}
+
+fn launch_new_window(program: &str, class: &str) {
+    lume_shell_core::detached::launch(program, [class]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_menu_new_window_launches_in_app_slice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-appmenu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-gtk-launch");
+        let out = dir.join("cg");
+        std::fs::write(
+            &fake,
+            format!("#!/usr/bin/env bash\nprintf '%s\\n' \"$1\" > '{}'\ncat /proc/self/cgroup >> '{}'\n", out.display(), out.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        launch_new_window(&fake.to_string_lossy(), "firefox");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!out.exists() || std::fs::metadata(&out).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let body = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(body.starts_with("firefox\n"), "unexpected gtk-launch arg: {body:?}");
+        if lume_shell_core::detached::has_user_manager() {
+            assert!(body.contains("/app.slice/") && !body.contains("/lume-ui.slice/"), "app_menu leaked cgroup: {body:?}");
+        }
     }
 }

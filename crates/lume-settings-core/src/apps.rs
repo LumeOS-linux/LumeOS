@@ -206,18 +206,13 @@ pub fn candidates_for(mime: &str, recommended: Vec<String>, entries: &[DesktopEn
     entries.iter().map(|e| e.id.clone()).collect()
 }
 
-/// Starts the application of this .desktop file, detached.
+fn launch_with(program: &str, args: &[&std::ffi::OsStr]) -> std::io::Result<()> {
+    crate::app_slice::spawn_reaped(program, args, "apps-launch").map(|_| ())
+}
+
+/// Starts the application of this .desktop file, detached in `app.slice`.
 pub fn launch(entry: &DesktopEntry) -> std::io::Result<()> {
-    Command::new("setsid")
-        .arg("-f")
-        .arg("gio")
-        .arg("launch")
-        .arg(&entry.path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|_| ())
+    launch_with("gio", &[std::ffi::OsStr::new("launch"), entry.path.as_os_str()])
 }
 
 /// Makes `id` the default of `mime` (`xdg-mime default <id>.desktop <mime>`).
@@ -249,5 +244,33 @@ mod tests {
         let t = "Default application for “image/jpeg”: org.gnome.Loupe.desktop\nRegistered applications:\n\tgimp.desktop\n\torg.gnome.Loupe.desktop\nRecommended applications:\n\tgimp.desktop\n\torg.gnome.Loupe.desktop\n";
         assert_eq!(parse_gio_recommended(t), ["gimp", "org.gnome.Loupe"]);
         assert!(parse_gio_recommended("No default applications for “x”\n").is_empty());
+    }
+
+    #[test]
+    fn launch_places_entry_in_app_slice() {
+        let out = std::env::temp_dir().join(format!("lume-apps-launch-{}.cg", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        launch_with(
+            "sh",
+            &[
+                std::ffi::OsStr::new("-c"),
+                std::ffi::OsStr::new("cat /proc/self/cgroup > \"$1\""),
+                std::ffi::OsStr::new("sh"),
+                out.as_os_str(),
+            ],
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!out.exists() || std::fs::metadata(&out).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let cg = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert!(!cg.is_empty(), "launched process did not write cgroup");
+        if crate::app_slice::has_user_manager() {
+            assert!(cg.contains("/app.slice/") && !cg.contains("/lume-ui.slice/"), "unexpected cgroup: {cg}");
+        }
     }
 }

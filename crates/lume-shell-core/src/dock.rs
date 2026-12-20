@@ -13,7 +13,6 @@ use lume_settings_core::store::{self, Store};
 use crate::hypr::{self, Client};
 use crate::notifications::activate::clean_exec;
 use crate::notifications::apps::{Entry, Index};
-use crate::overview::lua_str;
 
 /// settings.json: the pinned apps' keys, in the dock's order.
 pub const FAVORITES: &str = "dock_favorites";
@@ -701,17 +700,12 @@ pub fn launchpad_app() -> App {
     }
 }
 
-/// Starts the app (again: a new window, for the apps that open one). Through
-/// Hyprland: a child of the bar's would end with the bar's service.
+/// Starts the app (or opens a new window for a running one). Launchpad runs
+/// in `lume-ui.slice`; every user application runs detached in `app.slice` so
+/// it never inherits `lume-ui.slice` (no swap) or the compositor's scope.
 pub async fn launch(app: &App) {
     if app.key == LAUNCHPAD_KEY {
-        let bin = std::env::var("HOME")
-            .ok()
-            .map(|h| std::path::PathBuf::from(h).join(".local/bin/lume-launchpad"))
-            .filter(|p| p.is_file())
-            .map(|p| format!("{} toggle", p.display()))
-            .unwrap_or_else(|| "lume-launchpad toggle".to_string());
-        hypr::dispatch(&format!("hl.dsp.exec_cmd({})", lua_str(&bin))).await;
+        crate::shell::toggle_launchpad();
         return;
     }
     let command = match &app.entry {
@@ -719,7 +713,7 @@ pub async fn launch(app: &App) {
         None => app.key.clone(),
     };
     if !command.trim().is_empty() {
-        hypr::dispatch(&format!("hl.dsp.exec_cmd({})", lua_str(&command))).await;
+        crate::detached::launch("sh", ["-c", command.as_str()]);
     }
 }
 
@@ -1027,5 +1021,39 @@ mod tests {
         assert_eq!(dock_output_for(&mons, "eDP-1"), Some("eDP-1"));
         assert_eq!(dock_output_for(&mons, "HDMI-A-1"), Some("DP-2"));
         assert_eq!(dock_output_for(&mons, "DP-2"), Some("DP-2"));
+    }
+
+    #[tokio::test]
+    async fn dock_launch_places_user_app_in_app_slice() {
+        let out = std::env::temp_dir().join(format!("lume-dock-launch-{}.cg", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let app = App {
+            key: "test-user-app".into(),
+            class: "test-user-app".into(),
+            name: "Test User App".into(),
+            entry: Some(Arc::new(Entry {
+                id: "test-user-app".into(),
+                name: "Test User App".into(),
+                icon: String::new(),
+                startup_class: String::new(),
+                exec: format!("cat /proc/self/cgroup > '{}'", out.display()),
+                no_display: false,
+            })),
+            windows: Vec::new(),
+            pinned: true,
+        };
+        launch(&app).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!out.exists() || std::fs::metadata(&out).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let cg = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert!(!cg.is_empty(), "dock::launch did not run command");
+        if crate::detached::has_user_manager() {
+            assert!(cg.contains("/app.slice/") && !cg.contains("/lume-ui.slice/"), "dock app leaked cgroup: {cg}");
+        }
     }
 }

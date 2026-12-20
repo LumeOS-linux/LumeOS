@@ -2,7 +2,6 @@
 //! and opening the file in the user's default editor (`xdg-open`).
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bind {
@@ -132,15 +131,15 @@ pub fn read() -> Vec<BindGroup> {
     std::fs::read_to_string(path()).map(|raw| parse(&raw)).unwrap_or_default()
 }
 
-/// Opens `~/.config/hypr/config/keybinds.lua` with `xdg-open`, as the QML does.
+fn open_in_editor_with(program: &str, args: &[&std::ffi::OsStr]) -> std::io::Result<()> {
+    let status = crate::app_slice::status(program, args)?;
+    if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("{program}: {status}"))) }
+}
+
+/// Opens `~/.config/hypr/config/keybinds.lua` with `xdg-open` in `app.slice`.
 pub fn open_in_editor() -> std::io::Result<()> {
-    let status = Command::new("xdg-open")
-        .arg(path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("xdg-open: {status}"))) }
+    let p = path();
+    open_in_editor_with("xdg-open", &[p.as_os_str()])
 }
 
 /// Human-readable label for an `hl.dsp.<action>` dispatcher name.
@@ -570,6 +569,28 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
         for b in groups.iter().flat_map(|g| &g.binds) {
             assert!(actions.insert(b.action.to_lowercase()), "duplicate action: {}", b.action);
             assert!(keys.insert(b.keys.to_lowercase()), "duplicate keys: {}", b.keys);
+        }
+    }
+
+    #[test]
+    fn open_in_editor_uses_app_slice() {
+        let out = std::env::temp_dir().join(format!("lume-keybinds-open-{}.cg", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        open_in_editor_with(
+            "sh",
+            &[
+                std::ffi::OsStr::new("-c"),
+                std::ffi::OsStr::new("cat /proc/self/cgroup > \"$1\""),
+                std::ffi::OsStr::new("sh"),
+                out.as_os_str(),
+            ],
+        )
+        .unwrap();
+        let cg = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert!(!cg.is_empty());
+        if crate::app_slice::has_user_manager() {
+            assert!(cg.contains("/app.slice/") && !cg.contains("/lume-ui.slice/"), "unexpected cgroup: {cg}");
         }
     }
 }

@@ -9,7 +9,6 @@
 //! - On Hyprland: delegates to `~/.config/hypr/scripts/wallpaper.sh` (`hyprpaper` IPC)
 //!   when present, keeping full Hyprland compatibility.
 
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -491,21 +490,8 @@ fn apply_swaybg(image: &str, mode: FitMode, output: Option<&str>) -> Result<(), 
     };
 
     let args = build_swaybg_args(image, mode, output);
-    let mut cmd = Command::new(&bin);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // SAFETY: `setsid()` is async-signal-safe and detaches `swaybg` into its own session
-    // so it survives if `lume-settings` exits.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-
-    let mut child = cmd.spawn().map_err(|e| format!("failed to launch swaybg: {e}"))?;
+    let mut child = crate::app_slice::spawn(&bin.to_string_lossy(), &args)
+        .map_err(|e| format!("failed to launch swaybg: {e}"))?;
     let new_pid = child.id();
 
     for _ in 0..SWAYBG_OVERLAP_POLLS {

@@ -3071,31 +3071,12 @@ impl SortLabelExt for LaunchpadSortMode {
 }
 
 fn spawn(args: &[&str]) {
-    let _ = std::process::Command::new("setsid")
-        .arg("-f")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let Some((prog, rest)) = args.split_first() else { return };
+    lume_shell_core::detached::launch(prog, rest.iter().copied());
 }
 
 fn copy_clipboard(text: &str) {
-    let s = text.to_string();
-    std::thread::spawn(move || {
-        use std::io::Write;
-        if let Ok(mut child) = std::process::Command::new("wl-copy")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(s.as_bytes());
-            }
-            let _ = child.wait();
-        }
-    });
+    lume_shell_core::detached::launch("sh", ["-c", "printf %s \"$1\" | wl-copy", "sh", text]);
 }
 
 #[cfg(test)]
@@ -3134,5 +3115,25 @@ mod tests {
         assert_eq!(q_search["op"], "query");
         assert_eq!(q_search["mode"], "apps");
         assert_eq!(q_search["q"], "fire");
+    }
+
+    #[test]
+    fn spawn_launches_apps_in_app_slice() {
+        let out = std::env::temp_dir().join(format!("lume-launchpad-spawn-{}.cg", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let out_str = out.to_string_lossy().into_owned();
+        spawn(&["sh", "-c", "cat /proc/self/cgroup > \"$1\"", "sh", &out_str]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!out.exists() || std::fs::metadata(&out).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let cg = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert!(!cg.is_empty(), "launchpad spawn did not run");
+        if lume_shell_core::detached::has_user_manager() {
+            assert!(cg.contains("/app.slice/") && !cg.contains("/lume-ui.slice/"), "launchpad leaked cgroup: {cg}");
+        }
     }
 }

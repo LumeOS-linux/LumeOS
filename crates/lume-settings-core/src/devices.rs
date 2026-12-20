@@ -241,8 +241,16 @@ fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), Stri
     // next clipboard copy replaces it.
     let capture_stderr =
         Path::new(program).file_name().and_then(|s| s.to_str()) != Some("wl-copy");
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = if capture_stderr {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    } else {
+        // wl-copy forks a resident server: place it in app.slice so clipboard
+        // buffers do not sit inside lume-ui.slice.
+        crate::app_slice::command(program, args).map_err(|e| format!("{program}: {e}"))?
+    };
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() })
@@ -1062,21 +1070,10 @@ fn expand_tilde(path: &str) -> String {
 }
 
 fn spawn_reaped(program: &str, args: &[&str]) -> Result<u32, String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
-    let pid = child.id();
-    // Reaped when it exits: lume-settings is resident (exit_on_close=false).
-    let _ = std::thread::Builder::new()
-        .name("xdg-open-reap".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    Ok(pid)
+    // Reaped when it exits and isolated in app.slice so URLs/files opened from
+    // Settings never inherit lume-ui.slice (MemorySwapMax=0).
+    crate::app_slice::spawn_reaped(program, args, "xdg-open-reap")
+        .map_err(|e| format!("{program}: {e}"))
 }
 
 fn spawn_xdg_open(target: &str) -> Result<(), String> {
@@ -1208,6 +1205,22 @@ mod tests {
         let err = spawn_reaped("/nonexistent-lume-xdg-open", &["https://example.invalid"])
             .expect_err("missing binary error must still be returned");
         assert!(err.contains("nonexistent-lume-xdg-open"));
+
+        let out = std::env::temp_dir().join(format!("lume-devices-open-{}.cg", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let out_str = out.to_string_lossy().into_owned();
+        spawn_reaped("sh", &["-c", "cat /proc/self/cgroup > \"$1\"", "sh", &out_str]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!out.exists() || std::fs::metadata(&out).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cg = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        if crate::app_slice::has_user_manager() {
+            assert!(cg.contains("/app.slice/") && !cg.contains("/lume-ui.slice/"), "unexpected cgroup: {cg}");
+        }
     }
 
     #[test]

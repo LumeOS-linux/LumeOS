@@ -1333,47 +1333,32 @@ fn png_ihdr_size(path: &Path) -> Option<(u32, u32)> {
 }
 
 /// Copies a PNG file to the Wayland clipboard via `wl-copy --type image/png`
-/// in its own process group so the clipboard daemon outlives the bar.
+/// in `app.slice` (`detached::run`) so the clipboard daemon outlives the bar
+/// without inheriting `lume-ui.slice`.
 async fn copy_png_file(png_path: &Path) -> bool {
-    let Ok(file) = File::open(png_path) else { return false };
-    let Ok(mut child) = Command::new("wl-copy")
-        .args(["--type", "image/png"])
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-    else {
-        return false;
-    };
-    tokio::time::timeout(WL_COPY_TIMEOUT, child.wait())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .is_some_and(|s| s.success())
+    copy_png_file_with("wl-copy", png_path).await
 }
 
-/// Copies UTF-8 text to the Wayland clipboard in its own process group.
-async fn copy_text(text: &str) -> bool {
-    let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(text.as_bytes()).await.is_err() {
-            return false;
-        }
-    }
-    tokio::time::timeout(WL_COPY_TIMEOUT, child.wait())
+async fn copy_png_file_with(program: &str, png_path: &Path) -> bool {
+    let Ok(bytes) = tokio::fs::read(png_path).await else { return false };
+    tokio::time::timeout(WL_COPY_TIMEOUT, detached::run(program, &["--type", "image/png"], &bytes))
         .await
         .ok()
         .and_then(Result::ok)
-        .is_some_and(|s| s.success())
+        .is_some_and(|f| f.status.success())
+}
+
+/// Copies UTF-8 text to the Wayland clipboard in `app.slice` (`detached::run`).
+async fn copy_text(text: &str) -> bool {
+    copy_text_with("wl-copy", text).await
+}
+
+async fn copy_text_with(program: &str, text: &str) -> bool {
+    tokio::time::timeout(WL_COPY_TIMEOUT, detached::run(program, &[], text.as_bytes()))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|f| f.status.success())
 }
 
 /// Pipes a PNG into `tesseract stdin stdout -l <langs>` and reads stdout.
@@ -1758,5 +1743,41 @@ mod tests {
             Path::new(&format!("/proc/{bg_pid}")).exists(),
             "background wl-copy child ({bg_pid}) must remain alive"
         );
+    }
+
+    #[tokio::test]
+    async fn wl_copy_helpers_run_in_app_slice() {
+        let dir = std::env::temp_dir().join(format!("lume-shot-wl-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("sample.png");
+        let out_png = dir.join("png.out");
+        let out_txt = dir.join("txt.out");
+        let fake_png = dir.join("fake-wl-copy-png");
+        let fake_txt = dir.join("fake-wl-copy-txt");
+        fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        for (bin, out) in [(&fake_png, &out_png), (&fake_txt, &out_txt)] {
+            fs::write(
+                bin,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{out}'\ncat /proc/self/cgroup >> '{out}'\ncat >/dev/null\n",
+                    out = out.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(copy_png_file_with(&fake_png.to_string_lossy(), &png).await);
+        assert!(copy_text_with(&fake_txt.to_string_lossy(), "hello").await);
+        let png_rec = fs::read_to_string(&out_png).unwrap();
+        let txt_rec = fs::read_to_string(&out_txt).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(png_rec.starts_with("--type image/png\n"), "unexpected png args: {png_rec:?}");
+        if detached::has_user_manager() {
+            assert!(png_rec.contains("/app.slice/"), "png wl-copy not in app.slice: {png_rec:?}");
+            assert!(!png_rec.contains("/lume-ui.slice/"), "png wl-copy leaked into lume-ui.slice: {png_rec:?}");
+            assert!(txt_rec.contains("/app.slice/"), "text wl-copy not in app.slice: {txt_rec:?}");
+            assert!(!txt_rec.contains("/lume-ui.slice/"), "text wl-copy leaked into lume-ui.slice: {txt_rec:?}");
+        }
     }
 }

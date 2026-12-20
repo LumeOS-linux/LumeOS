@@ -445,22 +445,16 @@ pub fn probe_typer() -> bool {
     find_executable_in_paths("wtype", std::env::split_paths(&path))
 }
 
-/// Copies `text` to the Wayland clipboard via `wl-copy` stdin.
+/// Copies `text` to the Wayland clipboard via `wl-copy` detached in `app.slice`
+/// so the resident clipboard daemon never inherits `lume-ui.slice`.
 pub async fn copy_to_clipboard(text: String) {
-    let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        log::warn!("voice: failed to spawn wl-copy");
-        return;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes()).await;
-        let _ = stdin.shutdown().await;
+    copy_to_clipboard_with("wl-copy", &text).await;
+}
+
+async fn copy_to_clipboard_with(program: &str, text: &str) {
+    if let Err(err) = crate::detached::run(program, &[], text.as_bytes()).await {
+        log::warn!("voice: failed to spawn {program}: {err}");
     }
-    let _ = child.wait().await;
 }
 
 /// Waits for the overlay to unmap and types `text` into the focused window via
@@ -698,5 +692,33 @@ mod tests {
         assert_eq!(consume_response(200, "not json"), Err(BAD_JSON_MSG.to_string()));
         assert_eq!(consume_response(200, r#"{"text":"   "}"#), Err(SILENCE_MSG.to_string()));
         assert_eq!(consume_response(200, r#"{"text":"  Olá mundo  "}"#), Ok("Olá mundo".to_string()));
+    }
+
+    #[tokio::test]
+    async fn copy_to_clipboard_runs_in_app_slice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-voice-wl-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.txt");
+        let fake = dir.join("fake-wl-copy");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncat > '{out}'\nprintf '\\n' >> '{out}'\ncat /proc/self/cgroup >> '{out}'\n",
+                out = out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        copy_to_clipboard_with(&fake.to_string_lossy(), "dictated").await;
+        let rec = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(rec.starts_with("dictated\n"), "unexpected clipboard payload: {rec:?}");
+        if crate::detached::has_user_manager() {
+            assert!(rec.contains("/app.slice/"), "voice wl-copy not in app.slice: {rec:?}");
+            assert!(!rec.contains("/lume-ui.slice/"), "voice wl-copy leaked into lume-ui.slice: {rec:?}");
+        }
     }
 }

@@ -397,22 +397,7 @@ impl Page {
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| id.clone());
                 return Task::future(async move {
-                    let res = tokio::task::spawn_blocking(move || {
-                        std::process::Command::new("scrcpy")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn()
-                            .map(|mut child| {
-                                // Reaped when it closes: this process outlives it.
-                                std::thread::spawn(move || {
-                                    let _ = child.wait();
-                                });
-                            })
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()));
+                    let res = launch_screen_mirror("scrcpy", &[]).await;
                     match res {
                         Ok(()) => Msg::ActionDone {
                             ok: true,
@@ -2060,5 +2045,50 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for QrMatrixProgram {
             }
         }
         vec![frame.into_geometry()]
+    }
+}
+
+async fn launch_screen_mirror(program: &str, args: &[&str]) -> Result<(), String> {
+    let exists = if program.contains('/') {
+        std::path::Path::new(program).is_file()
+    } else {
+        std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+            .unwrap_or(false)
+    };
+    if !exists {
+        return Err(format!("{program}: not found"));
+    }
+    lume_shell_core::detached::launch(program, args.iter().copied());
+    Ok(())
+}
+
+#[cfg(test)]
+mod slice_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn screen_mirror_launches_in_app_slice() {
+        let err = launch_screen_mirror("/nonexistent-lume-scrcpy", &[]).await.unwrap_err();
+        assert!(err.contains("nonexistent-lume-scrcpy"));
+
+        let out = std::env::temp_dir().join(format!("lume-settings-scrcpy-{}.cg", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let out_str = out.to_string_lossy().into_owned();
+        launch_screen_mirror("sh", &["-c", "cat /proc/self/cgroup > \"$1\"", "sh", &out_str])
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!out.exists() || std::fs::metadata(&out).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let cg = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert!(!cg.is_empty(), "screen mirror launch did not run");
+        if lume_shell_core::detached::has_user_manager() {
+            assert!(cg.contains("/app.slice/") && !cg.contains("/lume-ui.slice/"), "scrcpy leaked cgroup: {cg}");
+        }
     }
 }
