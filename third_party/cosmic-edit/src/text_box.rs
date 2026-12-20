@@ -42,6 +42,26 @@ use std::{
 
 use crate::{LINE_NUMBER_CACHE, line_number::LineNumberKey};
 
+/// Convert a wheel/touchpad `ScrollDelta` into physical pixels for the
+/// editor's scaled `cosmic_text::Buffer`.
+///
+/// `ScrollDelta::Lines` uses `line_height`, which is already scaled by
+/// `scale_factor`. `ScrollDelta::Pixels` arrives in logical pixels (matching
+/// pointer positions), so it must be multiplied by `scale_factor` to move the
+/// same logical distance across HiDPI scales.
+fn scroll_delta_physical(delta: ScrollDelta, line_height: f32, scale_factor: f32) -> (f32, f32) {
+    let (mut x, mut y) = match delta {
+        ScrollDelta::Lines { x, y } => {
+            //TODO: this adjustment is just a guess!
+            (-x * line_height, -y * line_height)
+        }
+        ScrollDelta::Pixels { x, y } => (-x * scale_factor, -y * scale_factor),
+    };
+    x *= 4.0;
+    y *= 4.0;
+    (x, y)
+}
+
 pub struct TextBox<'a, Message> {
     editor: &'a Mutex<ViEditor<'static, 'static>>,
     metrics: Metrics,
@@ -1461,16 +1481,8 @@ where
             }
             Event::Mouse(MouseEvent::WheelScrolled { delta }) => {
                 if let Some(_p) = cursor_position.position_in(layout.bounds()) {
-                    let (mut x, mut y) = match delta {
-                        ScrollDelta::Lines { x, y } => {
-                            //TODO: this adjustment is just a guess!
-                            let metrics = editor.with_buffer(|buffer| buffer.metrics());
-                            (-x * metrics.line_height, -y * metrics.line_height)
-                        }
-                        ScrollDelta::Pixels { x, y } => (-x, -y),
-                    };
-                    x *= 4.0;
-                    y *= 4.0;
+                    let line_height = editor.with_buffer(|buffer| buffer.metrics().line_height);
+                    let (x, y) = scroll_delta_physical(*delta, line_height, scale_factor);
                     editor.action(Action::Scroll { pixels: y });
                     editor.with_buffer_mut(|buffer| {
                         //TODO: store this in state?
@@ -1671,5 +1683,28 @@ mod tests {
         gutter.clear_line_numbers();
         assert!(gutter.buffer.is_none());
         assert!(gutter.rows.is_empty());
+    }
+
+    #[test]
+    fn touchpad_pixel_scroll_moves_same_logical_distance_across_scales() {
+        let delta = ScrollDelta::Pixels { x: -3.5, y: -12.0 };
+        let logical_line_height = 24.0;
+
+        let (x1, y1) = scroll_delta_physical(delta, logical_line_height * 1.0, 1.0);
+        let (x15, y15) = scroll_delta_physical(delta, logical_line_height * 1.5, 1.5);
+        let (x2, y2) = scroll_delta_physical(delta, logical_line_height * 2.0, 2.0);
+
+        // Same logical distance (physical / scale_factor) and same line count
+        // (y / scaled_line_height) at 1.0x, 1.5x, and 2.0x.
+        assert!((x1 / 1.0 - x15 / 1.5).abs() < 1e-5);
+        assert!((y1 / 1.0 - y15 / 1.5).abs() < 1e-5);
+        assert!((x1 / 1.0 - x2 / 2.0).abs() < 1e-5);
+        assert!((y1 / 1.0 - y2 / 2.0).abs() < 1e-5);
+        assert!(
+            (y1 / (logical_line_height * 1.0) - y15 / (logical_line_height * 1.5)).abs() < 1e-5
+        );
+        assert!(
+            (y1 / (logical_line_height * 1.0) - y2 / (logical_line_height * 2.0)).abs() < 1e-5
+        );
     }
 }
