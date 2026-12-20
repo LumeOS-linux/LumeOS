@@ -1,11 +1,12 @@
 //! The window's traffic lights, drawn by the app (F7's, from Files): close,
-//! minimize and zoom as macOS Tahoe has them, 14 across and 23 apart, the
-//! first one's centre 26 × 26 from the window's corner. For a window whose
-//! class has `hyprbars:no_bar`: hyprbars draws nothing there, so the app
-//! does. Today that is Files only (the owner's choice; COMUM): any other
-//! app keeps them behind an option that is off until he decides, hyprbars'
-//! lights otherwise. In a [`crate::unified_toolbar`] they go in
-//! `Toolbar::lights_view`.
+//! minimize and zoom as macOS Tahoe has them, 14 across and 23 apart. Where
+//! they sit is the frame's: in a [`crate::unified_toolbar`]
+//! (`Toolbar::lights_view`) the first one's centre is 26 × 26 from the
+//! window's corner; in [`crate::header_bar_framed`] (Viewer, Edit, Calc,
+//! Player, Monitor), Files' sidebar and the compositor's own title bar it is
+//! 16 from the left edge. On lume-comp every LumeOS app draws its own frame
+//! (client-side decorations); on Hyprland the class needs
+//! `hyprbars:no_bar` (hypr/config/hyprbars.lua) so hyprbars draws none.
 //!
 //! Glyphs (×, −, the zoom's arrows: SF Symbols) show on all three while the
 //! pointer is over the group; an inactive window's lights are grey until
