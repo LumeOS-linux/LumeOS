@@ -416,6 +416,11 @@ impl DeviceConfig {
 
 fn load_config(which: Which) -> DeviceConfig {
     let settings = shell::settings().unwrap_or_default();
+    let env_resolver = std::env::var("LUME_PHONE_RESOLVER").ok();
+    load_config_from(which, &settings, env_resolver.as_deref())
+}
+
+fn load_config_from(which: Which, settings: &Value, env_resolver: Option<&str>) -> DeviceConfig {
     let get_str = |k: &str| settings.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let get_port = |k: &str| {
         settings
@@ -431,6 +436,11 @@ fn load_config(which: Which) -> DeviceConfig {
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default()
     };
+    let resolve_opt = |k: &str| -> Option<String> {
+        Some(get_str(k))
+            .filter(|s| !s.is_empty())
+            .or_else(|| env_resolver.filter(|s| !s.is_empty()).map(str::to_string))
+    };
     match which {
         Which::Phone => {
             let host = get_str("phone_host");
@@ -438,6 +448,13 @@ fn load_config(which: Which) -> DeviceConfig {
             let alias = get_str("phone_host_key_alias");
             if !alias.is_empty() {
                 env.push(("PHONE_HOST_KEY_ALIAS".into(), alias));
+            }
+            let device_id = get_str("phone_device_id");
+            if !device_id.is_empty() {
+                env.push(("LUME_DEVICE_ID".into(), device_id));
+            }
+            if let Some(resolver) = resolve_opt("phone_resolver") {
+                env.push(("PHONE_RESOLVER".into(), resolver));
             }
             DeviceConfig {
                 host,
@@ -457,10 +474,11 @@ fn load_config(which: Which) -> DeviceConfig {
             if !alias.is_empty() {
                 env.push(("PHONE_HOST_KEY_ALIAS".into(), alias));
             }
-            let resolver = Some(get_str("tablet_resolver"))
-                .filter(|s| !s.is_empty())
-                .or_else(|| std::env::var("LUME_PHONE_RESOLVER").ok().filter(|s| !s.is_empty()));
-            if let Some(resolver) = resolver {
+            let device_id = get_str("tablet_device_id");
+            if !device_id.is_empty() {
+                env.push(("LUME_DEVICE_ID".into(), device_id));
+            }
+            if let Some(resolver) = resolve_opt("tablet_resolver") {
                 env.push(("PHONE_RESOLVER".into(), resolver));
             }
             DeviceConfig {
@@ -1259,5 +1277,33 @@ mod tests {
         assert_eq!(config_transition(&on, &on_other, true), ConfigTransition::KeepSchedule);
         assert_eq!(config_transition(&on, &on_other, false), ConfigTransition::StartNow);
         assert_eq!(config_transition(&on, &off, true), ConfigTransition::Disabled);
+    }
+
+    #[test]
+    fn load_config_forwards_device_id_and_resolver_for_phone_and_tablet() {
+        let settings = serde_json::json!({
+            "phone_host": "192.0.2.10",
+            "phone_host_key_alias": "my-phone",
+            "phone_device_id": "phone-peer",
+            "phone_resolver": "/usr/local/bin/phone-resolver",
+            "tablet_host": "192.0.2.20",
+            "tablet_host_key_alias": "my-tablet",
+            "tablet_device_id": "tablet-peer"
+        });
+
+        let phone = load_config_from(Which::Phone, &settings, Some("/fallback/resolver"));
+        assert!(phone.env.contains(&("PHONE_HOST_KEY_ALIAS".into(), "my-phone".into())));
+        assert!(phone.env.contains(&("LUME_DEVICE_ID".into(), "phone-peer".into())));
+        assert!(phone.env.contains(&("PHONE_RESOLVER".into(), "/usr/local/bin/phone-resolver".into())));
+
+        let tablet = load_config_from(Which::Tablet, &settings, Some("/fallback/resolver"));
+        assert!(tablet.env.contains(&("PHONE_NO_TAILDROP".into(), "1".into())));
+        assert!(tablet.env.contains(&("PHONE_HOST_KEY_ALIAS".into(), "my-tablet".into())));
+        assert!(tablet.env.contains(&("LUME_DEVICE_ID".into(), "tablet-peer".into())));
+        assert!(tablet.env.contains(&("PHONE_RESOLVER".into(), "/fallback/resolver".into())));
+
+        let minimal = serde_json::json!({ "phone_host": "192.0.2.30" });
+        let phone_min = load_config_from(Which::Phone, &minimal, None);
+        assert!(phone_min.env.is_empty());
     }
 }
