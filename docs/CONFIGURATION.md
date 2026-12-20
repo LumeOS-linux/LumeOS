@@ -131,7 +131,8 @@ To add personal overrides without creating merge conflicts on updates, place the
 | `Super + V` | Toggle split orientation |
 | `Super + U` / `Super + Shift + U` | Toggle window group (tabs) / move window out of group |
 | `Super + Alt + J` / `Super + Alt + L` | Previous / next tab in window group |
-| `Super + H` | Toggle hover-to-raise behavior |
+| `Super + H` | Open native keyboard hint navigation (`lume-hints`) |
+| `Super + Shift + H` | Open native keyboard grid navigation (`lume-hints`) |
 | `Super + Left-Drag` / `Super + Right-Drag` | Move / resize window with mouse |
 
 ### Directional Focus, Movement & Workspaces

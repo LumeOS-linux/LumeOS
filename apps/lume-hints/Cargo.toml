@@ -1,0 +1,16 @@
+[package]
+name = "lume-hints"
+description = "Native Wayland keyboard-driven hint labels and grid pointer navigation for LumeOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+lume-a11y = { path = "../../crates/lume-a11y" }
+lume-shell-core = { path = "../../crates/lume-shell-core" }
+lume-ui.workspace = true
+lume-wm = { path = "../../crates/lume-wm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt", "rt-multi-thread"] }
