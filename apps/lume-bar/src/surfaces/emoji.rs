@@ -58,6 +58,7 @@ pub struct Recent {
 pub enum Msg {
     Query(String),
     Recents(Vec<Recent>),
+    FontResolved,
     Move(i32),
     Hover(Option<usize>),
     HoverTab(Option<i32>),
@@ -143,6 +144,13 @@ impl Surface for Emoji {
         if !self.loaded {
             tasks.push(cosmic::task::future(async { Msg::Recents(load_recents().await) }));
         }
+        if !try_resolve_emoji_font_fast() {
+            tasks.push(cosmic::task::future(async {
+                let found = tokio::task::spawn_blocking(resolve_emoji_font_fc_list).await.ok().flatten();
+                let _ = EMOJI_FONT.set(found);
+                Msg::FontResolved
+            }));
+        }
         Task::batch(tasks)
     }
 
@@ -198,6 +206,7 @@ impl Emoji {
                     }
                 }
             }
+            Msg::FontResolved => {}
             Msg::Move(d) => {
                 let n = self.results_len();
                 if n > 0 {
@@ -409,7 +418,7 @@ impl Emoji {
         let dark = look.dark;
         let sel = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
         let hov = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.07) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
-        let emoji_font = resolve_emoji_font();
+        let emoji_font = cached_emoji_font();
         let rows_total = len.div_ceil(COLUMNS);
         // Fixed-slot ring pool: scrolling by k rows rebuilds only the k entering
         // rows and keeps existing Noto Color Emoji paragraphs intact.
@@ -525,49 +534,71 @@ const EMOJI_FAMILIES: [&str; 7] = [
     "OpenMoji",
 ];
 
-fn pick_emoji_font_from(candidates: &[(&'static str, PathBuf)], fc_families: &str) -> Option<&'static str> {
+static EMOJI_FONT: OnceLock<Option<String>> = OnceLock::new();
+
+fn pick_emoji_font_from(candidates: &[(&'static str, PathBuf)], fc_emoji_families: &str) -> Option<String> {
     if let Some((family, _)) = candidates.iter().find(|(_, p)| p.is_file()) {
-        return Some(*family);
+        return Some((*family).to_string());
     }
-    for line in fc_families.lines() {
+    let mut first_other: Option<&str> = None;
+    for line in fc_emoji_families.lines() {
         for part in line.split(',') {
             let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             if let Some(&family) = EMOJI_FAMILIES.iter().find(|&&f| f.eq_ignore_ascii_case(trimmed)) {
-                return Some(family);
+                return Some(family.to_string());
+            }
+            if first_other.is_none() {
+                first_other = Some(trimmed);
             }
         }
     }
-    None
+    first_other.map(str::to_string)
 }
 
-/// Resolves an installed color emoji font once on first open so systems
-/// without an emoji font never trigger `cosmic-text`'s `other_i` fallback scan
-/// across hundreds of unrelated system fonts (+90 MB PSS).
-fn resolve_emoji_font() -> Option<&'static str> {
-    static FONT: OnceLock<Option<&'static str>> = OnceLock::new();
-    *FONT.get_or_init(|| {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let candidates = [
-            ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/noto/NotoColorEmoji.ttf")),
-            ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf")),
-            ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/noto-emoji/NotoColorEmoji.ttf")),
-            ("Noto Color Emoji", home.join(".local/share/fonts/NotoColorEmoji.ttf")),
-            ("Twemoji", PathBuf::from("/usr/share/fonts/twemoji/twemoji.ttf")),
-            ("Twemoji", home.join(".local/share/fonts/twemoji.ttf")),
-            ("Segoe UI Emoji", home.join(".local/share/fonts/microsoft/windows11/seguiemj.ttf")),
-        ];
-        if let Some(f) = pick_emoji_font_from(&candidates, "") {
-            return Some(f);
-        }
-        let fc = std::process::Command::new("fc-list")
-            .args([":color=true", "family"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        pick_emoji_font_from(&[], &fc)
-    })
+/// Fast path checked in `on_open` (only `stat` calls, zero subprocesses).
+/// Returns `true` when `EMOJI_FONT` is already resolved; returns `false` when
+/// `on_open` should run `fc-list` off the UI thread.
+fn try_resolve_emoji_font_fast() -> bool {
+    if EMOJI_FONT.get().is_some() {
+        return true;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let candidates = [
+        ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/noto/NotoColorEmoji.ttf")),
+        ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf")),
+        ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/noto-emoji/NotoColorEmoji.ttf")),
+        ("Noto Color Emoji", home.join(".local/share/fonts/NotoColorEmoji.ttf")),
+        ("Twemoji", PathBuf::from("/usr/share/fonts/twemoji/twemoji.ttf")),
+        ("Twemoji", home.join(".local/share/fonts/twemoji.ttf")),
+        ("Segoe UI Emoji", home.join(".local/share/fonts/microsoft/windows11/seguiemj.ttf")),
+    ];
+    if let Some(found) = pick_emoji_font_from(&candidates, "") {
+        let _ = EMOJI_FONT.set(Some(found));
+        return true;
+    }
+    false
+}
+
+/// Queries fontconfig off the UI thread for any installed color font covering
+/// emoji (`U+1F600`), so systems with custom emoji fonts (e.g. JoyPixels) work
+/// while systems without any emoji font still avoid the 664-font fallback scan.
+fn resolve_emoji_font_fc_list() -> Option<String> {
+    let fc = std::process::Command::new("fc-list")
+        .args([":color=true:charset=1f600", "family"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    pick_emoji_font_from(&[], &fc)
+}
+
+/// Non-blocking view lookup: never forks `fc-list` on the UI thread.
+fn cached_emoji_font() -> Option<&'static str> {
+    EMOJI_FONT.get().and_then(|f| f.as_deref())
 }
 
 /// The plate's corner in the grid for cell `i`.
@@ -687,17 +718,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Missing files + unrelated color font -> None (never falls through to 664-font scan).
+        // Missing files + empty fc-list emoji output -> None (never falls through to 664-font scan).
         let missing = vec![("Noto Color Emoji", dir.join("NotoColorEmoji.ttf"))];
-        assert_eq!(pick_emoji_font_from(&missing, "Noto Znamenny Musical Notation\n"), None);
+        assert_eq!(pick_emoji_font_from(&missing, ""), None);
 
-        // fc-list color family match resolves known emoji font.
-        assert_eq!(pick_emoji_font_from(&missing, "Noto Znamenny Musical Notation\nTwemoji\n"), Some("Twemoji"));
+        // Custom color emoji font outside the 7 known families (e.g. JoyPixels) still resolves.
+        assert_eq!(pick_emoji_font_from(&missing, "JoyPixels\n"), Some("JoyPixels".to_string()));
+
+        // Known family takes priority over an unlisted one when both are present.
+        assert_eq!(
+            pick_emoji_font_from(&missing, "JoyPixels\nTwemoji\n"),
+            Some("Twemoji".to_string())
+        );
 
         // Present file hits fast path directly.
         let present = dir.join("NotoColorEmoji.ttf");
         std::fs::write(&present, b"stub").unwrap();
-        assert_eq!(pick_emoji_font_from(&[("Noto Color Emoji", present)], ""), Some("Noto Color Emoji"));
+        assert_eq!(
+            pick_emoji_font_from(&[("Noto Color Emoji", present)], ""),
+            Some("Noto Color Emoji".to_string())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
