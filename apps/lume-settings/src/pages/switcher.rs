@@ -9,6 +9,7 @@
 //!   so `lume-bar` picks it up live over inotify.
 
 use std::cell::OnceCell;
+use std::time::Instant;
 
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
@@ -154,14 +155,23 @@ fn max_visible_for_style(style: SwitcherStyle) -> usize {
     }
 }
 
+/// The ring's slide: from where it was on the card (it may have been half
+/// way through another), as a run of the preview, and since when.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Slide {
+    from: Point,
+    run: Run,
+    since: Instant,
+}
+
 pub struct Page {
     cfg: SwitcherConfig,
     slot: SwitcherSlot,
     selected: usize,
     /// The card coming in (`Test Open`, a new style of entrance...).
     entrance: Run,
-    /// The ring sliding over from the window it was on.
-    slide: Option<(usize, Run)>,
+    /// The ring sliding over: from where it was, since when.
+    slide: Option<Slide>,
     /// Runs started so far: each new one is a new play.
     runs: u64,
     hovered: Option<usize>,
@@ -225,6 +235,9 @@ impl Page {
         self.cfg = SwitcherConfig::from_store(&ctx.store);
         self.clamp_selected();
         self.slide = None;
+        // The pointer left with the page: nothing is under it any more.
+        self.hovered = None;
+        self.hover_action = None;
         self.trigger_open_anim();
         Task::none()
     }
@@ -248,9 +261,29 @@ impl Page {
         self.entrance = if self.preview_visible() && ms > 0 { self.next_run(ms) } else { Run::REST };
     }
 
+    /// The ring goes to `to` from where it is now: at `from`'s card, or on
+    /// its way there when a slide is still under way (the bar's `ring()`).
     fn trigger_glide_anim(&mut self, from: usize, to: usize) {
         let ms = self.active_profile().effective_ring_ms();
-        self.slide = (from != to && self.preview_visible() && ms > 0).then(|| (from, self.next_run(ms)));
+        if from == to || !self.preview_visible() || ms == 0 {
+            self.slide = None;
+            return;
+        }
+        let at = self.ring_now(from);
+        let run = self.next_run(ms);
+        self.slide = Some(Slide { from: at, run, since: Instant::now() });
+    }
+
+    /// Where the ring is, on its way to `to`'s card.
+    fn ring_now(&self, to: usize) -> Point {
+        let to = preview::tahoe_cell(self.preview_count(), to);
+        match self.slide {
+            Some(s) if s.run.secs > 0.0 && s.since.elapsed().as_secs_f32() < s.run.secs => {
+                let p = self.active_profile().anim_curve.eval(s.since.elapsed().as_secs_f32() / s.run.secs);
+                Point::new(s.from.x + (to.x - s.from.x) * p, s.from.y + (to.y - s.from.y) * p)
+            }
+            _ => to,
+        }
     }
 
     fn preview_count(&self) -> usize {
@@ -594,7 +627,7 @@ impl Page {
                 icons,
                 look: &look.palette,
                 entrance: self.entrance,
-                slide: self.slide,
+                slide: self.slide.map(|s| (s.from, s.run)),
             },
             STAGE_H,
         )
@@ -1085,12 +1118,19 @@ mod tests {
         let before = page.selected;
         let _ = page.update(Msg::StepPreview(1), &mut ctx);
         assert_ne!(page.selected, before);
-        let (from, run) = page.slide.expect("the ring should slide");
-        assert_eq!(from, before);
+        let slide = page.slide.expect("the ring should slide");
+        assert_eq!(slide.from, preview::tahoe_cell(page.preview_count(), before));
+        let run = slide.run;
         assert!(run.secs > 0.0 && run.id != first.id);
         // A click on the window already selected starts nothing.
         let _ = page.update(Msg::Preview(preview::Event::Select(page.selected)), &mut ctx);
-        assert_eq!(page.slide.map(|(_, r)| r.id), Some(run.id));
+        assert_eq!(page.slide.map(|s| s.run.id), Some(run.id));
+        // Stepped on again at once, the ring goes on from where it is (near
+        // the window it left), not from the window it was going to.
+        let (a, b) = (preview::tahoe_cell(page.preview_count(), before), preview::tahoe_cell(page.preview_count(), page.selected));
+        let _ = page.update(Msg::StepPreview(1), &mut ctx);
+        let again = page.slide.expect("the ring slides on");
+        assert!(again.from.distance(a) < again.from.distance(b), "{:?} from {a:?} to {b:?}", again.from);
 
         // Customize Alt+Tab animation independently: each change plays the entrance again.
         let _ = page.update(Msg::SetAnimStyle(SwitcherAnimStyle::SlideUp.index()), &mut ctx);

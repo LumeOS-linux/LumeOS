@@ -30,3 +30,9 @@ pub fn get(name: &str) -> svg::Handle {
         FALLBACK.clone()
     })
 }
+
+/// The SVG of `name`, as it is in assets/icons.
+#[cfg(test)]
+pub fn bytes(name: &str) -> Option<&'static [u8]> {
+    TABLE.iter().find(|(n, _)| *n == name).map(|&(_, b)| b)
+}

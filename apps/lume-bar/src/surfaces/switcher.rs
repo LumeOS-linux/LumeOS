@@ -30,25 +30,25 @@ use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::app::Task;
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::mouse::{self, Interaction};
-use cosmic::iced::widget::{mouse_area, pin, stack};
+use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
-    Alignment, Background, Border, Color, ContentFit, Event, Length, Limits, Padding, Point, Rectangle, Shadow, Size,
-    Subscription, Transformation, Vector, event, window,
+    Alignment, Border, ContentFit, Event, Length, Limits, Point, Rectangle, Size, Subscription, Transformation, Vector, event,
+    window,
 };
 use cosmic::iced::runtime::image as image_cache;
-use cosmic::widget::{self, container, image, svg, text};
+use cosmic::widget::{self, container, image, svg};
 use lume_shell_core::capture::{Capturer, Frame};
 use lume_shell_core::switcher::{
     SuperTabAction, SwitcherAnimCurve, SwitcherAnimStyle, SwitcherConfig, SwitcherMonitor, SwitcherProfile,
     SwitcherScope, SwitcherSlot, SwitcherStyle,
 };
 use lume_shell_core::{desks, dock, hypr, icons, overview};
-use lume_ui::{anim, palette};
+use lume_switcher::geo::{BAR_H, CARD_RADIUS, CoverGeo, EMPTY_W, IconsGeo, RING_OUT, SpotlightGeo, TahoeGeo};
+use lume_switcher::{Card, Host, Item, Picture, entrance as eval_entrance};
+use lume_ui::anim;
 
-use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface, SurfaceMonitor};
 use crate::Look;
 
@@ -73,36 +73,6 @@ const THUMB_RELEASE: Duration = Duration::from_secs(60);
 /// A window whose capture fails this often keeps its icon (this pass).
 const THUMB_TRIES: u8 = 3;
 
-// Shared geometry constants.
-const BAR_H: f32 = 38.0;
-const HEADER_H: f32 = 44.0;
-const HINT_H: f32 = 34.0;
-const PAD: f32 = 16.0;
-const CARD_RADIUS: f32 = 28.0;
-const EMPTY_W: f32 = 400.0;
-const EMPTY_H: f32 = 64.0;
-
-// TahoeCards grid geometry.
-const TAHOE_GAP: f32 = 14.0;
-const TAHOE_CARD_PAD: f32 = 8.0;
-const TAHOE_FOOTER_H: f32 = 42.0;
-const TAHOE_CARD_RADIUS: f32 = 16.0;
-const TAHOE_THUMB_RADIUS: f32 = 11.0;
-const RING_W: f32 = 2.0;
-const RING_OUT: f32 = 2.0;
-
-// MacosIcons capsule geometry.
-const ICON_TILE: f32 = 88.0;
-const ICON_SIZE: f32 = 58.0;
-const ICON_GAP: f32 = 10.0;
-const ICON_PAD_X: f32 = 22.0;
-const ICON_PAD_TOP: f32 = 20.0;
-const ICON_CAPTION_H: f32 = 58.0;
-
-// SpotlightList geometry.
-const SPOT_ROW_H: f32 = 52.0;
-const SPOT_MAX_ROWS: usize = 8;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Mode {
     #[default]
@@ -110,11 +80,7 @@ enum Mode {
     Minimized,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuickAction {
-    Close,
-    Minimize,
-}
+pub use lume_switcher::QuickAction;
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -215,64 +181,6 @@ fn ring_progress(start: Instant, dur_ms: u64, curve: SwitcherAnimCurve) -> f32 {
 
 fn ring_sliding(start: Instant, dur_ms: u64) -> bool {
     dur_ms > 0 && start.elapsed() < Duration::from_millis(dur_ms)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct EntranceSample {
-    scale: f32,
-    dy: f32,
-    opacity: f32,
-    active: bool,
-}
-
-fn eval_entrance(
-    style: SwitcherAnimStyle,
-    curve: SwitcherAnimCurve,
-    dur_ms: u64,
-    elapsed_ms: f32,
-) -> EntranceSample {
-    if dur_ms == 0 || style == SwitcherAnimStyle::None {
-        return EntranceSample { scale: 1.0, dy: 0.0, opacity: 1.0, active: false };
-    }
-    let dur = dur_ms as f32;
-    if elapsed_ms >= dur {
-        return EntranceSample { scale: 1.0, dy: 0.0, opacity: 1.0, active: false };
-    }
-    let raw_t = (elapsed_ms / dur).clamp(0.0, 1.0);
-    let p = curve.eval(raw_t);
-    let opacity = (raw_t * 1.4).clamp(0.0, 1.0);
-    match style {
-        SwitcherAnimStyle::PopIn => EntranceSample {
-            scale: 0.92 + 0.08 * p,
-            dy: 0.0,
-            opacity,
-            active: true,
-        },
-        SwitcherAnimStyle::SlideUp => EntranceSample {
-            scale: 1.0,
-            dy: 26.0 * (1.0 - p),
-            opacity,
-            active: true,
-        },
-        SwitcherAnimStyle::SlideDown => EntranceSample {
-            scale: 1.0,
-            dy: -26.0 * (1.0 - p),
-            opacity,
-            active: true,
-        },
-        SwitcherAnimStyle::Fade => EntranceSample {
-            scale: 1.0,
-            dy: 0.0,
-            opacity: p.clamp(0.0, 1.0),
-            active: true,
-        },
-        SwitcherAnimStyle::None => EntranceSample {
-            scale: 1.0,
-            dy: 0.0,
-            opacity: 1.0,
-            active: false,
-        },
-    }
 }
 
 /// Self-driving GPU entrance motion wrapper for the window switcher card.
@@ -460,179 +368,6 @@ impl Entry {
     fn ws_label(&self) -> String {
         let ws = self.origin.unwrap_or(self.workspace_id);
         if ws >= 1 { format!("WS {ws}") } else { "WS".into() }
-    }
-}
-
-/// Grid geometry for `SwitcherStyle::TahoeCards`.
-#[derive(Debug, Clone, Copy)]
-struct TahoeGeo {
-    columns: usize,
-    cell_w: f32,
-    thumb_w: f32,
-    thumb_h: f32,
-    cell_h: f32,
-    grid_w: f32,
-    card_w: f32,
-    card_h: f32,
-}
-
-impl TahoeGeo {
-    fn new(count: usize, screen_w: f32, screen_h: f32) -> Self {
-        let columns = if count <= 1 {
-            1
-        } else if count <= 12 {
-            count.min(4)
-        } else {
-            count.div_ceil(3).min(8)
-        };
-        let rows = count.max(1).div_ceil(columns).max(1);
-        let max_card_w = (screen_w * 0.90).max(360.0);
-        let max_grid_h = ((screen_h - BAR_H) * 0.84 - HEADER_H - HINT_H - PAD * 2.0 - 2.0).max(200.0);
-        let avail_w = max_card_w - PAD * 2.0 - TAHOE_GAP * (columns as f32 - 1.0);
-        let by_w = (avail_w / columns as f32).floor();
-        let row_h = (max_grid_h - TAHOE_GAP * (rows as f32 - 1.0)) / rows as f32;
-        let max_thumb_h = (row_h - TAHOE_FOOTER_H - TAHOE_CARD_PAD * 2.0 - 6.0).max(90.0);
-        let by_h = (max_thumb_h * 16.0 / 9.0 + TAHOE_CARD_PAD * 2.0).floor();
-        let cap_w = if columns <= 3 { 340.0 } else { 300.0 };
-        let cell_w = by_w.min(by_h).min(cap_w).max(188.0);
-        let thumb_w = (cell_w - TAHOE_CARD_PAD * 2.0).max(120.0);
-        let thumb_h = (thumb_w * 9.0 / 16.0).round();
-        let cell_h = thumb_h + TAHOE_FOOTER_H + TAHOE_CARD_PAD * 2.0 + 6.0;
-        let grid_w = columns as f32 * cell_w + TAHOE_GAP * (columns as f32 - 1.0);
-        let grid_h = rows as f32 * cell_h + TAHOE_GAP * (rows as f32 - 1.0);
-        let card_w = if count == 0 { EMPTY_W } else { (grid_w + PAD * 2.0).max(400.0) };
-        let card_h = HEADER_H + 1.0 + if count == 0 { EMPTY_H } else { grid_h + PAD * 2.0 } + 1.0 + HINT_H + 4.0;
-        Self { columns, cell_w, thumb_w, thumb_h, cell_h, grid_w, card_w, card_h }
-    }
-
-    fn cell(&self, i: usize) -> Point {
-        let x0 = (self.card_w - self.grid_w) / 2.0;
-        let y0 = HEADER_H + 1.0 + PAD;
-        Point::new(
-            x0 + (i % self.columns) as f32 * (self.cell_w + TAHOE_GAP),
-            y0 + (i / self.columns) as f32 * (self.cell_h + TAHOE_GAP),
-        )
-    }
-}
-
-/// Geometry for `SwitcherStyle::MacosIcons`.
-#[derive(Debug, Clone, Copy)]
-struct IconsGeo {
-    columns: usize,
-    card_w: f32,
-    card_h: f32,
-}
-
-impl IconsGeo {
-    fn new(count: usize, screen_w: f32, _screen_h: f32) -> Self {
-        if count == 0 {
-            return Self { columns: 1, card_w: EMPTY_W, card_h: EMPTY_H + HINT_H + 24.0 };
-        }
-        let max_cols = (((screen_w * 0.86) - ICON_PAD_X * 2.0 + ICON_GAP) / (ICON_TILE + ICON_GAP))
-            .floor()
-            .clamp(1.0, 10.0) as usize;
-        let columns = count.min(max_cols).max(1);
-        let rows = count.div_ceil(columns).max(1);
-        let grid_w = columns as f32 * ICON_TILE + (columns.saturating_sub(1) as f32) * ICON_GAP;
-        let grid_h = rows as f32 * ICON_TILE + (rows.saturating_sub(1) as f32) * ICON_GAP;
-        let card_w = (grid_w + ICON_PAD_X * 2.0).clamp(400.0, (screen_w * 0.88).max(400.0));
-        let card_h = ICON_PAD_TOP + grid_h + 14.0 + ICON_CAPTION_H + 1.0 + HINT_H + 6.0;
-        Self { columns, card_w, card_h }
-    }
-}
-
-/// Geometry for `SwitcherStyle::SpotlightList`.
-#[derive(Debug, Clone, Copy)]
-struct SpotlightGeo {
-    card_w: f32,
-    card_h: f32,
-    list_w: f32,
-    preview_col_w: f32,
-    body_h: f32,
-    preview_w: f32,
-    preview_h: f32,
-}
-
-impl SpotlightGeo {
-    fn new(count: usize, screen_w: f32, screen_h: f32) -> Self {
-        let card_w = (screen_w * 0.84).clamp(680.0, 860.0);
-        let list_w = (card_w * 0.45).round().clamp(300.0, 380.0);
-        let preview_col_w = card_w - list_w - 1.0;
-        let visible_rows = count.clamp(1, SPOT_MAX_ROWS);
-        let max_body = ((screen_h - BAR_H) * 0.74).max(320.0);
-        let body_h = (visible_rows as f32 * SPOT_ROW_H + 24.0).clamp(348.0, max_body);
-        let preview_w = (preview_col_w - 36.0).max(240.0);
-        let preview_h = (preview_w * 9.0 / 16.0).round().min(body_h - 128.0).max(140.0);
-        let card_h = HEADER_H + 1.0 + body_h + 1.0 + HINT_H + 4.0;
-        Self { card_w, card_h, list_w, preview_col_w, body_h, preview_w, preview_h }
-    }
-}
-
-/// Geometry for `SwitcherStyle::CoverStrip`.
-#[derive(Debug, Clone, Copy)]
-struct CoverGeo {
-    hero_w: f32,
-    hero_thumb_h: f32,
-    hero_h: f32,
-    side1_w: f32,
-    side1_thumb_h: f32,
-    side1_h: f32,
-    side2_w: f32,
-    side2_thumb_h: f32,
-    side2_h: f32,
-    show_outer: bool,
-    card_w: f32,
-    card_h: f32,
-}
-
-impl CoverGeo {
-    fn new(count: usize, screen_w: f32, screen_h: f32) -> Self {
-        let max_w = (screen_w * 0.90).max(460.0);
-        let max_hero_h = ((screen_h - BAR_H) * 0.62).max(240.0);
-        let hero_w = (screen_w * 0.25)
-            .clamp(320.0, 420.0)
-            .min(((max_hero_h - 64.0) * 16.0 / 9.0).floor().max(280.0));
-        let hero_thumb_h = (hero_w * 9.0 / 16.0).round();
-        let hero_h = hero_thumb_h + 62.0;
-
-        let side1_w = (hero_w * 0.58).round();
-        let side1_thumb_h = (side1_w * 9.0 / 16.0).round();
-        let side1_h = side1_thumb_h + 44.0;
-
-        let side2_w = (hero_w * 0.42).round();
-        let side2_thumb_h = (side2_w * 9.0 / 16.0).round();
-        let side2_h = side2_thumb_h + 38.0;
-
-        let gap = 14.0;
-        let pad_x = 24.0;
-        let five_w = hero_w + 2.0 * side1_w + 2.0 * side2_w + 4.0 * gap + pad_x * 2.0;
-        let three_w = hero_w + 2.0 * side1_w + 2.0 * gap + pad_x * 2.0;
-        let show_outer = count >= 5 && five_w <= max_w;
-        let card_w = if count == 0 {
-            EMPTY_W
-        } else if count == 1 {
-            (hero_w + pad_x * 2.0).max(420.0)
-        } else if show_outer {
-            five_w.min(max_w)
-        } else {
-            three_w.min(max_w)
-        };
-        let body_h = if count == 0 { EMPTY_H } else { hero_h + 36.0 };
-        let card_h = HEADER_H + 1.0 + body_h + 1.0 + HINT_H + 4.0;
-        Self {
-            hero_w,
-            hero_thumb_h,
-            hero_h,
-            side1_w,
-            side1_thumb_h,
-            side1_h,
-            side2_w,
-            side2_thumb_h,
-            side2_h,
-            show_outer,
-            card_w,
-            card_h,
-        }
     }
 }
 
@@ -906,24 +641,7 @@ impl Switcher {
     }
 
     fn card_size(&self) -> (f32, f32) {
-        match self.active_style() {
-            SwitcherStyle::TahoeCards => {
-                let g = self.tahoe_geo();
-                (g.card_w, g.card_h)
-            }
-            SwitcherStyle::MacosIcons => {
-                let g = self.icons_geo();
-                (g.card_w, g.card_h)
-            }
-            SwitcherStyle::SpotlightList => {
-                let g = self.spotlight_geo();
-                (g.card_w, g.card_h)
-            }
-            SwitcherStyle::CoverStrip => {
-                let g = self.cover_geo();
-                (g.card_w, g.card_h)
-            }
-        }
+        lume_switcher::card_size(self.active_style(), self.entries.len(), self.screen)
     }
 
     /// Capture width in physical pixels appropriate for the active style.
@@ -1592,179 +1310,34 @@ impl Switcher {
     }
 }
 
-// ── Shared Visual Building Blocks ──────────────────────────────────────────
+// ── The card (lume-switcher) ───────────────────────────────────────────────
 
-impl Switcher {
-    fn app_icon_el<'a>(&self, class: &str, size: f32, opacity: f32) -> Element<'a, Msg> {
-        let icon = self.icons.get(class).cloned().flatten();
-        match icon {
-            Some(AppIcon::Svg(h)) => svg(h).width(size).height(size).opacity(opacity).into(),
-            Some(AppIcon::Raster(h)) => image(h).width(size).height(size).opacity(opacity).into(),
-            None => kit::icon("desktop_windows", (size * 0.72).max(14.0), Color::from_rgba(1.0, 1.0, 1.0, 0.45 * opacity)),
-        }
+/// What the bar gives the card: the captures and icons it holds, iced's
+/// `stack`, the ring where its glide has got to, and its messages.
+struct BarHost<'a> {
+    sw: &'a Switcher,
+}
+
+impl<'a> Host<'a, Msg> for BarHost<'a> {
+    fn icon(&self, i: usize, size: f32, opacity: f32) -> Element<'a, Msg> {
+        self.sw.app_icon_el(&self.sw.entries[i].class, size, opacity)
     }
 
-    fn header_el<'a>(&self, look: &Look, width: f32) -> Element<'a, Msg> {
-        let count = self.entries.len();
-        let minimized = self.mode == Mode::Minimized;
-        let slot_tag = if minimized { "Minimized" } else { self.slot.label() };
-        let scope_label = if minimized {
-            if self.target_ws >= 1 { format!("Desktop {}", self.target_ws) } else { "Current Workspace".into() }
-        } else {
-            match self.profile.scope {
-                SwitcherScope::CurrentWorkspace => {
-                    if self.target_ws >= 1 { format!("Workspace {}", self.target_ws) } else { "Current Workspace".into() }
-                }
-                SwitcherScope::AllWorkspaces => "All Workspaces".into(),
-                SwitcherScope::FocusedMonitor => {
-                    if self.target_monitor_name.is_empty() {
-                        "Focused Monitor".into()
-                    } else {
-                        self.target_monitor_name.clone()
-                    }
-                }
-            }
-        };
-        let unit = if self.mode == Mode::Window && self.profile.group_by_app {
-            if count == 1 { "app" } else { "apps" }
-        } else if count == 1 {
-            "window"
-        } else {
-            "windows"
-        };
-        let pill_bg = look.accent_soft;
-        let pill_edge = look.accent_outline;
-        let slot_pill = container(
-            text(slot_tag).size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.accent)),
-        )
-        .padding([3.0, 8.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(pill_bg)),
-            border: Border { radius: 8.0.into(), width: 1.0, color: pill_edge },
-            ..Default::default()
-        })));
-
-        let mut right_parts = Vec::new();
-        if count > 0 {
-            right_parts.push(format!("{count} {unit}"));
-            if self.active_style() == SwitcherStyle::CoverStrip && count > 1 {
-                right_parts.push(format!("{} / {count}", self.selected + 1));
-            }
-        }
-        let header = widget::row::with_children(vec![
-            kit::icon(if minimized { "minimize" } else { "select_window" }, 16.0, look.fg_subtle),
-            widget::Space::new().width(8).into(),
-            slot_pill.into(),
-            widget::Space::new().width(10).into(),
-            text(scope_label)
-                .size(lume_ui::text::px(13.0))
-                .font(cosmic::font::semibold())
-                .class(cosmic::style::Text::Color(look.fg))
-                .into(),
-            widget::Space::new().width(Length::Fill).into(),
-            text(right_parts.join("  ·  ")).size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
-        ])
-        .align_y(Alignment::Center)
-        .padding([0.0, PAD + 4.0]);
-
-        container(header).width(width).height(HEADER_H).align_y(Alignment::Center).into()
-    }
-
-    fn divider_el<'a>(look: &Look, width: f32) -> Element<'a, Msg> {
-        let rule = look.card.divider;
-        container(widget::Space::new().width(width).height(1))
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(rule.into()),
-                ..Default::default()
-            })))
-            .into()
-    }
-
-    fn footer_el<'a>(&self, look: &Look, width: f32) -> Element<'a, Msg> {
-        let count = self.entries.len();
-        let minimized = self.mode == Mode::Minimized;
-        let mod_name = match self.slot {
-            SwitcherSlot::AltTab => "Alt",
-            SwitcherSlot::SuperTab => "Super",
-        };
-        let content: Element<'a, Msg> = if count == 0 {
-            let msg = if minimized { "Super+M minimizes the active window" } else { "No windows available" };
-            text(msg).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
-        } else if self.profile.quick_actions {
-            let release_text = if self.holding {
-                format!("Release {mod_name} to switch")
-            } else {
-                "Enter Switch  ·  Esc Close".into()
-            };
-            widget::row::with_children(vec![
-                keycap(look, "Tab"),
-                hint_lbl(look, "Next"),
-                hint_dot(look),
-                keycap(look, "Shift+Tab"),
-                hint_lbl(look, "Prev"),
-                hint_dot(look),
-                keycap(look, "Q"),
-                hint_lbl(look, "Close"),
-                hint_dot(look),
-                keycap(look, "M"),
-                hint_lbl(look, "Minimize"),
-                widget::Space::new().width(Length::Fill).into(),
-                text(release_text)
-                    .size(lume_ui::text::px(11.0))
-                    .font(cosmic::font::semibold())
-                    .class(cosmic::style::Text::Color(look.fg_subtle))
-                    .into(),
-            ])
-            .spacing(5)
-            .align_y(Alignment::Center)
-            .padding([0.0, PAD + 4.0])
-            .into()
-        } else {
-            let hint = if self.holding {
-                format!("Tab Next  ·  Shift+Tab Prev  ·  Release {mod_name} to switch  ·  Esc Cancel")
-            } else {
-                "IJKL / Arrows Navigate  ·  Enter Switch  ·  Esc Close".into()
-            };
-            text(hint).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
-        };
-
-        container(content)
-            .width(width)
-            .height(HINT_H)
-            .align_x(if count > 0 && self.profile.quick_actions { Alignment::Start } else { Alignment::Center })
-            .align_y(Alignment::Center)
-            .into()
-    }
-
-    /// Renders a live thumbnail frame (or crisp app-icon placeholder) inside
-    /// `w x h`, optionally with top-left WS/min badges and top-right quick actions.
-    #[allow(clippy::too_many_arguments)]
-    fn thumb_box<'a>(
-        &self,
-        look: &Look,
-        i: usize,
-        e: &Entry,
-        w: f32,
-        h: f32,
-        radius: f32,
-        icon_px: f32,
-        show_badges: bool,
-        show_actions: bool,
-        dim_factor: f32,
-    ) -> Element<'a, Msg> {
-        let thumb_bg = palette::over(look.card.bg, look.button, 0.85);
-        let capture = self.thumbs.get(&e.address);
+    /// The capture fading in over the box, the app icon fading out under it
+    /// (only the icon while there is none).
+    fn picture(&self, i: usize, pic: Picture) -> Element<'a, Msg> {
+        let e = &self.sw.entries[i];
+        let capture = self.sw.thumbs.get(&e.address);
         let landed = capture.map_or(0.0, |t| t.since.map_or(1.0, quick));
-        let alpha = if e.is_minimized() { 0.52 * dim_factor } else { dim_factor };
-
         let placeholder: Element<'a, Msg> = if landed >= 0.99 {
             widget::Space::new().into()
         } else {
-            self.app_icon_el(&e.class, icon_px, (1.0 - landed * 0.85) * alpha)
+            self.sw.app_icon_el(&e.class, pic.icon_px, (1.0 - landed * 0.85) * pic.alpha)
         };
+        let (thumb_bg, radius) = (pic.bg, pic.radius);
         let base = container(placeholder)
-            .width(w)
-            .height(h)
+            .width(pic.w)
+            .height(pic.h)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -1772,862 +1345,127 @@ impl Switcher {
                 border: Border { radius: radius.into(), ..Default::default() },
                 ..Default::default()
             })));
-
-        let mut layers: Vec<Element<'a, Msg>> = vec![base.into()];
-
-        if let Some(t) = capture {
-            let fit = (w / t.width).min(h / t.height);
-            let (iw, ih) = ((t.width * fit).round().max(1.0), (t.height * fit).round().max(1.0));
-            let (ix, iy) = (((w - iw) / 2.0).round(), ((h - ih) / 2.0).round());
-            let r = (radius - ix.max(iy)).max(0.0);
-            layers.push(
-                pin(image(t.handle.clone())
-                    .width(iw)
-                    .height(ih)
-                    .content_fit(ContentFit::Fill)
-                    .border_radius(r)
-                    .opacity(landed * alpha))
-                .x(ix)
-                .y(iy)
-                .into(),
-            );
-        }
-
-        if show_badges {
-            let mut pills: Vec<Element<'a, Msg>> = vec![overlay_pill(e.ws_label(), Color::from_rgba(0.07, 0.08, 0.11, 0.72), Color::from_rgba(1.0, 1.0, 1.0, 0.94))];
-            if e.is_minimized() {
-                pills.push(overlay_pill("min".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.82), Color::WHITE));
-            }
-            if e.group_count > 1 {
-                pills.push(overlay_pill(format!("×{}", e.group_count), look.accent, look.fg_on_accent));
-            }
-            let bar = widget::row::with_children(pills).spacing(4).align_y(Alignment::Center);
-            layers.push(pin(bar).x(7.0).y(7.0).into());
-        }
-
-        if show_actions && self.profile.quick_actions {
-            let mut btns: Vec<Element<'a, Msg>> = Vec::new();
-            if !e.is_minimized() {
-                btns.push(self.action_btn(look, i, QuickAction::Minimize, 24.0));
-            }
-            btns.push(self.action_btn(look, i, QuickAction::Close, 24.0));
-            let row_w = btns.len() as f32 * 24.0 + (btns.len().saturating_sub(1) as f32) * 5.0;
-            let bar = widget::row::with_children(btns).spacing(5).align_y(Alignment::Center);
-            layers.push(pin(bar).x((w - row_w - 7.0).max(4.0)).y(7.0).into());
-        }
-
-        container(stack(layers)).width(w).height(h).into()
+        let Some(t) = capture else {
+            return base.into();
+        };
+        let (w, h) = (pic.w, pic.h);
+        let fit = (w / t.width).min(h / t.height);
+        let (iw, ih) = ((t.width * fit).round().max(1.0), (t.height * fit).round().max(1.0));
+        let (ix, iy) = (((w - iw) / 2.0).round(), ((h - ih) / 2.0).round());
+        let r = (radius - ix.max(iy)).max(0.0);
+        stack([
+            base.into(),
+            pin(image(t.handle.clone())
+                .width(iw)
+                .height(ih)
+                .content_fit(ContentFit::Fill)
+                .border_radius(r)
+                .opacity(landed * pic.alpha))
+            .x(ix)
+            .y(iy)
+            .into(),
+        ])
+        .into()
     }
 
-    fn action_btn<'a>(&self, look: &Look, i: usize, kind: QuickAction, size: f32) -> Element<'a, Msg> {
-        let hot = self.hover_action == Some((i, kind));
-        let (icon_name, msg, bg, fg, edge) = match kind {
-            QuickAction::Close => (
-                "xmark",
-                Msg::CloseWindow(i),
-                if hot {
-                    look.danger
-                } else if look.dark {
-                    Color::from_rgba(0.11, 0.12, 0.16, 0.82)
-                } else {
-                    Color::from_rgba(0.98, 0.98, 1.0, 0.88)
-                },
-                if hot { look.fg_on_accent } else { look.fg },
-                if hot { look.danger } else { Color::from_rgba(1.0, 1.0, 1.0, if look.dark { 0.14 } else { 0.35 }) },
-            ),
-            QuickAction::Minimize => (
-                "minus",
-                Msg::MinimizeWindow(i),
-                if hot {
-                    look.accent
-                } else if look.dark {
-                    Color::from_rgba(0.11, 0.12, 0.16, 0.82)
-                } else {
-                    Color::from_rgba(0.98, 0.98, 1.0, 0.88)
-                },
-                if hot { look.fg_on_accent } else { look.fg },
-                if hot { look.accent } else { Color::from_rgba(1.0, 1.0, 1.0, if look.dark { 0.14 } else { 0.35 }) },
-            ),
-        };
-        let r = size / 2.0;
-        let glyph = kit::icon(icon_name, (size * 0.44).max(10.0), fg);
-        let pill = container(glyph)
-            .width(size)
-            .height(size)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(bg)),
-                border: Border { radius: r.into(), width: 1.0, color: edge },
-                ..Default::default()
-            })));
-        mouse_area(pill)
-            .interaction(Interaction::Pointer)
-            .on_press(msg)
-            .on_enter(Msg::HoverAction(Some((i, kind))))
-            .on_exit(Msg::HoverAction(None))
-            .into()
+    fn stack(&self, layers: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+        stack(layers).into()
+    }
+
+    /// Where the glide has got to (`Switcher::ring`), not where it goes.
+    fn ring(&self, ring: Element<'a, Msg>, _at: Point) -> Element<'a, Msg> {
+        let rc = self.sw.ring();
+        pin(ring).x(rc.x - RING_OUT).y(rc.y - RING_OUT).into()
+    }
+
+    fn activate(&self, i: usize) -> Msg {
+        Msg::ActivateIndex(i)
+    }
+
+    fn hover(&self, i: usize, entered: bool) -> Msg {
+        if entered { Msg::HoverEntry(i) } else { Msg::HoverExit(i) }
+    }
+
+    fn hover_action(&self, action: Option<(usize, QuickAction)>) -> Msg {
+        Msg::HoverAction(action)
+    }
+
+    fn act(&self, i: usize, kind: QuickAction) -> Option<Msg> {
+        Some(match kind {
+            QuickAction::Close => Msg::CloseWindow(i),
+            QuickAction::Minimize => Msg::MinimizeWindow(i),
+        })
     }
 }
-
-// ── 4 Visual Style Views ───────────────────────────────────────────────────
 
 impl Switcher {
-    /// Style 1: `TahoeCards` — frosted elevated grid with live thumbnails,
-    /// workspace pills, app icon + bold app name + truncated title, and quick actions.
-    fn view_tahoe_cards<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let geo = self.tahoe_geo();
-        let count = self.entries.len();
-        let mut layers: Vec<Element<'a, Msg>> = vec![widget::Space::new().width(geo.card_w).height(geo.card_h).into()];
+    fn app_icon_el<'a>(&self, class: &str, size: f32, opacity: f32) -> Element<'a, Msg> {
+        let icon = self.icons.get(class).cloned().flatten();
+        match icon {
+            Some(AppIcon::Svg(h)) => svg(h).width(size).height(size).opacity(opacity).into(),
+            Some(AppIcon::Raster(h)) => image(h).width(size).height(size).opacity(opacity).into(),
+            None => lume_switcher::fallback_icon(size, opacity),
+        }
+    }
 
-        layers.push(pin(self.header_el(look, geo.card_w)).into());
-        layers.push(pin(Self::divider_el(look, geo.card_w)).y(HEADER_H).into());
-
-        if count == 0 {
-            let empty = if self.mode == Mode::Minimized { "No minimized windows here" } else { "No windows here" };
-            layers.push(
-                pin(container(text(empty).size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
-                    .width(geo.card_w)
-                    .height(EMPTY_H)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center))
-                .y(HEADER_H + 1.0)
-                .into(),
-            );
-        } else {
-            // Sliding selection ring sits behind/around cards cleanly.
-            if self.active && self.selected < count {
-                let rc = self.ring();
-                let accent = look.accent;
-                let glow = Color { a: 0.24, ..accent };
-                layers.push(
-                    pin(container(widget::Space::new())
-                        .width(geo.cell_w + RING_OUT * 2.0)
-                        .height(geo.cell_h + RING_OUT * 2.0)
-                        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                            border: Border { radius: (TAHOE_CARD_RADIUS + RING_OUT).into(), width: RING_W, color: accent },
-                            shadow: Shadow { color: glow, offset: Vector::new(0.0, 4.0), blur_radius: 14.0 },
-                            ..Default::default()
-                        }))))
-                    .x(rc.x - RING_OUT)
-                    .y(rc.y - RING_OUT)
-                    .into(),
-                );
+    /// The header's title: the desktop or the scope listed.
+    fn scope_label(&self) -> String {
+        if self.mode == Mode::Minimized {
+            return if self.target_ws >= 1 { format!("Desktop {}", self.target_ws) } else { "Current Workspace".into() };
+        }
+        match self.profile.scope {
+            SwitcherScope::CurrentWorkspace => {
+                if self.target_ws >= 1 { format!("Workspace {}", self.target_ws) } else { "Current Workspace".into() }
             }
-
-            for (i, e) in self.entries.iter().enumerate() {
-                let c = geo.cell(i);
-                let selected = self.active && i == self.selected;
-                let hovered = self.hovered == Some(i);
-                let show_actions = selected || hovered;
-                let card_bg = if selected {
-                    palette::over(look.plate, look.accent_soft, 0.72)
-                } else if hovered {
-                    look.plate_hover
+            SwitcherScope::AllWorkspaces => "All Workspaces".into(),
+            SwitcherScope::FocusedMonitor => {
+                if self.target_monitor_name.is_empty() {
+                    "Focused Monitor".into()
                 } else {
-                    look.plate
-                };
-                let card_edge = if selected {
-                    look.accent_outline
-                } else if look.dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.08)
-                } else {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.08)
-                };
-
-                let thumb = self.thumb_box(
-                    look,
-                    i,
-                    e,
-                    geo.thumb_w,
-                    geo.thumb_h,
-                    TAHOE_THUMB_RADIUS,
-                    40.0,
-                    true,
-                    show_actions,
-                    1.0,
-                );
-
-                let icon_alpha = if e.is_minimized() { 0.55 } else { 1.0 };
-                let app_icon = self.app_icon_el(&e.class, 24.0, icon_alpha);
-                let app_color = if e.is_minimized() { look.fg_subtle } else { look.fg };
-                let app_lbl = text(e.display_app())
-                    .size(lume_ui::text::px(12.5))
-                    .font(cosmic::font::semibold())
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .width(Length::Fill)
-                    .class(cosmic::style::Text::Color(app_color));
-                let title_lbl = text(e.display_title())
-                    .size(lume_ui::text::px(11.0))
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .width(Length::Fill)
-                    .class(cosmic::style::Text::Color(look.fg_subtle));
-
-                let meta = widget::row::with_children(vec![
-                    app_icon,
-                    widget::column::with_children(vec![app_lbl.into(), title_lbl.into()])
-                        .spacing(1)
-                        .width(Length::Fill)
-                        .into(),
-                ])
-                .spacing(9)
-                .align_y(Alignment::Center)
-                .width(geo.thumb_w)
-                .height(TAHOE_FOOTER_H);
-
-                let inner = widget::column::with_children(vec![thumb, meta.into()])
-                    .spacing(6)
-                    .padding(TAHOE_CARD_PAD);
-
-                let card = container(inner)
-                    .width(geo.cell_w)
-                    .height(geo.cell_h)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(Background::Color(card_bg)),
-                        border: Border { radius: TAHOE_CARD_RADIUS.into(), width: 1.0, color: card_edge },
-                        ..Default::default()
-                    })));
-
-                let interactive = mouse_area(card)
-                    .interaction(Interaction::Pointer)
-                    .on_press(Msg::ActivateIndex(i))
-                    .on_enter(Msg::HoverEntry(i))
-                    .on_exit(Msg::HoverExit(i));
-
-                layers.push(pin(interactive).x(c.x).y(c.y).into());
+                    self.target_monitor_name.clone()
+                }
             }
         }
-
-        let footer_y = geo.card_h - HINT_H - 4.0;
-        layers.push(pin(Self::divider_el(look, geo.card_w)).y(footer_y - 1.0).into());
-        layers.push(pin(self.footer_el(look, geo.card_w)).y(footer_y).into());
-
-        container(stack(layers)).width(geo.card_w).height(geo.card_h).into()
     }
 
-    /// Style 2: `MacosIcons` — minimal frosted-glass pill capsule with large app
-    /// icon tiles, accent ring, count badges, and centered selected caption.
-    fn view_macos_icons<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let geo = self.icons_geo();
-        let count = self.entries.len();
-
-        if count == 0 {
-            let empty = container(text("No windows here").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
-                .width(geo.card_w)
-                .height(EMPTY_H)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center);
-            let col = widget::column::with_children(vec![
-                empty.into(),
-                Self::divider_el(look, geo.card_w),
-                self.footer_el(look, geo.card_w),
-            ]);
-            return container(col).width(geo.card_w).height(geo.card_h).into();
-        }
-
-        let mut grid_rows: Vec<Element<'a, Msg>> = Vec::new();
-        for chunk_start in (0..count).step_by(geo.columns) {
-            let chunk_end = (chunk_start + geo.columns).min(count);
-            let mut row_items: Vec<Element<'a, Msg>> = Vec::new();
-            for i in chunk_start..chunk_end {
-                let e = &self.entries[i];
-                let selected = self.active && i == self.selected;
-                let hovered = self.hovered == Some(i);
-                let tile_bg = if selected {
-                    look.accent_soft
-                } else if hovered {
-                    look.plate_hover
-                } else {
-                    Color::TRANSPARENT
-                };
-                let tile_border_color = if selected {
-                    look.accent
-                } else if hovered {
-                    look.accent_outline
-                } else {
-                    Color::TRANSPARENT
-                };
-                let tile_border_w = if selected { 2.0 } else if hovered { 1.0 } else { 0.0 };
-                let icon_alpha = if e.is_minimized() { 0.48 } else { 1.0 };
-
-                let icon_box = container(self.app_icon_el(&e.class, ICON_SIZE, icon_alpha))
-                    .width(ICON_TILE)
-                    .height(ICON_TILE)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: (tile_bg.a > 0.0).then_some(Background::Color(tile_bg)),
-                        border: Border { radius: 20.0.into(), width: tile_border_w, color: tile_border_color },
-                        ..Default::default()
-                    })));
-
-                let mut tile_layers: Vec<Element<'a, Msg>> = vec![icon_box.into()];
-
-                // Bottom-right window count badge when grouped (>1).
-                if e.group_count > 1 {
-                    let badge_bg = look.accent;
-                    let badge_fg = look.fg_on_accent;
-                    let badge_ring = look.card.bg;
-                    let badge_w = if e.group_count >= 10 { 26.0 } else { 20.0 };
-                    let count_badge = container(
-                        text(e.group_count.to_string())
-                            .size(lume_ui::text::px(10.5))
-                            .font(cosmic::font::bold())
-                            .class(cosmic::style::Text::Color(badge_fg)),
-                    )
-                    .width(badge_w)
-                    .height(20.0)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(Background::Color(badge_bg)),
-                        border: Border { radius: 10.0.into(), width: 1.5, color: badge_ring },
-                        ..Default::default()
-                    })));
-                    tile_layers.push(pin(count_badge).x(ICON_TILE - badge_w - 5.0).y(ICON_TILE - 25.0).into());
-                } else if e.is_minimized() {
-                    let min_pill = overlay_pill("min".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.85), Color::WHITE);
-                    tile_layers.push(pin(min_pill).x(ICON_TILE - 34.0).y(ICON_TILE - 23.0).into());
-                }
-
-                // Quick-action buttons on top corners when hovered/selected and quick_actions enabled.
-                if self.profile.quick_actions && (selected || hovered) {
-                    if !e.is_minimized() {
-                        tile_layers.push(pin(self.action_btn(look, i, QuickAction::Minimize, 20.0)).x(4.0).y(4.0).into());
-                    }
-                    tile_layers.push(pin(self.action_btn(look, i, QuickAction::Close, 20.0)).x(ICON_TILE - 24.0).y(4.0).into());
-                }
-
-                let tile = mouse_area(container(stack(tile_layers)).width(ICON_TILE).height(ICON_TILE))
-                    .interaction(Interaction::Pointer)
-                    .on_press(Msg::ActivateIndex(i))
-                    .on_enter(Msg::HoverEntry(i))
-                    .on_exit(Msg::HoverExit(i));
-                row_items.push(tile.into());
-            }
-            grid_rows.push(widget::row::with_children(row_items).spacing(ICON_GAP).align_y(Alignment::Center).into());
-        }
-
-        let tiles = container(widget::column::with_children(grid_rows).spacing(ICON_GAP).align_x(Alignment::Center))
-            .width(geo.card_w)
-            .padding(Padding { top: ICON_PAD_TOP, right: ICON_PAD_X, bottom: 14.0, left: ICON_PAD_X })
-            .align_x(Alignment::Center);
-
-        // Centered caption for the currently selected app/window.
-        let caption: Element<'a, Msg> = if let Some(sel) = self.entries.get(self.selected) {
-            let mut title_row: Vec<Element<'a, Msg>> = vec![
-                text(sel.display_app())
-                    .size(lume_ui::text::px(14.5))
-                    .font(cosmic::font::semibold())
-                    .class(cosmic::style::Text::Color(look.fg))
-                    .into(),
-                subtle_chip(look, sel.ws_label()),
-            ];
-            if sel.is_minimized() {
-                title_row.push(overlay_pill("Minimized".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.80), Color::WHITE));
-            }
-            if sel.group_count > 1 {
-                title_row.push(subtle_chip(look, format!("{} windows", sel.group_count)));
-            }
-            let sub = text(sel.display_title())
-                .size(lume_ui::text::px(12.0))
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                .width(Length::Fixed((geo.card_w - 64.0).max(200.0)))
-                .align_x(Alignment::Center)
-                .class(cosmic::style::Text::Color(look.fg_subtle));
-
-            container(
-                widget::column::with_children(vec![
-                    widget::row::with_children(title_row).spacing(7).align_y(Alignment::Center).into(),
-                    sub.into(),
-                ])
-                .spacing(4)
-                .align_x(Alignment::Center),
-            )
-            .width(geo.card_w)
-            .height(ICON_CAPTION_H)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            widget::Space::new().width(geo.card_w).height(ICON_CAPTION_H).into()
+    /// The card's content, in the active style.
+    fn card_view<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let items: Vec<Item> = self
+            .entries
+            .iter()
+            .map(|e| Item {
+                app: e.display_app(),
+                title: e.display_title(),
+                ws_label: e.ws_label(),
+                monitor: e.monitor_name.clone(),
+                minimized: e.is_minimized(),
+                group_count: e.group_count,
+            })
+            .collect();
+        let minimized = self.mode == Mode::Minimized;
+        let card = Card {
+            look,
+            style: self.active_style(),
+            screen: self.screen,
+            items: &items,
+            selected: self.selected,
+            active: self.active,
+            hovered: self.hovered,
+            hover_action: self.hover_action,
+            quick_actions: self.profile.quick_actions,
+            minimized,
+            tag: if minimized { "Minimized" } else { self.slot.label() },
+            scope: self.scope_label(),
+            grouped: self.mode == Mode::Window && self.profile.group_by_app,
+            holding: self.holding,
+            modifier: match self.slot {
+                SwitcherSlot::AltTab => "Alt",
+                SwitcherSlot::SuperTab => "Super",
+            },
         };
-
-        let col = widget::column::with_children(vec![
-            tiles.into(),
-            caption,
-            Self::divider_el(look, geo.card_w),
-            self.footer_el(look, geo.card_w),
-        ]);
-        container(col).width(geo.card_w).height(geo.card_h).into()
-    }
-
-    /// Style 3: `SpotlightList` — two-column card with vertical window list on
-    /// the left and large live preview + monitor/workspace metadata on the right.
-    fn view_spotlight_list<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let geo = self.spotlight_geo();
-        let count = self.entries.len();
-
-        let body: Element<'a, Msg> = if count == 0 {
-            container(text("No windows here").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
-                .width(geo.card_w)
-                .height(geo.body_h)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .into()
-        } else {
-            // Windowed slice centered on `self.selected` so keyboard cycling
-            // through large window lists always keeps the active row visible.
-            let win_start = if count <= SPOT_MAX_ROWS {
-                0
-            } else {
-                self.selected.saturating_sub(SPOT_MAX_ROWS / 2).min(count - SPOT_MAX_ROWS)
-            };
-            let win_end = (win_start + SPOT_MAX_ROWS).min(count);
-
-            let mut rows: Vec<Element<'a, Msg>> = Vec::with_capacity(win_end - win_start);
-            for i in win_start..win_end {
-                let e = &self.entries[i];
-                let selected = self.active && i == self.selected;
-                let hovered = self.hovered == Some(i);
-                let row_bg = if selected {
-                    look.accent_soft
-                } else if hovered {
-                    look.plate_hover
-                } else {
-                    Color::TRANSPARENT
-                };
-                let row_edge = if selected { look.accent } else { Color::TRANSPARENT };
-                let row_border_w = if selected { 1.5 } else { 0.0 };
-                let icon_alpha = if e.is_minimized() { 0.52 } else { 1.0 };
-
-                let mut trailing: Vec<Element<'a, Msg>> = Vec::new();
-                if e.is_minimized() {
-                    trailing.push(overlay_pill("min".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.78), Color::WHITE));
-                }
-                if e.group_count > 1 {
-                    trailing.push(overlay_pill(format!("×{}", e.group_count), look.accent, look.fg_on_accent));
-                }
-                trailing.push(subtle_chip(look, e.ws_label()));
-                if self.profile.quick_actions && (selected || hovered) {
-                    if !e.is_minimized() {
-                        trailing.push(self.action_btn(look, i, QuickAction::Minimize, 22.0));
-                    }
-                    trailing.push(self.action_btn(look, i, QuickAction::Close, 22.0));
-                }
-
-                let app_lbl = text(e.display_app())
-                    .size(lume_ui::text::px(12.5))
-                    .font(if selected { cosmic::font::semibold() } else { cosmic::font::default() })
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .width(Length::Fill)
-                    .class(cosmic::style::Text::Color(if e.is_minimized() { look.fg_subtle } else { look.fg }));
-                let title_lbl = text(e.display_title())
-                    .size(lume_ui::text::px(11.0))
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .width(Length::Fill)
-                    .class(cosmic::style::Text::Color(look.fg_subtle));
-
-                let mut line_items: Vec<Element<'a, Msg>> = vec![
-                    self.app_icon_el(&e.class, 26.0, icon_alpha),
-                    widget::column::with_children(vec![app_lbl.into(), title_lbl.into()])
-                        .spacing(1)
-                        .width(Length::Fill)
-                        .into(),
-                ];
-                line_items.push(widget::row::with_children(trailing).spacing(5).align_y(Alignment::Center).into());
-
-                let row_box = container(widget::row::with_children(line_items).spacing(10).align_y(Alignment::Center))
-                    .width(Length::Fill)
-                    .height(SPOT_ROW_H - 4.0)
-                    .padding([0.0, 10.0])
-                    .align_y(Alignment::Center)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: (row_bg.a > 0.0).then_some(Background::Color(row_bg)),
-                        border: Border { radius: 11.0.into(), width: row_border_w, color: row_edge },
-                        ..Default::default()
-                    })));
-
-                rows.push(
-                    mouse_area(row_box)
-                        .interaction(Interaction::Pointer)
-                        .on_press(Msg::ActivateIndex(i))
-                        .on_enter(Msg::HoverEntry(i))
-                        .on_exit(Msg::HoverExit(i))
-                        .into(),
-                );
-            }
-
-            if count > SPOT_MAX_ROWS {
-                rows.push(
-                    container(
-                        text(format!("Showing {}–{} of {count}", win_start + 1, win_end))
-                            .size(lume_ui::text::px(10.5))
-                            .class(cosmic::style::Text::Color(look.fg_subtle)),
-                    )
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .padding([2.0, 0.0])
-                    .into(),
-                );
-            }
-
-            let left_col = container(widget::column::with_children(rows).spacing(4))
-                .width(geo.list_w)
-                .height(geo.body_h)
-                .padding([10.0, 10.0]);
-
-            let v_rule = look.card.divider;
-            let v_div = container(widget::Space::new().width(1).height(geo.body_h))
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(v_rule.into()),
-                    ..Default::default()
-                })));
-
-            // Right preview column for the selected window.
-            let right_col: Element<'a, Msg> = if let Some(sel) = self.entries.get(self.selected) {
-                let preview = self.thumb_box(
-                    look,
-                    self.selected,
-                    sel,
-                    geo.preview_w,
-                    geo.preview_h,
-                    14.0,
-                    52.0,
-                    false,
-                    false,
-                    1.0,
-                );
-                let frame_edge = if look.dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.11)
-                } else {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.11)
-                };
-                let preview_frame = container(preview)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        border: Border { radius: 14.0.into(), width: 1.0, color: frame_edge },
-                        ..Default::default()
-                    })));
-
-                let head = widget::row::with_children(vec![
-                    self.app_icon_el(&sel.class, 28.0, if sel.is_minimized() { 0.55 } else { 1.0 }),
-                    widget::column::with_children(vec![
-                        text(sel.display_app())
-                            .size(lume_ui::text::px(14.0))
-                            .font(cosmic::font::semibold())
-                            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                            .class(cosmic::style::Text::Color(look.fg))
-                            .into(),
-                        text(sel.display_title())
-                            .size(lume_ui::text::px(11.5))
-                            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
-                            .class(cosmic::style::Text::Color(look.fg_subtle))
-                            .into(),
-                    ])
-                    .spacing(2)
-                    .width(Length::Fill)
-                    .into(),
-                ])
-                .spacing(10)
-                .align_y(Alignment::Center);
-
-                let mut chips: Vec<Element<'a, Msg>> = vec![subtle_chip(look, sel.ws_label())];
-                if !sel.monitor_name.is_empty() {
-                    chips.push(icon_chip(look, "monitor", sel.monitor_name.clone()));
-                }
-                if sel.is_minimized() {
-                    chips.push(overlay_pill("Minimized".into(), Color::from_rgba(0.75, 0.52, 0.12, 0.80), Color::WHITE));
-                }
-                if sel.group_count > 1 {
-                    chips.push(subtle_chip(look, format!("{} windows", sel.group_count)));
-                }
-                if self.profile.quick_actions {
-                    chips.push(widget::Space::new().width(Length::Fill).into());
-                    if !sel.is_minimized() {
-                        chips.push(self.action_btn(look, self.selected, QuickAction::Minimize, 24.0));
-                    }
-                    chips.push(self.action_btn(look, self.selected, QuickAction::Close, 24.0));
-                }
-                let meta_row = widget::row::with_children(chips).spacing(6).align_y(Alignment::Center);
-
-                container(
-                    widget::column::with_children(vec![
-                        preview_frame.into(),
-                        head.into(),
-                        meta_row.into(),
-                    ])
-                    .spacing(12)
-                    .width(geo.preview_w),
-                )
-                .width(geo.preview_col_w)
-                .height(geo.body_h)
-                .padding([16.0, 18.0])
-                .align_x(Alignment::Center)
-                .into()
-            } else {
-                widget::Space::new().width(geo.preview_col_w).height(geo.body_h).into()
-            };
-
-            widget::row::with_children(vec![left_col.into(), v_div.into(), right_col])
-                .width(geo.card_w)
-                .height(geo.body_h)
-                .into()
-        };
-
-        let col = widget::column::with_children(vec![
-            self.header_el(look, geo.card_w),
-            Self::divider_el(look, geo.card_w),
-            body,
-            Self::divider_el(look, geo.card_w),
-            self.footer_el(look, geo.card_w),
-        ]);
-        container(col).width(geo.card_w).height(geo.card_h).into()
-    }
-
-    /// Style 4: `CoverStrip` — horizontal strip with a large elevated hero card
-    /// in the center and smaller translucent neighbors on both sides.
-    fn view_cover_strip<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let geo = self.cover_geo();
-        let count = self.entries.len();
-
-        let body: Element<'a, Msg> = if count == 0 {
-            container(text("No windows here").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
-                .width(geo.card_w)
-                .height(EMPTY_H)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .into()
-        } else {
-            let wrap_idx = |offset: isize| -> usize {
-                (self.selected as isize + offset).rem_euclid(count as isize) as usize
-            };
-
-            // Determine visible slots (left-to-right), keeping the hero centered.
-            let slots: Vec<(Option<usize>, i8)> = if count == 1 {
-                vec![(Some(0), 0)]
-            } else if count == 2 {
-                // Keep hero centered with the other window on the right if selected==0, left if selected==1.
-                if self.selected == 0 {
-                    vec![(None, -1), (Some(0), 0), (Some(1), 1)]
-                } else {
-                    vec![(Some(0), -1), (Some(1), 0), (None, 1)]
-                }
-            } else if geo.show_outer {
-                vec![
-                    (Some(wrap_idx(-2)), -2),
-                    (Some(wrap_idx(-1)), -1),
-                    (Some(self.selected), 0),
-                    (Some(wrap_idx(1)), 1),
-                    (Some(wrap_idx(2)), 2),
-                ]
-            } else {
-                vec![(Some(wrap_idx(-1)), -1), (Some(self.selected), 0), (Some(wrap_idx(1)), 1)]
-            };
-
-            let mut cards: Vec<Element<'a, Msg>> = Vec::with_capacity(slots.len());
-            for (maybe_idx, rel) in slots {
-                let abs_rel = rel.abs();
-                let (w, thumb_h, h, opacity, radius) = match abs_rel {
-                    0 => (geo.hero_w, geo.hero_thumb_h, geo.hero_h, 1.0_f32, 18.0_f32),
-                    1 => (geo.side1_w, geo.side1_thumb_h, geo.side1_h, 0.78_f32, 14.0_f32),
-                    _ => (geo.side2_w, geo.side2_thumb_h, geo.side2_h, 0.50_f32, 12.0_f32),
-                };
-
-                let Some(idx) = maybe_idx else {
-                    cards.push(widget::Space::new().width(w).height(h).into());
-                    continue;
-                };
-                let e = &self.entries[idx];
-                let is_hero = abs_rel == 0;
-                let hovered = self.hovered == Some(idx);
-
-                let pad = if is_hero { 10.0 } else { 7.0 };
-                let inner_w = w - pad * 2.0;
-                let inner_thumb_h = thumb_h - pad;
-
-                let thumb = self.thumb_box(
-                    look,
-                    idx,
-                    e,
-                    inner_w,
-                    inner_thumb_h,
-                    (radius - 5.0).max(8.0),
-                    if is_hero { 48.0 } else { 32.0 },
-                    is_hero || abs_rel == 1,
-                    is_hero,
-                    opacity,
-                );
-
-                let label_block: Element<'a, Msg> = if is_hero {
-                    widget::row::with_children(vec![
-                        self.app_icon_el(&e.class, 26.0, if e.is_minimized() { 0.55 } else { 1.0 }),
-                        widget::column::with_children(vec![
-                            text(e.display_app())
-                                .size(lume_ui::text::px(13.5))
-                                .font(cosmic::font::semibold())
-                                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                                .width(Length::Fill)
-                                .class(cosmic::style::Text::Color(look.fg))
-                                .into(),
-                            text(e.display_title())
-                                .size(lume_ui::text::px(11.5))
-                                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                                .width(Length::Fill)
-                                .class(cosmic::style::Text::Color(look.fg_subtle))
-                                .into(),
-                        ])
-                        .spacing(1)
-                        .width(Length::Fill)
-                        .into(),
-                    ])
-                    .spacing(9)
-                    .align_y(Alignment::Center)
-                    .into()
-                } else {
-                    let fg = Color { a: look.fg.a * opacity, ..look.fg };
-                    widget::row::with_children(vec![
-                        self.app_icon_el(&e.class, 18.0, opacity * if e.is_minimized() { 0.6 } else { 1.0 }),
-                        text(e.display_app())
-                            .size(lume_ui::text::px(if abs_rel == 1 { 11.5 } else { 10.5 }))
-                            .font(cosmic::font::semibold())
-                            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                            .width(Length::Fill)
-                            .class(cosmic::style::Text::Color(fg))
-                            .into(),
-                    ])
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                    .into()
-                };
-
-                let card_bg = if is_hero {
-                    palette::over(look.plate, look.accent_soft, 0.55)
-                } else if hovered {
-                    look.plate_hover
-                } else {
-                    Color { a: look.plate.a * opacity, ..look.plate }
-                };
-                let card_edge = if is_hero {
-                    look.accent
-                } else if hovered {
-                    look.accent_outline
-                } else if look.dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.08 * opacity)
-                } else {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.08 * opacity)
-                };
-                let border_w = if is_hero { 2.0 } else { 1.0 };
-                let shadow = if is_hero {
-                    Shadow { color: Color { a: 0.30, ..look.accent }, offset: Vector::new(0.0, 8.0), blur_radius: 22.0 }
-                } else {
-                    Shadow::default()
-                };
-
-                let card = container(
-                    widget::column::with_children(vec![thumb, label_block]).spacing(if is_hero { 8 } else { 6 }).padding(pad),
-                )
-                .width(w)
-                .height(h)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(Background::Color(card_bg)),
-                    border: Border { radius: radius.into(), width: border_w, color: card_edge },
-                    shadow,
-                    ..Default::default()
-                })));
-
-                cards.push(
-                    mouse_area(card)
-                        .interaction(Interaction::Pointer)
-                        .on_press(Msg::ActivateIndex(idx))
-                        .on_enter(Msg::HoverEntry(idx))
-                        .on_exit(Msg::HoverExit(idx))
-                        .into(),
-                );
-            }
-
-            container(widget::row::with_children(cards).spacing(14).align_y(Alignment::Center))
-                .width(geo.card_w)
-                .height(geo.hero_h + 36.0)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .into()
-        };
-
-        let col = widget::column::with_children(vec![
-            self.header_el(look, geo.card_w),
-            Self::divider_el(look, geo.card_w),
-            body,
-            Self::divider_el(look, geo.card_w),
-            self.footer_el(look, geo.card_w),
-        ]);
-        container(col).width(geo.card_w).height(geo.card_h).into()
+        lume_switcher::view(&card, &BarHost { sw: self })
     }
 }
-
-fn overlay_pill<'a>(label: String, bg: Color, fg: Color) -> Element<'a, Msg> {
-    container(text(label).size(lume_ui::text::px(10.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
-        .padding([2.0, 6.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: 6.0.into(), ..Default::default() },
-            ..Default::default()
-        })))
-        .into()
-}
-
-fn subtle_chip<'a>(look: &Look, label: String) -> Element<'a, Msg> {
-    let bg = look.plate;
-    let edge = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.10) };
-    container(text(label).size(lume_ui::text::px(10.5)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)))
-        .padding([2.5, 7.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: 7.0.into(), width: 1.0, color: edge },
-            ..Default::default()
-        })))
-        .into()
-}
-
-fn icon_chip<'a>(look: &Look, icon_name: &'static str, label: String) -> Element<'a, Msg> {
-    let bg = look.plate;
-    let edge = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.10) };
-    let row = widget::row::with_children(vec![
-        kit::icon(icon_name, 11.0, look.fg_subtle),
-        text(label).size(lume_ui::text::px(10.5)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
-    ])
-    .spacing(5)
-    .align_y(Alignment::Center);
-    container(row)
-        .padding([2.5, 7.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: 7.0.into(), width: 1.0, color: edge },
-            ..Default::default()
-        })))
-        .into()
-}
-
-fn keycap<'a>(look: &Look, label: &'static str) -> Element<'a, Msg> {
-    let bg = look.plate;
-    let edge = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.14) };
-    container(text(label).size(lume_ui::text::px(10.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(look.fg)))
-        .padding([2.0, 6.0])
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: 5.0.into(), width: 1.0, color: edge },
-            ..Default::default()
-        })))
-        .into()
-}
-
-fn hint_lbl<'a>(look: &Look, label: &'static str) -> Element<'a, Msg> {
-    text(label).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
-}
-
-fn hint_dot<'a>(look: &Look) -> Element<'a, Msg> {
-    text("·").size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
-}
-
 // ── Surface Trait Implementation ───────────────────────────────────────────
 
 impl Surface for Switcher {
@@ -2639,7 +1477,7 @@ impl Surface for Switcher {
     const SERVICES: &'static [&'static str] = &["focus", "hypr"];
     /// Default backdrop dim (overridden dynamically by `profile.scrim_alpha()`).
     const DIM: f32 = 0.28;
-    /// Switcher paints `kit::card_frame` itself inside `SwitcherMotion` so the
+    /// Switcher paints its frame (`lume_switcher::frame`) inside `SwitcherMotion` so the
     /// frosted glass card scales, slides, and fades as one cohesive GPU layer.
     const FRAMELESS: bool = true;
     const RADIUS: f32 = CARD_RADIUS;
@@ -2735,13 +1573,7 @@ impl Surface for Switcher {
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
         let card_w = self.card_size().0;
-        let inner = match self.active_style() {
-            SwitcherStyle::TahoeCards => self.view_tahoe_cards(look),
-            SwitcherStyle::MacosIcons => self.view_macos_icons(look),
-            SwitcherStyle::SpotlightList => self.view_spotlight_list(look),
-            SwitcherStyle::CoverStrip => self.view_cover_strip(look),
-        };
-        let card = kit::card_frame(card_w, CARD_RADIUS, look, inner);
+        let card = lume_switcher::frame(card_w, look, self.card_view(look));
         let dur_ms = if shared.animations { self.profile.effective_entrance_ms() } else { 0 };
         let out = match self.open_started {
             Some(started) if dur_ms > 0 => Element::new(SwitcherMotion {
@@ -2842,14 +1674,12 @@ mod tests {
         }
     }
 
+    /// The card draws its own copies of the bar's symbols: they are the bar's, byte for byte.
     #[test]
-    fn tahoe_geometry_scales_cleanly() {
-        let g = TahoeGeo::new(3, 1920.0, 1200.0);
-        assert_eq!(g.columns, 3);
-        assert!(g.cell_w <= 340.0 && g.cell_w >= 188.0);
-        assert_eq!(TahoeGeo::new(13, 1920.0, 1200.0).columns, 5);
-        let e = TahoeGeo::new(0, 1920.0, 1200.0);
-        assert_eq!(e.card_w, EMPTY_W);
+    fn the_cards_symbols_are_the_bars() {
+        for &(name, bytes) in lume_switcher::view::SYMBOLS {
+            assert_eq!(crate::symbols::bytes(name), Some(bytes), "{name}.svg differs from assets/icons");
+        }
     }
 
     #[test]
@@ -2933,50 +1763,12 @@ mod tests {
         assert_eq!(app_name("chrome-abc-Default", "WhatsApp"), "WhatsApp");
     }
 
+    /// The geometry and the entrance's samples are tested where they live (lume-switcher).
     #[test]
-    fn entrance_samples_respect_styles_curves_and_zero_duration() {
-        // Disabled / None / zero duration => instant settled frame.
-        let instant = eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 0, 10.0);
-        assert!(!instant.active);
-        assert_eq!((instant.scale, instant.dy, instant.opacity), (1.0, 0.0, 1.0));
-
-        let none = eval_entrance(SwitcherAnimStyle::None, SwitcherAnimCurve::Spring, 180, 10.0);
-        assert!(!none.active);
-        assert_eq!((none.scale, none.dy, none.opacity), (1.0, 0.0, 1.0));
-
-        // PopIn with Spring starts at 0.92, overshoots > 1.0 around 72%, and settles at 1.0.
-        let pop_start = eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 200, 0.0);
-        assert!(pop_start.active);
-        assert!((pop_start.scale - 0.92).abs() < 1e-4);
-        assert_eq!(pop_start.dy, 0.0);
-        assert_eq!(pop_start.opacity, 0.0);
-
-        let pop_peak = eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 200, 144.0);
-        assert!(pop_peak.active);
-        assert!(pop_peak.scale > 1.0, "Spring PopIn should overshoot 1.0, got {}", pop_peak.scale);
-        assert_eq!(pop_peak.opacity, 1.0);
-
-        let pop_done = eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 200, 200.0);
-        assert!(!pop_done.active);
-        assert_eq!(pop_done.scale, 1.0);
-
-        // SlideUp / SlideDown offsets have opposite signs and fade in.
+    fn the_entrance_is_the_cards() {
         let up = eval_entrance(SwitcherAnimStyle::SlideUp, SwitcherAnimCurve::Linear, 100, 50.0);
-        assert!(up.active);
-        assert_eq!(up.scale, 1.0);
-        assert!((up.dy - 13.0).abs() < 1e-4);
-        assert!((up.opacity - 0.7).abs() < 1e-4);
-
-        let down = eval_entrance(SwitcherAnimStyle::SlideDown, SwitcherAnimCurve::Linear, 100, 50.0);
-        assert!(down.active);
-        assert_eq!(down.scale, 1.0);
-        assert!((down.dy + 13.0).abs() < 1e-4);
-
-        // Fade has zero offset and curve-driven opacity clamped to 0..=1.
-        let fade = eval_entrance(SwitcherAnimStyle::Fade, SwitcherAnimCurve::Spring, 100, 72.0);
-        assert!(fade.active);
-        assert_eq!((fade.scale, fade.dy), (1.0, 0.0));
-        assert_eq!(fade.opacity, 1.0);
+        assert!(up.active && (up.dy - 13.0).abs() < 1e-4 && (up.opacity - 0.7).abs() < 1e-4);
+        assert!(!eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 200, 200.0).active);
     }
 
     #[test]

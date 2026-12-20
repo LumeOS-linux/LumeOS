@@ -5549,6 +5549,7 @@ dependencies = [
  "lume-resources",
  "lume-settings-core",
  "lume-shell-core",
+ "lume-switcher",
  "lume-ui",
  "resvg 0.45.1",
  "serde",
@@ -5709,6 +5710,7 @@ dependencies = [
  "log",
  "lume-settings-core",
  "lume-shell-core",
+ "lume-switcher",
  "lume-ui",
  "resvg 0.45.1",
  "serde_json",
@@ -5751,6 +5753,15 @@ dependencies = [
  "wayland-protocols-hyprland",
  "wayland-scanner",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "lume-switcher"
+version = "0.1.0"
+dependencies = [
+ "libcosmic",
+ "lume-shell-core",
+ "lume-ui",
 ]
 
 [[package]]
