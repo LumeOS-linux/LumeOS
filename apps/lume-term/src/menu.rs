@@ -325,6 +325,14 @@ fn step_menu_focus(current: Option<usize>, nav: MenuNav, pane_count: usize, acti
     }
 }
 
+/// True for a plain `Escape` key press (no Ctrl/Alt/Super).
+fn is_menu_escape(key: &Key, modifiers: Modifiers) -> bool {
+    !modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && matches!(key, Key::Named(Named::Escape))
+}
+
 struct MenuBackdrop {
     active: bool,
 }
@@ -381,14 +389,21 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for MenuBackdrop {
             {
                 shell.capture_event();
             }
-            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if self.active => {
-                if let Some(nav) = menu_nav_key(key, *modifiers) {
+            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) => {
+                if is_menu_escape(key, *modifiers) {
                     shell.capture_event();
-                    shell.publish(Message::MenuNav(nav));
+                    if self.active {
+                        shell.publish(Message::MenuClose);
+                    }
+                } else if let Some(nav) = menu_nav_key(key, *modifiers) {
+                    shell.capture_event();
+                    if self.active {
+                        shell.publish(Message::MenuNav(nav));
+                    }
                 }
             }
-            Event::Keyboard(KeyEvent::KeyReleased { key, modifiers, .. }) if self.active => {
-                if menu_nav_key(key, *modifiers).is_some() {
+            Event::Keyboard(KeyEvent::KeyReleased { key, modifiers, .. }) => {
+                if is_menu_escape(key, *modifiers) || menu_nav_key(key, *modifiers).is_some() {
                     shell.capture_event();
                 }
             }
@@ -1638,19 +1653,34 @@ mod tests {
         };
         let mut messages = Vec::new();
         let (_, statuses) = ui.update(
-            &[press(Named::Tab, Code::Tab), press(Named::Enter, Code::Enter)],
+            &[
+                press(Named::Tab, Code::Tab),
+                press(Named::Enter, Code::Enter),
+                press(Named::Escape, Code::Escape),
+            ],
             mouse::Cursor::Unavailable,
             &mut renderer,
             &mut cosmic::iced::core::clipboard::Null,
             &mut messages,
         );
-        assert_eq!(statuses, vec![iced::event::Status::Captured, iced::event::Status::Captured]);
-        assert!(matches!(messages.as_slice(), [Message::MenuNav(MenuNav::Next), Message::MenuNav(MenuNav::Activate)]));
+        assert_eq!(
+            statuses,
+            vec![
+                iced::event::Status::Captured,
+                iced::event::Status::Captured,
+                iced::event::Status::Captured,
+            ]
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::MenuNav(MenuNav::Next), Message::MenuNav(MenuNav::Activate), Message::MenuClose]
+        ));
     }
 
     #[test]
     fn closing_backdrop_absorbs_release_and_clicks_without_leaking_behind() {
         use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::keyboard::{Location, key::Code};
 
         let mut renderer = cosmic::iced::futures::executor::block_on(
             <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia")),
@@ -1668,22 +1698,32 @@ mod tests {
             &mut renderer,
         );
         let over = mouse::Cursor::Available(Point::new(50.0, 50.0));
+        let key_press = |named: Named, code: Code| {
+            Event::Keyboard(KeyEvent::KeyPressed {
+                key: Key::Named(named),
+                modified_key: Key::Named(named),
+                physical_key: cosmic::iced::keyboard::key::Physical::Code(code),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
         let mut messages = Vec::new();
         let (_, statuses) = ui.update(
             &[
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                key_press(Named::Escape, Code::Escape),
+                key_press(Named::Tab, Code::Tab),
             ],
             over,
             &mut renderer,
             &mut cosmic::iced::core::clipboard::Null,
             &mut messages,
         );
-        assert_eq!(
-            statuses,
-            vec![iced::event::Status::Captured, iced::event::Status::Captured, iced::event::Status::Captured]
-        );
-        assert!(messages.is_empty(), "closing backdrop must absorb clicks silently: {messages:?}");
+        assert_eq!(statuses, vec![iced::event::Status::Captured; 5]);
+        assert!(messages.is_empty(), "closing backdrop must absorb clicks and menu keys silently: {messages:?}");
     }
 }
