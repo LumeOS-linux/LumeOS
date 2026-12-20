@@ -33,6 +33,34 @@ err() {
     printf 'lume-lock-session: %s\n' "$*" >&2
 }
 
+log_and_notify_failure() {
+    local msg=$1
+    if [[ -n "$RUNTIME_DIR" && -d "$RUNTIME_DIR" && ! -L "$RUNTIME_DIR" ]]; then
+        local log_dir="${RUNTIME_DIR}/lume-session"
+        local log_file="${log_dir}/lock.log"
+        if [[ ! -L "$log_dir" && ! -L "$log_file" ]]; then
+            local old_umask="" ts=""
+            old_umask=$(umask)
+            umask 077
+            mkdir -p "$log_dir" 2>/dev/null || true
+            if [[ -d "$log_dir" && ! -L "$log_dir" && ! -L "$log_file" ]]; then
+                ts=$(date '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || printf 'unknown')
+                printf '[%s] lume-lock-session: LOCK FAILED: %s\n' "$ts" "$msg" >> "$log_file" 2>/dev/null || true
+            fi
+            umask "$old_umask"
+        fi
+    fi
+    local nb=""
+    nb=$(type -P notify-send 2>/dev/null || true)
+    if [[ -n "$nb" && -x "$nb" ]]; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 2 "$nb" -u critical -a LumeOS "Screen lock failed" "$msg" </dev/null >/dev/null 2>&1 || true
+        else
+            "$nb" -u critical -a LumeOS "Screen lock failed" "$msg" </dev/null >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 usage() {
     cat <<'EOF'
 Usage: lume-lock-session [OPTIONS]
@@ -472,7 +500,9 @@ run_python_engine() {
     local subcmd=$1
     shift
     if ! command -v python3 >/dev/null 2>&1; then
-        err "python3 is required for lock confirmation and crash supervision"
+        local msg="python3 is required for lock confirmation and crash supervision"
+        err "$msg"
+        log_and_notify_failure "$msg"
         return 1
     fi
 
@@ -491,12 +521,15 @@ import sys
 import time
 from pathlib import Path
 
-WAYLAND_DEBUG_LINE_RE = re.compile(r"^\[\d+\.\d+\]\s")
+_WL_TS = r"\[(?:\d+\.\d+|\d{2}:\d{2}:\d{2}\.\d+)\]"
+WAYLAND_PROTO_RE = re.compile(
+    rf"(?:^{_WL_TS}\s|^\[[0-9:.]+\]\s|(?:#|@)\d+\.| -> |wl_keyboard)"
+)
 LOCKED_EVENT_RE = re.compile(
-    r"^\[\d+\.\d+\]\s+(?:\{[^}]*\}\s+)?ext_session_lock_v1[#@]\d+\.locked\("
+    rf"^{_WL_TS}\s+(?:\{{[^}}]*\}}\s+)?ext_session_lock_v1[#@]\d+\.locked\("
 )
 FINISHED_EVENT_RE = re.compile(
-    r"^\[\d+\.\d+\]\s+(?:\{[^}]*\}\s+)?ext_session_lock_v1[#@]\d+\.finished\("
+    rf"^{_WL_TS}\s+(?:\{{[^}}]*\}}\s+)?ext_session_lock_v1[#@]\d+\.finished\("
 )
 
 
@@ -611,11 +644,12 @@ def send_sock_reply(sock_path: str, msg: str) -> None:
 
 
 def drain_stderr_line(line: str, log_path: str, kind: str, filter_wayland: bool) -> None:
-    clean = line.rstrip("\r\n")
-    if not clean:
+    if filter_wayland:
+        # Deny by default in WAYLAND_DEBUG mode: never write locker stderr to
+        # disk so wl_keyboard keycodes / protocol traces can never leak.
         return
-    if filter_wayland and WAYLAND_DEBUG_LINE_RE.match(clean):
-        # Never persist Wayland protocol traces (avoids logging wl_keyboard keycodes).
+    clean = line.rstrip("\r\n")
+    if not clean or WAYLAND_PROTO_RE.search(clean):
         return
     log_line(log_path, f"[{kind}] {clean}")
 
@@ -967,7 +1001,10 @@ def supervise_session(spec: dict, ready_sock: str, handoff_fd: int | None) -> in
                 f"locker {candidates[cur_idx]['kind']} died abnormally after lock (rc={rc}, attempt {crashes}/{max_retries}); relaunching",
             )
             if crashes > max_retries:
-                msg = f"locker died {crashes} times in 60s; giving up"
+                msg = (
+                    f"locker died {crashes} times in 60s; screen remains locked — "
+                    "switch to a TTY (Ctrl+Alt+F3) to unlock or trigger a new lock"
+                )
                 log_line(log_path, msg)
                 notify_critical("Screen lock recovery failed", msg)
                 remove_quiet(state_path)
@@ -991,7 +1028,10 @@ def supervise_session(spec: dict, ready_sock: str, handoff_fd: int | None) -> in
                     remove_quiet(state_path)
                     return 0
             if not relaunched:
-                msg = "failed to relaunch any locker after post-lock crash"
+                msg = (
+                    "failed to relaunch any locker after post-lock crash; screen remains locked — "
+                    "switch to a TTY (Ctrl+Alt+F3) to unlock or trigger a new lock"
+                )
                 log_line(log_path, msg)
                 notify_critical("Screen lock recovery failed", msg)
                 remove_quiet(state_path)
@@ -1245,13 +1285,26 @@ PY
 
 run_now() {
     validate_runtime_dir
-    detect_lockers
-    resolve_wallpaper
 
     if (( DRY_RUN )); then
+        detect_lockers
+        resolve_wallpaper
         build_locker_cmd "${CAND_KINDS[0]}" "${CAND_BINS[0]}" 0
         print_cmd "${LOCKER_CMD[@]}"
         return 0
+    fi
+
+    if ! detect_lockers; then
+        log_and_notify_failure "no supported Wayland screen locker found in PATH (install swaylock)"
+        return 1
+    fi
+    resolve_wallpaper
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        local msg="python3 is required for lock confirmation and crash supervision"
+        err "$msg"
+        log_and_notify_failure "$msg"
+        return 1
     fi
 
     local lock_file="${RUNTIME_DIR}/lume-lock.lock"
@@ -1268,7 +1321,9 @@ run_now() {
     done
 
     if (( ${#spec_args[@]} == 0 )); then
-        err "no usable locker candidate could be configured"
+        local msg="no usable locker candidate could be configured"
+        err "$msg"
+        log_and_notify_failure "$msg"
         return 1
     fi
 
