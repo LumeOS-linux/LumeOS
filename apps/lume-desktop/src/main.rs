@@ -504,7 +504,13 @@ impl Desktop {
                 (true, None) => {
                     let id = window::Id::unique();
                     s.surface = Some(id);
-                    s.glass = Some(Vec::new());
+                    // No glass asked yet: `sync_glass`, right after this in the
+                    // same update, asks for the cards (or for none) once. Asked
+                    // before the surface exists, the region waits for it and is
+                    // set when it is made, so there is never a frame of glass
+                    // over the whole screen. Asking here too, chained after
+                    // the surface, raced with it and the empty region won.
+                    s.glass = None;
                     tasks.push(
                         get_layer_surface(SctkLayerSurfaceSettings {
                             id,
@@ -518,9 +524,7 @@ impl Desktop {
                             exclusive_zone: 0,
                             size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
                             ..Default::default()
-                        })
-                        // Glass only where there will be cards: none to start with.
-                        .chain(set_blur_region(id, Some(Vec::new())).discard()),
+                        }),
                     );
                 }
                 (false, Some(id)) => {
