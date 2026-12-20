@@ -1923,6 +1923,11 @@ pub(crate) async fn dispatch_ops(
     let mut client = match take_lease(shared).await {
         Ok(client) => client,
         Err(err) => {
+            let own = err.to_string();
+            if own == DIVE_OFF || own == STOPPED {
+                // The daemon's own refusal: lume-comp was never asked.
+                return Err(own);
+            }
             if classify_dive_error(&err) != DiveFailure::NoDiveProtocol {
                 return Err(format!("lume-comp refused the input: {err}"));
             }
@@ -2524,7 +2529,7 @@ mod tests {
         let shared = acting(&sock);
         shared.lock().await.config.enabled = false;
         let refused = dispatch_ops(&shared, &key()).await.unwrap_err();
-        assert!(refused.contains("the Dive is off"), "{refused}");
+        assert_eq!(refused, DIVE_OFF, "the daemon refuses, not lume-comp");
         assert!(seen.lock().unwrap().is_empty(), "nothing reached the compositor");
         assert!(native_input(&shared).await, "AT-SPI is not a way around it");
     }
@@ -2548,7 +2553,7 @@ mod tests {
             dispatch_ops(&shared, &key()).await
         })
         .await;
-        assert!(after_stop.unwrap_err().contains("stopped by the user"));
+        assert_eq!(after_stop.unwrap_err(), STOPPED);
         assert_eq!(inputs(&seen), 1, "nothing reached the compositor after the stop");
         assert!(shared.lock().await.lease.is_none(), "the lease did not come back to life");
 
