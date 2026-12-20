@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Where things go on a screen: the icons' cells, the widgets' spots, and
+//! what is under the pointer.
+//!
+//! Positions are kept in grid units from the nearest corner, not in pixels:
+//! a change of scale or resolution changes the screen's logical size, and a
+//! widget near the right edge stays near the right edge. What does not fit
+//! any more is shown in the nearest place that does, but the place kept is
+//! not changed, so it comes back when the screen does.
+
+use cosmic::iced::{Point, Rectangle, Size, Vector};
+use serde::{Deserialize, Serialize};
+
+/// What widgets snap to, logical px.
+pub const GRID: f32 = 10.0;
+/// Between the screen's edges and anything on it.
+pub const MARGIN: f32 = 16.0;
+/// One icon with its name.
+pub const CELL: Size = Size::new(100.0, 110.0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// A widget's place: its distance from a corner, in [`GRID`] units, to its
+/// own nearest edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spot {
+    pub corner: Corner,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+impl Spot {
+    /// The rectangle of an item of `size` there, on a screen of `screen`,
+    /// before it is fitted.
+    pub fn rect(self, size: Size, screen: Size) -> Rectangle {
+        let (dx, dy) = (self.dx as f32 * GRID, self.dy as f32 * GRID);
+        let x = match self.corner {
+            Corner::TopLeft | Corner::BottomLeft => MARGIN + dx,
+            Corner::TopRight | Corner::BottomRight => screen.width - MARGIN - dx - size.width,
+        };
+        let y = match self.corner {
+            Corner::TopLeft | Corner::TopRight => MARGIN + dy,
+            Corner::BottomLeft | Corner::BottomRight => screen.height - MARGIN - dy - size.height,
+        };
+        Rectangle::new(Point::new(x, y), size)
+    }
+
+    /// The spot of `rect`, from the corner nearest to its centre, snapped to
+    /// the grid.
+    pub fn of(rect: Rectangle, screen: Size) -> Spot {
+        let c = rect.center();
+        let left = c.x <= screen.width / 2.0;
+        let top = c.y <= screen.height / 2.0;
+        let corner = match (left, top) {
+            (true, true) => Corner::TopLeft,
+            (false, true) => Corner::TopRight,
+            (true, false) => Corner::BottomLeft,
+            (false, false) => Corner::BottomRight,
+        };
+        let dx = if left { rect.x - MARGIN } else { screen.width - MARGIN - rect.x - rect.width };
+        let dy = if top { rect.y - MARGIN } else { screen.height - MARGIN - rect.y - rect.height };
+        let units = |v: f32| ((v / GRID).round() as i32).max(0);
+        Spot { corner, dx: units(dx), dy: units(dy) }
+    }
+}
+
+/// `rect` moved, as little as it takes, to be inside the screen's margins.
+/// A rectangle larger than the screen keeps its top left corner in.
+pub fn fit(rect: Rectangle, screen: Size) -> Rectangle {
+    let max_x = (screen.width - MARGIN - rect.width).max(MARGIN);
+    let max_y = (screen.height - MARGIN - rect.height).max(MARGIN);
+    Rectangle::new(Point::new(rect.x.clamp(MARGIN, max_x), rect.y.clamp(MARGIN, max_y)), rect.size())
+}
+
+/// `rect`'s position snapped to the grid, counted from the margin.
+pub fn snap(rect: Rectangle) -> Rectangle {
+    let s = |v: f32| MARGIN + ((v - MARGIN) / GRID).round() * GRID;
+    Rectangle::new(Point::new(s(rect.x), s(rect.y)), rect.size())
+}
+
+/// Whether two rectangles share some area (touching edges do not).
+pub fn overlaps(a: Rectangle, b: Rectangle) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+/// The icons' cells: columns counted from the right edge, rows from the top,
+/// filled top to bottom, then the next column to the left (as macOS does).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cells {
+    pub screen: Size,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Cells {
+    pub fn new(screen: Size) -> Self {
+        let n = |len: f32, cell: f32| (((len - 2.0 * MARGIN) / cell).floor().max(1.0)) as u16;
+        Cells { screen, cols: n(screen.width, CELL.width), rows: n(screen.height, CELL.height) }
+    }
+
+    pub fn rect(&self, col: u16, row: u16) -> Rectangle {
+        Rectangle::new(
+            Point::new(
+                self.screen.width - MARGIN - (col as f32 + 1.0) * CELL.width,
+                MARGIN + row as f32 * CELL.height,
+            ),
+            CELL,
+        )
+    }
+
+    /// The cell whose area holds `p`, within the grid.
+    pub fn at(&self, p: Point) -> Option<(u16, u16)> {
+        let col = ((self.screen.width - MARGIN - p.x) / CELL.width).floor();
+        let row = ((p.y - MARGIN) / CELL.height).floor();
+        (col >= 0.0 && row >= 0.0 && col < self.cols as f32 && row < self.rows as f32).then_some((col as u16, row as u16))
+    }
+
+    /// Every cell in the order new icons take them.
+    pub fn order(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
+        (0..self.cols).flat_map(move |c| (0..self.rows).map(move |r| (c, r)))
+    }
+
+    pub fn contains(&self, (col, row): (u16, u16)) -> bool {
+        col < self.cols && row < self.rows
+    }
+}
+
+/// Where each icon and widget of one screen is shown.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Arrangement {
+    /// Index into the icons given, and its cell's rectangle.
+    pub icons: Vec<(usize, (u16, u16), Rectangle)>,
+    /// Index into the widgets given, and its rectangle.
+    pub widgets: Vec<(usize, Rectangle)>,
+}
+
+/// Lays out one screen: the widgets first, fitted in; then the icons that
+/// have a free cell of their own; then the others, in order, in the first
+/// free cells. A cell a widget covers is not free. When the cells run out,
+/// the rest share the last one.
+pub fn arrange(screen: Size, widgets: &[(Spot, Size)], icons: &[Option<(u16, u16)>]) -> Arrangement {
+    let cells = Cells::new(screen);
+    let mut out = Arrangement::default();
+    for (i, (spot, size)) in widgets.iter().enumerate() {
+        out.widgets.push((i, fit(spot.rect(*size, screen), screen)));
+    }
+    let covered = |cell: (u16, u16)| {
+        let r = cells.rect(cell.0, cell.1);
+        out.widgets.iter().any(|(_, w)| overlaps(*w, r))
+    };
+    let mut taken = std::collections::HashSet::new();
+    let mut later = Vec::new();
+    for (i, saved) in icons.iter().enumerate() {
+        match saved {
+            Some(cell) if cells.contains(*cell) && !covered(*cell) && taken.insert(*cell) => {
+                out.icons.push((i, *cell, cells.rect(cell.0, cell.1)));
+            }
+            _ => later.push(i),
+        }
+    }
+    let mut free = cells.order().filter(|c| !taken.contains(c) && !covered(*c));
+    let last = (cells.cols - 1, cells.rows - 1);
+    for i in later {
+        let cell = free.next().unwrap_or(last);
+        out.icons.push((i, cell, cells.rect(cell.0, cell.1)));
+    }
+    out.icons.sort_by_key(|(i, ..)| *i);
+    out
+}
+
+/// The rectangle between two points.
+pub fn band(a: Point, b: Point) -> Rectangle {
+    Rectangle::new(Point::new(a.x.min(b.x), a.y.min(b.y)), Size::new((a.x - b.x).abs(), (a.y - b.y).abs()))
+}
+
+/// How far a drag went, in whole cells (columns grow to the left).
+pub fn cell_delta(by: Vector) -> (i32, i32) {
+    ((-by.x / CELL.width).round() as i32, (by.y / CELL.height).round() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FHD: Size = Size::new(1920.0, 1162.0);
+
+    #[test]
+    fn a_spot_survives_its_own_rectangle() {
+        let size = Size::new(160.0, 160.0);
+        for spot in [
+            Spot { corner: Corner::TopLeft, dx: 3, dy: 7 },
+            Spot { corner: Corner::TopRight, dx: 0, dy: 0 },
+            Spot { corner: Corner::BottomLeft, dx: 12, dy: 1 },
+            Spot { corner: Corner::BottomRight, dx: 5, dy: 5 },
+        ] {
+            assert_eq!(Spot::of(spot.rect(size, FHD), FHD), spot);
+        }
+    }
+
+    #[test]
+    fn a_widget_keeps_its_corner_when_the_scale_changes() {
+        // The same 3840x2160 panel at scale 1.5 and at 2: 2560x1440 and 1920x1080 logical.
+        let size = Size::new(340.0, 160.0);
+        let at_15 = Size::new(2560.0, 1440.0);
+        let at_2 = Size::new(1920.0, 1080.0);
+        let r = Rectangle::new(Point::new(2560.0 - MARGIN - 40.0 - 340.0, 1440.0 - MARGIN - 20.0 - 160.0), size);
+        let spot = Spot::of(r, at_15);
+        assert_eq!(spot, Spot { corner: Corner::BottomRight, dx: 4, dy: 2 });
+        let there = spot.rect(size, at_2);
+        assert_eq!((there.x + there.width, there.y + there.height), (1920.0 - MARGIN - 40.0, 1080.0 - MARGIN - 20.0));
+    }
+
+    #[test]
+    fn what_does_not_fit_is_shown_inside_and_the_spot_is_kept() {
+        let size = Size::new(340.0, 340.0);
+        let spot = Spot { corner: Corner::TopLeft, dx: 150, dy: 80 };
+        let small = Size::new(1280.0, 800.0);
+        let shown = fit(spot.rect(size, small), small);
+        assert_eq!((shown.x, shown.y), (1280.0 - MARGIN - 340.0, 800.0 - MARGIN - 340.0));
+        // The arrangement shows it there and does not touch the spot.
+        let a = arrange(small, &[(spot, size)], &[]);
+        assert_eq!(a.widgets[0].1, shown);
+        assert_eq!(spot, Spot { corner: Corner::TopLeft, dx: 150, dy: 80 });
+    }
+
+    #[test]
+    fn new_icons_fill_from_the_top_right_down() {
+        let cells = Cells::new(FHD);
+        let a = arrange(FHD, &[], &[None, None, None]);
+        assert_eq!(a.icons.iter().map(|(_, c, _)| *c).collect::<Vec<_>>(), vec![(0, 0), (0, 1), (0, 2)]);
+        let first = a.icons[0].2;
+        assert_eq!(first.x + first.width, FHD.width - MARGIN);
+        assert_eq!(first.y, MARGIN);
+        assert_eq!(cells.at(first.center()), Some((0, 0)));
+    }
+
+    #[test]
+    fn saved_cells_are_kept_and_the_rest_flow_around_them() {
+        let a = arrange(FHD, &[], &[None, Some((0, 0)), Some((0, 0)), Some((3, 2))]);
+        let cell = |i: usize| a.icons.iter().find(|(j, ..)| *j == i).unwrap().1;
+        assert_eq!(cell(1), (0, 0));
+        assert_eq!(cell(3), (3, 2));
+        // The second one asking for (0, 0) and the one without a cell take the next free ones, in order.
+        assert_eq!(cell(0), (0, 1));
+        assert_eq!(cell(2), (0, 2));
+    }
+
+    #[test]
+    fn icons_go_around_widgets() {
+        // A widget in the top right corner covers the first cells.
+        let w = (Spot { corner: Corner::TopRight, dx: 0, dy: 0 }, Size::new(160.0, 160.0));
+        let a = arrange(FHD, &[w], &[None, Some((0, 0))]);
+        let widget = a.widgets[0].1;
+        for (_, _, r) in &a.icons {
+            assert!(!overlaps(*r, widget), "{r:?} under {widget:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_screen_shares_the_last_cell() {
+        let tiny = Size::new(2.0 * MARGIN + CELL.width, 2.0 * MARGIN + CELL.height);
+        let a = arrange(tiny, &[], &[None, None]);
+        assert_eq!(a.icons[0].1, (0, 0));
+        assert_eq!(a.icons[1].1, (0, 0));
+    }
+
+    #[test]
+    fn snapping_and_drags_count_from_the_margin() {
+        let r = snap(Rectangle::new(Point::new(MARGIN + 14.0, MARGIN + 16.0), Size::new(10.0, 10.0)));
+        assert_eq!((r.x, r.y), (MARGIN + 10.0, MARGIN + 20.0));
+        assert_eq!(cell_delta(Vector::new(-CELL.width * 1.4, CELL.height * 2.6)), (1, 3));
+        assert_eq!(band(Point::new(5.0, 9.0), Point::new(1.0, 2.0)), Rectangle::new(Point::new(1.0, 2.0), Size::new(4.0, 7.0)));
+    }
+}

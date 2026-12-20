@@ -5581,6 +5581,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-desktop"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cosmic-files",
+ "env_logger",
+ "libcosmic",
+ "log",
+ "lume-settings-core",
+ "lume-shell-core",
+ "lume-ui",
+ "open",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lume-edit"
 version = "0.1.0"
 dependencies = [
