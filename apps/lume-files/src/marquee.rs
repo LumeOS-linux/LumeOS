@@ -6,6 +6,8 @@
 //! and live-selects intersecting items in content coordinates (surviving
 //! scrolling and supporting auto-scroll near the top/bottom edges).
 
+use std::time::{Duration, Instant};
+
 use cosmic::Element;
 use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
 use cosmic::iced::advanced::layout::{self, Layout};
@@ -23,6 +25,17 @@ const AUTO_SCROLL_ZONE: f32 = 36.0;
 /// Maximum edge auto-scroll speed (logical px per frame).
 const AUTO_SCROLL_MAX_STEP: f32 = 18.0;
 
+/// How long scrolling must stay idle before a stashed offset is flushed to `App`.
+pub const SETTLE_DELAY: Duration = Duration::from_millis(120);
+
+/// Result of checking whether a stashed scroll offset has settled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Settle {
+    Idle,
+    Wait(Instant),
+    Flush((u64, f32, f32)),
+}
+
 /// Decides when a scroll viewport update from `FastWheel` needs to reach
 /// `App::update` (`Message::Scrolled`), while tracking the live pixel offset
 /// inside the widget tree so marquee hit-testing and drawing never lag behind.
@@ -35,6 +48,7 @@ pub struct ScrollFilter {
     last_sent_h: f32,
     has_sent: bool,
     pending: Option<(u64, f32, f32)>,
+    last_change: Option<Instant>,
 }
 
 impl ScrollFilter {
@@ -51,12 +65,14 @@ impl ScrollFilter {
             self.last_sent_h = 0.0;
             self.has_sent = false;
             self.pending = None;
+            self.last_change = None;
         } else if (app_scroll_y - self.last_app_y).abs() > 0.01 {
             self.last_app_y = app_scroll_y;
             if (app_scroll_y - self.last_sent_y).abs() > 0.01 {
                 self.live_y = app_scroll_y;
                 self.last_sent_y = app_scroll_y;
                 self.pending = None;
+                self.last_change = None;
             }
         }
     }
@@ -84,7 +100,7 @@ impl ScrollFilter {
         (viewport_h * 0.35).max(120.0)
     }
 
-    /// Evaluates a raw `(tab_id, y, viewport_h)` emitted by `FastWheel`.
+    /// Evaluates a raw `(tab_id, y, viewport_h)` emitted by `FastWheel` at `now`.
     /// Returns `Some(...)` only when `App` needs to react immediately (first
     /// measurement, viewport resize, tab/folder change, or crossing a thumbnail
     /// band).
@@ -94,6 +110,7 @@ impl ScrollFilter {
         y: f32,
         h: f32,
         watch_thumbs: bool,
+        now: Instant,
     ) -> Option<(u64, f32, f32)> {
         if self.scope.is_none_or(|(id, _)| id != tab_id) {
             self.scope = Some((tab_id, 0));
@@ -110,19 +127,47 @@ impl ScrollFilter {
             self.last_sent_y = y;
             self.last_sent_h = h;
             self.pending = None;
+            self.last_change = None;
             Some((tab_id, y, h))
         } else if (y - self.last_sent_y).abs() >= 0.5 {
+            let changed = self.pending.is_none_or(|(pid, py, ph)| {
+                pid != tab_id || (py - y).abs() >= 0.01 || (ph - h).abs() >= 0.01
+            });
             self.pending = Some((tab_id, y, h));
+            if changed || self.last_change.is_none() {
+                self.last_change = Some(now);
+            }
             None
         } else {
+            self.pending = None;
+            self.last_change = None;
             None
         }
     }
 
-    /// Flushes any stashed scroll offset once scrolling settles or before an
-    /// interaction that depends on `tab.scroll_y` (keyboard, marquee, release).
+    /// Instant at which a pending offset should be flushed if no new scroll
+    /// movement arrives first.
+    pub fn settle_deadline(&self) -> Option<Instant> {
+        self.pending.and(self.last_change).map(|at| at + SETTLE_DELAY)
+    }
+
+    /// Checks whether a stashed scroll offset has stayed idle for `SETTLE_DELAY`.
+    pub fn poll_settle(&mut self, now: Instant) -> Settle {
+        let Some(deadline) = self.settle_deadline() else {
+            return Settle::Idle;
+        };
+        if now >= deadline {
+            self.flush().map_or(Settle::Idle, Settle::Flush)
+        } else {
+            Settle::Wait(deadline)
+        }
+    }
+
+    /// Flushes any stashed scroll offset immediately (before an interaction that
+    /// depends on `tab.scroll_y`, or once the settle deadline expires).
     pub fn flush(&mut self) -> Option<(u64, f32, f32)> {
         let (tab_id, y, h) = self.pending.take()?;
+        self.last_change = None;
         self.has_sent = true;
         self.last_sent_y = y;
         self.last_sent_h = h;
@@ -255,11 +300,14 @@ impl<M> Marquee<'_, M> {
         }
         shell.request_input_method(&child_ime);
 
-        let mut saw_scroll = false;
+        let mut event_now = match event {
+            Event::Window(window::Event::RedrawRequested(now)) => Some(*now),
+            _ => None,
+        };
         for msg in child_msgs {
             if let Some((tab_id, y, h)) = (self.extract_scroll)(&msg) {
-                saw_scroll = true;
-                if state.scroll.on_viewport(tab_id, y, h, self.watch_thumbs).is_some() {
+                let now = *event_now.get_or_insert_with(Instant::now);
+                if state.scroll.on_viewport(tab_id, y, h, self.watch_thumbs, now).is_some() {
                     shell.publish(msg);
                 }
             } else {
@@ -267,19 +315,28 @@ impl<M> Marquee<'_, M> {
             }
         }
 
-        let settled_frame = matches!(event, Event::Window(window::Event::RedrawRequested(_)))
-            && !saw_scroll
-            && child_redraw != window::RedrawRequest::NextFrame;
         let interaction_needs_sync = matches!(
             event,
             Event::Keyboard(keyboard::Event::KeyPressed { .. })
                 | Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
         );
-        if (settled_frame || interaction_needs_sync)
-            && let Some((id, y, h)) = state.scroll.flush()
-        {
-            shell.publish((self.make_scrolled)(id, y, h));
+        if interaction_needs_sync {
+            if let Some((id, y, h)) = state.scroll.flush() {
+                shell.publish((self.make_scrolled)(id, y, h));
+            }
+        } else if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            match state.scroll.poll_settle(*now) {
+                Settle::Idle => {}
+                Settle::Wait(deadline) => {
+                    shell.request_redraw_at(window::RedrawRequest::At(deadline));
+                }
+                Settle::Flush((id, y, h)) => {
+                    shell.publish((self.make_scrolled)(id, y, h));
+                }
+            }
+        } else if let Some(deadline) = state.scroll.settle_deadline() {
+            shell.request_redraw_at(window::RedrawRequest::At(deadline));
         }
     }
 }
@@ -856,39 +913,51 @@ mod tests {
     #[test]
     fn scroll_filter_suppresses_intermediate_steps_without_thumbs_and_flushes_on_settle() {
         let mut f = ScrollFilter::default();
+        let t0 = Instant::now();
         f.sync_from_app((1, 1), 0.0);
 
         // Initial measurement passes through so viewport_h is learned.
-        assert_eq!(f.on_viewport(1, 0.0, 600.0, false), Some((1, 0.0, 600.0)));
+        assert_eq!(f.on_viewport(1, 0.0, 600.0, false, t0), Some((1, 0.0, 600.0)));
+        assert_eq!(f.poll_settle(t0 + Duration::from_millis(16)), Settle::Idle);
 
         // 100 smooth scroll steps without thumbnail-capable items emit 0 messages
         // while keeping live_y exact for marquee selection.
         let mut emitted = 0usize;
+        let mut now = t0;
         for step in 1..=100 {
+            now += Duration::from_millis(16);
             let y = step as f32 * 18.0;
-            if f.on_viewport(1, y, 600.0, false).is_some() {
+            if f.on_viewport(1, y, 600.0, false, now).is_some() {
                 emitted += 1;
             }
             assert_eq!(f.live_y(), y);
+            assert_eq!(f.poll_settle(now + Duration::from_millis(8)), Settle::Wait(now + SETTLE_DELAY));
         }
         assert_eq!(emitted, 0, "intermediate scroll frames must not trigger app rebuilds");
 
-        // When scrolling settles, exactly one Scrolled syncs the final offset.
-        assert_eq!(f.flush(), Some((1, 1800.0, 600.0)));
-        assert_eq!(f.flush(), None);
+        // Still waiting just before SETTLE_DELAY; flushes exactly once at deadline.
+        assert_eq!(
+            f.poll_settle(now + SETTLE_DELAY - Duration::from_millis(1)),
+            Settle::Wait(now + SETTLE_DELAY)
+        );
+        assert_eq!(f.poll_settle(now + SETTLE_DELAY), Settle::Flush((1, 1800.0, 600.0)));
+        assert_eq!(f.poll_settle(now + SETTLE_DELAY + Duration::from_millis(16)), Settle::Idle);
     }
 
     #[test]
     fn scroll_filter_emits_only_on_band_crossings_with_thumbs() {
         let mut f = ScrollFilter::default();
+        let t0 = Instant::now();
         f.sync_from_app((1, 1), 0.0);
-        assert_eq!(f.on_viewport(1, 0.0, 600.0, true), Some((1, 0.0, 600.0)));
+        assert_eq!(f.on_viewport(1, 0.0, 600.0, true, t0), Some((1, 0.0, 600.0)));
 
         let band = ScrollFilter::band(600.0); // 210.0 px
         let mut emitted = Vec::new();
+        let mut now = t0;
         for step in 1..=100 {
+            now += Duration::from_millis(16);
             let y = step as f32 * 15.0; // 1500 px total
-            if let Some(ev) = f.on_viewport(1, y, 600.0, true) {
+            if let Some(ev) = f.on_viewport(1, y, 600.0, true, now) {
                 emitted.push(ev.1);
             }
         }
@@ -898,15 +967,16 @@ mod tests {
         for pair in emitted.windows(2) {
             assert!(pair[1] - pair[0] >= band, "emissions closer than band ({band})");
         }
-        assert_eq!(f.flush(), Some((1, 1500.0, 600.0)));
+        assert_eq!(f.poll_settle(now + SETTLE_DELAY), Settle::Flush((1, 1500.0, 600.0)));
     }
 
     #[test]
     fn scroll_filter_handles_resize_tab_switch_and_external_scroll() {
         let mut f = ScrollFilter::default();
+        let t0 = Instant::now();
         f.sync_from_app((1, 1), 0.0);
-        assert_eq!(f.on_viewport(1, 0.0, 600.0, false), Some((1, 0.0, 600.0)));
-        assert_eq!(f.on_viewport(1, 500.0, 600.0, false), None);
+        assert_eq!(f.on_viewport(1, 0.0, 600.0, false, t0), Some((1, 0.0, 600.0)));
+        assert_eq!(f.on_viewport(1, 500.0, 600.0, false, t0 + Duration::from_millis(16)), None);
 
         // Stale app_scroll_y (0.0) during an unrelated view() must not clobber live_y.
         f.sync_from_app((1, 1), 0.0);
@@ -915,13 +985,16 @@ mod tests {
 
         // Viewport resize emits immediately, and a follow-up event in the same
         // batch (before App::view() echoes 500.0) must not reset live_y to 0.0.
-        assert_eq!(f.on_viewport(1, 500.0, 720.0, false), Some((1, 500.0, 720.0)));
+        assert_eq!(
+            f.on_viewport(1, 500.0, 720.0, false, t0 + Duration::from_millis(32)),
+            Some((1, 500.0, 720.0))
+        );
         f.sync_from_app((1, 1), 0.0);
         assert_eq!(f.live_y(), 500.0);
         assert_eq!(f.effective_y((1, 1), 0.0), 500.0);
 
         // Once App echoes 500.0 after advancing live_y further, live_y stays ahead.
-        assert_eq!(f.on_viewport(1, 560.0, 720.0, false), None);
+        assert_eq!(f.on_viewport(1, 560.0, 720.0, false, t0 + Duration::from_millis(48)), None);
         f.sync_from_app((1, 1), 500.0);
         assert_eq!(f.live_y(), 560.0);
 
@@ -933,11 +1006,149 @@ mod tests {
         // Folder navigation (scan_gen bump) resets tracking even in the same tab.
         f.sync_from_app((1, 2), 0.0);
         assert_eq!(f.live_y(), 0.0);
-        assert_eq!(f.on_viewport(1, 0.0, 720.0, false), Some((1, 0.0, 720.0)));
+        assert_eq!(
+            f.on_viewport(1, 0.0, 720.0, false, t0 + Duration::from_millis(64)),
+            Some((1, 0.0, 720.0))
+        );
 
         // Switching tabs resets tracking and reports the new tab's viewport.
         f.sync_from_app((2, 1), 0.0);
         assert_eq!(f.live_y(), 0.0);
-        assert_eq!(f.on_viewport(2, 0.0, 720.0, false), Some((2, 0.0, 720.0)));
+        assert_eq!(
+            f.on_viewport(2, 0.0, 720.0, false, t0 + Duration::from_millis(80)),
+            Some((2, 0.0, 720.0))
+        );
+    }
+
+    #[test]
+    fn thirty_pixel_deltas_one_per_frame_emit_one_scrolled_at_end() {
+        use cosmic::iced::core::clipboard;
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, State as UiState, UserInterface};
+        use cosmic::widget;
+
+        #[derive(Clone, Debug)]
+        enum Msg {
+            Scrolled(u64, f32, f32),
+            Other,
+        }
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let size = Size::new(800.0, 600.0);
+        let cursor = mouse::Cursor::Available(Point::new(400.0, 300.0));
+
+        let build_view = |scroll_y: f32| -> Element<'static, Msg> {
+            let content = widget::Space::new().width(Length::Fill).height(Length::Fixed(5000.0));
+            let fw = lume_ui::shell::fast_wheel::fast_wheel(content)
+                .animations(false)
+                .on_scroll(|v| Msg::Scrolled(1, v.absolute_offset().y, v.bounds().height))
+                .width(Length::Fill)
+                .height(Length::Fill);
+            marquee(
+                fw,
+                true,
+                true,
+                (1, 1),
+                scroll_y,
+                false,
+                0.0,
+                |m| match *m {
+                    Msg::Scrolled(id, y, h) => Some((id, y, h)),
+                    Msg::Other => None,
+                },
+                Msg::Scrolled,
+                |_| Msg::Other,
+                |_| Msg::Other,
+                |_, _| Msg::Other,
+                || Msg::Other,
+                || Msg::Other,
+                || Msg::Other,
+            )
+        };
+
+        let mut app_scroll_y = 0.0f32;
+        let mut cache = Cache::default();
+        let mut send = |app_y: &mut f32, event: Event| -> (Vec<(u64, f32, f32)>, window::RedrawRequest) {
+            let mut ui = UserInterface::build(build_view(*app_y), size, std::mem::take(&mut cache), &mut renderer);
+            let mut msgs = Vec::new();
+            let (ui_state, _) = ui.update(&[event], cursor, &mut renderer, &mut clipboard::Null, &mut msgs);
+            cache = ui.into_cache();
+            let mut scrolled = Vec::new();
+            for m in msgs {
+                if let Msg::Scrolled(id, y, h) = m {
+                    *app_y = y;
+                    scrolled.push((id, y, h));
+                }
+            }
+            let redraw = match ui_state {
+                UiState::Updated { redraw_request, .. } => redraw_request,
+                UiState::Outdated => window::RedrawRequest::NextFrame,
+            };
+            (scrolled, redraw)
+        };
+
+        // Initial frame reports the viewport height once.
+        let (init, _) = send(&mut app_scroll_y, Event::Window(window::Event::RedrawRequested(Instant::now())));
+        assert_eq!(init.len(), 1);
+        assert_eq!(init[0].2, 600.0);
+
+        // 30 touchpad Pixel deltas (one per frame, each followed by a RedrawRequested
+        // with no glide animation) must emit 0 Scrolled messages mid-gesture.
+        let mut during = Vec::new();
+        let mut last_redraw = window::RedrawRequest::Wait;
+        for _ in 0..30 {
+            let (s1, _) = send(
+                &mut app_scroll_y,
+                Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -12.0 },
+                }),
+            );
+            during.extend(s1);
+            let (s2, redraw) = send(
+                &mut app_scroll_y,
+                Event::Window(window::Event::RedrawRequested(Instant::now() + Duration::from_millis(8))),
+            );
+            during.extend(s2);
+            last_redraw = redraw;
+        }
+        assert!(during.is_empty(), "expected 0 Scrolled during 30 Pixel deltas, got {during:?}");
+        assert!(
+            matches!(last_redraw, window::RedrawRequest::At(_)),
+            "expected deferred settle wakeup, got {last_redraw:?}"
+        );
+
+        // Release event (R6: ScrollDelta::Pixels { 0, 0 }) also stays calm until settle.
+        let (rel, _) = send(
+            &mut app_scroll_y,
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 0.0 },
+            }),
+        );
+        assert!(rel.is_empty());
+
+        // Once SETTLE_DELAY passes with no new movement, exactly 1 Scrolled flushes.
+        let (settled, _) = send(
+            &mut app_scroll_y,
+            Event::Window(window::Event::RedrawRequested(
+                Instant::now() + SETTLE_DELAY + Duration::from_millis(5),
+            )),
+        );
+        assert_eq!(settled.len(), 1, "expected exactly 1 Scrolled after settle, got {settled:?}");
+        let expected_y = 30.0 * 12.0 * lume_ui::scroll::PAD_GAIN;
+        assert!(
+            (settled[0].1 - expected_y).abs() < 1.0,
+            "expected final offset ~{expected_y} after 30 Pixel deltas, got {}",
+            settled[0].1
+        );
+
+        // Subsequent idle frame emits nothing more.
+        let (after, _) = send(
+            &mut app_scroll_y,
+            Event::Window(window::Event::RedrawRequested(
+                Instant::now() + SETTLE_DELAY + Duration::from_millis(40),
+            )),
+        );
+        assert!(after.is_empty());
     }
 }
