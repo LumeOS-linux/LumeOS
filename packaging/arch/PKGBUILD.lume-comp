@@ -2,6 +2,12 @@
 #
 # Native Rust Wayland compositor for LumeOS (Smithay/COSMIC-based, zero Hyprland).
 #
+# NOTE (private repository): LumeOS-linux/lume-comp is currently private.
+# Do not publish built binary packages publicly while the source repo is private
+# (GPL-3.0-only). For internal/VM/chroot builds, either authenticate via a git
+# credential helper (`gh auth setup-git`) or pass a local checkout path via
+# `LUME_COMP_SRC=/path/to/lume-comp` — never embed tokens in URLs or LUME_COMP_REPO.
+#
 # Building lume-comp dynamically against the target Arch/CachyOS system libraries
 # and declaring SONAME dependencies (libdisplay-info.so, libseat.so, etc.) lets
 # makepkg pin the exact ABI (e.g. libdisplay-info.so=3-64 vs libdisplay-info.so=4-64),
@@ -15,30 +21,24 @@ arch=('x86_64')
 _repo="${LUME_COMP_REPO:-LumeOS-linux/lume-comp}"
 url="https://github.com/${_repo}"
 license=('GPL-3.0-only')
-provides=('lume-comp' 'wayland-compositor')
 conflicts=('lume-comp-git' 'lume-comp-bin')
 depends=(
-  'fontconfig'
   'gcc-libs'
   'glibc'
   'libdisplay-info'
   'libdisplay-info.so'
-  'libdrm'
   'libinput'
   'libinput.so'
   'libpixman-1.so'
   'libseat.so'
   'libudev.so'
-  'libwacom'
-  'libxcb'
   'libxkbcommon'
   'libxkbcommon.so'
-  'lua'
   'mesa'
   'pixman'
   'seatd'
   'systemd-libs'
-  'wayland'
+  'vulkan-icd-loader'
   'xorg-xwayland'
 )
 makedepends=(
@@ -47,11 +47,14 @@ makedepends=(
   'cmake'
   'git'
   'pkgconf'
-  'rust'
   'wayland-protocols'
 )
 options=('!lto')
-source=("lume-comp::git+https://github.com/${_repo}.git")
+if [[ -n "${LUME_COMP_SRC:-}" ]]; then
+  source=("lume-comp::git+file://${LUME_COMP_SRC}")
+else
+  source=("lume-comp::git+https://github.com/${_repo}.git")
+fi
 sha256sums=('SKIP')
 
 pkgver() {
@@ -65,13 +68,11 @@ pkgver() {
 
 prepare() {
   cd "${srcdir}/lume-comp"
-  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
   cd "${srcdir}/lume-comp"
-  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   export CARGO_TARGET_DIR="${srcdir}/target"
   cargo build --frozen --release --bin lume-comp
 }
