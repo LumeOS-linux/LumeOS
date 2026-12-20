@@ -38,6 +38,9 @@ cosmic-text = { path = "../../third_party/cosmic-text" }
 [patch."https://github.com/iced-rs/cryoglyph.git"]
 cryoglyph = { path = "../../third_party/cryoglyph" }
 
+[patch."https://github.com/pop-os/smithay-clipboard"]
+smithay-clipboard = { path = "../../third_party/smithay-clipboard" }
+
 [patch."https://github.com/pop-os/libcosmic.git"]
 build_helpers = { path = "../../third_party/libcosmic/iced/build_helpers" }
 cosmic-config = { path = "../../third_party/libcosmic/cosmic-config" }

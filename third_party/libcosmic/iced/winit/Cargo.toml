@@ -25,6 +25,7 @@ wayland = [
     "xkbcommon-dl",
     "xkeysym",
     "dep:cctk",
+    "dep:smithay-clipboard",
 ]
 default = ["x11", "wayland-dlopen"]
 debug = ["iced_debug/enable"]
@@ -74,6 +75,8 @@ mundy.optional = true
 raw-window-handle = { version = "0.6", optional = true }
 cctk.workspace = true
 cctk.optional = true
+smithay-clipboard.workspace = true
+smithay-clipboard.optional = true
 wayland-protocols.workspace = true
 wayland-protocols.optional = true
 wayland-client.workspace = true
