@@ -79,6 +79,10 @@ where
         delegate!(self, renderer, renderer.end_opacity());
     }
 
+    fn opacity(&self) -> f32 {
+        delegate!(self, renderer, renderer.opacity())
+    }
+
     fn start_motion(&mut self, moving: bool) {
         delegate!(self, renderer, renderer.start_motion(moving));
     }
