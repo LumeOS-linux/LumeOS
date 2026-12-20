@@ -96,11 +96,11 @@ fn only_stdio(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Starts `program` in its own transient unit and returns at once: for what
+/// Starts `program` in its own transient scope and returns at once: for what
 /// the bar launches and forgets (an app, `xdg-open`, a `wl-copy` that serves
-/// the clipboard). Uses a non-blocking transient service (`--no-block`) when a
-/// user systemd is available, or `setsid -f` otherwise, so no OS thread stays
-/// parked waiting on long-lived apps.
+/// the clipboard). Wrapping the target in `setsid -f` inside the scope hands
+/// off the child into the scope's cgroup and lets `systemd-run` exit at once,
+/// preserving verbatim argv/env while holding zero OS threads for long-lived apps.
 pub fn launch<I, S>(program: &str, args: I)
 where
     I: IntoIterator<Item = S>,
@@ -122,24 +122,9 @@ where
     }
 }
 
-fn transient_service_args(program: &str, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
-    let mut all: Vec<std::ffi::OsString> = vec![
-        "--user".into(),
-        "--collect".into(),
-        "--quiet".into(),
-        "--no-block".into(),
-        "--same-dir".into(),
-    ];
-    for var in ["PATH", "WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP", "HYPRLAND_INSTANCE_SIGNATURE"] {
-        if let Some(val) = std::env::var_os(var) {
-            let mut kv = std::ffi::OsString::from("--setenv=");
-            kv.push(var);
-            kv.push("=");
-            kv.push(val);
-            all.push(kv);
-        }
-    }
-    all.push("--".into());
+fn scoped_setsid_args(program: &str, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let mut all: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 7);
+    all.extend(["--user", "--scope", "--collect", "--quiet", "--", "setsid", "-f"].iter().map(Into::into));
     all.push(program.into());
     all.extend(args.iter().cloned());
     all
@@ -155,10 +140,10 @@ fn setsid_args(program: &str, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsSt
 
 fn launch_sync(program: &str, args: &[std::ffi::OsString]) {
     let done = if has_user_manager() {
-        let all = transient_service_args(program, args);
+        let all = scoped_setsid_args(program, args);
         let done = launch_blocking("systemd-run".as_ref(), &all);
         if scope_failed(&done) {
-            eprintln!("detached: no transient unit for {program}, falling back to setsid -f: {done:?}");
+            eprintln!("detached: no scope for {program}, falling back to setsid -f: {done:?}");
             let fallback = setsid_args(program, args);
             launch_blocking("setsid".as_ref(), &fallback)
         } else {
@@ -176,10 +161,10 @@ fn launch_sync(program: &str, args: &[std::ffi::OsString]) {
 
 async fn launch_async(program: String, args: Vec<std::ffi::OsString>) {
     let done = if has_user_manager() {
-        let all = transient_service_args(&program, &args);
+        let all = scoped_setsid_args(&program, &args);
         let done = launch_command_async("systemd-run".as_ref(), &all).await;
         if scope_failed(&done) {
-            eprintln!("detached: no transient unit for {program}, falling back to setsid -f: {done:?}");
+            eprintln!("detached: no scope for {program}, falling back to setsid -f: {done:?}");
             let fallback = setsid_args(&program, &args);
             launch_command_async("setsid".as_ref(), &fallback).await
         } else {
@@ -405,7 +390,10 @@ mod tests {
         }
         let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
         let _ = std::fs::remove_file(&pid_file);
-        assert!(!pid.trim().is_empty(), "launched child never wrote its pid");
+        assert!(
+            pid.trim().parse::<u32>().is_ok(),
+            "launched child must receive verbatim $$ and $1 without systemd expansion, got: {pid:?}"
+        );
 
         // Give the short-lived `lume-launch` thread a moment to exit after
         // `systemd-run --no-block` / `setsid -f` returns, while `sleep 10` is still alive.
