@@ -7,8 +7,16 @@
 
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::advanced::layout::{self, Layout};
+use cosmic::iced::advanced::renderer;
+use cosmic::iced::advanced::widget::{Tree, Widget};
+use cosmic::iced::advanced::{Clipboard, Shell};
+use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
 use cosmic::iced::platform_specific::shell::commands::motion::{self, Look as SurfaceLook, Motion};
-use cosmic::iced::{self, Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Shadow, Size, Vector, window};
+use cosmic::iced::{
+    self, Alignment, Background, Border, Color, Event, Length, Padding, Point, Rectangle, Shadow, Size, Vector, mouse,
+    touch, window,
+};
 use cosmic::widget::{self, icon, pane_grid};
 use cosmic_term::config::AppTheme;
 use cosmic_term::shortcuts::{self, KeyBindAction};
@@ -159,15 +167,230 @@ pub(crate) fn reposition_popup_task(popup_id: window::Id, win_size: Size, pane_c
     cosmic::iced::platform_specific::shell::commands::popup::reposition(popup_id, positioner)
 }
 
-/// Transparent click-catcher placed over the main window in `layered` while
-/// the menu is open (not while closing), closing the menu on any press outside
-/// the popup card without redrawing anything during the menu's animation.
+/// Keyboard navigation actions inside the `⋯` menu popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuNav {
+    Next,
+    Prev,
+    Down,
+    Up,
+    Left,
+    Right,
+    Home,
+    End,
+    Activate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuItem {
+    TabNew,
+    SplitVertical,
+    SplitHorizontal,
+    Find,
+    PaneToggleMaximized,
+    PaneClose,
+    Theme(AppTheme),
+    Zoom(i8),
+    Prefs,
+    Shortcuts,
+}
+
+impl MenuItem {
+    fn message(self) -> Message {
+        match self {
+            Self::TabNew => Message::FromMenu(Box::new(Message::TabNew)),
+            Self::SplitVertical => Message::FromMenu(Box::new(Message::PaneSplit(pane_grid::Axis::Vertical))),
+            Self::SplitHorizontal => Message::FromMenu(Box::new(Message::PaneSplit(pane_grid::Axis::Horizontal))),
+            Self::Find => Message::FromMenu(Box::new(Message::Find(true))),
+            Self::PaneToggleMaximized => Message::FromMenu(Box::new(Message::PaneToggleMaximized)),
+            Self::PaneClose => Message::FromMenu(Box::new(Message::TabClose(None))),
+            Self::Theme(theme) => Message::Prefs(PrefsMsg::AppTheme(theme)),
+            Self::Zoom(step) => Message::Zoom(step),
+            Self::Prefs => Message::FromMenu(Box::new(Message::PrefsOpen)),
+            Self::Shortcuts => Message::FromMenu(Box::new(Message::Prefs(PrefsMsg::Page(Page::Shortcuts)))),
+        }
+    }
+}
+
+fn menu_items(pane_count: usize) -> Vec<MenuItem> {
+    let mut items = vec![MenuItem::TabNew, MenuItem::SplitVertical, MenuItem::SplitHorizontal, MenuItem::Find];
+    if pane_count > 1 {
+        items.push(MenuItem::PaneToggleMaximized);
+        items.push(MenuItem::PaneClose);
+    }
+    items.extend([
+        MenuItem::Theme(AppTheme::System),
+        MenuItem::Theme(AppTheme::Light),
+        MenuItem::Theme(AppTheme::Dark),
+        MenuItem::Zoom(-1),
+        MenuItem::Zoom(0),
+        MenuItem::Zoom(1),
+        MenuItem::Prefs,
+        MenuItem::Shortcuts,
+    ]);
+    items
+}
+
+fn menu_row_groups(items: &[MenuItem], active_theme: AppTheme) -> Vec<(usize, usize, usize)> {
+    // Each entry is `(start_idx, end_idx_exclusive, default_idx)` for one visual row.
+    let mut groups = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        match items[i] {
+            MenuItem::Theme(_) => {
+                let start = i;
+                while i < items.len() && matches!(items[i], MenuItem::Theme(_)) {
+                    i += 1;
+                }
+                let def = (start..i).find(|&idx| items[idx] == MenuItem::Theme(active_theme)).unwrap_or(start);
+                groups.push((start, i, def));
+            }
+            MenuItem::Zoom(_) => {
+                let start = i;
+                while i < items.len() && matches!(items[i], MenuItem::Zoom(_)) {
+                    i += 1;
+                }
+                let def = (start..i).find(|&idx| items[idx] == MenuItem::Zoom(0)).unwrap_or(start);
+                groups.push((start, i, def));
+            }
+            _ => {
+                groups.push((i, i + 1, i));
+                i += 1;
+            }
+        }
+    }
+    groups
+}
+
+/// Maps a keyboard press while the menu is open to a menu navigation action.
+pub(crate) fn menu_nav_key(key: &Key, modifiers: Modifiers) -> Option<MenuNav> {
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    match key {
+        Key::Named(Named::Tab) => Some(if modifiers.shift() { MenuNav::Prev } else { MenuNav::Next }),
+        Key::Named(Named::ArrowDown) => Some(MenuNav::Down),
+        Key::Named(Named::ArrowUp) => Some(MenuNav::Up),
+        Key::Named(Named::ArrowLeft) => Some(MenuNav::Left),
+        Key::Named(Named::ArrowRight) => Some(MenuNav::Right),
+        Key::Named(Named::Home) => Some(MenuNav::Home),
+        Key::Named(Named::End) => Some(MenuNav::End),
+        Key::Named(Named::Enter) => Some(MenuNav::Activate),
+        Key::Character(s) if s.as_str() == " " => Some(MenuNav::Activate),
+        _ => None,
+    }
+}
+
+fn step_menu_focus(current: Option<usize>, nav: MenuNav, pane_count: usize, active_theme: AppTheme) -> Option<usize> {
+    let items = menu_items(pane_count);
+    let len = items.len();
+    if len == 0 {
+        return None;
+    }
+    let cur = current.filter(|&i| i < len);
+    match nav {
+        MenuNav::Next => Some(cur.map_or(0, |i| (i + 1) % len)),
+        MenuNav::Prev => Some(cur.map_or(len - 1, |i| (i + len - 1) % len)),
+        MenuNav::Home => Some(0),
+        MenuNav::End => Some(len - 1),
+        MenuNav::Down => {
+            let groups = menu_row_groups(&items, active_theme);
+            let Some(i) = cur else {
+                return Some(0);
+            };
+            let g = groups.iter().position(|&(s, e, _)| i >= s && i < e).unwrap_or(0);
+            Some(groups[(g + 1) % groups.len()].2)
+        }
+        MenuNav::Up => {
+            let groups = menu_row_groups(&items, active_theme);
+            let Some(i) = cur else {
+                return Some(len - 1);
+            };
+            let g = groups.iter().position(|&(s, e, _)| i >= s && i < e).unwrap_or(0);
+            Some(groups[(g + groups.len() - 1) % groups.len()].2)
+        }
+        MenuNav::Right => {
+            let i = cur?;
+            let groups = menu_row_groups(&items, active_theme);
+            let &(s, e, _) = groups.iter().find(|&&(s, e, _)| i >= s && i < e)?;
+            if e - s > 1 { Some(s + (i - s + 1) % (e - s)) } else { Some(i) }
+        }
+        MenuNav::Left => {
+            let i = cur?;
+            let groups = menu_row_groups(&items, active_theme);
+            let &(s, e, _) = groups.iter().find(|&&(s, e, _)| i >= s && i < e)?;
+            if e - s > 1 { Some(s + (i - s + (e - s) - 1) % (e - s)) } else { Some(i) }
+        }
+        MenuNav::Activate => cur,
+    }
+}
+
+struct MenuBackdrop;
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for MenuBackdrop {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        _renderer: &mut cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        _style: &renderer::Style,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+    }
+
+    fn update(
+        &mut self,
+        _tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &cosmic::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
+            ))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+                if cursor.is_over(layout.bounds()) =>
+            {
+                shell.capture_event();
+                shell.publish(Message::MenuClose);
+            }
+            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) => {
+                if let Some(nav) = menu_nav_key(key, *modifiers) {
+                    shell.capture_event();
+                    shell.publish(Message::MenuNav(nav));
+                }
+            }
+            Event::Keyboard(KeyEvent::KeyReleased { key, modifiers, .. }) => {
+                if menu_nav_key(key, *modifiers).is_some() {
+                    shell.capture_event();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Transparent click-catcher and keyboard interceptor placed over the main
+/// window in `layered` while the menu is open: closes on presses outside the
+/// popup card and routes Tab/Arrow/Enter/Space into the menu popup without
+/// letting `keyboard_nav` focus background controls or waking the main window.
 pub(crate) fn menu_backdrop<'a>() -> Element<'a, Message> {
-    widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
-        .on_press(Message::MenuClose)
-        .on_right_press(Message::MenuClose)
-        .on_middle_press(Message::MenuClose)
-        .into()
+    Element::new(MenuBackdrop)
 }
 
 fn build_menu_card<'a>(
@@ -178,6 +401,7 @@ fn build_menu_card<'a>(
     pane_count: usize,
     is_maximized: bool,
     zoom_pct: i32,
+    focused_item: Option<MenuItem>,
 ) -> Element<'a, Message> {
     let is_dark = chrome.is_dark;
     let fg = if is_dark {
@@ -196,42 +420,42 @@ fn build_menu_card<'a>(
         Color::from_rgba(0.059, 0.090, 0.165, 0.48)
     };
 
-    let item = |glyph: icon::Handle, label: &'static str, action: Option<KeyBindAction>, msg: Message| {
+    let item = |kind: MenuItem, glyph: icon::Handle, label: &'static str, action: Option<KeyBindAction>| {
         let raw = action.map(|a| prefs::accel(config, a)).unwrap_or_default();
         let first = raw.split(", ").next().unwrap_or("");
         let accel = compact_accel(first);
-        mac_row(glyph, label, accel, fg, fg_icon, accent, Message::FromMenu(Box::new(msg)))
+        mac_row(glyph, label, accel, fg, fg_icon, accent, focused_item == Some(kind), kind.message())
     };
 
     let mut items: Vec<Element<'a, Message>> = vec![
-        item(lume::icons::add(), "Nova aba", Some(KeyBindAction::TabNew), Message::TabNew),
+        item(MenuItem::TabNew, lume::icons::add(), "Nova aba", Some(KeyBindAction::TabNew)),
         item(
+            MenuItem::SplitVertical,
             lume::icons::split(),
             "Dividir à direita",
             Some(KeyBindAction::PaneSplitVertical),
-            Message::PaneSplit(pane_grid::Axis::Vertical),
         ),
         item(
+            MenuItem::SplitHorizontal,
             lume::icons::split_h(),
             "Dividir abaixo",
             Some(KeyBindAction::PaneSplitHorizontal),
-            Message::PaneSplit(pane_grid::Axis::Horizontal),
         ),
-        item(lume::icons::find(), "Buscar no painel…", Some(KeyBindAction::Find), Message::Find(true)),
+        item(MenuItem::Find, lume::icons::find(), "Buscar no painel…", Some(KeyBindAction::Find)),
     ];
 
     if pane_count > 1 {
         items.push(item(
+            MenuItem::PaneToggleMaximized,
             if is_maximized { lume::icons::restore() } else { lume::icons::maximize() },
             if is_maximized { "Restaurar layout" } else { "Expandir painel" },
             Some(KeyBindAction::PaneToggleMaximized),
-            Message::PaneToggleMaximized,
         ));
         items.push(item(
+            MenuItem::PaneClose,
             lume::icons::close(),
             "Fechar painel",
             Some(KeyBindAction::TabClose),
-            Message::TabClose(None),
         ));
     }
 
@@ -242,8 +466,16 @@ fn build_menu_card<'a>(
     .padding(Padding { top: 2.0, right: 9.0, bottom: 3.0, left: 9.0 })
     .into();
 
-    let appearance = appearance_segmented(theme, is_dark, fg);
-    let zoom = zoom_row(zoom_pct, is_dark, fg, fg_icon);
+    let focused_theme = match focused_item {
+        Some(MenuItem::Theme(t)) => Some(t),
+        _ => None,
+    };
+    let focused_zoom = match focused_item {
+        Some(MenuItem::Zoom(step)) => Some(step),
+        _ => None,
+    };
+    let appearance = appearance_segmented(theme, is_dark, fg, focused_theme);
+    let zoom = zoom_row(zoom_pct, is_dark, fg, fg_icon, focused_zoom);
 
     items.extend([
         mac_divider(is_dark),
@@ -251,13 +483,8 @@ fn build_menu_card<'a>(
         appearance,
         zoom,
         mac_divider(is_dark),
-        item(lume::icons::prefs(), "Configurações…", Some(KeyBindAction::Settings), Message::PrefsOpen),
-        item(
-            icon_keyboard(),
-            "Atalhos de teclado",
-            None,
-            Message::Prefs(PrefsMsg::Page(Page::Shortcuts)),
-        ),
+        item(MenuItem::Prefs, lume::icons::prefs(), "Configurações…", Some(KeyBindAction::Settings)),
+        item(MenuItem::Shortcuts, icon_keyboard(), "Atalhos de teclado", None),
     ]);
 
     let content = widget::column::with_children(items).spacing(1);
@@ -392,9 +619,29 @@ impl App {
         Task::none()
     }
 
+    pub(crate) fn menu_nav(&mut self, nav: MenuNav) -> Task<Message> {
+        if !self.menu_active() {
+            cosmic::iced::runtime::window::changed(None);
+            return Task::none();
+        }
+        let pane_count = self.pane_model.panes.panes.len();
+        if nav == MenuNav::Activate {
+            let items = menu_items(pane_count);
+            if let Some(item) = self.menu_focus.and_then(|idx| items.get(idx).copied()) {
+                return self.update_body(item.message());
+            }
+            cosmic::iced::runtime::window::changed(None);
+            return Task::none();
+        }
+        self.menu_focus = step_menu_focus(self.menu_focus, nav, pane_count, self.config.app_theme);
+        cosmic::iced::runtime::window::changed(self.menu_popup);
+        Task::none()
+    }
+
     pub(crate) fn menu_popup_view(&self, chrome: lume::TermChrome) -> Element<'_, Message> {
         let config = shortcuts::ShortcutsConfig::new(self.config.shortcuts_custom.clone());
         let pane_count = self.pane_model.panes.panes.len();
+        let focused_item = self.menu_focus.and_then(|idx| menu_items(pane_count).get(idx).copied());
         let card = build_menu_card(
             &config,
             self.config.app_theme,
@@ -403,6 +650,7 @@ impl App {
             pane_count,
             self.pane_model.panes.maximized().is_some(),
             self.zoom_percent(),
+            focused_item,
         );
 
         // When `lume_surface_motion_v1` is available, the card stays static at
@@ -460,6 +708,7 @@ impl App {
         if open && !self.menu_active() {
             let multi_pane = self.pane_model.panes.panes.len() > 1;
             self.menu = true;
+            self.menu_focus = None;
             self.menu_anim = Some(lume_ui::Anim::open(OPEN_MS));
             if let Some(existing) = self.menu_popup {
                 if self.menu_popup_multi_pane == multi_pane {
@@ -476,6 +725,7 @@ impl App {
             self.menu_popup_multi_pane = multi_pane;
             return self.open_menu_popup(id);
         } else if !open && self.menu_active() {
+            self.menu_focus = None;
             if self.menu_popup.is_some() {
                 self.menu_anim = Some(lume_ui::Anim::close(CLOSE_MS));
             } else {
@@ -489,6 +739,7 @@ impl App {
 
     pub(crate) fn menu_close_now(&mut self) -> Task<Message> {
         self.menu = false;
+        self.menu_focus = None;
         self.menu_anim = None;
         self.menu_popup
             .take()
@@ -542,6 +793,7 @@ fn mac_row<'a>(
     fg: Color,
     fg_icon: Color,
     accent: Color,
+    focused: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
     let mut children: Vec<Element<'a, Message>> = vec![
@@ -549,7 +801,7 @@ fn mac_row<'a>(
         lume_ui::text::body(label).width(Length::Fill).into(),
     ];
     if !accel.is_empty() {
-        let kbd_col = Color { a: 0.48, ..fg };
+        let kbd_col = if focused { Color { a: 0.78, ..Color::WHITE } } else { Color { a: 0.48, ..fg } };
         children.push(
             lume_ui::text::subheadline(accel)
                 .class(cosmic::style::Text::Color(kbd_col))
@@ -575,8 +827,14 @@ fn mac_row<'a>(
             active: Box::new(move |_, _| {
                 let mut s = widget::button::Style::new();
                 s.border_radius = ROW_RADIUS.into();
-                s.text_color = Some(fg);
-                s.icon_color = Some(fg_icon);
+                if focused {
+                    s.background = Some(Background::Color(accent));
+                    s.text_color = Some(Color::WHITE);
+                    s.icon_color = Some(Color::WHITE);
+                } else {
+                    s.text_color = Some(fg);
+                    s.icon_color = Some(fg_icon);
+                }
                 s
             }),
             disabled: Box::new(move |_| {
@@ -607,7 +865,12 @@ fn mac_row<'a>(
         .into()
 }
 
-fn appearance_segmented<'a>(active: AppTheme, is_dark: bool, fg: Color) -> Element<'a, Message> {
+fn appearance_segmented<'a>(
+    active: AppTheme,
+    is_dark: bool,
+    fg: Color,
+    focused: Option<AppTheme>,
+) -> Element<'a, Message> {
     let track_bg = if is_dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.07)
     } else {
@@ -627,22 +890,29 @@ fn appearance_segmented<'a>(active: AppTheme, is_dark: bool, fg: Color) -> Eleme
 
     let seg = |label: &'static str, target: AppTheme| -> Element<'a, Message> {
         let selected = active == target;
+        let is_focused = focused == Some(target);
         let lbl = if selected {
             lume_ui::text::emphasized(label, lume_ui::text::Style::Subheadline)
         } else {
             lume_ui::text::subheadline(label)
         };
-        let txt_col = if selected { fg } else { Color { a: 0.68, ..fg } };
+        let txt_col = if selected || is_focused { fg } else { Color { a: 0.68, ..fg } };
         widget::button::custom(widget::container(lbl).center_x(Length::Fill).center_y(22))
             .width(Length::Fill)
             .padding(0)
             .class(cosmic::style::Button::Custom {
                 active: Box::new(move |_, _| {
                     let mut s = widget::button::Style::new();
-                    s.background = selected.then_some(Background::Color(on_bg));
+                    s.background = if selected {
+                        Some(Background::Color(on_bg))
+                    } else if is_focused {
+                        Some(Background::Color(hover_bg))
+                    } else {
+                        None
+                    };
                     s.border_radius = 6.0.into();
-                    s.border_width = if selected { 0.5 } else { 0.0 };
-                    s.border_color = if selected { on_edge } else { Color::TRANSPARENT };
+                    s.border_width = if selected || is_focused { 0.5 } else { 0.0 };
+                    s.border_color = if selected || is_focused { on_edge } else { Color::TRANSPARENT };
                     s.text_color = Some(txt_col);
                     s
                 }),
@@ -694,7 +964,7 @@ fn appearance_segmented<'a>(active: AppTheme, is_dark: bool, fg: Color) -> Eleme
     widget::container(track).padding(Padding { top: 0.0, right: 6.0, bottom: 4.0, left: 6.0 }).into()
 }
 
-fn zoom_row<'a>(pct: i32, is_dark: bool, fg: Color, fg_icon: Color) -> Element<'a, Message> {
+fn zoom_row<'a>(pct: i32, is_dark: bool, fg: Color, fg_icon: Color, focused: Option<i8>) -> Element<'a, Message> {
     let pill_bg = if is_dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.075)
     } else {
@@ -721,12 +991,14 @@ fn zoom_row<'a>(pct: i32, is_dark: bool, fg: Color, fg_icon: Color) -> Element<'
         Color::from_rgba(0.059, 0.090, 0.165, 0.08)
     };
 
-    let cell_btn = |content: Element<'a, Message>, w: Length, msg: Message| -> Element<'a, Message> {
+    let cell_btn = |content: Element<'a, Message>, w: Length, step: i8| -> Element<'a, Message> {
+        let is_focused = focused == Some(step);
         widget::button::custom(widget::container(content).width(w).height(22).center_x(w).center_y(22))
             .padding(0)
             .class(cosmic::style::Button::Custom {
                 active: Box::new(move |_, _| {
                     let mut s = widget::button::Style::new();
+                    s.background = is_focused.then_some(Background::Color(hover_bg));
                     s.text_color = Some(fg);
                     s
                 }),
@@ -744,7 +1016,7 @@ fn zoom_row<'a>(pct: i32, is_dark: bool, fg: Color, fg_icon: Color) -> Element<'
                     s
                 }),
             })
-            .on_press(msg)
+            .on_press(Message::Zoom(step))
             .into()
     };
 
@@ -761,15 +1033,15 @@ fn zoom_row<'a>(pct: i32, is_dark: bool, fg: Color, fg_icon: Color) -> Element<'
 
     let pill = widget::container(
         widget::row::with_children(vec![
-            cell_btn(lume_ui::text::body("−").into(), Length::Fixed(24.0), Message::Zoom(-1)),
+            cell_btn(lume_ui::text::body("−").into(), Length::Fixed(24.0), -1),
             vdiv(),
             cell_btn(
                 lume_ui::text::emphasized(format!("{pct}%"), lume_ui::text::Style::Subheadline).into(),
                 Length::Fixed(44.0),
-                Message::Zoom(0),
+                0,
             ),
             vdiv(),
-            cell_btn(lume_ui::text::body("+").into(), Length::Fixed(24.0), Message::Zoom(1)),
+            cell_btn(lume_ui::text::body("+").into(), Length::Fixed(24.0), 1),
         ])
         .align_y(Alignment::Center),
     )
@@ -826,10 +1098,7 @@ fn icon_keyboard() -> icon::Handle {
 mod tests {
     use super::*;
     use crate::layered;
-    use cosmic::iced::advanced::layout::{self, Layout};
-    use cosmic::iced::advanced::renderer;
-    use cosmic::iced::advanced::widget::{Tree, Widget, tree};
-    use cosmic::iced::{Rectangle, Size, mouse};
+    use cosmic::iced::advanced::widget::tree;
 
     /// A widget whose tree state is a number: it survives a diff only if
     /// the tree keeps the widget's place.
@@ -1013,7 +1282,7 @@ mod tests {
         let chrome = lume::TermChrome::from_surface(Color::BLACK, Color::WHITE, 1.0, Color::from_rgb(0.0, 0.5, 1.0));
 
         for pane_count in [1, 2] {
-            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, chrome, pane_count, false, 100);
+            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, chrome, pane_count, false, 100, None);
             let mut tree = Tree::new(card.as_widget());
             let limits = layout::Limits::new(Size::ZERO, Size::new(MENU_W, 800.0));
             let node = card.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -1126,5 +1395,92 @@ mod tests {
             }
             _ => panic!("expected popup Reposition action, never get_popup with an existing id"),
         }
+    }
+
+    #[test]
+    fn tab_tab_enter_and_arrows_navigate_every_menu_control() {
+        // Tab, Tab, Enter matches F20: Nova aba (0) -> Dividir à direita (1) -> PaneSplit(Vertical).
+        for pane_count in [1, 2] {
+            let items = menu_items(pane_count);
+            let f1 = step_menu_focus(None, MenuNav::Next, pane_count, AppTheme::Dark);
+            assert_eq!(f1.map(|i| items[i]), Some(MenuItem::TabNew));
+            let f2 = step_menu_focus(f1, MenuNav::Next, pane_count, AppTheme::Dark);
+            assert_eq!(f2.map(|i| items[i]), Some(MenuItem::SplitVertical));
+            assert!(matches!(
+                items[f2.unwrap()].message(),
+                Message::FromMenu(inner) if matches!(*inner, Message::PaneSplit(pane_grid::Axis::Vertical))
+            ));
+
+            // Shift+Tab wraps backwards to the last item ("Atalhos de teclado").
+            let back = step_menu_focus(None, MenuNav::Prev, pane_count, AppTheme::Dark);
+            assert_eq!(back.map(|i| items[i]), Some(MenuItem::Shortcuts));
+
+            // ArrowDown enters the Appearance row on the active theme, then Zoom on 100%,
+            // and ArrowLeft/ArrowRight cycle horizontally inside those rows.
+            let mut f = None;
+            let down_steps = if pane_count > 1 { 7 } else { 5 };
+            for _ in 0..down_steps {
+                f = step_menu_focus(f, MenuNav::Down, pane_count, AppTheme::Dark);
+            }
+            assert_eq!(f.map(|i| items[i]), Some(MenuItem::Theme(AppTheme::Dark)));
+            let f_left = step_menu_focus(f, MenuNav::Left, pane_count, AppTheme::Dark);
+            assert_eq!(f_left.map(|i| items[i]), Some(MenuItem::Theme(AppTheme::Light)));
+            let f_zoom = step_menu_focus(f_left, MenuNav::Down, pane_count, AppTheme::Dark);
+            assert_eq!(f_zoom.map(|i| items[i]), Some(MenuItem::Zoom(0)));
+            let f_plus = step_menu_focus(f_zoom, MenuNav::Right, pane_count, AppTheme::Dark);
+            assert_eq!(f_plus.map(|i| items[i]), Some(MenuItem::Zoom(1)));
+            assert!(matches!(items[f_plus.unwrap()].message(), Message::Zoom(1)));
+        }
+    }
+
+    #[test]
+    fn menu_backdrop_captures_navigation_keys_before_background_controls() {
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::core::widget::operation::{self, Operation, Outcome};
+        use cosmic::iced::keyboard::{Location, key::Code};
+
+        let mut renderer = cosmic::iced::futures::executor::block_on(
+            <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia")),
+        )
+        .expect("tiny-skia headless renderer");
+        let bg_btn: Element<'_, Message> = widget::button::custom(lume_ui::text::body("Behind"))
+            .on_press(Message::TabClose(None))
+            .into();
+        let mut ui = cosmic::iced::runtime::user_interface::UserInterface::build(
+            layered(bg_btn, Some(menu_backdrop())),
+            Size::new(200.0, 100.0),
+            Default::default(),
+            &mut renderer,
+        );
+        // Focus the button behind the backdrop, then send Tab and Enter.
+        let mut op: Box<dyn Operation<()>> = Box::new(operation::focusable::focus_next());
+        loop {
+            ui.operate(&renderer, op.as_mut());
+            match op.finish() {
+                Outcome::Chain(next) => op = next,
+                Outcome::None | Outcome::Some(()) => break,
+            }
+        }
+        let press = |named: Named, code: Code| {
+            Event::Keyboard(KeyEvent::KeyPressed {
+                key: Key::Named(named),
+                modified_key: Key::Named(named),
+                physical_key: cosmic::iced::keyboard::key::Physical::Code(code),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            &[press(Named::Tab, Code::Tab), press(Named::Enter, Code::Enter)],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut cosmic::iced::core::clipboard::Null,
+            &mut messages,
+        );
+        assert_eq!(statuses, vec![iced::event::Status::Captured, iced::event::Status::Captured]);
+        assert!(matches!(messages.as_slice(), [Message::MenuNav(MenuNav::Next), Message::MenuNav(MenuNav::Activate)]));
     }
 }

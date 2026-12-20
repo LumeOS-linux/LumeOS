@@ -349,6 +349,7 @@ pub enum Message {
     PaneToggleMaximized,
     MenuToggle,
     MenuClose,
+    MenuNav(menu::MenuNav),
     MenuFrame,
     MenuPopupClosed(iced::window::Id),
     FromMenu(Box<Message>),
@@ -424,6 +425,7 @@ pub struct App {
     menu_anim: Option<lume_ui::Anim>,
     menu_popup: Option<iced::window::Id>,
     menu_popup_multi_pane: bool,
+    menu_focus: Option<usize>,
     config_handler: Option<cosmic_config::Config>,
     /// The preferences dialog, when open, and its page.
     prefs: Option<prefs::Page>,
@@ -1564,6 +1566,7 @@ impl Application for App {
             menu_anim: None,
             menu_popup: None,
             menu_popup_multi_pane: false,
+            menu_focus: None,
             config_handler: flags.config_handler,
             prefs: None,
             font_names: Vec::new(),
@@ -1826,6 +1829,11 @@ impl App {
             Message::TermEvent(pane, entity, event) => return self.on_term_event(pane, entity, event),
             Message::Key(_, _, _) if self.prefs.is_some() => {}
             Message::Key(modifiers, physical, key) => {
+                if self.menu_active()
+                    && let Some(nav) = menu::menu_nav_key(&key, modifiers)
+                {
+                    return self.menu_nav(nav);
+                }
                 let hit = self
                     .key_binds
                     .iter()
@@ -1956,11 +1964,13 @@ impl App {
             Message::MenuClose => {
                 return self.menu_set(false);
             }
+            Message::MenuNav(nav) => return self.menu_nav(nav),
             Message::MenuFrame => return self.menu_frame(),
             Message::MenuPopupClosed(id) => {
                 if self.menu_popup == Some(id) {
                     self.menu_popup = None;
                     self.menu = false;
+                    self.menu_focus = None;
                     self.menu_anim = None;
                     return self.focus_terminal();
                 }
