@@ -1001,6 +1001,73 @@ exit 0
     for s in ui_socks: s.close()
     print("[OK] lume-ui.slice: scoped order, no timeout leak, portals after UI, crash no-relaunch, hang/fail fallback")
 
+    # 10. lume-desktop: scoped in lume-ui.slice like the other UIs; a crash restarts it 1 s later,
+    #     a clean exit ("already running") does not, nor a crash once the Wayland socket is gone,
+    #     and 5 restarts a minute at most; the session's TERM takes the restarted copy down too.
+    #     The real systemd-run replaces ${...} in its arguments, so the stub flags any in the program.
+    wl_socks = []
+    srun_desk = srun_ok.replace(
+        'exec "$@"\n',
+        'if [[ "$desc" == lume-desktop ]]; then for a in "$@"; do [[ "$a" == *\'${\'* ]] && printf "%s\\n" "$a" >> "{rec}/expanded.log"; done; fi\nexec "$@"\n',
+    )
+    assert srun_desk != srun_ok
+
+    def desktop_case(name: str, body: str, with_sock: bool = True):
+        inner, env, rec, fbin = setup_ui_slice(name, srun_desk)
+        runs = rec / "desktop_runs.log"
+        (fbin / "lume-desktop").write_text(
+            f'#!/usr/bin/env bash\nprintf "%s\\n" "$$" >> "{runs}"\nmapfile -t r < "{runs}"; n=${{#r[@]}}\n{body}\n'
+        )
+        (fbin / "lume-desktop").chmod(0o755)
+        env["WAYLAND_DISPLAY"] = "wayland-t"
+        if with_sock:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / "wayland-t")); wl_socks.append(s)
+        proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+        pids = wait_for_pids(rec / "pids.log", 8)
+        return proc, pids, rec, runs, Path(env["XDG_RUNTIME_DIR"]) / "lume-session" / "desktop.log"
+
+    def desktop_runs(runs: Path, want: int, timeout: float):
+        dl = time.monotonic() + timeout
+        while time.monotonic() < dl:
+            got = [int(l) for l in runs.read_text().split()] if runs.exists() else []
+            if len(got) >= want:
+                return got
+            time.sleep(0.02)
+        raise AssertionError(f"lume-desktop ran {runs.read_text().split() if runs.exists() else []}, wanted {want} runs")
+
+    def stop_session(proc, pids, label: str, more=()):
+        proc.send_signal(signal.SIGTERM); _, err = proc.communicate(timeout=5)
+        assert err == "", f"[{label}] stderr: {err!r}"
+        assert_all_dead(list(pids) + [(p, "lume-desktop") for p in more], label)
+
+    proc, pids, rec, runs, dlog = desktop_case("desk_crash", 'if (( n == 1 )); then exit 101; fi\nexec sleep 60')
+    first, second = desktop_runs(runs, 2, 3.0)[:2]
+    srun_lines = (rec / "srun.log").read_text().splitlines()
+    assert any(l.endswith("--description=lume-desktop") and "--slice=lume-ui.slice" in l for l in srun_lines), srun_lines
+    assert "lume-desktop exited with 101; restarting" in dlog.read_text(), dlog.read_text()
+    assert not (rec / "expanded.log").exists(), "systemd-run would expand ${...} in the lume-desktop program"
+    assert is_alive(second), "restarted lume-desktop is not running"
+    stop_session(proc, pids, "desk_crash", [second])
+
+    proc, pids, rec, runs, dlog = desktop_case("desk_zero", "exit 0")
+    desktop_runs(runs, 1, 3.0); time.sleep(1.5)
+    assert len(runs.read_text().split()) == 1, "clean exit (already running) was restarted"
+    stop_session(proc, pids, "desk_zero")
+
+    proc, pids, rec, runs, dlog = desktop_case("desk_nowl", "exit 101", with_sock=False)
+    desktop_runs(runs, 1, 3.0); time.sleep(1.5)
+    assert len(runs.read_text().split()) == 1, "restarted without a Wayland socket"
+    stop_session(proc, pids, "desk_nowl")
+
+    proc, pids, rec, runs, dlog = desktop_case("desk_loop", "exit 1")
+    desktop_runs(runs, 6, 9.0); time.sleep(1.5)
+    assert len(runs.read_text().split()) == 6, f"crash loop not capped: {runs.read_text().split()}"
+    assert "5 restarts in a minute; giving up" in dlog.read_text(), dlog.read_text()
+    stop_session(proc, pids, "desk_loop")
+    for s in wl_socks: s.close()
+    print("[OK] lume-desktop: lume-ui.slice, crash restarts, clean exit / no Wayland / 5 a minute stop, TERM takes it down")
+
     print("ALL SESSION TESTS PASSED")
 finally:
     for p in extra_pids:

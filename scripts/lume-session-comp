@@ -455,6 +455,45 @@ fi
 if command -v lume-launcher-ui >/dev/null 2>&1; then
     _spawn_ui "$LOGDIR/launcher-ui.log" lume-launcher-ui lume-launcher-ui
 fi
+# Files and widgets over the wallpaper. Always started: turned off in Settings
+# (desktop_enabled) it maps no surface and only watches the settings file, so
+# turning it on needs no restart. A second copy exits 0 ("already running").
+# A crash (non-zero exit) restarts it after 1 s, at most 5 times a minute and
+# only while the Wayland socket is there; TERM/HUP/INT stop it with the session.
+# The program below has no brace expansions: systemd-run replaces every one in
+# its arguments with the environment's value (or nothing) before bash sees it.
+if command -v lume-desktop >/dev/null 2>&1; then
+    _spawn_ui "$LOGDIR/desktop.log" lume-desktop "${BASH:-bash}" -c '
+        setpriv=$1; shift
+        child=
+        stop() {
+            if [[ -n $child ]]; then kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
+            exit 143
+        }
+        trap stop TERM HUP INT
+        sock=$WAYLAND_DISPLAY
+        [[ -n $sock ]] || sock=wayland-0
+        [[ $sock == /* ]] || sock=$XDG_RUNTIME_DIR/$sock
+        since=$SECONDS crashes=0
+        while :; do
+            if [[ -n $setpriv ]]; then "$setpriv" --pdeathsig=TERM -- "$@" & else "$@" & fi
+            child=$!
+            wait "$child"; rc=$?
+            child=
+            (( rc == 0 )) && exit 0
+            [[ -S $sock ]] || exit "$rc"
+            (( SECONDS - since < 60 )) || { since=$SECONDS; crashes=0; }
+            crashes=$(( crashes + 1 ))
+            if (( crashes > 5 )); then
+                echo "lume-session: lume-desktop exited with $rc, 5 restarts in a minute; giving up" >&2
+                exit "$rc"
+            fi
+            echo "lume-session: lume-desktop exited with $rc; restarting" >&2
+            sleep 1 & child=$!
+            wait "$child"; child=
+        done
+    ' _ "$SETPRIV" lume-desktop
+fi
 
 # 5. Clipboard history watchers (Super+V via cliphist)
 if command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1; then
@@ -462,12 +501,12 @@ if command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1; t
     _spawn "$LOGDIR/cliphist-image.log" wl-paste --type image --watch cliphist store
 fi
 
-# Wait for the three UI daemons to finish entering lume-ui.slice before running
+# Wait for the UI daemons to finish entering lume-ui.slice before running
 # daemon-reload so systemd --user never serializes bar startup behind a reload.
 _watch_ui_slice_fallbacks
 
 # Export session env, reload units for the portal drop-in, and restart stale
-# portals in the background after the three UI daemons have entered lume-ui.slice.
+# portals in the background after the UI daemons have entered lume-ui.slice.
 (
     dbus-update-activation-environment --systemd \
         WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
