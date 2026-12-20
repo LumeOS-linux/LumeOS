@@ -14,6 +14,7 @@ lume-ui.workspace = true
 # Set Desktop Picture: the Settings' Wallpapers page's way (wallpaper.sh).
 lume-settings-core = { path = "../../crates/lume-settings-core" }
 compio = { version = "0.19", default-features = false, features = ["runtime"] }
+gio = "0.22"
 notify-debouncer-full = "0.7"
 dirs = "7"
 open = "5"

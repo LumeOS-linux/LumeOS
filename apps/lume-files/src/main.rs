@@ -129,13 +129,13 @@ fn main() -> cosmic::iced::Result {
                     std::process::exit(2);
                 }
             };
-            let nautilus = std::thread::spawn(gsettings::read);
+            let nautilus = gsettings::spawn_read();
             cosmic_files::localize::localize();
-            let nautilus = nautilus.join().unwrap_or_default();
             let settings = Settings::default()
                 .size_limits(Limits::NONE.min_width(600.0).min_height(400.0))
                 .size(cosmic::iced::Size::new(980.0, 640.0));
             let settings = lume_ui::settings(settings);
+            let nautilus = nautilus.recv_bounded();
             let layout_from_settings = layout.is_none();
             let layout = layout.unwrap_or_default();
             cosmic::app::run::<ChooserApp>(
@@ -153,15 +153,15 @@ fn main() -> cosmic::iced::Result {
             if dbus::start_or_forward(&paths) {
                 return Ok(());
             }
-            // Nautilus's settings, read while the rest starts.
-            let nautilus = std::thread::spawn(gsettings::read);
+            // Nautilus's settings, read in-process via GIO while localization runs.
+            let nautilus = gsettings::spawn_read();
             cosmic_files::localize::localize();
-            let nautilus = nautilus.join().unwrap_or_default();
+            let settings = lume_ui::settings(
+                Settings::default().size_limits(Limits::NONE.min_width(520.0).min_height(320.0)),
+            );
+            let nautilus = nautilus.recv_bounded();
             let (w, h) = nautilus.initial_size;
-            let settings = Settings::default()
-                .size_limits(Limits::NONE.min_width(520.0).min_height(320.0))
-                .size(cosmic::iced::Size::new(w.max(520.0), h.max(520.0)));
-            let settings = lume_ui::settings(settings);
+            let settings = settings.size(cosmic::iced::Size::new(w.max(520.0), h.max(520.0)));
             let layout_from_settings = layout.is_none();
             let layout = layout.unwrap_or_default();
             cosmic::app::run::<App>(
