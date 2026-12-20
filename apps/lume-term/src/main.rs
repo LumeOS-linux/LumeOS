@@ -2188,7 +2188,7 @@ fn header_icon_btn<'a>(
         s.border_radius = 7.0.into();
         s
     };
-    widget::button::custom(widget::icon::icon(handle).size(14))
+    let button = widget::button::custom(widget::icon::icon(handle).size(14))
         .width(26.0)
         .height(26.0)
         .padding(6.0)
@@ -2210,10 +2210,20 @@ fn header_icon_btn<'a>(
             }),
             pressed: Box::new(move |_, _| style(Some(chrome.ctl_hover), chrome.fg)),
         })
-        // On the press, as menus open (and as the bar's popovers do): on the
-        // release it would wait the whole click, ~0.1 s, before moving.
-        .on_press_down(on_press)
-        .into()
+        // Enter while focused and accessibility's Click: libcosmic ties both
+        // to on_press, which a pointer only gets on the release.
+        .on_press(on_press.clone());
+    // The pointer's press, as menus open (and as the bar's popovers do): on
+    // the release the menu would wait the whole click, ~0.1 s, to move. A
+    // stack hands each event to its top layer first; this one takes the
+    // press over the button, so the button never sees it and has nothing to
+    // publish on the release. Keys and accessibility actions go on to it.
+    // Without an interaction of its own, hover and cursor stay the button's.
+    iced::widget::Stack::with_children(vec![
+        button.into(),
+        widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).on_press(on_press).into(),
+    ])
+    .into()
 }
 
 fn pane_mini_btn<'a>(
@@ -2361,6 +2371,112 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// The `⋯` button alone, laid out and driven like a window drives it,
+    /// through the software renderer.
+    struct MoreButton {
+        renderer: cosmic::Renderer,
+        cache: cosmic::iced::runtime::user_interface::Cache,
+    }
+
+    impl MoreButton {
+        fn new() -> Self {
+            use cosmic::iced::core::renderer::Headless;
+            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+            let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+            Self { renderer, cache: Default::default() }
+        }
+
+        fn ui(&mut self) -> cosmic::iced::runtime::user_interface::UserInterface<'static, Message, cosmic::Theme, cosmic::Renderer> {
+            let chrome = lume::TermChrome::from_surface(Color::BLACK, Color::WHITE, 1.0, Color::from_rgb(0.0, 0.5, 1.0));
+            let button = header_icon_btn(lume::icons::more(), false, chrome, Message::MenuToggle);
+            cosmic::iced::runtime::user_interface::UserInterface::build(
+                button,
+                cosmic::iced::Size::new(26.0, 26.0),
+                std::mem::take(&mut self.cache),
+                &mut self.renderer,
+            )
+        }
+
+        fn send(&mut self, event: Event, cursor: cosmic::iced::mouse::Cursor) -> Vec<Message> {
+            let mut messages = Vec::new();
+            let mut ui = self.ui();
+            let _ = ui.update(&[event], cursor, &mut self.renderer, &mut cosmic::iced::core::clipboard::Null, &mut messages);
+            self.cache = ui.into_cache();
+            messages
+        }
+
+        fn focus(&mut self) {
+            use cosmic::iced::core::widget::operation::{self, Operation, Outcome};
+            let mut ui = self.ui();
+            let mut op: Box<dyn Operation<()>> = Box::new(operation::focusable::focus_next());
+            loop {
+                ui.operate(&self.renderer, op.as_mut());
+                match op.finish() {
+                    Outcome::Chain(next) => op = next,
+                    Outcome::None | Outcome::Some(()) => break,
+                }
+            }
+            self.cache = ui.into_cache();
+        }
+    }
+
+    fn toggles(messages: &[Message]) -> usize {
+        messages.iter().filter(|m| matches!(m, Message::MenuToggle)).count()
+    }
+
+    #[test]
+    fn more_button_opens_on_the_press_and_not_again_on_the_release() {
+        use cosmic::iced::mouse;
+        let mut b = MoreButton::new();
+        let over = mouse::Cursor::Available(cosmic::iced::Point::new(13.0, 13.0));
+        let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: cosmic::iced::Point::new(13.0, 13.0) }), over);
+        let pressed = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), over);
+        assert_eq!(toggles(&pressed), 1, "the press opens the menu: {pressed:?}");
+        let released = b.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), over);
+        assert_eq!(toggles(&released), 0, "the release of that click must not toggle it back: {released:?}");
+    }
+
+    #[test]
+    fn more_button_opens_on_a_touch() {
+        use cosmic::iced::{mouse, touch};
+        let mut b = MoreButton::new();
+        let at = cosmic::iced::Point::new(13.0, 13.0);
+        let over = mouse::Cursor::Available(at);
+        let id = touch::Finger(1);
+        let down = b.send(Event::Touch(touch::Event::FingerPressed { id, position: at }), over);
+        assert_eq!(toggles(&down), 1, "{down:?}");
+        let up = b.send(Event::Touch(touch::Event::FingerLifted { id, position: at }), over);
+        assert_eq!(toggles(&up), 0, "{up:?}");
+    }
+
+    #[test]
+    fn more_button_opens_on_enter_while_focused() {
+        use cosmic::iced::keyboard;
+        let mut b = MoreButton::new();
+        b.focus();
+        let enter = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(keyboard::key::Named::Enter),
+            modified_key: Key::Named(keyboard::key::Named::Enter),
+            physical_key: Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let messages = b.send(enter, cosmic::iced::mouse::Cursor::Unavailable);
+        assert_eq!(toggles(&messages), 1, "Enter on the focused ⋯ opens the menu: {messages:?}");
+    }
+
+    #[test]
+    fn more_button_press_elsewhere_does_nothing() {
+        use cosmic::iced::mouse;
+        let mut b = MoreButton::new();
+        let off = mouse::Cursor::Available(cosmic::iced::Point::new(40.0, 40.0));
+        let pressed = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), off);
+        let released = b.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), off);
+        assert_eq!(toggles(&pressed) + toggles(&released), 0);
+    }
 
     const OPEN_LINK_HELPER: &str = "LUME_TERM_TEST_OPEN_LINK_HELPER";
     const OPEN_LINK_LOG: &str = "LUME_TERM_TEST_OPEN_LINK_LOG";
