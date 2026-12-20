@@ -78,6 +78,9 @@ impl Ctx {
     }
 }
 
+/// The Window Switcher page's live preview (the bar's switcher, in miniature).
+pub mod switcher_preview;
+
 macro_rules! pages {
     ($($variant:ident => $module:ident),* $(,)?) => {
         $(pub mod $module;)*

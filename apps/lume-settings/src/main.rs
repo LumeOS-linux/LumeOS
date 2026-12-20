@@ -15,6 +15,7 @@
 //!   lume-settings --status    "shown <section>" of a running one
 
 mod color_picker;
+mod demo;
 #[cfg(test)]
 mod harness;
 mod icons;
@@ -92,7 +93,7 @@ fn main() -> cosmic::iced::Result {
         }
         return Ok(());
     }
-    let section = arg.as_deref().and_then(Section::from_id).unwrap_or(Section::Appearance);
+    let section = arg.as_deref().and_then(open_target).unwrap_or(Section::Appearance);
     // No main window: the window comes and goes (show, hide) while the
     // process stays, warm, for the next open.
     let settings = Settings::default().no_main_window(true).exit_on_close(false);
@@ -100,6 +101,41 @@ fn main() -> cosmic::iced::Result {
     let result = cosmic::app::run::<App>(lume_ui::settings(settings), flags);
     instance::release();
     result
+}
+
+/// The section of `id`, and a place inside it: `displays/dock` (the Dock &
+/// Edge Zones tab), `devices/pair` (the pairing dialog, with its code).
+fn open_target(id: &str) -> Option<Section> {
+    let (section, inside) = id.split_once('/').unwrap_or((id, ""));
+    match inside {
+        "dock" => pages::displays::request_dock_tab(),
+        "pair" => pages::devices::request_pair_modal(),
+        _ => {}
+    }
+    Section::from_id(section)
+}
+
+/// Tells the frame clock the refresh of the display the window opens on
+/// (the focused one): a page's motion steps by its refreshes.
+fn read_refresh() -> Task<Message> {
+    cosmic::task::future(async {
+        let hz = if lume_shell_core::hypr::is_lume_comp() {
+            lume_shell_core::monitors::lume_wm::lume_comp::snapshot()
+                .await
+                .ok()
+                .and_then(|wm| wm.focused_output_ref().map(|o| o.refresh_hz))
+        } else {
+            lume_shell_core::hypr::request("j/monitors")
+                .await
+                .ok()
+                .and_then(|j| serde_json::from_str::<Vec<lume_shell_core::hypr::Monitor>>(&j).ok())
+                .and_then(|ms| ms.iter().find(|m| m.focused).map(|m| m.refresh))
+        };
+        if let Some(hz) = hz {
+            lume_ui::pace::set_refresh(hz as f32);
+        }
+        Message::Nop
+    })
 }
 
 struct Flags {
@@ -411,6 +447,7 @@ impl App {
             self.set_window_title("Settings".into(), id),
             self.show_page(),
             focus_kick(),
+            read_refresh(),
         ])
     }
 
@@ -1131,7 +1168,7 @@ impl Application for App {
                 };
             }
             Message::Instance(req) => match req {
-                Request::Open(id) => return self.show(Section::from_id(&id)),
+                Request::Open(id) => return self.show(open_target(&id)),
                 Request::Close => return self.hide(),
                 Request::Status => {}
             },

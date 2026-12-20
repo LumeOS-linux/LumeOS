@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 libcosmic.workspace = true
 lume-shell-core = { path = "../../crates/lume-shell-core" }
 lume-resources = { path = "../../crates/lume-resources" }
+lume-switcher = { path = "../../crates/lume-switcher" }
 lume-settings-core = { path = "../../crates/lume-settings-core" }
 lume-ui.workspace = true
 tokio = { version = "1", features = ["time", "sync", "rt", "net", "io-util", "fs", "process"] }

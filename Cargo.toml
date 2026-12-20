@@ -7,6 +7,7 @@ members = [
     "crates/lume-shell-core",
     "crates/lume-settings-core",
     "crates/lume-resources",
+    "crates/lume-switcher",
     "crates/plume-core",
     "apps/lume-bar",
     "apps/lume-calc",

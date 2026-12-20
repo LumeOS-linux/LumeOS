@@ -612,6 +612,8 @@ fn pages_stay_within_layer_budget_and_constant_with_list_size() {
         (Section::Devices, 7),
     ] {
         let mut b = Bench::new(section);
+        // As it is seen: the switcher's card come in.
+        populate_for_pixel_check(&mut b, section);
         let st = b.draw();
         assert!(
             st.merged_visible <= max_layers,
@@ -795,10 +797,14 @@ fn populate_for_pixel_check(bench: &mut Bench, section: Section) {
             populate_wallpapers(bench, 16);
         }
         Section::Switcher => {
-            std::thread::sleep(Duration::from_millis(200));
-            let _ = bench.app.update(Message::Page(PageMsg::Switcher(
-                pages::switcher::Msg::AnimTick,
-            )));
+            // The card's entrance plays inside its widget, a frame per
+            // refresh: let it reach its end.
+            let _ = bench.draw();
+            for _ in 0..120 {
+                if !bench.frame(16).1 {
+                    break;
+                }
+            }
         }
         _ => {}
     }
@@ -820,6 +826,28 @@ fn hash_rgba_128(pixels: &[u8], w: usize, skip_sb_bottom_fade: bool) -> (u64, u6
         h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(v ^ (px_idx as u64));
     }
     (h1, h2)
+}
+
+/// The live demonstrations (the switcher's card coming in, the Motion stage
+/// and its plots) ask for a frame per refresh while they play, inside their
+/// widgets, and for none once they end: nothing runs at rest.
+#[test]
+fn demonstrations_ask_for_frames_only_while_they_play() {
+    for section in [Section::Switcher, Section::Motion] {
+        let mut b = Bench::new(section);
+        let _ = b.draw();
+        assert!(b.frame(16).1, "{section:?}: the demonstration plays when the page opens");
+        let mut frames = 1;
+        while b.frame(16).1 {
+            frames += 1;
+            assert!(frames < 240, "{section:?}: the demonstration never comes to rest");
+        }
+        assert!(frames > 3, "{section:?}: it played over {frames} frames only");
+        for _ in 0..5 {
+            let (msgs, more) = b.frame(16);
+            assert!(!more && msgs.is_empty(), "{section:?}: frames asked for at rest ({msgs:?})");
+        }
+    }
 }
 
 #[test]
@@ -1249,3 +1277,4 @@ fn shortcuts_duplicate_non_adjacent_groups_settle_and_keep_all_rows() {
     }
     assert_eq!(after_clear_msgs, 0, "clearing filter must settle cleanly");
 }
+

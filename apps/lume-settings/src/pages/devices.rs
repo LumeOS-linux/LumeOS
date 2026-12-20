@@ -2,11 +2,12 @@
 //! (ClipSync, file receive, notification mirroring, earbuds handoff), and
 //! Syncthing folder sync.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::iced::font::Weight;
-use cosmic::iced::widget::canvas::{self, Canvas, Frame, Geometry};
+use cosmic::iced::widget::canvas::{self, Canvas, Geometry};
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::widget::{Stack, mouse_area};
 use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Point, Rectangle, Shadow, Size, Subscription, Task, Vector};
@@ -18,6 +19,7 @@ use lume_shell_core::buds;
 use lume_ui::symbol::{Symbol, sym, symbol};
 
 use super::Ctx;
+use crate::demo::Drawn;
 use crate::look::{Look, mix};
 use crate::widgets::{
     self, FieldEdge, RADIUS_CTL, button_class, card, card_pad, group, line_px, page, plain, row,
@@ -217,7 +219,20 @@ fn buds_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     })
 }
 
+/// Ask Devices to open with the pairing dialog up (`lume-settings devices/pair`).
+static OPEN_PAIR: AtomicBool = AtomicBool::new(false);
+
+pub fn request_pair_modal() {
+    OPEN_PAIR.store(true, Ordering::Relaxed);
+}
+
 impl Page {
+    fn take_pair_request(&mut self) {
+        if OPEN_PAIR.swap(false, Ordering::Relaxed) {
+            self.open_modal(ModalKind::PairDevice);
+        }
+    }
+
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let prefs = CrossDevicePrefs::load(&ctx.store);
         buds::set_watching(true);
@@ -239,12 +254,15 @@ impl Page {
             folder_path: String::new(),
             folder_mode_idx: 0,
         };
+        let mut page = page;
+        page.take_pair_request();
         (page, read_snapshot_task(ctx.store.clone()))
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.prefs = CrossDevicePrefs::load(&ctx.store);
         buds::set_watching(true);
+        self.take_pair_request();
         read_snapshot_task(ctx.store.clone())
     }
 
@@ -2019,38 +2037,44 @@ impl QrMatrixProgram {
     }
 }
 
+/// The code, drawn once per pairing payload.
+#[derive(Default)]
+struct QrState {
+    drawn: Drawn<u64>,
+}
+
 impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for QrMatrixProgram {
-    type State = ();
+    type State = QrState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
         _cursor: cosmic::iced::mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
         const GRID: usize = 21;
-        let mut frame = Frame::new(renderer, bounds.size());
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
+        vec![state.drawn.draw(renderer, bounds.size(), self.seed, |frame| {
+            frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
 
-        let side = bounds.width.min(bounds.height);
-        let cell = side / (GRID as f32);
-        let ox = (bounds.width - side) * 0.5;
-        let oy = (bounds.height - side) * 0.5;
-        let ink = Color::from_rgb8(0x11, 0x14, 0x1B);
+            let side = bounds.width.min(bounds.height);
+            let cell = side / (GRID as f32);
+            let ox = (bounds.width - side) * 0.5;
+            let oy = (bounds.height - side) * 0.5;
+            let ink = Color::from_rgb8(0x11, 0x14, 0x1B);
 
-        for r in 0..GRID {
-            for c in 0..GRID {
-                if self.module_dark(r, c, GRID) {
-                    frame.fill_rectangle(
-                        Point::new(ox + c as f32 * cell, oy + r as f32 * cell),
-                        Size::new(cell + 0.35, cell + 0.35),
-                        ink,
-                    );
+            for r in 0..GRID {
+                for c in 0..GRID {
+                    if self.module_dark(r, c, GRID) {
+                        frame.fill_rectangle(
+                            Point::new(ox + c as f32 * cell, oy + r as f32 * cell),
+                            Size::new(cell + 0.35, cell + 0.35),
+                            ink,
+                        );
+                    }
                 }
             }
-        }
-        vec![frame.into_geometry()]
+        })]
     }
 }

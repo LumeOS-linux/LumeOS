@@ -30,6 +30,7 @@ use cosmic::widget::{self, container};
 use serde_json::json;
 
 use super::Ctx;
+use crate::demo::Drawn;
 use crate::look::Look;
 use crate::widgets::{
     self, RADIUS_CTL, RADIUS_GROUP, card, card_flush, fill, group, label, plain, row, slider,
@@ -149,8 +150,12 @@ pub struct Page {
     current: Vec<Monitor>,
     /// What the page shows and edits.
     pending: Vec<Monitor>,
-    /// Live Hyprland monitor list for the Dock topology & edge-zone canvas.
+    /// Live Hyprland monitor list for the Dock topology & edge-zone canvas
+    /// (what it draws of them: `drawn_only`).
     hypr_monitors: Vec<hypr::Monitor>,
+    /// The topology draws the focused display (the Dock tab, the Dock on
+    /// the active display): a focus change is a change to the page.
+    follow_focus: bool,
     selected: usize,
     /// The next read replaces `pending` even if Hyprland did not change.
     force_reload: bool,
@@ -253,6 +258,49 @@ fn read() -> Task<Msg> {
             .ok()
             .and_then(|j| serde_json::from_str::<Vec<hypr::Monitor>>(&j).ok());
         Msg::Read(mons, hypr_monitors)
+    })
+}
+
+/// The monitors as the page draws them: the workspace each shows, and the
+/// one with the focus, are not drawn (the focus is, only on the Dock tab with
+/// the Dock on the active display: `follow_focus`), so they are left out and
+/// a change in them is no change to the page.
+fn drawn_only(monitors: &mut [hypr::Monitor], follow_focus: bool) {
+    for m in monitors {
+        m.active_workspace = Default::default();
+        m.special_workspace = Default::default();
+        if !follow_focus {
+            m.focused = false;
+        }
+    }
+}
+
+/// The monitors as lume-comp publishes them. Its state changes with every
+/// focus, workspace and window change too; only a change in what the page
+/// draws (`drawn_only`: modes, places, scales, mirrors) reaches it, so a
+/// page at rest, shown or not, is not woken. The stream lives as long as
+/// the subscription: leaving the page ends it, and its connection.
+fn lume_comp_monitors(follow_focus: &bool) -> impl cosmic::iced::futures::Stream<Item = Msg> + use<> {
+    let follow_focus = *follow_focus;
+    cosmic::iced::stream::channel(1, async move |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut rx = monitors::lume_wm::lume_comp::subscribe();
+        let mut last: Option<(Vec<Monitor>, Vec<hypr::Monitor>)> = None;
+        while rx.changed().await.is_ok() {
+            let now = {
+                let wm = rx.borrow_and_update();
+                let mut hm = hypr::state_from_wm(&wm).monitors;
+                drawn_only(&mut hm, follow_focus);
+                (monitors::monitors_from_wm(&wm), hm)
+            };
+            if last.as_ref() == Some(&now) {
+                continue;
+            }
+            last = Some(now.clone());
+            if out.send(Msg::Read(now.0, Some(now.1))).await.is_err() {
+                return;
+            }
+        }
     })
 }
 
@@ -365,6 +413,7 @@ impl Page {
             current: Vec::new(),
             pending: Vec::new(),
             hypr_monitors: Vec::new(),
+            follow_focus: false,
             selected: 0,
             force_reload: true,
             canvas_w: Cell::new(600.0),
@@ -398,10 +447,11 @@ impl Page {
         (p, read())
     }
 
-    pub fn shown(&mut self, _ctx: &Ctx) -> Task<Msg> {
+    pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         if OPEN_DOCK_TAB.swap(false, Ordering::Relaxed) {
             self.tab = DisplaysTab::DockAndEdges;
         }
+        self.follow_focus = self.draws_focus(ctx);
         self.read_bluelight();
         if self.confirming {
             return read();
@@ -598,7 +648,17 @@ impl Page {
         later(1000, Msg::Countdown(self.confirm_gen))
     }
 
+    fn draws_focus(&self, ctx: &Ctx) -> bool {
+        self.tab == DisplaysTab::DockAndEdges && DockConfig::from_store(&ctx.store).display_mode == DockDisplayMode::Active
+    }
+
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
+        let task = self.update_page(msg, ctx);
+        self.follow_focus = self.draws_focus(ctx);
+        task
+    }
+
+    fn update_page(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
             Msg::SelectTab(tab) => {
                 self.tab = tab;
@@ -613,7 +673,8 @@ impl Page {
                     self.force_reload = false;
                     self.reload();
                 }
-                if let Some(hm) = hypr_monitors {
+                if let Some(mut hm) = hypr_monitors {
+                    drawn_only(&mut hm, self.draws_focus(ctx));
                     self.hypr_monitors = hm;
                     self.sync_monitor_labels();
                 }
@@ -1988,12 +2049,19 @@ impl Page {
             });
             return Subscription::batch([release, keys]);
         }
-        if self.drag.is_some() || self.dock_edge_drag.is_some() {
+        // lume-comp pushes its state on every change, so the page hears a
+        // mode, scale or mirror change made elsewhere without asking; the
+        // stream stays through a drag (a read then leaves the drag alone), so
+        // a drag does not connect again. Hyprland emits no event for one:
+        // re-read (over the socket, no process) every 2 s, but not mid-drag.
+        let changes = if hypr::is_lume_comp() {
+            Subscription::run_with(self.follow_focus, lume_comp_monitors)
+        } else if self.drag.is_some() || self.dock_edge_drag.is_some() {
             return release;
-        }
-        // Hyprland emits no event for a mode, scale or mirror change made
-        // elsewhere: re-read (over the socket, no process) every 2 s.
-        Subscription::batch([release, cosmic::iced::time::every(Duration::from_secs(2)).map(|_| Msg::Refresh)])
+        } else {
+            cosmic::iced::time::every(Duration::from_secs(2)).map(|_| Msg::Refresh)
+        };
+        Subscription::batch([release, changes])
     }
 }
 
@@ -2005,6 +2073,7 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
     Path::rounded_rectangle(Point::new(x, y), Size::new(w.max(0.5), h.max(0.5)), Radius::from(r))
 }
 
+#[derive(Clone, PartialEq)]
 struct DockTopologyCanvas {
     monitors: Vec<hypr::Monitor>,
     dock_cfg: DockConfig,
@@ -2241,12 +2310,20 @@ impl DockTopologyCanvas {
     }
 }
 
+/// The topology's state: the handle held (0 = A, 1 = B), and the drawing,
+/// kept until the monitors, the dock, the hover, the look or the hold change.
+#[derive(Default)]
+struct Topology {
+    dragging: Option<u8>,
+    drawn: Drawn<(DockTopologyCanvas, Option<u8>)>,
+}
+
 impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanvas {
-    type State = Option<u8>; // Some(0) = handleA, Some(1) = handleB
+    type State = Topology;
 
     fn update(
         &self,
-        dragging: &mut Self::State,
+        state: &mut Self::State,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -2257,14 +2334,14 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
                 if let (Some(seam), Some(pos)) = (seam.as_ref(), cursor.position_over(bounds)) {
                     let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
                     if let Some(which) = self.hit_handle(seam, local) {
-                        *dragging = Some(which);
+                        state.dragging = Some(which);
                         let pct = (((local.x - seam.x) / seam.width) * 100.0).clamp(0.0, 100.0);
                         return Some(Action::publish(Msg::DockEdgeDrag(which, pct)).and_capture());
                     }
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if let (Some(which), Some(seam), Some(pos)) = (*dragging, seam.as_ref(), cursor.position()) {
+                if let (Some(which), Some(seam), Some(pos)) = (state.dragging, seam.as_ref(), cursor.position()) {
                     let local_x = pos.x - bounds.x;
                     let pct = (((local_x - seam.x) / seam.width) * 100.0).clamp(0.0, 100.0);
                     return Some(Action::publish(Msg::DockEdgeDrag(which, pct)).and_capture());
@@ -2283,12 +2360,12 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
                 }
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
-                if dragging.is_none() && self.hover_pct.is_some() {
+                if state.dragging.is_none() && self.hover_pct.is_some() {
                     return Some(Action::publish(Msg::DockEdgeHover(None)));
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if dragging.take().is_some() {
+                if state.dragging.take().is_some() {
                     return Some(Action::publish(Msg::DockEdgeDragDone).and_capture());
                 }
             }
@@ -2299,11 +2376,11 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
 
     fn mouse_interaction(
         &self,
-        dragging: &Self::State,
+        state: &Self::State,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if dragging.is_some() {
+        if state.dragging.is_some() {
             return mouse::Interaction::ResizingHorizontally;
         }
         if let (Some(seam), Some(pos)) = (self.active_seam(bounds.size()), cursor.position_over(bounds)) {
@@ -2320,247 +2397,247 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
 
     fn draw(
         &self,
-        dragging: &Self::State,
+        state: &Self::State,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
+        let dragging = state.dragging;
+        vec![state.drawn.draw(renderer, bounds.size(), (self.clone(), dragging), |frame| {
+            let w = bounds.width;
+            let h = bounds.height;
 
-        // Clean Tahoe blueprint backdrop
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.content_bg);
-        frame.fill(
-            &Path::circle(Point::new(w * 0.5, 0.0), w * 0.42),
-            Color { a: if self.dark { 0.12 } else { 0.08 }, ..self.accent },
-        );
-
-        let rects = self.monitor_rects(bounds.size());
-        if rects.is_empty() {
-            frame.fill_text(canvas::Text {
-                content: "Waiting for live display topology…".to_string(),
-                position: Point::new(w * 0.5, h * 0.5),
-                color: self.fg_subtle,
-                size: Pixels(12.0),
-                font: widgets::font(Weight::Medium),
-                align_x: Horizontal::Center.into(),
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-            return vec![frame.into_geometry()];
-        }
-
-        let seam = self.active_seam(bounds.size());
-        let primary = primary_monitor_name(&self.monitors);
-
-        let (dock_triggered_mon, pass_highlighted_mon) = match (&seam, self.hover_pct) {
-            (Some(s), Some(pct)) => {
-                let x_px = (pct / 100.0) * s.upper_logical_w;
-                let spans = dock_trigger_spans(&self.dock_cfg, &self.monitors, &s.upper_name, s.upper_logical_w);
-                let in_dock = spans.iter().any(|&(st, en)| x_px >= st && x_px <= en);
-                let in_overlap = pct >= s.overlap_start_pct && pct <= s.overlap_end_pct;
-                if in_dock {
-                    (Some(s.upper_name.as_str()), None)
-                } else if in_overlap {
-                    (None, Some(s.lower_name.as_str()))
-                } else {
-                    (None, None)
-                }
-            }
-            _ => (None, None),
-        };
-
-        // 1. Draw each monitor box + mini Dock
-        for (m, rect) in &rects {
-            let is_primary = primary == Some(m.name.as_str());
-            let has_dock = self.active_outputs.iter().any(|o| o == &m.name);
-            let pos = dock_position_for(&self.dock_cfg, &self.monitors, &m.name);
-            let is_dock_triggered = dock_triggered_mon == Some(m.name.as_str());
-            let is_pass_target = pass_highlighted_mon == Some(m.name.as_str());
-            let is_seam_upper = seam.as_ref().is_some_and(|s| s.upper_name == m.name);
-
-            let mon_grad = if self.dark {
-                Linear::new(Point::new(rect.x, rect.y), Point::new(rect.x + rect.width, rect.y + rect.height))
-                    .add_stop(0.0, Color::from_rgba8(59, 130, 246, 0.17))
-                    .add_stop(1.0, Color::from_rgba8(15, 23, 42, 0.50))
-            } else {
-                Linear::new(Point::new(rect.x, rect.y), Point::new(rect.x + rect.width, rect.y + rect.height))
-                    .add_stop(0.0, Color::from_rgba8(30, 58, 138, 0.13))
-                    .add_stop(1.0, Color::from_rgba8(15, 23, 42, 0.05))
-            };
-            frame.fill(&rounded_rect(rect.x, rect.y, rect.width, rect.height, 10.0), Gradient::Linear(mon_grad));
-
-            let (border_c, border_w) = if is_dock_triggered {
-                (self.accent, 2.0)
-            } else if is_pass_target {
-                (Color::from_rgb8(0x16, 0xA3, 0x4A), 2.0)
-            } else {
-                (self.card_edge, 1.3)
-            };
-            frame.stroke(
-                &rounded_rect(rect.x, rect.y, rect.width, rect.height, 10.0),
-                Stroke::default().with_color(border_c).with_width(border_w),
-            );
-
-            // Thin topbar strip inside monitor
+            // Clean Tahoe blueprint backdrop
+            frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.content_bg);
             frame.fill(
-                &rounded_rect(rect.x + 1.0, rect.y + 1.0, rect.width - 2.0, 8.5, 4.0),
-                if self.dark {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-                } else {
-                    Color::from_rgba(0.059, 0.090, 0.165, 0.16)
-                },
+                &Path::circle(Point::new(w * 0.5, 0.0), w * 0.42),
+                Color { a: if self.dark { 0.12 } else { 0.08 }, ..self.accent },
             );
 
-            // Center text block (Monitor name, resolution, Dock role pill)
-            let cx = rect.x + rect.width * 0.5;
-            let cy = rect.y + rect.height * 0.44;
-            frame.fill_text(canvas::Text {
-                content: m.name.clone(),
-                position: Point::new(cx, cy - 12.0),
-                color: self.fg,
-                size: Pixels(12.5),
-                font: widgets::font(Weight::Bold),
-                align_x: Horizontal::Center.into(),
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-            let (lw, lh) = m.logical_size();
-            let res_str = format!("{}×{} @ {:.2}× ({}×{})", m.width, m.height, m.scale, lw.round() as i32, lh.round() as i32);
-            frame.fill_text(canvas::Text {
-                content: res_str,
-                position: Point::new(cx, cy + 3.0),
-                color: self.fg_subtle,
-                size: Pixels(9.5),
-                font: Font::MONOSPACE,
-                align_x: Horizontal::Center.into(),
-                align_y: Vertical::Center,
-                ..canvas::Text::default()
-            });
-
-            let tag = if !has_dock {
-                if is_primary { "Primary · Dock Off" } else { "Secondary · No Dock" }
-            } else {
-                match (is_primary, pos) {
-                    (true, DockPosition::Bottom) if is_seam_upper => "Primary · Bottom (Split Edge)",
-                    (true, DockPosition::Bottom) => "Primary · Dock: Bottom",
-                    (true, DockPosition::Left) => "Primary · Left Sidebar",
-                    (true, DockPosition::Right) => "Primary · Right Sidebar",
-                    (false, DockPosition::Bottom) => "Secondary · Dock: Bottom",
-                    (false, DockPosition::Left) => "Secondary · Left Sidebar",
-                    (false, DockPosition::Right) => "Secondary · Right Sidebar",
-                }
-            };
-            let tag_w = (tag.len() as f32 * 5.2 + 16.0).min((rect.width - 18.0).max(60.0));
-            let tag_h = 16.0;
-            let tx = cx - tag_w * 0.5;
-            let ty = cy + 12.0;
-            let (tag_bg, tag_fg) = if is_primary {
-                (Color { a: if self.dark { 0.24 } else { 0.13 }, ..self.accent }, self.accent)
-            } else {
-                (self.card_bg, self.fg_subtle)
-            };
-            if ty + tag_h < rect.y + rect.height - 20.0 {
-                frame.fill(&rounded_rect(tx, ty, tag_w, tag_h, tag_h * 0.5), tag_bg);
-                if !is_primary {
-                    frame.stroke(
-                        &rounded_rect(tx, ty, tag_w, tag_h, tag_h * 0.5),
-                        Stroke::default().with_color(self.card_edge).with_width(0.8),
-                    );
-                }
+            let rects = self.monitor_rects(bounds.size());
+            if rects.is_empty() {
                 frame.fill_text(canvas::Text {
-                    content: tag.to_string(),
-                    position: Point::new(cx, ty + tag_h * 0.5),
-                    color: tag_fg,
-                    size: Pixels(8.8),
-                    font: widgets::font(Weight::Semibold),
+                    content: "Waiting for live display topology…".to_string(),
+                    position: Point::new(w * 0.5, h * 0.5),
+                    color: self.fg_subtle,
+                    size: Pixels(12.0),
+                    font: widgets::font(Weight::Medium),
                     align_x: Horizontal::Center.into(),
                     align_y: Vertical::Center,
                     ..canvas::Text::default()
                 });
+                return;
             }
 
-            if has_dock {
-                let peek = is_seam_upper && !is_dock_triggered;
-                self.draw_mini_dock(&mut frame, *rect, pos, peek, is_dock_triggered);
-            }
-        }
+            let seam = self.active_seam(bounds.size());
+            let primary = primary_monitor_name(&self.monitors);
 
-        // 2. Interactive Shared Edge Bar along the stacked seam
-        if let Some(s) = seam {
-            let track_h = 12.0;
-            let track_y = s.y - track_h * 0.5;
-            let a_frac = self.dock_cfg.edge_handle_a.min(self.dock_cfg.edge_handle_b).clamp(0.0, 100.0) / 100.0;
-            let b_frac = self.dock_cfg.edge_handle_a.max(self.dock_cfg.edge_handle_b).clamp(0.0, 100.0) / 100.0;
-            let xa = s.x + a_frac * s.width;
-            let xb = s.x + b_frac * s.width;
-
-            let dock_blue = Color::from_rgb8(0x25, 0x63, 0xEB);
-            let pass_green = Color::from_rgb8(0x16, 0xA3, 0x4A);
-            let (out_c, in_c) = if self.dock_cfg.edge_dock_inside {
-                (pass_green, dock_blue)
-            } else {
-                (dock_blue, pass_green)
+            let (dock_triggered_mon, pass_highlighted_mon) = match (&seam, self.hover_pct) {
+                (Some(s), Some(pct)) => {
+                    let x_px = (pct / 100.0) * s.upper_logical_w;
+                    let spans = dock_trigger_spans(&self.dock_cfg, &self.monitors, &s.upper_name, s.upper_logical_w);
+                    let in_dock = spans.iter().any(|&(st, en)| x_px >= st && x_px <= en);
+                    let in_overlap = pct >= s.overlap_start_pct && pct <= s.overlap_end_pct;
+                    if in_dock {
+                        (Some(s.upper_name.as_str()), None)
+                    } else if in_overlap {
+                        (None, Some(s.lower_name.as_str()))
+                    } else {
+                        (None, None)
+                    }
+                }
+                _ => (None, None),
             };
 
-            frame.fill(&rounded_rect(s.x, track_y, s.width, track_h, track_h * 0.5), out_c);
-            if xb - xa > 1.0 {
-                frame.fill(
-                    &rounded_rect(
-                        xa,
-                        track_y,
-                        xb - xa,
-                        track_h,
-                        if a_frac <= 0.01 || b_frac >= 0.99 { track_h * 0.5 } else { 2.0 },
-                    ),
-                    in_c,
-                );
-            }
-            frame.stroke(
-                &rounded_rect(s.x, track_y, s.width, track_h, track_h * 0.5),
-                Stroke::default()
-                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.35))
-                    .with_width(1.0),
-            );
+            // 1. Draw each monitor box + mini Dock
+            for (m, rect) in &rects {
+                let is_primary = primary == Some(m.name.as_str());
+                let has_dock = self.active_outputs.iter().any(|o| o == &m.name);
+                let pos = dock_position_for(&self.dock_cfg, &self.monitors, &m.name);
+                let is_dock_triggered = dock_triggered_mon == Some(m.name.as_str());
+                let is_pass_target = pass_highlighted_mon == Some(m.name.as_str());
+                let is_seam_upper = seam.as_ref().is_some_and(|s| s.upper_name == m.name);
 
-            // Live cursor indicator dot on seam while hovering
-            if let Some(pct) = self.hover_pct {
-                let hx = s.x + (pct.clamp(0.0, 100.0) / 100.0) * s.width;
-                frame.fill(&Path::circle(Point::new(hx, s.y), 4.5), Color::WHITE);
+                let mon_grad = if self.dark {
+                    Linear::new(Point::new(rect.x, rect.y), Point::new(rect.x + rect.width, rect.y + rect.height))
+                        .add_stop(0.0, Color::from_rgba8(59, 130, 246, 0.17))
+                        .add_stop(1.0, Color::from_rgba8(15, 23, 42, 0.50))
+                } else {
+                    Linear::new(Point::new(rect.x, rect.y), Point::new(rect.x + rect.width, rect.y + rect.height))
+                        .add_stop(0.0, Color::from_rgba8(30, 58, 138, 0.13))
+                        .add_stop(1.0, Color::from_rgba8(15, 23, 42, 0.05))
+                };
+                frame.fill(&rounded_rect(rect.x, rect.y, rect.width, rect.height, 10.0), Gradient::Linear(mon_grad));
+
+                let (border_c, border_w) = if is_dock_triggered {
+                    (self.accent, 2.0)
+                } else if is_pass_target {
+                    (Color::from_rgb8(0x16, 0xA3, 0x4A), 2.0)
+                } else {
+                    (self.card_edge, 1.3)
+                };
                 frame.stroke(
-                    &Path::circle(Point::new(hx, s.y), 4.5),
-                    Stroke::default().with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.45)).with_width(1.2),
+                    &rounded_rect(rect.x, rect.y, rect.width, rect.height, 10.0),
+                    Stroke::default().with_color(border_c).with_width(border_w),
                 );
+
+                // Thin topbar strip inside monitor
+                frame.fill(
+                    &rounded_rect(rect.x + 1.0, rect.y + 1.0, rect.width - 2.0, 8.5, 4.0),
+                    if self.dark {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                    } else {
+                        Color::from_rgba(0.059, 0.090, 0.165, 0.16)
+                    },
+                );
+
+                // Center text block (Monitor name, resolution, Dock role pill)
+                let cx = rect.x + rect.width * 0.5;
+                let cy = rect.y + rect.height * 0.44;
+                frame.fill_text(canvas::Text {
+                    content: m.name.clone(),
+                    position: Point::new(cx, cy - 12.0),
+                    color: self.fg,
+                    size: Pixels(12.5),
+                    font: widgets::font(Weight::Bold),
+                    align_x: Horizontal::Center.into(),
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
+                let (lw, lh) = m.logical_size();
+                let res_str = format!("{}×{} @ {:.2}× ({}×{})", m.width, m.height, m.scale, lw.round() as i32, lh.round() as i32);
+                frame.fill_text(canvas::Text {
+                    content: res_str,
+                    position: Point::new(cx, cy + 3.0),
+                    color: self.fg_subtle,
+                    size: Pixels(9.5),
+                    font: Font::MONOSPACE,
+                    align_x: Horizontal::Center.into(),
+                    align_y: Vertical::Center,
+                    ..canvas::Text::default()
+                });
+
+                let tag = if !has_dock {
+                    if is_primary { "Primary · Dock Off" } else { "Secondary · No Dock" }
+                } else {
+                    match (is_primary, pos) {
+                        (true, DockPosition::Bottom) if is_seam_upper => "Primary · Bottom (Split Edge)",
+                        (true, DockPosition::Bottom) => "Primary · Dock: Bottom",
+                        (true, DockPosition::Left) => "Primary · Left Sidebar",
+                        (true, DockPosition::Right) => "Primary · Right Sidebar",
+                        (false, DockPosition::Bottom) => "Secondary · Dock: Bottom",
+                        (false, DockPosition::Left) => "Secondary · Left Sidebar",
+                        (false, DockPosition::Right) => "Secondary · Right Sidebar",
+                    }
+                };
+                let tag_w = (tag.len() as f32 * 5.2 + 16.0).min((rect.width - 18.0).max(60.0));
+                let tag_h = 16.0;
+                let tx = cx - tag_w * 0.5;
+                let ty = cy + 12.0;
+                let (tag_bg, tag_fg) = if is_primary {
+                    (Color { a: if self.dark { 0.24 } else { 0.13 }, ..self.accent }, self.accent)
+                } else {
+                    (self.card_bg, self.fg_subtle)
+                };
+                if ty + tag_h < rect.y + rect.height - 20.0 {
+                    frame.fill(&rounded_rect(tx, ty, tag_w, tag_h, tag_h * 0.5), tag_bg);
+                    if !is_primary {
+                        frame.stroke(
+                            &rounded_rect(tx, ty, tag_w, tag_h, tag_h * 0.5),
+                            Stroke::default().with_color(self.card_edge).with_width(0.8),
+                        );
+                    }
+                    frame.fill_text(canvas::Text {
+                        content: tag.to_string(),
+                        position: Point::new(cx, ty + tag_h * 0.5),
+                        color: tag_fg,
+                        size: Pixels(8.8),
+                        font: widgets::font(Weight::Semibold),
+                        align_x: Horizontal::Center.into(),
+                        align_y: Vertical::Center,
+                        ..canvas::Text::default()
+                    });
+                }
+
+                if has_dock {
+                    let peek = is_seam_upper && !is_dock_triggered;
+                    self.draw_mini_dock(frame, *rect, pos, peek, is_dock_triggered);
+                }
             }
 
-            // Two draggable white handles (A and B)
-            for (idx, hx_raw) in [(0_u8, xa), (1_u8, xb)] {
-                let is_drag = *dragging == Some(idx);
-                let hw = if is_drag { 16.0 } else { 14.0 };
-                let hh = if is_drag { 24.0 } else { 22.0 };
-                let hx = hx_raw.clamp(s.x + hw * 0.5, s.x + s.width - hw * 0.5);
-                let rx = hx - hw * 0.5;
-                let ry = s.y - hh * 0.5;
+            // 2. Interactive Shared Edge Bar along the stacked seam
+            if let Some(s) = seam {
+                let track_h = 12.0;
+                let track_y = s.y - track_h * 0.5;
+                let a_frac = self.dock_cfg.edge_handle_a.min(self.dock_cfg.edge_handle_b).clamp(0.0, 100.0) / 100.0;
+                let b_frac = self.dock_cfg.edge_handle_a.max(self.dock_cfg.edge_handle_b).clamp(0.0, 100.0) / 100.0;
+                let xa = s.x + a_frac * s.width;
+                let xb = s.x + b_frac * s.width;
 
-                frame.fill(
-                    &rounded_rect(rx, ry + 1.5, hw, hh, 5.5),
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.28),
-                );
-                frame.fill(&rounded_rect(rx, ry, hw, hh, 5.5), Color::WHITE);
+                let dock_blue = Color::from_rgb8(0x25, 0x63, 0xEB);
+                let pass_green = Color::from_rgb8(0x16, 0xA3, 0x4A);
+                let (out_c, in_c) = if self.dock_cfg.edge_dock_inside {
+                    (pass_green, dock_blue)
+                } else {
+                    (dock_blue, pass_green)
+                };
+
+                frame.fill(&rounded_rect(s.x, track_y, s.width, track_h, track_h * 0.5), out_c);
+                if xb - xa > 1.0 {
+                    frame.fill(
+                        &rounded_rect(
+                            xa,
+                            track_y,
+                            xb - xa,
+                            track_h,
+                            if a_frac <= 0.01 || b_frac >= 0.99 { track_h * 0.5 } else { 2.0 },
+                        ),
+                        in_c,
+                    );
+                }
                 frame.stroke(
-                    &rounded_rect(rx, ry, hw, hh, 5.5),
-                    Stroke::default().with_color(self.accent).with_width(2.0),
+                    &rounded_rect(s.x, track_y, s.width, track_h, track_h * 0.5),
+                    Stroke::default()
+                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.35))
+                        .with_width(1.0),
                 );
-                frame.fill(
-                    &rounded_rect(hx - 1.0, s.y - 5.0, 2.0, 10.0, 1.0),
-                    self.accent,
-                );
-            }
-        }
 
-        vec![frame.into_geometry()]
+                // Live cursor indicator dot on seam while hovering
+                if let Some(pct) = self.hover_pct {
+                    let hx = s.x + (pct.clamp(0.0, 100.0) / 100.0) * s.width;
+                    frame.fill(&Path::circle(Point::new(hx, s.y), 4.5), Color::WHITE);
+                    frame.stroke(
+                        &Path::circle(Point::new(hx, s.y), 4.5),
+                        Stroke::default().with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.45)).with_width(1.2),
+                    );
+                }
+
+                // Two draggable white handles (A and B)
+                for (idx, hx_raw) in [(0_u8, xa), (1_u8, xb)] {
+                    let is_drag = dragging == Some(idx);
+                    let hw = if is_drag { 16.0 } else { 14.0 };
+                    let hh = if is_drag { 24.0 } else { 22.0 };
+                    let hx = hx_raw.clamp(s.x + hw * 0.5, s.x + s.width - hw * 0.5);
+                    let rx = hx - hw * 0.5;
+                    let ry = s.y - hh * 0.5;
+
+                    frame.fill(
+                        &rounded_rect(rx, ry + 1.5, hw, hh, 5.5),
+                        Color::from_rgba(0.0, 0.0, 0.0, 0.28),
+                    );
+                    frame.fill(&rounded_rect(rx, ry, hw, hh, 5.5), Color::WHITE);
+                    frame.stroke(
+                        &rounded_rect(rx, ry, hw, hh, 5.5),
+                        Stroke::default().with_color(self.accent).with_width(2.0),
+                    );
+                    frame.fill(
+                        &rounded_rect(hx - 1.0, s.y - 5.0, 2.0, 10.0, 1.0),
+                        self.accent,
+                    );
+                }
+            }
+        })]
     }
 }
 

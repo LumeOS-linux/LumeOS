@@ -1,7 +1,9 @@
 //! Motion & Animations Studio (Samsung One UI Home Up–inspired live studio):
 //! - Live 60 fps GPU preview stage (`Open / Close`, `Move (Spring)`,
 //!   `Minimize`, `Workspaces`, `Popups`) with `0.25× Slow-Mo` & Replay;
-//!   `lume_ui::anim::frames()` runs ONLY while a playback is active (zero idle CPU).
+//!   the playback steps inside the stage and plot canvases (`demo::Playhead`),
+//!   one frame per refresh and only while it plays; what does not move is
+//!   kept tessellated (`demo::Drawn`): no page view per frame, nothing at rest.
 //! - 5 Home Up–style preset cards (`Lume Default`, `macOS Smooth`, `Snappy`,
 //!   `Elastic`, `Reduced`) with miniature curve plots.
 //! - Global enable switch & speed multiplier (`0.50× – 1.60×`).
@@ -14,7 +16,7 @@
 //!   regenerates `gui_overrides.lua` and applies live via `eval`.
 
 use std::f32::consts::PI;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::iced::alignment::Horizontal;
@@ -40,6 +42,7 @@ use lume_shell_core::hypr;
 use lume_shell_core::monitors::lume_wm;
 
 use super::Ctx;
+use crate::demo::{Drawn, Playhead, Run};
 use crate::look::Look;
 use crate::widgets::{
     self, RADIUS_GROUP, RADIUS_TOOLBAR, card, card_flush, group_title, page, slider, slider_row,
@@ -150,8 +153,9 @@ pub struct Page {
     loop_mode: bool,
     loop_gen: u64,
     playing: bool,
-    anim_start: Instant,
-    anim_t: f32,
+    /// The playback the stage and the plots show (at rest: its end).
+    run: Run,
+    runs: u64,
     anim_dir: bool,
     curve_names: Vec<String>,
     apply_gen: u64,
@@ -166,7 +170,8 @@ pub enum Msg {
     ToggleLoop,
     LoopNext(u64),
     Replay,
-    Frame(Instant),
+    /// The stage's playback `run.id` reached its end.
+    Ended(u64),
     ApplyPreset(PresetId),
     SetEnabled(bool),
     SetGlobalSpeed(f32),
@@ -237,21 +242,25 @@ impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let cfg = MotionConfig::load(&ctx.store);
         let curve_names = CURVE_PRESETS.iter().map(|(name, _)| (*name).to_string()).collect();
-        let page = Page {
+        let mut page = Page {
             cfg,
             scene: Scene::Open,
             slow_mo: false,
+            // On at first, as it always was: the stage plays over and over
+            // while the window is looked at (`demo::Playhead` holds the next
+            // play while it is not), and the Loop button stops it.
             loop_mode: true,
             loop_gen: 0,
-            playing: true,
-            anim_start: Instant::now(),
-            anim_t: 0.0,
+            playing: false,
+            run: Run::REST,
+            runs: 0,
             anim_dir: true,
             curve_names,
             apply_gen: 0,
             show_lua: false,
             copied_lua: false,
         };
+        page.replay();
         (page, Task::none())
     }
 
@@ -298,14 +307,13 @@ impl Page {
     fn replay(&mut self) {
         self.loop_gen = self.loop_gen.wrapping_add(1);
         self.anim_dir = !self.anim_dir;
-        self.anim_start = Instant::now();
-        if self.cfg.enabled {
-            self.anim_t = 0.0;
-            self.playing = true;
+        self.playing = self.cfg.enabled;
+        self.run = if self.cfg.enabled {
+            self.runs += 1;
+            Run::new(self.runs, self.playback_duration_ms())
         } else {
-            self.anim_t = 1.0;
-            self.playing = false;
-        }
+            Run::REST
+        };
     }
 
     fn schedule_loop_next(&mut self) -> Task<Msg> {
@@ -435,16 +443,10 @@ impl Page {
             Msg::Replay => {
                 self.replay();
             }
-            Msg::Frame(now) => {
-                if self.playing {
-                    let elapsed_ms = now.saturating_duration_since(self.anim_start).as_secs_f32() * 1000.0;
-                    let dur_ms = self.playback_duration_ms();
-                    let t = (elapsed_ms / dur_ms).clamp(0.0, 1.0);
-                    self.anim_t = t;
-                    if t >= 1.0 {
-                        self.playing = false;
-                        return self.schedule_loop_next();
-                    }
+            Msg::Ended(id) => {
+                if self.playing && id == self.run.id {
+                    self.playing = false;
+                    return self.schedule_loop_next();
                 }
             }
             Msg::ApplyPreset(preset) => {
@@ -559,12 +561,9 @@ impl Page {
         Task::none()
     }
 
+    /// Nothing: the playback steps inside its canvases.
     pub fn subscription(&self) -> Subscription<Msg> {
-        if self.playing {
-            lume_ui::anim::frames().map(Msg::Frame)
-        } else {
-            Subscription::none()
-        }
+        Subscription::none()
     }
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
@@ -605,7 +604,8 @@ impl Page {
         let stage_prog = StageCanvas {
             scene: self.scene,
             enabled: self.cfg.enabled,
-            t: self.anim_t,
+            t: 1.0,
+            run: self.run,
             dir: self.anim_dir,
             dark: look.dark,
             accent: look.accent,
@@ -997,7 +997,7 @@ impl Page {
 
         let plot: Element<'a, Msg> = Canvas::new(BezierPlotCanvas {
             pts: anim.pts,
-            dot_t: self.anim_t,
+            run: self.run,
             accent: look.accent,
             dark: look.dark,
         })
@@ -1087,7 +1087,7 @@ impl Page {
             settle_ms: self.cfg.spring.settle_ms,
             k,
             c,
-            dot_t: self.anim_t,
+            run: self.run,
             accent: look.accent,
             dark: look.dark,
         })
@@ -1449,10 +1449,13 @@ fn rounded_rect_radii(x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32,
 // Canvas 1: Live Desktop Preview Stage (height 210 px)
 // =============================================================================
 
+#[derive(Clone, PartialEq)]
 struct StageCanvas {
     scene: Scene,
     enabled: bool,
+    /// Where the playback is: set at drawing from the canvas's playhead.
     t: f32,
+    run: Run,
     dir: bool,
     dark: bool,
     accent: Color,
@@ -1701,28 +1704,54 @@ impl StageCanvas {
     }
 }
 
+/// The stage's playhead, and its two layers: the desktop behind (kept until
+/// the look or the workspace shown changes) and what moves over it (kept
+/// while the playback is at rest).
+#[derive(Default)]
+struct StageState {
+    head: Playhead,
+    back: Drawn<(bool, Color, usize)>,
+    front: Drawn<StageCanvas>,
+}
+
 impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
-    type State = ();
+    type State = StageState;
+
+    fn update(&self, state: &mut StageState, event: &Event, _bounds: Rectangle, _cursor: mouse::Cursor) -> Option<Action<Msg>> {
+        let more = state.head.update(self.run, event);
+        if state.head.ended(self.run) {
+            return Some(Action::publish(Msg::Ended(self.run.id)));
+        }
+        more.then(Action::request_redraw)
+    }
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &StageState,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
         if w <= 4.0 || h <= 4.0 {
-            return vec![frame.into_geometry()];
+            return Vec::new();
         }
+        let now = StageCanvas { t: state.head.t(self.run), run: Run::REST, ..self.clone() };
+        let active_ws = if now.scene == Scene::Workspace && now.t > 0.5 { 1 } else { 0 };
+        let back = state.back.draw(renderer, bounds.size(), (now.dark, now.accent, active_ws), |frame| {
+            now.draw_wallpaper(frame, w, h);
+            now.draw_chrome(frame, w, h, active_ws);
+        });
+        let front = state.front.draw(renderer, bounds.size(), now.clone(), |frame| now.draw_moving(frame, w, h));
+        vec![back, front]
+    }
+}
 
-        let active_ws = if self.scene == Scene::Workspace && self.t > 0.5 { 1 } else { 0 };
-        self.draw_wallpaper(&mut frame, w, h);
-        self.draw_chrome(&mut frame, w, h, active_ws);
-
+impl StageCanvas {
+    /// What moves on the stage at `self.t`.
+    fn draw_moving(&self, frame: &mut Frame<cosmic::Renderer>, w: f32, h: f32) {
         let raw_t = if self.enabled { self.t } else { 1.0 };
 
         match self.scene {
@@ -1754,7 +1783,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
                 let wh = base_h * sc;
                 let wx = (w - ww) * 0.5;
                 let wy = (h - wh) * 0.5 - 6.0 + dy;
-                self.draw_window(&mut frame, wx, wy, ww, wh, alpha, "Files — Home", false);
+                self.draw_window(frame, wx, wy, ww, wh, alpha, "Files — Home", false);
             }
             Scene::Move => {
                 let (k, c, _, _) = self.spring_solve;
@@ -1766,7 +1795,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
                 let right_x = (w - win_w - left_x).max(left_x + 40.0);
                 let (from_x, to_x) = if self.dir { (left_x, right_x) } else { (right_x, left_x) };
                 let x = from_x + (to_x - from_x) * p;
-                self.draw_window(&mut frame, x, 42.0, win_w, win_h, 1.0, "Terminal — lume-term", false);
+                self.draw_window(frame, x, 42.0, win_w, win_h, 1.0, "Terminal — lume-term", false);
             }
             Scene::Genie => {
                 // Alternates minimize into Dock icon #4 and restore back out.
@@ -1835,7 +1864,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
                         let cy = start_cy + (dock_y - start_cy) * e;
                         let alpha = 1.0 - ((e - 0.72) / 0.28).clamp(0.0, 1.0);
                         self.draw_window(
-                            &mut frame,
+                            frame,
                             cx - cur_w * 0.5,
                             cy - cur_h * 0.5,
                             cur_w,
@@ -1905,7 +1934,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
                         let y = win_y + (target_y - win_y) * e;
                         let alpha = (1.0 - e).clamp(0.0, 1.0);
                         self.draw_window(
-                            &mut frame,
+                            frame,
                             win_x,
                             y,
                             win_w,
@@ -1925,7 +1954,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
                         let cy = win_y + win_h * 0.5;
                         let alpha = (1.0 - e).clamp(0.0, 1.0);
                         self.draw_window(
-                            &mut frame,
+                            frame,
                             cx - cur_w * 0.5,
                             cy - cur_h * 0.5,
                             cur_w,
@@ -1962,7 +1991,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
                 let win_h = 104.0_f32;
                 let center_x = (w - win_w) * 0.5;
                 self.draw_window(
-                    &mut frame,
+                    frame,
                     center_x - 36.0 - p * shift,
                     44.0,
                     win_w,
@@ -1972,7 +2001,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
                     false,
                 );
                 self.draw_window(
-                    &mut frame,
+                    frame,
                     center_x + 24.0 + (1.0 - p) * shift,
                     44.0,
                     win_w,
@@ -2011,11 +2040,10 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
                 let ph = base_h * sc;
                 let px = w - pw - 14.0;
                 let py = 28.0 + dy;
-                self.draw_window(&mut frame, px, py, pw, ph, alpha, "Control Center", true);
+                self.draw_window(frame, px, py, pw, ph, alpha, "Control Center", true);
             }
         }
 
-        vec![frame.into_geometry()]
     }
 }
 
@@ -2029,17 +2057,22 @@ struct MiniCurveCanvas {
 }
 
 impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for MiniCurveCanvas {
-    type State = ();
+    type State = Drawn<(Option<[f32; 4]>, Color)>;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
+        vec![state.draw(renderer, bounds.size(), (self.pts, self.color), |frame| self.paint(frame, bounds))]
+    }
+}
+
+impl MiniCurveCanvas {
+    fn paint(&self, frame: &mut Frame<cosmic::Renderer>, bounds: Rectangle) {
         let pad_x = 4.0_f32;
         let pad_top = 5.0_f32;
         let pad_bot = 3.0_f32;
@@ -2079,7 +2112,6 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for MiniCurveCanvas {
             }
         }
 
-        vec![frame.into_geometry()]
     }
 }
 
@@ -2089,17 +2121,56 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for MiniCurveCanvas {
 
 struct BezierPlotCanvas {
     pts: [f32; 4],
-    dot_t: f32,
+    /// The stage's playback: the dot runs along the curve with it.
+    run: Run,
     accent: Color,
     dark: bool,
 }
 
+/// A plot's state: its own playhead for the dot (stepped by the same frames
+/// as the stage's), the plot kept until it changes, and the dot kept while
+/// the playback is at rest.
+#[derive(Default)]
+struct PlotState<K> {
+    head: Playhead,
+    plot: Drawn<K>,
+    /// Kept for the plot it sits on and the playhead's place.
+    dot: Drawn<(K, u32)>,
+    /// The Bézier handle held (1 = P1, 2 = P2).
+    dragging: Option<u8>,
+}
+
+impl<K: PartialEq + Clone> PlotState<K> {
+    /// The dot's frames, asked for while the playback runs.
+    fn step(&mut self, run: Run, event: &Event) -> Option<Action<Msg>> {
+        self.head.update(run, event).then(Action::request_redraw)
+    }
+
+    /// The plot (kept) and the dot at the playhead (kept at rest).
+    fn layers(
+        &self,
+        renderer: &cosmic::Renderer,
+        size: Size,
+        run: Run,
+        key: K,
+        plot: impl FnOnce(&mut Frame<cosmic::Renderer>),
+        dot: impl FnOnce(&mut Frame<cosmic::Renderer>, f32),
+    ) -> Vec<Geometry<cosmic::Renderer>> {
+        let t = self.head.t(run);
+        let plot = self.plot.draw(renderer, size, key.clone(), plot);
+        // The dot sits on the curve: a new curve (a Bézier handle dragged, the
+        // spring's bounce or settle changed) moves it even at rest.
+        let dot = self.dot.draw(renderer, size, (key, t.to_bits()), |frame| dot(frame, t));
+        vec![plot, dot]
+    }
+}
+
 impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for BezierPlotCanvas {
-    type State = Option<u8>; // Some(1) = P1, Some(2) = P2
+    type State = PlotState<([f32; 4], Color, bool, Option<u8>)>;
 
     fn update(
         &self,
-        dragging: &mut Self::State,
+        state: &mut Self::State,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -2114,14 +2185,14 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for BezierPlotCanvas 
                     let d2 = local.distance(p2);
                     if d1 < 22.0 || d2 < 22.0 {
                         let handle = if d1 <= d2 { 1 } else { 2 };
-                        *dragging = Some(handle);
+                        state.dragging = Some(handle);
                         let (bx, by) = px_to_graph(pos, bounds);
                         return Some(Action::publish(Msg::BezierDrag(handle, bx, by)).and_capture());
                     }
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if let Some(handle) = *dragging
+                if let Some(handle) = state.dragging
                     && let Some(pos) = cursor.position()
                 {
                     let (bx, by) = px_to_graph(pos, bounds);
@@ -2129,84 +2200,85 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for BezierPlotCanvas 
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if dragging.take().is_some() {
+                if state.dragging.take().is_some() {
                     return Some(Action::publish(Msg::BezierDragEnd).and_capture());
                 }
             }
             _ => {}
         }
-        None
+        state.step(self.run, event)
     }
 
     fn draw(
         &self,
-        dragging: &Self::State,
+        state: &Self::State,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let size = bounds.size();
-        draw_unit_grid(&mut frame, size, self.dark);
+        let dragging = state.dragging;
+        let key = (self.pts, self.accent, self.dark, dragging);
+        let plot = |frame: &mut Frame<cosmic::Renderer>| {
+            let size = bounds.size();
+            draw_unit_grid(frame, size, self.dark);
 
-        let p0 = graph_to_px(0.0, 0.0, size);
-        let p3 = graph_to_px(1.0, 1.0, size);
-        let p1 = graph_to_px(self.pts[0], self.pts[1], size);
-        let p2 = graph_to_px(self.pts[2], self.pts[3], size);
+            let p0 = graph_to_px(0.0, 0.0, size);
+            let p3 = graph_to_px(1.0, 1.0, size);
+            let p1 = graph_to_px(self.pts[0], self.pts[1], size);
+            let p2 = graph_to_px(self.pts[2], self.pts[3], size);
 
-        // Handle tangent arms
-        let arm_c = if self.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.30)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.26)
-        };
-        let arm_stroke = Stroke::default().with_color(arm_c).with_width(1.3);
-        frame.stroke(&Path::line(p0, p1), arm_stroke);
-        frame.stroke(&Path::line(p3, p2), arm_stroke);
+            // Handle tangent arms
+            let arm_c = if self.dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.30)
+            } else {
+                Color::from_rgba(0.059, 0.090, 0.165, 0.26)
+            };
+            let arm_stroke = Stroke::default().with_color(arm_c).with_width(1.3);
+            frame.stroke(&Path::line(p0, p1), arm_stroke);
+            frame.stroke(&Path::line(p3, p2), arm_stroke);
 
-        // Cubic Bézier curve in look.accent
-        let curve = Path::new(|b| {
-            b.move_to(p0);
-            b.bezier_curve_to(p1, p2, p3);
-        });
-        frame.stroke(
-            &curve,
-            Stroke::default()
-                .with_color(self.accent)
-                .with_width(2.6)
-                .with_line_cap(LineCap::Round),
-        );
-
-        // Animated orange dot synced to stage playback
-        let t = self.dot_t.clamp(0.0, 1.0);
-        let yv = cubic_bezier(self.pts, t);
-        draw_progress_dot(&mut frame, graph_to_px(t, yv, size));
-
-        // Draggable P1 (blue) & P2 (violet) handles
-        let handles = [
-            (1_u8, p1, Color::from_rgb8(0x2F, 0x7C, 0xF6)),
-            (2_u8, p2, Color::from_rgb8(0x7C, 0x3A, 0xED)),
-        ];
-        for (id, pt, col) in handles {
-            let r = if *dragging == Some(id) { 7.0 } else { 5.8 };
-            frame.fill(&Path::circle(pt, r), col);
+            // Cubic Bézier curve in look.accent
+            let curve = Path::new(|b| {
+                b.move_to(p0);
+                b.bezier_curve_to(p1, p2, p3);
+            });
             frame.stroke(
-                &Path::circle(pt, r),
-                Stroke::default().with_color(Color::WHITE).with_width(1.8),
+                &curve,
+                Stroke::default()
+                    .with_color(self.accent)
+                    .with_width(2.6)
+                    .with_line_cap(LineCap::Round),
             );
-        }
 
-        vec![frame.into_geometry()]
+            // Draggable P1 (blue) & P2 (violet) handles
+            let handles = [
+                (1_u8, p1, Color::from_rgb8(0x2F, 0x7C, 0xF6)),
+                (2_u8, p2, Color::from_rgb8(0x7C, 0x3A, 0xED)),
+            ];
+            for (id, pt, col) in handles {
+                let r = if dragging == Some(id) { 7.0 } else { 5.8 };
+                frame.fill(&Path::circle(pt, r), col);
+                frame.stroke(
+                    &Path::circle(pt, r),
+                    Stroke::default().with_color(Color::WHITE).with_width(1.8),
+                );
+            }
+        };
+        let dot = |frame: &mut Frame<cosmic::Renderer>, t: f32| {
+            let size = bounds.size();
+            draw_progress_dot(frame, graph_to_px(t, cubic_bezier(self.pts, t), size));
+        };
+        state.layers(renderer, bounds.size(), self.run, key, plot, dot)
     }
 
     fn mouse_interaction(
         &self,
-        dragging: &Self::State,
+        state: &Self::State,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if dragging.is_some() {
+        if state.dragging.is_some() {
             return mouse::Interaction::Grabbing;
         }
         if let Some(pos) = cursor.position_over(bounds) {
@@ -2230,54 +2302,59 @@ struct SpringPlotCanvas {
     settle_ms: f32,
     k: u32,
     c: u32,
-    dot_t: f32,
+    /// The stage's playback: the dot runs along the response with it.
+    run: Run,
     accent: Color,
     dark: bool,
 }
 
 impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SpringPlotCanvas {
-    type State = ();
+    type State = PlotState<(f32, u32, u32, Color, bool)>;
+
+    fn update(&self, state: &mut Self::State, event: &Event, _bounds: Rectangle, _cursor: mouse::Cursor) -> Option<Action<Msg>> {
+        state.step(self.run, event)
+    }
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
         let size = bounds.size();
-        draw_unit_grid(&mut frame, size, self.dark);
-
         let total_sec = ((self.settle_ms / 1000.0) * 1.45).max(0.25);
-        let samples = 100_usize;
-        let path = Path::new(|b| {
-            for i in 0..=samples {
-                let u = i as f32 / samples as f32;
-                let v = eval_spring(u * total_sec, self.k, self.c).clamp(-0.25, 1.35);
-                let pt = graph_to_px(u, v, size);
-                if i == 0 {
-                    b.move_to(pt);
-                } else {
-                    b.line_to(pt);
+        let key = (self.settle_ms, self.k, self.c, self.accent, self.dark);
+        let plot = |frame: &mut Frame<cosmic::Renderer>| {
+            draw_unit_grid(frame, size, self.dark);
+            let samples = 100_usize;
+            let path = Path::new(|b| {
+                for i in 0..=samples {
+                    let u = i as f32 / samples as f32;
+                    let v = eval_spring(u * total_sec, self.k, self.c).clamp(-0.25, 1.35);
+                    let pt = graph_to_px(u, v, size);
+                    if i == 0 {
+                        b.move_to(pt);
+                    } else {
+                        b.line_to(pt);
+                    }
                 }
-            }
-        });
-        frame.stroke(
-            &path,
-            Stroke::default()
-                .with_color(self.accent)
-                .with_width(2.4)
-                .with_line_cap(LineCap::Round)
-                .with_line_join(LineJoin::Round),
-        );
-
-        let t = self.dot_t.clamp(0.0, 1.0);
-        let v = eval_spring(t * total_sec, self.k, self.c).clamp(-0.25, 1.35);
-        draw_progress_dot(&mut frame, graph_to_px(t, v, size));
-
-        vec![frame.into_geometry()]
+            });
+            frame.stroke(
+                &path,
+                Stroke::default()
+                    .with_color(self.accent)
+                    .with_width(2.4)
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round),
+            );
+        };
+        let dot = |frame: &mut Frame<cosmic::Renderer>, t: f32| {
+            let v = eval_spring(t * total_sec, self.k, self.c).clamp(-0.25, 1.35);
+            draw_progress_dot(frame, graph_to_px(t, v, size));
+        };
+        state.layers(renderer, size, self.run, key, plot, dot)
     }
 }
 
@@ -2294,17 +2371,23 @@ struct GeniePlotCanvas {
 }
 
 impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for GeniePlotCanvas {
-    type State = ();
+    type State = Drawn<(MinimizeStyle, f32, u32, Color, bool)>;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
+        let key = (self.style, self.curve, self.grid, self.accent, self.dark);
+        vec![state.draw(renderer, bounds.size(), key, |frame| self.paint(frame, bounds))]
+    }
+}
+
+impl GeniePlotCanvas {
+    fn paint(&self, frame: &mut Frame<cosmic::Renderer>, bounds: Rectangle) {
         let w = bounds.width;
         let h = bounds.height;
         let top = 16.0_f32;
@@ -2535,6 +2618,35 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for GeniePlotCanvas {
             }
         }
 
-        vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use cosmic::iced::core::renderer::Headless;
+
+    use super::*;
+
+    /// Before, the dot was kept by the playhead's place alone: at rest
+    /// (`t = 1`) a new curve redrew the plot and left the dot where the old
+    /// curve ended (off the new one) until the next play.
+    #[test]
+    fn the_dot_is_drawn_again_when_the_curve_changes_at_rest() {
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+        let state: PlotState<(f32, u32, u32)> = PlotState::default();
+        let size = cosmic::iced::Size::new(176.0, 176.0);
+        let built = Cell::new(0);
+        let draw = |key: (f32, u32, u32)| {
+            let _ = state.layers(&renderer, size, Run::REST, key, |_| {}, |_, _| built.set(built.get() + 1));
+        };
+        draw((300.0, 170, 26));
+        assert_eq!(built.get(), 1);
+        draw((300.0, 170, 26));
+        assert_eq!(built.get(), 1, "the same curve at rest: kept");
+        draw((300.0, 220, 26));
+        assert_eq!(built.get(), 2, "a new bounce: the dot moves onto the new curve");
     }
 }
