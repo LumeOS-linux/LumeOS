@@ -120,15 +120,37 @@ if [[ -z "$COMP_BIN" ]]; then
     exit 1
 fi
 
-INNER="${XDG_RUNTIME_DIR:-/tmp}/lume-session-comp-inner.sh"
-cat > "$INNER" <<'EOF'
+# Require a private, user-owned XDG_RUNTIME_DIR rather than falling back to a
+# predictable path in world-writable /tmp.
+if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "$XDG_RUNTIME_DIR" || -L "$XDG_RUNTIME_DIR" || ! -O "$XDG_RUNTIME_DIR" || ! -w "$XDG_RUNTIME_DIR" || -k "$XDG_RUNTIME_DIR" ]]; then
+    echo "lume-session-comp: XDG_RUNTIME_DIR must be a private writable directory owned by the current user" >&2
+    exit 1
+fi
+
+INNER="$XDG_RUNTIME_DIR/lume-session-comp-inner.sh"
+_inner_tmp="$XDG_RUNTIME_DIR/.lume-session-comp-inner.sh.$$"
+rm -f "$_inner_tmp"
+_old_umask=$(umask)
+umask 077
+cat > "$_inner_tmp" <<'EOF'
 #!/usr/bin/env bash
 export PATH="$HOME/.local/bin:$PATH"
 unset HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE
 _BOOT_COLOR_SCHEME="${_LUME_BOOT_COLOR_SCHEME:-}"
 unset _LUME_BOOT_COLOR_SCHEME
-LOGDIR="${XDG_RUNTIME_DIR:-/tmp}/lume-session"
-mkdir -p "$LOGDIR"
+if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "$XDG_RUNTIME_DIR" || -L "$XDG_RUNTIME_DIR" || ! -O "$XDG_RUNTIME_DIR" || ! -w "$XDG_RUNTIME_DIR" || -k "$XDG_RUNTIME_DIR" ]]; then
+    echo "lume-session-comp-inner: XDG_RUNTIME_DIR must be a private writable directory owned by the current user" >&2
+    exit 1
+fi
+LOGDIR="$XDG_RUNTIME_DIR/lume-session"
+if [[ ! -e "$LOGDIR" && ! -L "$LOGDIR" ]]; then
+    mkdir -m 0700 "$LOGDIR"
+fi
+if [[ ! -d "$LOGDIR" || -L "$LOGDIR" || ! -O "$LOGDIR" || ! -w "$LOGDIR" ]]; then
+    echo "lume-session-comp-inner: refusing unsafe log directory: $LOGDIR" >&2
+    exit 1
+fi
+chmod 0700 "$LOGDIR"
 
 SETPRIV="$(command -v setpriv 2>/dev/null || true)"
 if [[ -z "$SETPRIV" && -x /usr/bin/setpriv ]]; then
@@ -456,11 +478,16 @@ if _launcherd_bin="$(command -v lume-launcherd 2>/dev/null)" && [[ -n "$_launche
     # inline `bash -c` to `systemd-run --user --scope`, because systemd expands
     # `${...}` tokens in scope command arguments before bash ever sees them.
     _LAUNCHERD_HELPER="$LOGDIR/launcherd-exec.sh"
-    cat > "$_LAUNCHERD_HELPER" <<'LAUNCHERD_EOF'
+    _launcher_tmp="$LOGDIR/.launcherd-exec.sh.$$"
+    rm -f "$_launcher_tmp"
+    _old_umask=$(umask)
+    umask 077
+    cat > "$_launcher_tmp" <<'LAUNCHERD_EOF'
 #!/usr/bin/env bash
 session_pid=$1
 new_bin=$2
-want_xrd="${XDG_RUNTIME_DIR:-/tmp}"
+want_xrd="${XDG_RUNTIME_DIR:-}"
+[[ -n "$want_xrd" ]] || exit 1
 [[ "$want_xrd" != "/" ]] && want_xrd="${want_xrd%/}"
 
 is_stale_launcherd() {
@@ -490,7 +517,7 @@ is_stale_launcherd() {
     } 2>/dev/null; then
         return 1
     fi
-    xrd="${xrd:-/tmp}"
+    [[ -n "$xrd" ]] || return 1
     [[ "$xrd" != "/" ]] && xrd="${xrd%/}"
     [[ "$xrd" == "$want_xrd" ]]
 }
@@ -523,7 +550,9 @@ fi
 
 exec "$new_bin" serve
 LAUNCHERD_EOF
-    chmod 700 "$_LAUNCHERD_HELPER"
+    umask "$_old_umask"
+    chmod 700 "$_launcher_tmp"
+    mv -f "$_launcher_tmp" "$_LAUNCHERD_HELPER"
     _spawn_ui "$LOGDIR/launcherd.log" lume-launcherd "${BASH:-bash}" "$_LAUNCHERD_HELPER" "$$" "$_launcherd_bin"
 fi
 if command -v lume-launcher-ui >/dev/null 2>&1; then
@@ -562,6 +591,8 @@ _watch_ui_slice_fallbacks
 # Keep session child alive while compositor runs
 wait
 EOF
-chmod 700 "$INNER"
+umask "$_old_umask"
+chmod 700 "$_inner_tmp"
+mv -f "$_inner_tmp" "$INNER"
 
 exec "$COMP_BIN" "$INNER"
