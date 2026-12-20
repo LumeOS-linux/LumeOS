@@ -26,3 +26,7 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+# Copy-time digest of the vfat source-cleanup tests (same version as cosmic-files).
+sha2 = "0.11"

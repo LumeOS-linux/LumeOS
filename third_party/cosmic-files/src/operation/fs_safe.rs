@@ -94,9 +94,11 @@ impl EntryId {
 pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 pub const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
 
-/// FAT (`vfat`/`msdos`) stores mtime at 2-second granularity; any source file
-/// whose mtime falls within `[copied_at_sec - 2, +inf)` could have been
-/// replaced with the same size and mtime after our copy finished.
+/// FAT (`vfat`/`msdos`) stores mtime at 2-second granularity, and Linux keeps
+/// `ctime` identical to that truncated mtime (measured on kernel 7.3.9: an
+/// in-place rewrite in the same window keeps ino, mtime AND ctime). Any source
+/// file whose mtime falls within `[read_started_sec - 2, +inf)` could therefore
+/// have been edited after we started reading it without any metadata change.
 pub const VFAT_MTIME_WINDOW_SECS: i64 = 2;
 
 pub const fn is_unstable_inode_magic(fs_magic: u64) -> bool {
@@ -111,9 +113,10 @@ pub struct SourceCheck {
     /// SHA-256 digest of the bytes read from `from`, populated ONLY when moving
     /// from a `vfat` filesystem (zero cost on all other mounts and on Copy).
     pub content_sha256: Option<[u8; 32]>,
-    /// Wall-clock Unix seconds when reading `from` finished, used to detect
-    /// `vfat`'s 2-second mtime quantization window.
-    pub copied_at_sec: Option<i64>,
+    /// Wall-clock Unix seconds (rounded down) right before reading `from`
+    /// started, used to detect `vfat`'s 2-second mtime quantization window:
+    /// any edit made after this instant has `mtime >= read_started_sec - 2`.
+    pub read_started_sec: Option<i64>,
 }
 
 impl SourceCheck {
@@ -121,7 +124,7 @@ impl SourceCheck {
         Self {
             id,
             content_sha256: None,
-            copied_at_sec: None,
+            read_started_sec: None,
         }
     }
 }
@@ -170,13 +173,15 @@ pub fn is_own_backup_name(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Checks whether a source entry being cleaned up after a cross-device move
-/// still matches `expected`:
+/// still matches `expected` by metadata:
 /// - when the inode is UNCHANGED (`same_dev_ino`), always require strict
-///   `same_exact_content` (including `ctime` when recorded) so an in-place
-///   edit within FAT's 2-second mtime window is never deleted;
+///   `same_exact_content` (including `ctime` when recorded);
 /// - ONLY when the inode CHANGED on an unstable-inode filesystem (`vfat`/`exfat`)
-///   allow matching `(dev, file_type, size, mtime)` (with `vfat` additionally
-///   verifying the copy-time SHA-256 inside the 2-second window).
+///   allow matching `(dev, file_type, size, mtime)`.
+///
+/// On `vfat` metadata alone cannot see a same-size edit inside the 2-second
+/// window (not even with the same inode, since `ctime == mtime` there):
+/// callers must also apply `vfat_needs_content_check`.
 pub const fn entry_matches_source(
     actual: EntryId,
     expected: EntryId,
@@ -188,23 +193,24 @@ pub const fn entry_matches_source(
     unstable_inode_fs && actual.same_metadata_signature(expected)
 }
 
-/// Returns `true` when an inode-changed `vfat` regular source file falls inside
-/// (or after) the 2-second FAT mtime quantization window relative to the end of
-/// the copy and therefore must match the copy-time SHA-256 before unlinking.
+/// Returns `true` when a `vfat` regular source file (same inode or not) has an
+/// mtime inside (or after) the 2-second FAT window that began when reading it
+/// started, and therefore must match the copy-time SHA-256 before unlinking.
+/// Files saved earlier than that cannot hide a later edit behind an unchanged
+/// mtime and skip the read-back.
 pub const fn vfat_needs_content_check(
     actual: EntryId,
-    expected: EntryId,
-    copied_at_sec: Option<i64>,
+    read_started_sec: Option<i64>,
     is_vfat: bool,
 ) -> bool {
-    if !is_vfat || actual.same_dev_ino(expected) {
+    if !is_vfat {
         return false;
     }
     #[cfg(unix)]
     if actual.file_type != libc::S_IFREG {
         return false;
     }
-    match copied_at_sec {
+    match read_started_sec {
         Some(t) => actual.mtime_sec >= t.saturating_sub(VFAT_MTIME_WINDOW_SECS),
         None => true,
     }
@@ -612,9 +618,11 @@ pub fn unlink_if_entry_id(remove: &Path, expected: EntryId) -> bool {
 /// matches `expected`:
 /// - when the inode is unchanged, strictly by `same_exact_content` (including `ctime`);
 /// - when the inode changed on `vfat`/`exfat` (`fstatfs` or `assume_unstable_inodes`),
-///   by matching `(dev, file_type, size, mtime)`, and on `vfat` whenever `mtime`
-///   falls within 2 s before the copy finished (or after it), also verifying the
-///   content against the SHA-256 digest computed during the copy.
+///   by matching `(dev, file_type, size, mtime)`;
+/// - on `vfat`, with the same inode or not, whenever `mtime` falls within 2 s
+///   before reading started (or after it), also by verifying the content against
+///   the SHA-256 digest computed during the copy (missing digest or unreadable
+///   file: kept).
 pub fn unlink_source_if_matches(
     remove: &Path,
     expected: SourceCheck,
@@ -639,7 +647,7 @@ pub fn unlink_source_if_matches(
         if !entry_matches_source(st.id, expected.id, unstable) {
             return false;
         }
-        if vfat_needs_content_check(st.id, expected.id, expected.copied_at_sec, is_vfat) {
+        if vfat_needs_content_check(st.id, expected.read_started_sec, is_vfat) {
             let Some(expected_hash) = expected.content_sha256 else {
                 return false;
             };

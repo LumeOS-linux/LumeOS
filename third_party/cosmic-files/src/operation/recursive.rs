@@ -2052,6 +2052,13 @@ impl Op {
         };
 
         let from_pre = file_entry_id(&from_file);
+        // Taken BEFORE the first read so any later same-size edit on `vfat`
+        // (where it changes neither ino, mtime nor ctime) falls inside
+        // `fs_safe::vfat_needs_content_check`'s window.
+        let read_started_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok());
 
         let mut to_file = match to_file_open_result {
             Ok(file) => file,
@@ -2637,10 +2644,6 @@ impl Op {
         // before cleanup are detected; multi-link files clear `ctime` because
         // unlinking a sibling hard link in the same batch legitimately updates `ctime`.
         let from_post = file_entry_id(&from_file);
-        let copied_at_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|d| d.as_secs() as i64);
         let content_sha256: Option<[u8; 32]> = source_hasher.map(|h| h.finalize().into());
         let verified_src = match (from_pre, from_post) {
             (Some((pre_id, _)), Some((post_id, nlink))) if pre_id.same_exact_content(post_id) => {
@@ -2652,7 +2655,7 @@ impl Op {
                 Some(fs_safe::SourceCheck {
                     id,
                     content_sha256,
-                    copied_at_sec,
+                    read_started_sec,
                 })
             }
             _ => None,

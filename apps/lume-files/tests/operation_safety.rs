@@ -4260,8 +4260,8 @@ fn vfat_move_preserves_same_size_2s_window_edits_same_and_swapped_inode() {
     use std::sync::atomic::AtomicBool;
 
     // 0. Pure predicate checks: same inode with different ctime MUST fail even
-    //    when unstable_inode_fs = true; 2 s window applies ONLY on vfat when
-    //    the inode changed.
+    //    when unstable_inode_fs = true; the 2 s content check applies ONLY on
+    //    vfat, with or without an inode change.
     let base = fs_safe::EntryId {
         dev: 1,
         ino: 42,
@@ -4286,11 +4286,61 @@ fn vfat_move_preserves_same_size_2s_window_edits_same_and_swapped_inode() {
     };
     assert!(fs_safe::entry_matches_source(swapped_ino, base, true));
     assert!(!fs_safe::entry_matches_source(swapped_ino, base, false));
-    assert!(fs_safe::vfat_needs_content_check(swapped_ino, base, Some(1_700_000_002), true));
-    assert!(fs_safe::vfat_needs_content_check(swapped_ino, base, Some(1_699_999_990), true));
-    assert!(!fs_safe::vfat_needs_content_check(swapped_ino, base, Some(1_700_000_003), true));
-    assert!(!fs_safe::vfat_needs_content_check(swapped_ino, base, Some(1_700_000_000), false));
-    assert!(!fs_safe::vfat_needs_content_check(base, base, Some(1_700_000_000), true));
+    // The window is anchored at the instant reading started: any later edit
+    // has mtime >= read_started - 2 s. It applies with the SAME inode too,
+    // because on Linux vfat `ctime` is the truncated mtime (kernel 7.3.9: an
+    // in-place rewrite inside the window keeps ino, mtime and ctime).
+    assert!(fs_safe::vfat_needs_content_check(swapped_ino, Some(1_700_000_002), true));
+    assert!(fs_safe::vfat_needs_content_check(swapped_ino, Some(1_699_999_990), true));
+    assert!(!fs_safe::vfat_needs_content_check(swapped_ino, Some(1_700_000_003), true));
+    assert!(!fs_safe::vfat_needs_content_check(swapped_ino, Some(1_700_000_000), false));
+    assert!(fs_safe::vfat_needs_content_check(base, Some(1_700_000_000), true));
+    assert!(fs_safe::vfat_needs_content_check(base, Some(1_700_000_002), true));
+    assert!(!fs_safe::vfat_needs_content_check(base, Some(1_700_000_003), true));
+    assert!(fs_safe::vfat_needs_content_check(base, None, true));
+
+    // 0b. Real-vfat metadata, simulated: same inode, same size, mtime AND
+    //     ctime unchanged after an in-place edit inside the window. Metadata
+    //     alone matches, so only the copy-time digest can keep the edit.
+    {
+        use sha2::Digest as _;
+        let dir = TempDir::new("vfat-same-ino-ctime");
+        let f = dir.path().join("photo.jpg");
+        fs::write(&f, b"ORIGINAL-BYTES-16").unwrap();
+        let orig_digest: [u8; 32] = sha2::Sha256::digest(b"ORIGINAL-BYTES-16").into();
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mtime = fs::metadata(&f).unwrap().modified().unwrap();
+        {
+            use std::io::{Seek, Write};
+            let mut h = fs::OpenOptions::new().write(true).open(&f).unwrap();
+            h.seek(std::io::SeekFrom::Start(0)).unwrap();
+            h.write_all(b"EDITED!!-BYTES-16").unwrap();
+            h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+        }
+        // What vfat reports after the edit is what it reported before it.
+        let seen = fs_safe::entry_id(&f).unwrap();
+        let check = fs_safe::SourceCheck {
+            id: seen,
+            content_sha256: Some(orig_digest),
+            read_started_sec: Some(started),
+        };
+        assert!(fs_safe::entry_matches_source(seen, seen, true));
+        assert!(
+            !fs_safe::unlink_source_if_matches(&f, check, true),
+            "same-inode, same-ctime vfat edit inside the window must be kept"
+        );
+        assert_eq!(fs::read(&f).unwrap(), b"EDITED!!-BYTES-16");
+        // Digest of what is on disk now: unchanged since the copy, removed.
+        let check_now = fs_safe::SourceCheck {
+            content_sha256: Some(sha2::Sha256::digest(b"EDITED!!-BYTES-16").into()),
+            ..check
+        };
+        assert!(fs_safe::unlink_source_if_matches(&f, check_now, true));
+        assert!(!f.exists());
+    }
 
     let (src_dev, dst_dev) = two_device_tempdirs("vfat-2s-edit");
 
