@@ -552,12 +552,12 @@ mod tests {
 
         let mut db = fontdb::Database::new();
         load(&mut db, make_test_ttf("SF Mono", 400, true, &[0x0020, 0x0041, 0x2026, 0x2500]));
-        load(&mut db, make_test_ttf("DejaVu Sans", 400, false, &[0x0020, 0x0041, 0x2726, 0x28FF]));
+        load(&mut db, make_test_ttf("DejaVu Sans", 400, false, &[0x0020, 0x0041, 0x2726, 0x28FF, 0x1F600]));
         load(&mut db, make_test_ttf("DejaVu Sans Mono", 400, true, &[0x0020, 0x0041, 0x2726]));
         load(&mut db, make_test_ttf("Noto Sans CJK SC", 400, false, &[0x0020, 0x4E2D]));
         load(&mut db, make_test_ttf("Adwaita Mono", 400, true, &[0x0020, 0x28FF, 0xE0B0]));
         load(&mut db, make_test_ttf("FantasqueSansM Nerd Font", 400, true, &[0x0020, 0xF0001]));
-        load(&mut db, make_test_ttf("Noto Color Emoji", 400, false, &[0x0020, 0x1F680]));
+        load(&mut db, make_test_ttf("Noto Color Emoji", 400, false, &[0x0020, 0x1F600, 0x1F680]));
         for i in 0..20 {
             load(&mut db, make_test_ttf(&format!("Decoy Mono {i}"), 400, true, &[0x0020, 0x0041]));
         }
@@ -591,19 +591,12 @@ mod tests {
         assert_eq!(fam(&fs, g_cjk[0].0), "Noto Sans CJK SC");
         assert_eq!(fs.loaded_font_count(), 2);
 
-        // Symbol resolves via monospace common_fallback before proportional DejaVu Sans.
+        // Symbol resolves via monospace fallback before proportional DejaVu Sans.
         let g_sym = shape(&mut fs, "\u{2726}", &mono);
         assert_eq!(g_sym.len(), 1);
         assert_ne!(g_sym[0].1, 0);
         assert_eq!(fam(&fs, g_sym[0].0), "DejaVu Sans Mono");
         assert_eq!(fs.loaded_font_count(), 3);
-
-        // Emoji resolves via Noto Color Emoji without scanning decoys.
-        let g_emo = shape(&mut fs, "\u{1F680}", &mono);
-        assert_eq!(g_emo.len(), 1);
-        assert_ne!(g_emo[0].1, 0);
-        assert_eq!(fam(&fs, g_emo[0].0), "Noto Color Emoji");
-        assert!(fs.loaded_font_count() <= 5, "opened {}", fs.loaded_font_count());
 
         // Braille stays monospace (Adwaita Mono beats proportional DejaVu Sans) and stops lazily.
         let g_br = shape(&mut fs, "\u{28FF}", &mono);
@@ -622,11 +615,20 @@ mod tests {
         assert_ne!(g_nf[0].1, 0);
         assert_eq!(fam(&fs, g_nf[0].0), "FantasqueSansM Nerd Font");
 
-        // All 20 decoy monospace fonts remain unopened.
+        // All 20 decoy monospace fonts remain unopened across ASCII, box, CJK, symbol,
+        // Braille, Powerline and Nerd Font lookups.
         assert!(
-            fs.loaded_font_count() <= 7,
+            fs.loaded_font_count() <= 5,
             "lazy monospace fallback must not open decoy fonts, opened {}",
             fs.loaded_font_count()
         );
+
+        // Emoji resolves via color emoji face before proportional DejaVu Sans (even for U+1F600).
+        let g_emo = shape(&mut fs, "\u{1F600}\u{1F680}", &mono);
+        assert_eq!(g_emo.len(), 2);
+        assert_ne!(g_emo[0].1, 0);
+        assert_ne!(g_emo[1].1, 0);
+        assert_eq!(fam(&fs, g_emo[0].0), "Noto Color Emoji");
+        assert_eq!(fam(&fs, g_emo[1].0), "Noto Color Emoji");
     }
 }
