@@ -73,6 +73,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.lume.connect.LumeApp
+import com.lume.connect.connection.TokenProvider
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -254,17 +255,30 @@ class SidecarActivity : ComponentActivity() {
         val (defaultW, defaultH) = computeStreamResolution(maxLongEdge = 1920)
         val defaultFps = 60
 
-        val ips = intent.getStringArrayListExtra(EXTRA_HOST_IPS)
-            ?.filter { it.isNotBlank() }
-            ?: buildList {
-                add("127.0.0.1")
-                extractHostFromUrl(cfg.tailscaleWsUrl)?.let { add(it) }
-            }
+        // The paired token only goes to the hosts this app knows (USB adb reverse and the
+        // paired desktop). The activity is exported: an intent naming other hosts without
+        // bringing its own token would otherwise carry the stored token to them (F25e).
+        val known = buildList {
+            add("127.0.0.1")
+            extractHostFromUrl(cfg.tailscaleWsUrl)?.let { add(it) }
+        }
+        val givenToken = intent.getStringExtra(EXTRA_TOKEN).orEmpty().trim()
+        val asked = intent.getStringArrayListExtra(EXTRA_HOST_IPS)?.filter { it.isNotBlank() }
+        val ips = when {
+            asked.isNullOrEmpty() -> known
+            givenToken.isNotEmpty() -> asked
+            else -> asked.filter { it in known }.ifEmpty { known }
+        }
+        // Opened from its icon, the .sidecar test build has no settings of its own: it takes
+        // the main app's token from TokenProvider (same signing key only), never from `am`.
+        val token = givenToken
+            .ifEmpty { cfg.token.trim() }
+            .ifEmpty { TokenProvider.fromMainApp(this) }
 
         return SidecarConnectParams(
             hostIps = ips,
             port = intent.getIntExtra(EXTRA_PORT, SidecarProtocol.DEFAULT_PORT),
-            token = intent.getStringExtra(EXTRA_TOKEN).orEmpty().ifBlank { cfg.token },
+            token = token,
             deviceId = cfg.deviceId,
             deviceName = cfg.deviceName,
             width = intent.getIntExtra(EXTRA_WIDTH, defaultW),
