@@ -136,6 +136,7 @@ pub fn tahoe_cell(count: usize, i: usize) -> Point {
 /// What the preview gives the card: the sample pictures and icons, one
 /// drawing layer, the ring's slide, and the page's events.
 struct PreviewHost<'p> {
+    look: &'p Palette,
     entries: &'p [Entry],
     icons: &'p [Option<AppIcon>],
     slide: Option<(Point, Run)>,
@@ -147,7 +148,7 @@ impl<'a> Host<'a, Event> for PreviewHost<'_> {
         match self.icons.get(self.entries[i].sample).cloned().flatten() {
             Some(AppIcon::Svg(h)) => widget::svg(h).width(size).height(size).opacity(opacity).into(),
             Some(AppIcon::Raster(h)) => image(h).width(size).height(size).opacity(opacity).into(),
-            None => lume_switcher::fallback_icon(size, opacity),
+            None => lume_switcher::fallback_icon(self.look, size, opacity),
         }
     }
 
@@ -258,7 +259,7 @@ pub fn stage<'a>(p: Preview<'_>, height: f32) -> Element<'a, Event> {
             SwitcherSlot::SuperTab => "Super",
         },
     };
-    let host = PreviewHost { entries: p.entries, icons: p.icons, slide: p.slide, curve };
+    let host = PreviewHost { look, entries: p.entries, icons: p.icons, slide: p.slide, curve };
     let framed = lume_switcher::frame(card.size().0, look, lume_switcher::view(&card, &host));
     let hud = container(demo::miniature(demo::moving(framed, entrance, move |t| entrance_pose(anim_style, curve, t))))
         .width(Length::Fill)

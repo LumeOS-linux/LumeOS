@@ -130,9 +130,16 @@ pub fn icon<'a, M: 'a>(name: &str, size: f32, color: Color) -> Element<'a, M> {
         .into()
 }
 
-/// What stands for an app with no icon.
-pub fn fallback_icon<'a, M: 'a>(size: f32, opacity: f32) -> Element<'a, M> {
-    icon("desktop_windows", (size * 0.72).max(14.0), Color::from_rgba(1.0, 1.0, 1.0, 0.45 * opacity))
+/// What stands for an app with no icon: in the theme's secondary text color
+/// (a fixed white faded to nothing on the light card).
+pub fn fallback_icon<'a, M: 'a>(look: &Palette, size: f32, opacity: f32) -> Element<'a, M> {
+    icon("desktop_windows", (size * 0.72).max(14.0), fallback_color(look, opacity))
+}
+
+/// The color of [`fallback_icon`].
+pub fn fallback_color(look: &Palette, opacity: f32) -> Color {
+    let c = look.fg_subtle;
+    Color { a: c.a * opacity, ..c }
 }
 
 /// The card's frame: its glass, rim and shadow, clipping what is inside.
@@ -999,4 +1006,35 @@ fn hint_lbl<'a, M: 'a>(look: &Palette, label: &'static str) -> Element<'a, M> {
 
 fn hint_dot<'a, M: 'a>(look: &Palette) -> Element<'a, M> {
     text("·").size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: Color) -> f32 {
+        let f = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    }
+
+    fn contrast(ink: Color, base: Color) -> f32 {
+        let seen = palette::over(base, Color { a: 1.0, ..ink }, ink.a);
+        let (a, b) = (luminance(seen), luminance(base));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Before: a fixed white at 0.45, 1.05:1 on the light card (it was not
+    /// there). Now the theme's secondary text color, seen on both cards.
+    #[test]
+    fn the_stand_in_icon_is_seen_on_light_and_dark_cards() {
+        let accent = Color::from_rgb8(0x3B, 0x82, 0xF6);
+        for dark in [false, true] {
+            let look = Palette::new(dark, accent, 1.0);
+            let base = Color { a: 1.0, ..look.card.bg };
+            let c = contrast(fallback_color(&look, 1.0), base);
+            assert!(c >= 3.0, "dark {dark}: {c}");
+        }
+        let light = Palette::new(false, accent, 1.0);
+        assert!(contrast(Color::from_rgba(1.0, 1.0, 1.0, 0.45), Color { a: 1.0, ..light.card.bg }) < 1.5);
+    }
 }
