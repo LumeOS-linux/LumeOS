@@ -777,6 +777,13 @@ async fn poll_opt<T>(slot: &mut Option<BoxFut<T>>) -> T {
     }
 }
 
+fn next_status_delay(enabled: bool, watching: bool, misses: u32) -> Option<Duration> {
+    if !enabled {
+        return None;
+    }
+    Some(if watching { Duration::from_secs(30) } else { idle_cadence(misses) })
+}
+
 async fn sleep_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -793,7 +800,7 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
     let mut misses = 0u32;
     let mut pending_set: Option<(Switch, bool)> = None;
     let mut status_task: Option<BoxFut<Option<String>>> = None;
-    let mut status_next: Option<Instant> = Some(Instant::now());
+    let mut status_next: Option<Instant> = cfg.enabled().then(Instant::now);
 
     let mut bt_list_task: Option<BoxFut<(u64, String)>> = None;
     let mut bt_list_gen: u64 = 0;
@@ -943,17 +950,20 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                                 start_bt_list(&cfg, &mut bt_list_task, &mut bt_list_gen, bt_move_task.is_some());
                                 bt_next = Some(Instant::now() + Duration::from_secs(60));
                             }
-                            status_next = Some(Instant::now() + Duration::from_secs(30));
+                            status_next = next_status_delay(cfg.enabled(), true, misses).map(|d| Instant::now() + d);
                         } else if !on {
                             bt_next = None;
                             // Step back to the idle cadence immediately when closing.
                             if status_task.is_none() {
-                                status_next = Some(Instant::now() + idle_cadence(misses));
+                                status_next = next_status_delay(cfg.enabled(), false, misses).map(|d| Instant::now() + d);
                             }
                         }
                     }
                     DevCmd::Refresh => {
                         start_status(&mut cfg, &mut status_task, &mut pending_set);
+                        if status_task.is_none() {
+                            status_next = next_status_delay(cfg.enabled(), watching, misses).map(|d| Instant::now() + d);
+                        }
                     }
                     DevCmd::RefreshBt => {
                         start_bt_list(&cfg, &mut bt_list_task, &mut bt_list_gen, bt_move_task.is_some());
@@ -1026,16 +1036,15 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                     }
                 });
                 misses = if read_phone(which).reachable { 0 } else { misses.saturating_add(1) };
-                let cadence = if watching { Duration::from_secs(30) } else { idle_cadence(misses) };
-                status_next = Some(Instant::now() + cadence);
+                status_next = next_status_delay(cfg.enabled(), watching, misses).map(|d| Instant::now() + d);
                 if pending_set.is_some() {
                     start_status(&mut cfg, &mut status_task, &mut pending_set);
                 }
             }
 
             () = sleep_opt(status_next), if status_task.is_none() && status_next.is_some() => {
-                status_next = Some(Instant::now() + if watching { Duration::from_secs(30) } else { idle_cadence(misses) });
                 start_status(&mut cfg, &mut status_task, &mut pending_set);
+                status_next = next_status_delay(cfg.enabled(), watching, misses).map(|d| Instant::now() + d);
             }
 
             (seq, out) = poll_opt(&mut bt_list_task), if bt_list_task.is_some() => {
@@ -1154,5 +1163,13 @@ mod tests {
     fn a_device_that_is_away_is_asked_less_often() {
         let secs = |misses| idle_cadence(misses).as_secs();
         assert_eq!([0, 1, 2, 3, 4, 99].map(secs), [60, 60, 120, 240, 240, 240]);
+    }
+
+    #[test]
+    fn disabled_device_disarms_status_timer() {
+        assert_eq!(next_status_delay(false, false, 0), None);
+        assert_eq!(next_status_delay(false, true, 0), None);
+        assert_eq!(next_status_delay(true, false, 0), Some(Duration::from_secs(60)));
+        assert_eq!(next_status_delay(true, true, 3), Some(Duration::from_secs(30)));
     }
 }
