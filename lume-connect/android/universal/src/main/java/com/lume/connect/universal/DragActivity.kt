@@ -272,7 +272,8 @@ class DragActivity : Activity() {
                 link?.send(JSONObject().put("t", "cancelled"))
                 finish()
             }
-            "close" -> if (!dragging) finish()
+            // A dropped drag stays until its copies are done (its token goes with this window).
+            "close" -> if (!dragging && !delivered && !saving) finish()
         }
     }
 
@@ -303,7 +304,7 @@ class DragActivity : Activity() {
                         main.post { if (link === this) onCommand(msg) }
                     }
                 }.onFailure { if (!closed) Log.w(TAG, "control link: $it") }
-                main.post { if (link === this && !dragging) finish() }
+                main.post { if (link === this && !dragging && !delivered && !saving) finish() }
             }, "lume-universal-link").start()
         }
 

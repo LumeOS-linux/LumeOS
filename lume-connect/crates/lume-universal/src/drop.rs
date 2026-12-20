@@ -696,8 +696,15 @@ impl Bridge {
                     .map_err(|e| e.to_string())?;
                 let mut cancel: Option<oneshot::Sender<()>> = None;
                 let ev = |e| (serial.clone(), token.clone(), e);
+                // The daemon may let go of a drag (it ended on the device)
+                // while the app still copies its files: only an explicit
+                // close ends it, else the app closing or the maximum.
+                let mut daemon_has_it = true;
+                let end = tokio::time::sleep(self.ttl.max);
+                tokio::pin!(end);
                 loop {
                     tokio::select! {
+                        () = &mut end => break,
                         line = read_line(&mut r) => {
                             let Ok(line) = line else { break };
                             let e = match serde_json::from_str::<FromApk>(&line) {
@@ -721,13 +728,17 @@ impl Bridge {
                                 break;
                             }
                         }
-                        cmd = cmds.recv() => {
+                        cmd = cmds.recv(), if daemon_has_it => {
                             let line = match cmd {
                                 Some(Cmd::Cancel(done)) => {
                                     cancel = Some(done);
                                     r#"{"t":"cancel"}"#
                                 }
-                                Some(Cmd::Close) | None => r#"{"t":"close"}"#,
+                                Some(Cmd::Close) => r#"{"t":"close"}"#,
+                                None => {
+                                    daemon_has_it = false;
+                                    continue;
+                                }
                             };
                             if w.write_all(format!("{line}\n").as_bytes()).await.is_err()
                                 || line.contains("close")
@@ -1404,6 +1415,75 @@ mod tests {
         let (_, tok, e) = tokio::time::timeout(Duration::from_secs(2), erx.recv()).await.unwrap().unwrap();
         assert!(tok == token && matches!(e, ApkEvent::Gone));
         assert!(get(format!("{{\"t\":\"get\",\"token\":\"{token}\",\"index\":0}}\n")).await.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B2: the daemon letting go of a drag (dropped on the device) leaves
+    /// the copies running: the token lives until the app closes its control
+    /// connection, or the maximum; an explicit close still ends it.
+    #[tokio::test]
+    async fn a_dropped_drag_keeps_its_copies_going() {
+        let (etx, mut erx) = mpsc::channel(8);
+        let ttl = Ttl {
+            unclaimed: Duration::from_secs(5),
+            max: Duration::from_secs(3),
+        };
+        let b = Bridge::start_with(etx, ttl).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("lume-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![7u8; 64 << 20]).unwrap();
+        let files = describe(&[big.display().to_string()]);
+        let port = b.port;
+        let hello = |token: String| async move {
+            let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            w.write_all(format!("{{\"t\":\"hello\",\"token\":\"{token}\"}}\n").as_bytes()).await.unwrap();
+            read_line(&mut r).await.unwrap();
+            (r, w)
+        };
+
+        // The daemon drops its side mid-copy: the copy completes.
+        let (token, cmds) = b.open("SER", files.clone()).unwrap();
+        let (mut r, w) = hello(token.clone()).await;
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(format!("{{\"t\":\"get\",\"token\":\"{token}\",\"index\":0}}\n").as_bytes()).await.unwrap();
+        let mut first = vec![0u8; 4096];
+        s.read_exact(&mut first).await.unwrap();
+        drop(cmds);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(first.len() + rest.len(), 64 << 20, "the copy was cut");
+        // Nothing was said to the app, and the token is still good.
+        assert!(tokio::time::timeout(Duration::from_millis(100), read_line(&mut r)).await.is_err());
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(format!("{{\"t\":\"get\",\"token\":\"{token}\",\"index\":0}}\n").as_bytes()).await.unwrap();
+        let mut one = [0u8; 1];
+        s.read_exact(&mut one).await.unwrap();
+        drop(s);
+        // The app closing ends it.
+        drop((r, w));
+        let (_, tok, e) = tokio::time::timeout(Duration::from_secs(2), erx.recv()).await.unwrap().unwrap();
+        assert!(tok == token && matches!(e, ApkEvent::Gone));
+        assert!(!b.sessions.lock().unwrap().contains_key(&token));
+
+        // An app that never closes: the maximum ends it.
+        let (token, cmds) = b.open("SER", files.clone()).unwrap();
+        let (mut r, _w) = hello(token.clone()).await;
+        drop(cmds);
+        let (_, tok, e) = tokio::time::timeout(Duration::from_secs(6), erx.recv()).await.unwrap().unwrap();
+        assert!(tok == token && matches!(e, ApkEvent::Gone));
+        assert!(read_line(&mut r).await.is_err(), "the connection closed");
+
+        // An explicit close still closes at once.
+        let (token, cmds) = b.open("SER", files).unwrap();
+        let (mut r, _w) = hello(token.clone()).await;
+        cmds.send(Cmd::Close).unwrap();
+        assert_eq!(read_line(&mut r).await.unwrap(), "{\"t\":\"close\"}\n");
+        let (_, tok, e) = tokio::time::timeout(Duration::from_millis(500), erx.recv()).await.unwrap().unwrap();
+        assert!(tok == token && matches!(e, ApkEvent::Gone));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

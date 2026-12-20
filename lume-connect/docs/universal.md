@@ -169,7 +169,10 @@ follow the pointer past the edge, as on macOS:
    The token lives as long as the app's control connection, which the app
    closes once the copies are complete (or on a cancel, a failure, its 8 s
    deadline); the daemon revokes it too when the drag is reset, cancelled or
-   saved in Download. An unclaimed token expires in 20 s, any token in 10 min,
+   saved in Download. A drag that ended on the device is only let go by the
+   daemon, never closed: its copies finish, and the app (which stays while
+   it delivers or saves) closes the link. An unclaimed token expires in 20 s,
+   any token (and its control connection) in 10 min,
    and a revoked one stops the reads in progress. The bridge serves 8
    connections at once (more are closed), drops a reader that takes nothing
    for 30 s, and a device with no token left loses its `adb reverse`.

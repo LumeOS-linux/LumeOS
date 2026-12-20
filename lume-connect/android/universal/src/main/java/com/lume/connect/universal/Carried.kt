@@ -100,6 +100,7 @@ internal class Carried(
                 // No half copy stays behind.
                 if (!good) out.delete()
                 ok[f.index] = good
+                if (!released) Log.i(TAG, "copy ${f.index} of drag $id ${if (good) "done" else "failed"}")
                 done[f.index]?.countDown()
             }
             // A release that raced the last write.
@@ -161,26 +162,32 @@ internal fun saveToDownloads(context: Context, carried: Carried, done: (List<Str
     Thread({
         val names = mutableListOf<String>()
         for (f in carried.files) {
+            var uri: Uri? = null
             runCatching {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, f.name)
                     put(MediaStore.Downloads.MIME_TYPE, f.mime)
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
-                val uri: Uri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                val dest: Uri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: error("insert refused")
-                app.contentResolver.openOutputStream(uri)!!.use { out: OutputStream ->
+                uri = dest
+                app.contentResolver.openOutputStream(dest)!!.use { out: OutputStream ->
                     val file = carried.await(f.index, FETCH_WAIT_S) ?: error("copy of ${f.index} not there")
                     file.inputStream().use { it.copyTo(out, 64 * 1024) }
                 }
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
-                app.contentResolver.update(uri, values, null, null)
+                app.contentResolver.update(dest, values, null, null)
                 // MediaStore may have renamed it ("a (1).pdf").
-                app.contentResolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)
+                app.contentResolver.query(dest, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)
                     ?.use { c -> if (c.moveToFirst()) names += c.getString(0) else names += f.name }
                     ?: names.add(f.name)
-            }.onFailure { Log.w(TAG, "save ${f.name} failed", it) }
+            }.onFailure {
+                Log.w(TAG, "save ${f.name} failed", it)
+                // No empty pending entry left in Downloads.
+                uri?.let { u -> runCatching { app.contentResolver.delete(u, null, null) } }
+            }
         }
         val text = when {
             names.isEmpty() -> app.getString(R.string.universal_save_failed)

@@ -571,13 +571,18 @@ impl Daemon {
             return;
         };
         if let Some(d) = self.devs.get_mut(serial) {
-            d.apk = Some(ApkLink {
+            let old = d.apk.replace(ApkLink {
                 token: token.clone(),
                 cmds,
                 pressed: false,
                 dragging: false,
                 pending: None,
             });
+            // Letting go of a link does not close it (see `Ended`): an
+            // older one not over yet is closed here.
+            if let Some(old) = old {
+                old.close(Some(&bridge));
+            }
         }
         let (tx, serial) = (self.tx.clone(), serial.to_string());
         tokio::spawn(async move {
@@ -646,6 +651,9 @@ impl Daemon {
             }
             ApkEvent::Ended { accepted } => {
                 info!(%serial, accepted, "drag ended on the device");
+                // Let go without a close: the app still copies the files for
+                // the app that took them (or for Downloads) and closes its
+                // link when done; the bridge ends the token then.
                 d.apk = None;
             }
             ApkEvent::Gone => {
