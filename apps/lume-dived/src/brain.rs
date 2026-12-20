@@ -77,6 +77,9 @@ pub enum BrainInput {
     Heard { text: String, view: Option<View> },
     /// They said stop: the task ends where it is.
     Stop,
+    /// They took the controls back (Esc twice): the task ends where it is, and nothing is said
+    /// when nothing was going on.
+    Abort,
 }
 
 /// One answer of Claude.
@@ -323,6 +326,11 @@ impl Mind {
         }
     }
 
+    /// A request is under way: being decided, carried out, or waiting for its answer.
+    fn busy(&self) -> bool {
+        self.working || self.tool.is_some() || self.asked.is_some()
+    }
+
     /// Ends the task where it is and says so: the user needs to know they were heard.
     async fn stop(&mut self) {
         if self.working || self.tool.is_some() || self.asked.is_some() {
@@ -440,6 +448,8 @@ pub async fn run_brain(shared: Arc<Mutex<SharedState>>, config: DiveConfig, mut 
                 None => break,
                 Some(BrainInput::Listening) => mind.listening = true,
                 Some(BrainInput::Stop) => mind.stop().await,
+                Some(BrainInput::Abort) if mind.busy() => mind.stop().await,
+                Some(BrainInput::Abort) => {}
                 Some(BrainInput::Heard { text, view }) => mind.heard(text, view).await,
             },
             event = next_event(&mut mind.session), if mind.asked.is_some() => match event {

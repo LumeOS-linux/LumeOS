@@ -107,6 +107,8 @@ pub(crate) struct SharedState {
     pub(crate) last_turn_at: Option<Instant>,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
+    /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
+    pub(crate) brain_tx: Option<mpsc::Sender<BrainInput>>,
     pub(crate) tts_cancel: Option<watch::Sender<bool>>,
     pub(crate) mic_gate: Arc<MicGate>,
     pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
@@ -156,6 +158,7 @@ impl SharedState {
             last_turn_at: None,
             active_cancel: None,
             voice_stop: None,
+            brain_tx: None,
             tts_cancel: None,
             mic_gate: Arc::new(MicGate::default()),
             events_tx,
@@ -361,9 +364,10 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
                 Ok(DiveStreamEvent::Aborted { reason, .. }) => {
                     let reason_str = format!("{reason:?}");
                     let mut st = shared.lock().await;
-                    // Hardware kill-switch or external revoke immediately stops the AI turn!
-                    let was_acting = st.lease.is_some() || st.active_cancel.is_some();
-                    if was_acting {
+                    // Hardware kill-switch or external revoke: a running chat turn stops at once.
+                    let turn = st.active_cancel.is_some();
+                    trace::emit("lease.aborted", json!({ "reason": reason_str, "turn": turn }));
+                    if turn {
                         log::warn!("lume-comp aborted dive lease: {reason_str}");
                         st.cancel_turn_and_drop_lease(
                             DivePhase::Aborted,
@@ -373,6 +377,17 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
                         let _ = st.events_tx.send(DaemonEvent::Aborted {
                             reason: reason_str,
                         });
+                    } else {
+                        // The lease is kept open between steps (`native_input`), so Esc twice to close
+                        // two dialogs revokes it while nothing runs: let it go without a word. What
+                        // moves stops, and the voice ends its task only if it had one (`Abort`).
+                        st.halt_motion();
+                        st.lease = None;
+                        st.status.lease_active = false;
+                        st.broadcast_status();
+                    }
+                    if let Some(brain) = st.brain_tx.clone() {
+                        let _ = brain.try_send(BrainInput::Abort);
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1928,6 +1943,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     tokio::spawn(async move {
         let (tx, mut rx) = mpsc::channel::<LiveVoiceEvent>(64);
         let (brain_tx, brain_rx) = mpsc::channel::<BrainInput>(16);
+        shared_clone.lock().await.brain_tx = Some(brain_tx.clone());
         let eyes = { shared_clone.lock().await.eyes.clone() };
         let warm = config.clone();
         tokio::spawn(async move {
@@ -1965,6 +1981,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                 LiveVoiceEvent::Voice(VoiceEvent::Stopped) => {
                     let mut st = shared_clone.lock().await;
                     st.voice_stop = None;
+                    st.brain_tx = None;
                     st.status.voice_listening = false;
                     st.broadcast_status();
                     break;
