@@ -30,7 +30,7 @@ use std::{
     fs, io, mem,
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Instant,
@@ -59,6 +59,15 @@ fn url_regex_search() -> RegexSearch {
     let url_regex = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)\
                          [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`]+";
     RegexSearch::new(url_regex).unwrap()
+}
+
+/// Process-wide lazily compiled URL regex shared by all terminal tabs.
+///
+/// The URL pattern is constant, while `RegexSearch::new` compiles four
+/// hybrid DFAs and caches that would otherwise be duplicated in every tab.
+fn shared_url_regex_search() -> &'static Mutex<RegexSearch> {
+    static URL_REGEX_SEARCH: OnceLock<Mutex<RegexSearch>> = OnceLock::new();
+    URL_REGEX_SEARCH.get_or_init(|| Mutex::new(url_regex_search()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -244,6 +253,28 @@ impl Metadata {
 
     fn with_flags(self, flags: Flags) -> Self {
         Self { flags, ..self }
+    }
+}
+
+fn initial_terminal_size(
+    initial_size: Option<(u32, u32)>,
+    cell_width: f32,
+    cell_height: f32,
+) -> Size {
+    let min_width = cell_width.ceil().max(1.0) as u32;
+    let min_height = cell_height.ceil().max(1.0) as u32;
+    let (width, height) = match initial_size {
+        Some((w, h)) if w >= min_width && h >= min_height => (w, h),
+        _ => (
+            (80.0 * cell_width).ceil() as u32,
+            (24.0 * cell_height).ceil() as u32,
+        ),
+    };
+    Size {
+        width,
+        height,
+        cell_width,
+        cell_height,
     }
 }
 
@@ -567,10 +598,10 @@ fn collect_visible_url_matches<T>(
 
 fn refresh_regex_matches_if_needed<T>(
     term: &Term<T>,
-    url_regex_search: &mut RegexSearch,
     regex_matches: &mut Vec<alacritty_terminal::term::search::Match>,
     dirty: &AtomicBool,
     cached_viewport: &mut Option<RegexViewportKey>,
+    scan: impl FnOnce(&Term<T>, &mut Vec<alacritty_terminal::term::search::Match>),
 ) -> bool {
     let grid = term.grid();
     let viewport = (
@@ -581,7 +612,7 @@ fn refresh_regex_matches_if_needed<T>(
         term.mode().contains(TermMode::ALT_SCREEN),
     );
     if dirty.swap(false, Ordering::Relaxed) || *cached_viewport != Some(viewport) {
-        collect_visible_url_matches(term, url_regex_search, regex_matches);
+        scan(term, regex_matches);
         *cached_viewport = Some(viewport);
         true
     } else {
@@ -846,7 +877,6 @@ pub struct Terminal {
     pub profile_id_opt: Option<ProfileId>,
     pub tab_title_override: Option<String>,
     pub term: Arc<FairMutex<Term<EventProxy>>>,
-    pub url_regex_search: RegexSearch,
     pub regex_matches: Vec<alacritty_terminal::term::search::Match>,
     pub active_regex_match: Option<alacritty_terminal::term::search::Match>,
     pub active_hyperlink_id: Option<String>,
@@ -893,6 +923,33 @@ impl Terminal {
         profile_id_opt: Option<ProfileId>,
         tab_title_override: Option<String>,
     ) -> Result<Self, io::Error> {
+        Self::new_with_size(
+            pane,
+            entity,
+            event_tx,
+            config,
+            options,
+            app_config,
+            colors,
+            profile_id_opt,
+            tab_title_override,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_size(
+        pane: pane_grid::Pane,
+        entity: segmented_button::Entity,
+        event_tx: mpsc::UnboundedSender<(pane_grid::Pane, segmented_button::Entity, Event)>,
+        config: Config,
+        options: Options,
+        app_config: &AppConfig,
+        colors: Colors,
+        profile_id_opt: Option<ProfileId>,
+        tab_title_override: Option<String>,
+        initial_size: Option<(u32, u32)>,
+    ) -> Result<Self, io::Error> {
         let font_stretch = app_config.typed_font_stretch();
         let font_weight = app_config.font_weight;
         let dim_font_weight = app_config.dim_font_weight;
@@ -931,12 +988,8 @@ impl Terminal {
             (w, metrics.line_height)
         };
 
-        let size = Size {
-            width: (80.0 * cell_width).ceil() as u32,
-            height: (24.0 * cell_height).ceil() as u32,
-            cell_width,
-            cell_height,
-        };
+        let size = initial_terminal_size(initial_size, cell_width, cell_height);
+        buffer.set_size(Some(size.width as f32), Some(size.height as f32));
         let event_proxy = EventProxy(pane, entity, event_tx);
         let term = Arc::new(FairMutex::new(Term::new(
             config,
@@ -959,7 +1012,6 @@ impl Terminal {
         Ok(Self {
             active_regex_match: None,
             active_hyperlink_id: None,
-            url_regex_search: url_regex_search(),
             regex_matches: Vec::new(),
             bold_font_weight: Weight(bold_font_weight),
             buffer: Arc::new(buffer),
@@ -1250,6 +1302,13 @@ impl Terminal {
         self.update();
     }
 
+    /// Drop compiled search DFAs when the find bar closes or is cleared.
+    pub fn clear_search(&mut self) {
+        self.search_regex_opt = None;
+        self.search_value.clear();
+        self.search_value.shrink_to_fit();
+    }
+
     pub fn select_all(&mut self) {
         {
             let mut term = self.term.lock();
@@ -1408,10 +1467,13 @@ impl Terminal {
         let term = self.term.lock();
         refresh_regex_matches_if_needed(
             &term,
-            &mut self.url_regex_search,
             &mut self.regex_matches,
             &self.regex_matches_dirty,
             &mut self.regex_matches_viewport,
+            |term, out| {
+                let mut regex = shared_url_regex_search().lock().unwrap();
+                collect_visible_url_matches(term, &mut regex, out);
+            },
         );
         &self.regex_matches
     }
@@ -1715,18 +1777,139 @@ impl<'a, T> Iterator for HintPostProcessor<'a, T> {
     }
 }
 
+/// Evict stale shaped runs left in the global `ShapeRunCache` after closing a
+/// terminal tab. Surviving tabs keep their shaped visible lines in `Buffer`, so
+/// clearing the shared run cache drops multi-megabyte `Vec<ShapeGlyph>` heap
+/// allocations from closed scrollback bursts without re-shaping unchanged rows.
+fn clear_shape_run_cache(cache: &mut cosmic_text::ShapeRunCache) {
+    // First trim advances `age` past all existing entries; the second drops
+    // every entry whose age is now behind `self.age`.
+    cache.trim(0);
+    cache.trim(0);
+}
+
+fn trim_shape_run_cache_nonblocking() {
+    for attempt in 0..3 {
+        if let Ok(mut fs) = font_system().try_write() {
+            clear_shape_run_cache(&mut fs.raw().shape_run_cache);
+            return;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heap_after_drop() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and only returns free
+    // heap arena pages to the kernel.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heap_after_drop() {}
+
+struct DeferredDrop {
+    term: Arc<FairMutex<Term<EventProxy>>>,
+    metadata_set: IndexSet<Metadata>,
+    regex_matches: Vec<alacritty_terminal::term::search::Match>,
+    search_regex_opt: Option<RegexSearch>,
+    search_value: String,
+    buffer: Arc<Buffer>,
+}
+
+/// Release scrollback rows and owned terminal buffers on the cleanup thread,
+/// returning whether the closed tab had scrollback history.
+fn release_deferred_drop(job: DeferredDrop) -> bool {
+    let had_history = {
+        let mut term = job.term.lock();
+        let had = term.grid().history_size() > 0;
+        // Release scrollback memory even if the PTY reader thread stays blocked
+        // in `Pty::drop` waiting on a child process that ignores SIGHUP.
+        term.set_options(Config {
+            scrolling_history: 0,
+            ..Default::default()
+        });
+        had
+    };
+    drop(job);
+    had_history
+}
+
+/// Single lazy background worker that frees closed terminals' scrollback
+/// buffers, flushes stale `ShapeRunCache` entries, and trims glibc arenas off
+/// the UI thread so closing even a 100k-line tab never stalls a frame.
+///
+/// Spawned only on the first tab close (zero startup cost) and blocks in
+/// `rx.recv()` between closes (zero idle wakeups).
+fn deferred_drop_sender() -> Option<&'static std::sync::mpsc::Sender<DeferredDrop>> {
+    static TX: OnceLock<Option<std::sync::mpsc::Sender<DeferredDrop>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DeferredDrop>();
+        let spawn_res = std::thread::Builder::new()
+            .name("term-drop".to_string())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut had_history = release_deferred_drop(first);
+                    // Coalesce burst tab closes so shape-cache flush and
+                    // malloc_trim run once per burst.
+                    while let Ok(next) = rx.try_recv() {
+                        had_history |= release_deferred_drop(next);
+                    }
+                    if had_history {
+                        trim_shape_run_cache_nonblocking();
+                    }
+                    trim_heap_after_drop();
+                }
+            });
+        match spawn_res {
+            Ok(_) => Some(tx),
+            Err(err) => {
+                log::warn!("Failed to spawn terminal cleanup thread: {err}");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         // Ensure shutdown on terminal drop
         if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
             log::warn!("Failed to send shutdown message on dropped terminal: {err}");
         }
-        // Release scrollback memory even if the PTY reader thread stays blocked
-        // in `Pty::drop` waiting on a child process that ignores SIGHUP.
-        self.term.lock().set_options(Config {
-            scrolling_history: 0,
-            ..Default::default()
-        });
+        // Move expensive teardown (freeing up to 100k scrollback Row<Cell>s,
+        // flushing ShapeRunCache, and calling malloc_trim) off the UI thread.
+        let job = DeferredDrop {
+            term: Arc::clone(&self.term),
+            metadata_set: mem::take(&mut self.metadata_set),
+            regex_matches: mem::take(&mut self.regex_matches),
+            search_regex_opt: self.search_regex_opt.take(),
+            search_value: mem::take(&mut self.search_value),
+            buffer: Arc::clone(&self.buffer),
+        };
+        if let Some(tx) = deferred_drop_sender() {
+            if let Err(std::sync::mpsc::SendError(job)) = tx.send(job) {
+                let had_history = release_deferred_drop(job);
+                if had_history {
+                    trim_shape_run_cache_nonblocking();
+                }
+                trim_heap_after_drop();
+            }
+        } else {
+            let had_history = release_deferred_drop(job);
+            if had_history {
+                trim_shape_run_cache_nonblocking();
+            }
+            trim_heap_after_drop();
+        }
     }
 }
 
@@ -1778,6 +1961,126 @@ mod scroll_tests {
         assert!(scroll_term_if_needed(&mut term, TerminalScroll::Bottom));
         assert_eq!(term.grid().display_offset(), 0);
         assert!(events.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn release_scrollback_and_trim_heap_empties_history() {
+        let size = Size {
+            width: 120 * 8,
+            height: 24 * 16,
+            cell_width: 8.0,
+            cell_height: 16.0,
+        };
+        let mut term = Term::new(
+            TermConfig {
+                scrolling_history: 5_000,
+                ..Default::default()
+            },
+            &size,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
+        for i in 0..5_000 {
+            parser.advance(&mut term, format!("scrollback line {i:05}\r\n").as_bytes());
+        }
+        assert!(term.grid().history_size() >= 4_900);
+
+        term.set_options(TermConfig {
+            scrolling_history: 0,
+            ..Default::default()
+        });
+        assert_eq!(term.grid().history_size(), 0);
+        trim_heap_after_drop();
+    }
+
+    #[test]
+    fn clear_shape_run_cache_evicts_previous_tab_runs() {
+        let mut cache = cosmic_text::ShapeRunCache::default();
+        let key = cosmic_text::ShapeRunKey {
+            text: "full 050000 0123456789".to_string(),
+            default_attrs: cosmic_text::AttrsOwned::new(&Attrs::new()),
+            attrs_spans: Vec::new(),
+        };
+        cache.insert(key.clone(), Vec::new());
+        assert!(cache.get(&key).is_some());
+
+        clear_shape_run_cache(&mut cache);
+        assert!(
+            cache.get(&key).is_none(),
+            "stale shaped runs from a closed tab must be evicted"
+        );
+
+        // Fresh inserts after clearing continue to work normally.
+        cache.insert(key.clone(), Vec::new());
+        assert!(cache.get(&key).is_some());
+    }
+
+    #[test]
+    fn initial_terminal_size_uses_pane_dimensions_or_80x24_fallback() {
+        let pane_sz = initial_terminal_size(Some((117 * 8, 33 * 16)), 8.0, 16.0);
+        assert_eq!(pane_sz.columns(), 117);
+        assert_eq!(pane_sz.screen_lines(), 33);
+
+        let fallback = initial_terminal_size(None, 8.0, 16.0);
+        assert_eq!(fallback.columns(), 80);
+        assert_eq!(fallback.screen_lines(), 24);
+
+        // Degenerate zero/sub-cell sizes fall back to 80x24 instead of panicking.
+        let degenerate = initial_terminal_size(Some((0, 0)), 8.0, 16.0);
+        assert_eq!(degenerate.columns(), 80);
+        assert_eq!(degenerate.screen_lines(), 24);
+    }
+
+    #[test]
+    fn deferred_drop_worker_releases_scrollback_off_calling_thread() {
+        let size = Size {
+            width: 80 * 8,
+            height: 24 * 16,
+            cell_width: 8.0,
+            cell_height: 16.0,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut model = segmented_button::ModelBuilder::default().build();
+        let entity = model.insert().id();
+        let pane_grid = TerminalPaneGrid::new(model);
+        let proxy = EventProxy(pane_grid.focused(), entity, tx);
+        let term = Arc::new(FairMutex::new(Term::new(
+            TermConfig {
+                scrolling_history: 2_000,
+                ..Default::default()
+            },
+            &size,
+            proxy,
+        )));
+        {
+            let mut guard = term.lock();
+            let mut parser: Processor = Processor::new();
+            for i in 0..2_000 {
+                parser.advance(&mut *guard, format!("deferred drop line {i:04}\r\n").as_bytes());
+            }
+            assert!(guard.grid().history_size() >= 1_900);
+        }
+
+        let job = DeferredDrop {
+            term: Arc::clone(&term),
+            metadata_set: IndexSet::new(),
+            regex_matches: Vec::new(),
+            search_regex_opt: None,
+            search_value: String::new(),
+            buffer: Arc::new(Buffer::new_empty(cosmic_text::Metrics::new(14.0, 20.0))),
+        };
+        let worker = deferred_drop_sender().expect("deferred drop worker must spawn");
+        worker.send(job).expect("deferred drop send must succeed");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while term.lock().grid().history_size() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "deferred drop worker did not clear scrollback in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(term.lock().grid().history_size(), 0);
     }
 }
 
@@ -2197,24 +2500,44 @@ mod tests {
             let line = format!("row {i:02} https://example.com/item/{i} end\r\n");
             h.feed(line.as_bytes());
         }
-        let mut url_search = url_regex_search();
+        let mut scan_calls = 0usize;
         let mut matches = Vec::new();
         let dirty = AtomicBool::new(true);
         let mut viewport_key = None;
 
-        // Syncing viewport does not populate URL matches until queried.
+        // Multiple tabs share one lazily compiled process-wide URL regex.
+        assert!(std::ptr::eq(
+            shared_url_regex_search(),
+            shared_url_regex_search(),
+        ));
+
+        let run_scan = |h: &TestHarness,
+                        matches: &mut Vec<alacritty_terminal::term::search::Match>,
+                        dirty: &AtomicBool,
+                        viewport_key: &mut Option<RegexViewportKey>,
+                        scan_calls: &mut usize| {
+            refresh_regex_matches_if_needed(&h.term, matches, dirty, viewport_key, |term, out| {
+                *scan_calls += 1;
+                let mut regex = shared_url_regex_search().lock().unwrap();
+                collect_visible_url_matches(term, &mut regex, out);
+            })
+        };
+
+        // Syncing viewport does not scan URLs until queried.
         let sync = h.sync();
         assert!(sync.text_changed);
+        assert_eq!(scan_calls, 0);
         assert!(matches.is_empty());
 
-        // First link lookup (e.g., Ctrl+hover) scans once and populates matches.
-        assert!(refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        // First link lookup (e.g., Ctrl+hover) scans once using the shared DFA.
+        assert!(run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 1);
         assert!(!matches.is_empty());
         let first_url = h
             .term
@@ -2222,36 +2545,39 @@ mod tests {
         assert!(first_url.starts_with("https://example.com/item/"));
 
         // Repeated hover queries on the same screen reuse cached matches.
-        assert!(!refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        assert!(!run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 1);
 
         // Underlining the hovered URL changes attributes only, not text, so
         // the cached matches stay valid.
         h.active_regex_match = Some(matches[0].clone());
         let underline_sync = h.sync();
         assert!(!underline_sync.text_changed);
-        assert!(!refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        assert!(!run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 1);
 
         // Scrolling invalidates the viewport key and rescans on next query.
         h.term.scroll_display(Scroll::Delta(5));
-        assert!(refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        assert!(run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 2);
         let scrolled_url = h
             .term
             .bounds_to_string(*matches[0].start(), *matches[0].end());
@@ -2264,13 +2590,14 @@ mod tests {
         let output_sync = h.sync();
         assert!(output_sync.text_changed);
         dirty.store(true, Ordering::Relaxed);
-        assert!(refresh_regex_matches_if_needed(
-            &h.term,
-            &mut url_search,
+        assert!(run_scan(
+            &h,
             &mut matches,
             &dirty,
             &mut viewport_key,
+            &mut scan_calls,
         ));
+        assert_eq!(scan_calls, 3);
         let urls: Vec<String> = matches
             .iter()
             .map(|m| h.term.bounds_to_string(*m.start(), *m.end()))

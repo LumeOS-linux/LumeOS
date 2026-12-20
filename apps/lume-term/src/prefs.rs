@@ -101,9 +101,8 @@ const CLOSE_MS: u64 = 120;
 /// Monospace families with at least one regular-weight face, sorted.
 pub fn monospace_families() -> Vec<String> {
     let fs = iced::advanced::graphics::text::font_system();
-    let mut guard = fs.write().unwrap();
+    let guard = fs.read().unwrap();
     let mut names: Vec<String> = guard
-        .raw()
         .db()
         .faces()
         .filter(|f| f.monospaced && f.weight.0 % 100 == 0)
@@ -129,8 +128,15 @@ macro_rules! save {
     }};
 }
 
+fn ensure_monospace_families(cache: &mut Vec<String>, load: impl FnOnce() -> Vec<String>) {
+    if cache.is_empty() {
+        *cache = load();
+    }
+}
+
 impl App {
     pub(crate) fn prefs_open(&mut self, page: Page) -> Task<Message> {
+        ensure_monospace_families(&mut self.font_names, monospace_families);
         if self.prefs.is_none() || self.prefs_anim.is_some_and(|a| !a.opening()) {
             self.prefs_anim = Some(lume_ui::Anim::open(OPEN_MS));
         }
@@ -984,4 +990,28 @@ fn new_palette_card<'a>() -> Element<'a, Message> {
         .interaction(iced::mouse::Interaction::Pointer)
         .on_press(Message::Prefs(PrefsMsg::NewPalette))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_monospace_families_loads_once_on_first_open() {
+        let mut cache = Vec::new();
+        let mut calls = 0usize;
+        ensure_monospace_families(&mut cache, || {
+            calls += 1;
+            vec!["JetBrains Mono".to_string(), "SF Mono".to_string()]
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(cache.len(), 2);
+
+        ensure_monospace_families(&mut cache, || {
+            calls += 1;
+            vec!["Other".to_string()]
+        });
+        assert_eq!(calls, 1, "subsequent opens must reuse cached families");
+        assert_eq!(cache[0], "JetBrains Mono");
+    }
 }
