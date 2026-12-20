@@ -393,7 +393,12 @@ struct Daemon {
 
 fn spawn_daemon_process() -> std::io::Result<Child> {
     let mut daemon = Command::new(DAEMON_BIN);
-    daemon.arg("run").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    daemon
+        .arg("run")
+        .env_remove("TOKIO_WORKER_THREADS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     // Tied: a bar that died does not leave the screen dark.
     crate::tied::spawn(daemon)
 }
@@ -710,8 +715,40 @@ async fn run(
     stop_daemon(&mut rt.daemon).await;
 }
 
-/// Watches Hyprland's socket2 for monitor hotplug events and reconnects on drop.
+/// Strips transient focus/workspace fields so `watch_wm_outputs` only notifies
+/// on actual output topology changes.
+fn output_layout(outputs: &[lume_wm::WmOutput]) -> Vec<lume_wm::WmOutput> {
+    outputs.iter().map(|o| lume_wm::WmOutput { focused: false, active_workspace: 0, ..o.clone() }).collect()
+}
+
+/// Watches `lume-comp`'s live output list without touching Hyprland's socket2.
+async fn watch_wm_outputs(tx: mpsc::UnboundedSender<()>, mut wm: watch::Receiver<lume_wm::WmState>) {
+    let mut last: Option<Vec<lume_wm::WmOutput>> = None;
+    loop {
+        let outputs = output_layout(&wm.borrow_and_update().outputs);
+        if last.as_ref() != Some(&outputs) {
+            last = Some(outputs);
+            if tx.send(()).is_err() {
+                return;
+            }
+        }
+        tokio::select! {
+            _ = tx.closed() => return,
+            res = wm.changed() => {
+                if res.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Watches compositor output hotplug events (`lume-comp` live stream or
+/// Hyprland's socket2) with zero polling at rest.
 async fn watch_outputs(tx: mpsc::UnboundedSender<()>) {
+    if crate::hypr::is_lume_comp() {
+        return watch_wm_outputs(tx, crate::hypr::wm_states()).await;
+    }
     // Outside Hyprland there is no socket: retried ever more rarely.
     let mut wait = 2;
     loop {
@@ -761,6 +798,37 @@ async fn watch_outputs(tx: mpsc::UnboundedSender<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn watch_wm_outputs_ignores_focus_and_workspace_churn() {
+        let out_a = lume_wm::WmOutput {
+            name: "DP-1".into(),
+            focused: true,
+            active_workspace: 1,
+            ..Default::default()
+        };
+        let (wm_tx, wm_rx) = watch::channel(lume_wm::WmState { outputs: vec![out_a.clone()], ..Default::default() });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(watch_wm_outputs(tx, wm_rx));
+
+        // Initial output list emits once.
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_some());
+
+        // Focus/workspace change on the same output must NOT emit.
+        let mut out_b = out_a.clone();
+        out_b.focused = false;
+        out_b.active_workspace = 3;
+        wm_tx.send_replace(lume_wm::WmState { outputs: vec![out_b], ..Default::default() });
+        assert!(tokio::time::timeout(Duration::from_millis(80), rx.recv()).await.is_err());
+
+        // Adding a second output emits immediately.
+        let out_c = lume_wm::WmOutput { name: "HDMI-A-1".into(), ..Default::default() };
+        wm_tx.send_replace(lume_wm::WmState { outputs: vec![out_a, out_c], ..Default::default() });
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_some());
+
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+    }
 
     fn mon(name: &str, disabled: bool) -> Monitor {
         Monitor {

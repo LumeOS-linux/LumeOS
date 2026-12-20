@@ -206,6 +206,13 @@ pub trait Surface: Default + 'static {
     }
     /// Called as it starts closing.
     fn on_close(&mut self) {}
+    /// Called as it starts closing when the surface needs to schedule deferred
+    /// work (e.g. releasing caches after an idle grace window). Defaults to
+    /// calling [`Self::on_close`] and returning `Task::none()`.
+    fn on_close_task(&mut self) -> Task<Self::Msg> {
+        self.on_close();
+        Task::none()
+    }
     fn update(&mut self, msg: Self::Msg, cx: &mut Cx<'_, '_>) -> Task<Self::Msg>;
     /// The card's content (the host draws the card around it).
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Self::Msg>;
@@ -838,7 +845,7 @@ trait AnySlot {
     fn warmed(&mut self, shared: &Shared) -> Task<Message>;
     fn opened(&mut self, shared: &Shared, screen: &Screen) -> Task<Message>;
     fn ipc(&self, verb: &str, arg: &str) -> Option<Event>;
-    fn closing(&mut self);
+    fn closing(&mut self) -> Task<Message>;
 }
 
 impl<S: Surface> AnySlot for Slot<S> {
@@ -964,8 +971,8 @@ impl<S: Surface> AnySlot for Slot<S> {
         let wrap = self.wrap;
         self.surface.ipc(verb, arg).map(|m| Event::Msg(wrap(m)))
     }
-    fn closing(&mut self) {
-        self.surface.on_close();
+    fn closing(&mut self) -> Task<Message> {
+        lift(self.surface.on_close_task(), self.wrap)
     }
 }
 
@@ -1511,7 +1518,7 @@ impl Registry {
             if modal && s.modal() && s.name() != name && (s.host().reveal.is_some() || s.host().popover_anim.is_some()) {
                 let was_open = s.host().is_open();
                 if was_open {
-                    s.closing();
+                    tasks.push(s.closing());
                 }
                 s.host_mut().reveal = None;
                 // It stays as it is until the new one is on screen: taken
@@ -1641,9 +1648,7 @@ impl Registry {
         if s.host().reveal.is_none() {
             return Task::none();
         }
-        if s.host().is_open() {
-            s.closing();
-        }
+        let close_task = if s.host().is_open() { s.closing() } else { Task::none() };
         s.host_mut().reveal = None;
         let name = s.name();
         if let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.fade_out > 0) {
@@ -1666,10 +1671,10 @@ impl Registry {
                 }
                 _ => Task::none(),
             };
-            return Task::batch([keys, self.scrim_release(), gone]);
+            return Task::batch([close_task, keys, self.scrim_release(), gone]);
         }
         s.host_mut().popover_anim = None;
-        self.unmap_when_up(name).chain(self.scrim_release())
+        Task::batch([close_task, self.unmap_when_up(name).chain(self.scrim_release())])
     }
 
     /// Turns a popover on its way out around, from what is on screen. None
@@ -1906,11 +1911,9 @@ impl Registry {
     pub fn preview_cycle(&mut self, name: &str, open: bool, shared: &Shared, screen: &Screen) -> Task<Message> {
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         if !open {
-            if slot.host().is_open() {
-                slot.closing();
-            }
+            let close_task = if slot.host().is_open() { slot.closing() } else { Task::none() };
             slot.host_mut().reveal = None;
-            return Task::none();
+            return close_task;
         }
         crate::profile::mark("open");
         let menu = slot.menu();

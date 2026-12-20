@@ -943,17 +943,21 @@ fn right_color_swatch<'a, M: 'static>(fill: Color, look: &Look) -> Element<'a, M
 /// the centre. A tiny RGBA handle created once keeps a stable id and costs
 /// nothing to re-upload.
 pub mod shot_thumbs {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Mutex, OnceLock};
 
+    use cosmic::iced::runtime::image as image_cache;
     use cosmic::widget::image::Handle;
+    use lume_shell_core::notifications::{Image, Notification};
 
     /// Thumbnail side in physical px: the 42 px well at up to 2× scale.
     const SIDE: u32 = 96;
-    /// Pictures remembered (96 × 96 RGBA = 36 KiB each).
-    const KEEP: usize = 160;
+    /// Pictures remembered (HISTORY_CAP = 50 plus headroom for active toasts
+    /// and incoming bursts so rendering newest-first never cascades evictions;
+    /// 96 × 96 RGBA = 36 KiB each, ~2.3 MiB max).
+    pub(super) const KEEP: usize = 64;
 
     enum Thumb {
         Pending,
@@ -962,9 +966,91 @@ pub mod shot_thumbs {
     }
 
     #[derive(Default)]
-    struct Cache {
+    pub(super) struct Cache {
         map: HashMap<PathBuf, Thumb>,
         order: VecDeque<PathBuf>,
+    }
+
+    impl Cache {
+        pub(super) fn touch(&mut self, path: &Path) {
+            if let Some(pos) = self.order.iter().position(|p| p.as_path() == path)
+                && pos + 1 < self.order.len()
+                && let Some(item) = self.order.remove(pos)
+            {
+                self.order.push_back(item);
+            }
+        }
+
+        fn insert(&mut self, path: PathBuf, thumb: Thumb) {
+            if self.map.contains_key(&path) {
+                self.map.insert(path.clone(), thumb);
+                self.touch(&path);
+                return;
+            }
+            self.map.insert(path.clone(), thumb);
+            self.order.push_back(path);
+            while self.order.len() > KEEP {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+
+        pub(super) fn prune(&mut self, live: &HashSet<PathBuf>) -> Vec<image_cache::Id> {
+            let mut evicted = Vec::new();
+            self.order.retain(|p| live.contains(p));
+            self.map.retain(|p, slot| {
+                if live.contains(p) {
+                    return true;
+                }
+                if let Thumb::Ready(h) = slot {
+                    evicted.push(h.id());
+                }
+                false
+            });
+            evicted
+        }
+
+        #[cfg(test)]
+        pub(super) fn insert_ready_for_test(&mut self, path: PathBuf, handle: Handle) {
+            self.insert(path, Thumb::Ready(handle));
+        }
+
+        #[cfg(test)]
+        pub(super) fn hit_for_test(&mut self, path: &Path) -> bool {
+            if self.map.contains_key(path) {
+                self.touch(path);
+                true
+            } else {
+                false
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.map.len()
+        }
+    }
+
+    /// Resolves the screenshot file path for a notification, if it carries one.
+    pub fn path_for(n: &Notification) -> Option<PathBuf> {
+        let shot_path = n.shot_path();
+        if shot_path.is_empty() {
+            return None;
+        }
+        Some(match &n.image {
+            Image::File(p) => p.clone(),
+            _ => PathBuf::from(shot_path.strip_prefix("file://").unwrap_or(&shot_path)),
+        })
+    }
+
+    /// Drops cached thumbnails whose paths are not in `live` and returns the
+    /// evicted GPU image ids so the caller can pass them to `image_cache::evict`.
+    pub fn prune(live: &HashSet<PathBuf>) -> Vec<image_cache::Id> {
+        let Ok(mut c) = cache().lock() else {
+            return Vec::new();
+        };
+        c.prune(live)
     }
 
     fn cache() -> &'static Mutex<Cache> {
@@ -1012,8 +1098,15 @@ pub mod shot_thumbs {
     pub fn get(path: &Path) -> Option<Handle> {
         let mut c = cache().lock().ok()?;
         match c.map.get(path) {
-            Some(Thumb::Ready(h)) => return Some(h.clone()),
-            Some(Thumb::Pending | Thumb::Failed) => return None,
+            Some(Thumb::Ready(h)) => {
+                let h = h.clone();
+                c.touch(path);
+                return Some(h);
+            }
+            Some(Thumb::Pending | Thumb::Failed) => {
+                c.touch(path);
+                return None;
+            }
             None => {}
         }
         let queued = worker()
@@ -1021,13 +1114,7 @@ pub mod shot_thumbs {
             .ok()
             .and_then(|w| w.as_ref().map(|tx| tx.send(path.to_path_buf()).is_ok()))
             .unwrap_or(false);
-        c.map.insert(path.to_path_buf(), if queued { Thumb::Pending } else { Thumb::Failed });
-        c.order.push_back(path.to_path_buf());
-        while c.order.len() > KEEP {
-            if let Some(old) = c.order.pop_front() {
-                c.map.remove(&old);
-            }
-        }
+        c.insert(path.to_path_buf(), if queued { Thumb::Pending } else { Thumb::Failed });
         None
     }
 
@@ -1334,5 +1421,52 @@ mod tests {
         insert_capped(&mut full, LOOKUP_CACHE_CAP, 0, 999);
         assert_eq!(full.len(), LOOKUP_CACHE_CAP);
         assert_eq!(full.get(&0), Some(&999));
+    }
+
+    #[test]
+    fn shot_thumbs_caps_at_history_limit_and_prunes_dead_paths() {
+        let mut cache = shot_thumbs::Cache::default();
+        let dummy = cosmic::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        for i in 0..(shot_thumbs::KEEP + 15) {
+            cache.insert_ready_for_test(PathBuf::from(format!("/tmp/shot-{i}.png")), dummy.clone());
+            assert!(cache.len() <= shot_thumbs::KEEP);
+        }
+        assert_eq!(cache.len(), shot_thumbs::KEEP);
+
+        // Pruning keeps only live paths and reports evicted GPU image ids.
+        let live = std::collections::HashSet::from([PathBuf::from(format!("/tmp/shot-{}.png", shot_thumbs::KEEP + 14))]);
+        let evicted = cache.prune(&live);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(evicted.len(), shot_thumbs::KEEP - 1);
+
+        // Pruning with an empty live set releases everything.
+        let evicted_rest = cache.prune(&std::collections::HashSet::new());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(evicted_rest.len(), 1);
+    }
+
+    #[test]
+    fn shot_thumbs_headroom_and_lru_prevent_newest_first_cascade_evictions() {
+        let mut cache = shot_thumbs::Cache::default();
+        let dummy = cosmic::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        // Notification Center renders newest (1) to oldest (50).
+        for i in 1..=50 {
+            cache.insert_ready_for_test(PathBuf::from(format!("/tmp/shot-{i}.png")), dummy.clone());
+        }
+        // A new screenshot arrives (0) and the list re-renders 0..=49: none of
+        // the existing visible entries 1..=49 may be evicted.
+        cache.insert_ready_for_test(PathBuf::from("/tmp/shot-0.png"), dummy.clone());
+        for i in 1..=49 {
+            assert!(
+                cache.hit_for_test(&PathBuf::from(format!("/tmp/shot-{i}.png"))),
+                "visible screenshot {i} must not be evicted by incoming screenshot 0"
+            );
+        }
+        // Once past KEEP, LRU evicts the oldest untouched entry (50), not a touched one.
+        for i in 100..(100 + shot_thumbs::KEEP - 50) {
+            cache.insert_ready_for_test(PathBuf::from(format!("/tmp/extra-{i}.png")), dummy.clone());
+        }
+        assert!(!cache.hit_for_test(&PathBuf::from("/tmp/shot-50.png")), "untouched oldest entry should evict first");
+        assert!(cache.hit_for_test(&PathBuf::from("/tmp/shot-1.png")), "recently rendered entry must stay warm");
     }
 }

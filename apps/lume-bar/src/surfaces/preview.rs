@@ -6,15 +6,16 @@
 //! Idle cost is zero: no active subscriptions, no timers at rest, no continuous
 //! screencopy stream, and the capture thread is created lazily on the first
 //! dwell. A quick sweep across the bar creates neither a capture nor a surface.
-//! After a close, frame handles are dropped after `HOLD_FRAMES` (1200 ms) and
-//! the empty layer is parked at 1 x 1 after `KEEP_MAPPED` (30 s).
+//! After a close, frame handles are dropped after `HOLD_FRAMES` (4500 ms) and
+//! the empty layer is unmapped after `KEEP_MAPPED` (30 s) once no pointer
+//! button is held.
 //!
 //! The pointer: Hyprland leaves the pointer stuck (no click reaches any app,
 //! the cursor frozen) when a surface goes, or its input region shrinks, while
-//! a button is held. So once made, the layer is never destroyed, only parked,
-//! and the card's input region outlives a close until the button is up: the
-//! card's own press (`card_pressed`) and a press on the bar (`hold_input`,
-//! from `Msg::Press` to `Msg::Release`).
+//! a button is held. So while a button is held (`card_pressed` or `hold_input`,
+//! from `Msg::Press` to `Msg::Release`), the layer is only parked at 1 x 1 and
+//! its input region stays put; once released and idle past `KEEP_MAPPED`, the
+//! layer is destroyed (`alive = false`) so no swapchain stays allocated at rest.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -33,6 +34,7 @@ use cosmic::iced::core::{
     overlay, renderer,
 };
 use cosmic::iced::platform_specific::shell::commands::layer_surface::Anchor;
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::widget::{column, pin, row, stack};
 use cosmic::iced::{Alignment, Border, Color};
 use cosmic::widget::{self, container, image, svg, text};
@@ -1460,7 +1462,7 @@ impl Overlay for Preview {
     const SERVICES: &'static [&'static str] = &["hypr"];
 
     fn view_affected_by(&self, changed: &'static str) -> bool {
-        changed == "hypr" && !self.parked
+        changed == "hypr" && self.alive && !self.parked
     }
 
     fn outputs(&self) -> Vec<String> {
@@ -1671,6 +1673,12 @@ impl Overlay for Preview {
             }
             Msg::Release => {
                 self.hold_input = None;
+                if self.parked {
+                    let evicted = self.unmap_if_idle_and_released();
+                    if !evicted.is_empty() {
+                        return image_cache::evict(evicted);
+                    }
+                }
                 Task::none()
             }
 
@@ -1697,6 +1705,12 @@ impl Overlay for Preview {
             Msg::CardPressed(pressed) => {
                 // Cleared only by the release, whatever closed meanwhile.
                 self.card_pressed = pressed && (self.win_open || !pressed);
+                if !self.card_pressed && self.parked {
+                    let evicted = self.unmap_if_idle_and_released();
+                    if !evicted.is_empty() {
+                        return image_cache::evict(evicted);
+                    }
+                }
                 Task::none()
             }
 
@@ -1808,9 +1822,10 @@ impl Overlay for Preview {
                 }
                 self.release_running = false;
                 if !self.win_open && !self.loading && !self.tip_open && !self.dwell_running {
-                    self.slots = [None, None];
-                    self.tip_frames.clear();
-                    self.tip_ws = None;
+                    let evicted = self.drop_frame_handles();
+                    if !evicted.is_empty() {
+                        return image_cache::evict(evicted);
+                    }
                 }
                 Task::none()
             }
@@ -1820,13 +1835,9 @@ impl Overlay for Preview {
                     return Task::none();
                 }
                 self.idle_running = false;
-                if !self.win_open && !self.loading && !self.tip_open && !self.dwell_running && !self.tip_show_running {
-                    // Parked, never destroyed (see the module's note).
-                    self.parked = true;
-                    self.vis_anim = None;
-                    self.glide = None;
-                    self.size_morph = None;
-                    self.crossfade = None;
+                let evicted = self.unmap_if_idle_and_released();
+                if !evicted.is_empty() {
+                    return image_cache::evict(evicted);
                 }
                 Task::none()
             }
@@ -2920,6 +2931,47 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for CardArea<'_> {
     }
 }
 
+impl Preview {
+    fn drop_frame_handles(&mut self) -> Vec<image_cache::Id> {
+        let mut evicted = Vec::new();
+        for slot in self.slots.iter_mut() {
+            if let Some(s) = slot.take() {
+                for m in s.members {
+                    if let Some(f) = m.frame {
+                        evicted.push(f.handle.id());
+                    }
+                }
+            }
+        }
+        for (_, f) in self.tip_frames.drain() {
+            evicted.push(f.handle.id());
+        }
+        self.tip_ws = None;
+        evicted
+    }
+
+    /// Destroys the idle preview layer once `KEEP_MAPPED` expires and no
+    /// pointer button is held. While a button is still down, parks at 1 x 1
+    /// until `Release` / `CardPressed(false)` finishes the unmap.
+    fn unmap_if_idle_and_released(&mut self) -> Vec<image_cache::Id> {
+        if self.win_open || self.loading || self.tip_open || self.dwell_running || self.tip_show_running {
+            return Vec::new();
+        }
+        self.vis_anim = None;
+        self.glide = None;
+        self.size_morph = None;
+        self.crossfade = None;
+        if self.card_pressed || self.hold_input.is_some() {
+            self.parked = true;
+            return Vec::new();
+        }
+        self.alive = false;
+        self.parked = false;
+        self.tip_icons.clear();
+        self.drop_frame_handles()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2977,5 +3029,34 @@ mod tests {
     fn never_drawn_it_still_ends() {
         let a = VisibilityAnim::open(0.0, true);
         assert!(!a.running(Instant::now() + CLOCK_WAIT + Duration::from_millis(ENTER_TRAVEL_MS + 10)));
+    }
+
+    #[test]
+    fn keep_mapped_unmaps_when_idle_but_waits_for_held_button_release() {
+        let mut p = Preview::default();
+        p.bar_output = Some("HDMI-A-1".into());
+        p.alive = true;
+        p.tip_icons.insert("foot".into(), AppIcon::Raster(image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255])));
+        p.tip_frames.insert(
+            "0x1".into(),
+            FrameEntry { handle: image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]), width: 1, height: 1 },
+        );
+
+        // Button held: must stay parked (alive=true) until released.
+        p.hold_input = Some(Vec::new());
+        let evicted = p.unmap_if_idle_and_released();
+        assert!(evicted.is_empty());
+        assert!(p.alive);
+        assert!(p.parked);
+        assert_eq!(p.outputs(), vec!["HDMI-A-1".to_string()]);
+
+        // Release finishes unmapping: layer destroyed, tip_icons cleared, frame evicted.
+        p.hold_input = None;
+        let evicted = p.unmap_if_idle_and_released();
+        assert!(!p.alive);
+        assert!(!p.parked);
+        assert!(p.outputs().is_empty());
+        assert!(p.tip_icons.is_empty());
+        assert_eq!(evicted.len(), 1);
     }
 }

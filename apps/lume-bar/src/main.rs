@@ -46,7 +46,7 @@ use cosmic::iced::{
 };
 use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::widget::{self, container, svg, text};
-use cosmic::{Application, Element, executor};
+use cosmic::{Application, Element};
 use lume_shell_core::monitors::lume_wm;
 use lume_shell_core::media;
 
@@ -82,6 +82,7 @@ fn main() -> cosmic::iced::Result {
         return Ok(());
     }
     logging::init();
+    configure_tokio_workers();
     if args.first().is_some_and(|a| a == "--preview") {
         let Some(flags) = preview_app::flags(&args[1..]) else {
             eprintln!("{}", preview_app::usage());
@@ -588,7 +589,8 @@ fn media_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// A tick at every minute boundary.
+/// A tick at every minute boundary (clock only; `settings_stream` handles
+/// live settings.json updates via `AsyncFd` inotify).
 fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(1, async |mut out| {
         use chrono::Timelike;
@@ -597,8 +599,6 @@ fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
             let now = chrono::Local::now();
             let left = 60.0 - now.second() as f64 - now.nanosecond() as f64 / 1e9;
             tokio::time::sleep(Duration::from_secs_f64(left.max(0.05) + 0.02)).await;
-            // The safety net for a change the watcher missed, read off the UI thread.
-            let _ = tokio::task::spawn_blocking(settings::reload).await;
             if out.send(Message::Minute).await.is_err() {
                 return;
             }
@@ -642,26 +642,17 @@ fn touch_gesture_stream() -> impl cosmic::iced::futures::Stream<Item = Message> 
     })
 }
 
-/// Zero-polling inotify watcher on `~/.config/lumeos/settings.json` so
+/// Zero-polling async inotify watcher on `~/.config/lumeos/settings.json` so
 /// topbar & Dynamic Island settings apply live the instant they are written.
 fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        std::thread::Builder::new()
-            .name("lume-bar-settings".into())
-            .spawn(move || {
-                let path = lume_settings_core::store::default_path();
-                let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
-                    // Parsed here, on the watcher's thread: `SettingsChanged`
-                    // only picks it up.
-                    settings::reload();
-                    let _ = tx.send(());
-                });
-            })
-            .ok();
+        let path = lume_settings_core::store::default_path();
+        tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-bar-settings", path, tx, || ()));
         while rx.recv().await.is_some() {
             while rx.try_recv().is_ok() {}
+            let _ = tokio::task::spawn_blocking(settings::reload).await;
             if out.send(Message::SettingsChanged).await.is_err() {
                 return;
             }
@@ -669,22 +660,15 @@ fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// Zero-polling inotify watcher on `~/.config/hypr/wallpaper.conf` so Tahoe
+/// Zero-polling async inotify watcher on `~/.config/hypr/wallpaper.conf` so Tahoe
 /// adaptive ink updates the instant the user switches wallpapers.
 fn wallpaper_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        std::thread::Builder::new()
-            .name("lume-bar-wallpaper".into())
-            .spawn(move || {
-                let home = std::env::var("HOME").unwrap_or_default();
-                let path = std::path::PathBuf::from(home).join(".config/hypr/wallpaper.conf");
-                let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
-                    let _ = tx.send(());
-                });
-            })
-            .ok();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = PathBuf::from(home).join(".config/hypr/wallpaper.conf");
+        tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-bar-wallpaper", path, tx, || ()));
         while rx.recv().await.is_some() {
             while rx.try_recv().is_ok() {}
             if out.send(Message::WallpaperChanged).await.is_err() {
@@ -881,8 +865,21 @@ fn sample_wallpaper_top_dark(
     sample_wallpaper_file_with(&wallpaper_cache_path(), &chosen, prev_key, compute_wallpaper_top_dark)
 }
 
+/// Bounded worker pool for the bar's async services (avoids spawning one
+/// `tokio-rt-worker` thread per host CPU core on 16+ thread machines).
+const TOKIO_WORKERS: usize = 4;
+
+/// Sets `TOKIO_WORKER_THREADS` before any thread is spawned so `cosmic::app::run`
+/// (which creates iced's default tokio runtime directly) uses `TOKIO_WORKERS`.
+fn configure_tokio_workers() {
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        // SAFETY: invoked once at process startup while single-threaded.
+        unsafe { std::env::set_var("TOKIO_WORKER_THREADS", TOKIO_WORKERS.to_string()) };
+    }
+}
+
 impl Application for Bar {
-    type Executor = executor::Default;
+    type Executor = cosmic::executor::Default;
     type Flags = ();
     type Message = Message;
     const APP_ID: &'static str = "org.lumeos.Bar";
@@ -1056,14 +1053,9 @@ impl Application for Bar {
             }
             Message::Minute => {
                 self.now = chrono::Local::now();
-                let prev_cfg = self.config;
-                let prev_anim = self.animations;
-                self.take_settings();
-                if self.config == prev_cfg && self.animations == prev_anim {
-                    let mut ids = self.surfaces.clock_windows();
-                    ids.extend(self.surface.as_ref().map(|(bar, _)| *bar));
-                    window::changed(ids);
-                }
+                let mut ids = self.surfaces.clock_windows();
+                ids.extend(self.surface.as_ref().map(|(bar, _)| *bar));
+                window::changed(ids);
             }
             Message::ClockSecond => {
                 self.now = chrono::Local::now();
@@ -1173,6 +1165,7 @@ impl Application for Bar {
                             let home = std::env::var("HOME").unwrap_or_default();
                             let _ = tokio::process::Command::new(format!("{home}/.local/bin/lume-launcher-ui"))
                                 .arg("toggle")
+                                .env_remove("TOKIO_WORKER_THREADS")
                                 .stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
                                 .stderr(std::process::Stdio::null())
@@ -1214,6 +1207,7 @@ impl Application for Bar {
                         let local = format!("{home}/.local/bin/lume-launchpad");
                         let spawned = tokio::process::Command::new(&local)
                             .arg("toggle")
+                            .env_remove("TOKIO_WORKER_THREADS")
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
@@ -1221,6 +1215,7 @@ impl Application for Bar {
                         if spawned.is_err() {
                             let _ = tokio::process::Command::new("lume-launchpad")
                                 .arg("toggle")
+                                .env_remove("TOKIO_WORKER_THREADS")
                                 .stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
                                 .stderr(std::process::Stdio::null())

@@ -1033,7 +1033,25 @@ impl Switcher {
         self.hover_action = None;
     }
 
+    const ICON_CACHE_CAP: usize = 64;
+
+    fn prune_icons(&mut self, live_classes: impl Fn(&str) -> bool) {
+        if self.icons.len() > Self::ICON_CACHE_CAP {
+            self.icons.retain(|class, _| live_classes(class));
+            if self.icons.len() > Self::ICON_CACHE_CAP {
+                self.icons.clear();
+            }
+        }
+    }
+
     fn resolve_icons(&mut self) {
+        if self.icons.len() >= Self::ICON_CACHE_CAP {
+            let live: std::collections::HashSet<&str> = self.entries.iter().map(|e| e.class.as_str()).collect();
+            self.icons.retain(|class, _| live.contains(class.as_str()));
+            if self.icons.len() >= Self::ICON_CACHE_CAP {
+                self.icons.clear();
+            }
+        }
         for e in &self.entries {
             if !self.icons.contains_key(&e.class) {
                 let icon = icons::for_class(&e.class).map(|p| load_icon(&p));
@@ -1060,6 +1078,7 @@ impl Switcher {
                 false
             }
         });
+        self.prune_icons(|class| shared.sv.hypr.clients.iter().any(|c| c.class == class));
         self.hover_armed = false;
         self.hover_origin = None;
         self.hovered = None;
@@ -3075,5 +3094,17 @@ mod tests {
         let switcher = Switcher { entries: cur, ..Default::default() };
         assert_eq!(switcher.initial(1, "win-1"), 1);
         assert_eq!(switcher.initial(-1, "win-1"), 2);
+    }
+
+    #[test]
+    fn switcher_prunes_icon_cache_past_cap() {
+        let mut switcher = Switcher::default();
+        for i in 0..(Switcher::ICON_CACHE_CAP + 20) {
+            switcher.icons.insert(format!("app-{i}"), None);
+        }
+        switcher.prune_icons(|class| class == "app-0" || class == "app-1");
+        assert_eq!(switcher.icons.len(), 2);
+        assert!(switcher.icons.contains_key("app-0"));
+        assert!(switcher.icons.contains_key("app-1"));
     }
 }
