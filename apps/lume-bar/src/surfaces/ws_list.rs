@@ -35,6 +35,7 @@ pub struct WsList {
 
 impl WsList {
     fn sync_icons(&mut self, shared: &Shared<'_>) {
+        self.icon_cache.retain(|class, _| shared.hypr.clients.iter().any(|c| c.class == *class));
         for c in &shared.hypr.clients {
             if self.icon_cache.contains_key(&c.class) {
                 continue;

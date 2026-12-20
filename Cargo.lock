@@ -4021,6 +4021,7 @@ dependencies = [
  "raw-window-handle",
  "rustc-hash 2.1.3",
  "rustix 0.38.44",
+ "smithay-clipboard",
  "thiserror 2.0.21",
  "wasm-bindgen-futures",
  "wayland-backend",
@@ -5608,11 +5609,12 @@ dependencies = [
  "compio",
  "cosmic-files",
  "dirs 7.0.0",
+ "gio",
  "libcosmic",
  "log",
  "lume-settings-core",
  "lume-ui",
- "notify-debouncer-full",
+ "notify",
  "open",
  "resvg 0.45.1",
  "rustix 1.1.6",
@@ -5638,6 +5640,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "libcosmic",
+ "lume-shell-core",
  "lume-ui",
  "lume-wm",
  "serde",
@@ -8509,7 +8512,6 @@ dependencies = [
 [[package]]
 name = "smithay-clipboard"
 version = "0.8.0"
-source = "git+https://github.com/pop-os/smithay-clipboard?tag=sctk-0.20#859b02c88f45c554049a67c6ddeec1692ce0e20b"
 dependencies = [
  "libc",
  "raw-window-handle",

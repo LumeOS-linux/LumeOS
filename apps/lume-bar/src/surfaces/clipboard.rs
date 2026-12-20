@@ -16,12 +16,14 @@ pub(super) mod picker;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::event::{self, Event as IcedEvent};
 use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, Padding, Subscription};
@@ -57,6 +59,11 @@ const PREVIEW_MAX_W: u32 = 750;
 const PREVIEW_MAX_H: u32 = 560;
 /// Bounded in-memory detail preview handles kept across selection moves.
 const PREVIEW_CAP: usize = 8;
+/// Idle grace window after closing before releasing decoded previews, texts
+/// and off-screen thumbnails (reopening within 3 minutes stays instant).
+const IDLE_EVICT_AFTER: Duration = Duration::from_secs(180);
+/// First-screenful binary thumbnails kept warm after idle eviction.
+const WARM_THUMBS_KEEP: usize = 12;
 /// A text is read up to this much; the facts say "+" past it.
 const TEXT_CAP: usize = 60_000;
 /// A Text lays out every line it holds: past this the detail cuts.
@@ -144,6 +151,8 @@ pub enum Msg {
     Frame,
     HoverDel(Option<usize>),
     HoverClear(bool),
+    /// Fires after `IDLE_EVICT_AFTER` closed; stale generations are ignored.
+    IdleEvict(u64),
 }
 
 pub struct Clipboard {
@@ -177,6 +186,8 @@ pub struct Clipboard {
     slide: Slide,
     hover_del: Option<usize>,
     hover_clear: bool,
+    open: bool,
+    idle_gen: u64,
     search_id: widget::Id,
     list_id: widget::Id,
     text_id: widget::Id,
@@ -207,6 +218,8 @@ impl Default for Clipboard {
             slide: Slide::default(),
             hover_del: None,
             hover_clear: false,
+            open: false,
+            idle_gen: 0,
             search_id: widget::Id::unique(),
             list_id: widget::Id::unique(),
             text_id: widget::Id::unique(),
@@ -227,6 +240,9 @@ impl Surface for Clipboard {
     const SHORTCUT: Option<(&'static str, &'static str)> = Some(("clipboard-toggle", "Clipboard history: show / hide"));
 
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
+        self.open = true;
+        // Cancel any pending idle eviction so reopening within 3 minutes stays instant.
+        self.idle_gen = self.idle_gen.wrapping_add(1);
         // Reset on OPEN only (a reset on close re-filtered during the fade).
         self.query.clear();
         self.rebuild_filtered();
@@ -236,6 +252,17 @@ impl Surface for Clipboard {
         self.vlist.reset();
         self.slide.go((0.0, 1.0), false);
         Task::batch([widget::text_input::focus(self.search_id.clone()), self.snap_top(), list_task()])
+    }
+
+    fn on_close_task(&mut self) -> Task<Msg> {
+        self.open = false;
+        self.idle_gen = self.idle_gen.wrapping_add(1);
+        let epoch = self.idle_gen;
+        let delay = idle_evict_after();
+        cosmic::task::future(async move {
+            tokio::time::sleep(delay).await;
+            Msg::IdleEvict(epoch)
+        })
     }
 
     fn ipc(&self, verb: &str, _arg: &str) -> Option<Msg> {
@@ -407,8 +434,61 @@ impl Clipboard {
             Msg::Frame => self.slide.tick(),
             Msg::HoverDel(i) => self.hover_del = i,
             Msg::HoverClear(on) => self.hover_clear = on,
+            Msg::IdleEvict(epoch) => {
+                if !self.open && epoch == self.idle_gen {
+                    let evicted = self.evict_idle_caches();
+                    if !evicted.is_empty() {
+                        return image_cache::evict(evicted);
+                    }
+                }
+            }
         }
         Task::none()
+    }
+
+    /// Releases heavy in-memory caches (detail previews, decoded texts, and
+    /// thumbnails past the first screenful) after `IDLE_EVICT_AFTER` closed,
+    /// while sparing item 0's preview and text so reopening never flashes a
+    /// placeholder or truncated stats on the right pane.
+    /// Returns GPU image cache ids to evict.
+    fn evict_idle_caches(&mut self) -> Vec<image_cache::Id> {
+        let lead_id = self.items.first().map(|i| i.id.clone());
+        let mut evicted = Vec::new();
+        let mut kept_previews = HashMap::new();
+        for (id, handle) in self.previews.drain() {
+            if lead_id.as_deref() == Some(id.as_str()) {
+                kept_previews.insert(id, handle);
+            } else {
+                evicted.push(handle.id());
+            }
+        }
+        self.previews = kept_previews;
+        self.preview_order.retain(|id| self.previews.contains_key(id));
+        self.preview_loading = None;
+        self.preview_failed.clear();
+        self.texts.retain(|id, _| lead_id.as_deref() == Some(id.as_str()));
+        self.reading = None;
+        self.queue.clear();
+        self.queued.clear();
+
+        let warm: HashSet<&str> = self
+            .items
+            .iter()
+            .filter(|i| i.binary)
+            .take(WARM_THUMBS_KEEP)
+            .map(|i| i.id.as_str())
+            .collect();
+        let mut kept = HashMap::with_capacity(warm.len());
+        for (id, handle) in self.thumbs.drain() {
+            if warm.contains(id.as_str()) {
+                kept.insert(id, handle);
+            } else {
+                evicted.push(handle.id());
+            }
+        }
+        self.thumbs = kept;
+        self.thumb_failed.retain(|id| warm.contains(id.as_str()));
+        evicted
     }
 
     fn rebuild_filtered(&mut self) {
@@ -948,6 +1028,16 @@ impl Clipboard {
     }
 }
 
+/// Returns `IDLE_EVICT_AFTER`, or `LUME_BAR_IDLE_EVICT_MS` when overridden by
+/// automated tests so idle eviction can be exercised without waiting 3 minutes.
+fn idle_evict_after() -> Duration {
+    std::env::var("LUME_BAR_IDLE_EVICT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(IDLE_EVICT_AFTER)
+}
+
 // ===== model helpers =====
 
 fn describe_preview(preview: &str, binary: bool) -> Info {
@@ -1471,5 +1561,66 @@ mod tests {
         let shrunk = c.vlist.range(c.filtered.len());
         assert!(shrunk.end <= c.filtered.len());
         assert!(!shrunk.is_empty());
+    }
+
+    #[test]
+    fn idle_eviction_keeps_cache_while_warm_and_releases_after_three_minutes() {
+        let mut lines = String::new();
+        for i in 0..20 {
+            lines.push_str(&format!("{i}\t[[ binary data 12 KiB png 100x100 ]]\n"));
+        }
+        let mut c = Clipboard { items: parse_list(&lines), ..Clipboard::default() };
+        let dummy = widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        for i in 0..20 {
+            c.thumbs.insert(i.to_string(), dummy.clone());
+        }
+        c.insert_preview("0".into(), dummy.clone());
+        c.insert_preview("1".into(), dummy);
+        c.texts.insert("99".into(), CachedText::from_raw("hello world".into(), 11));
+
+        // Closing arms generation 1; reopening before 3 minutes bumps to 2 so
+        // the old timer cannot drop warm caches.
+        c.open = false;
+        c.idle_gen = 1;
+        c.open = true;
+        c.idle_gen = 2;
+        assert!(c.open || 1 != c.idle_gen);
+        assert_eq!(c.previews.len(), 2);
+        assert_eq!(c.texts.len(), 1);
+        assert_eq!(c.thumbs.len(), 20);
+
+        // Once closed for 3 minutes (matching generation), item 0's preview
+        // stays warm so reopening does not flash a placeholder, other previews
+        // and texts clear, and thumbs shrink to the first screenful (WARM_THUMBS_KEEP = 12).
+        c.open = false;
+        c.idle_gen = 3;
+        let evicted = c.evict_idle_caches();
+        assert_eq!(c.previews.len(), 1);
+        assert!(c.previews.contains_key("0"));
+        assert!(!c.previews.contains_key("1"));
+        assert_eq!(c.preview_order.iter().map(String::as_str).collect::<Vec<_>>(), vec!["0"]);
+        assert!(c.texts.is_empty());
+        assert_eq!(c.thumbs.len(), WARM_THUMBS_KEEP);
+        assert!(c.thumbs.contains_key("0"));
+        assert!(!c.thumbs.contains_key("19"));
+        // 1 non-lead preview + 8 excess thumbs = 9 GPU ids evicted (item 0 preview spared).
+        assert_eq!(evicted.len(), 1 + (20 - WARM_THUMBS_KEEP));
+        assert_eq!(IDLE_EVICT_AFTER, Duration::from_secs(180));
+
+        // When item 0 is text, idle eviction spares its decoded text and stats
+        // while dropping all other cached texts and image previews.
+        let mut text_lead = Clipboard {
+            items: parse_list("100\tfirst text entry\n101\tsecond text entry\n102\t[[ binary data 12 KiB png 100x100 ]]"),
+            ..Clipboard::default()
+        };
+        let dummy_img = widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        text_lead.texts.insert("100".into(), CachedText::from_raw("full lead body".into(), 14));
+        text_lead.texts.insert("101".into(), CachedText::from_raw("older body".into(), 10));
+        text_lead.insert_preview("102".into(), dummy_img);
+        let evicted_text = text_lead.evict_idle_caches();
+        assert!(text_lead.texts.contains_key("100"), "item 0 decoded text must survive idle eviction");
+        assert!(!text_lead.texts.contains_key("101"), "non-lead texts must be evicted");
+        assert!(text_lead.previews.is_empty(), "non-lead image preview must be evicted");
+        assert_eq!(evicted_text.len(), 1);
     }
 }

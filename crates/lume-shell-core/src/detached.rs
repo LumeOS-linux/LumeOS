@@ -357,4 +357,45 @@ mod tests {
         assert!(body.contains(&format!("path={path}\n")) && body.contains(&format!("oom={}\n", oom.trim())) && body.contains("tty=0\n"), "{body}");
         if has_user_manager() { assert!(body.contains("/lume-ui.slice/") && body.trim_end().ends_with(".scope"), "{body}"); }
     }
+
+    #[tokio::test]
+    async fn does_not_leak_tokio_worker_threads() {
+        if std::env::var_os("LUME_DETACHED_ENV_TEST_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .env("TOKIO_WORKER_THREADS", "4")
+                .env("LUME_DETACHED_ENV_TEST_CHILD", "1")
+                .args(["--exact", "detached::tests::does_not_leak_tokio_worker_threads"])
+                .status()
+                .unwrap();
+            assert!(status.success(), "child env-leak test failed");
+            return;
+        }
+        assert_eq!(std::env::var("TOKIO_WORKER_THREADS").as_deref(), Ok("4"));
+
+        let done = run("sh", &["-c", "printf '%s' \"${TOKIO_WORKER_THREADS-unset}\""], b"")
+            .await
+            .unwrap();
+        assert!(done.status.success());
+        assert_eq!(done.stdout, "unset");
+
+        let mark = runtime_dir().join(format!("lume-launch-env-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        launch(
+            "sh",
+            [
+                "-c",
+                "printf '%s' \"${TOKIO_WORKER_THREADS-unset}\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"",
+                "sh",
+                mark.to_str().unwrap(),
+            ],
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !mark.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let got = std::fs::read_to_string(&mark).unwrap_or_default();
+        let _ = std::fs::remove_file(&mark);
+        assert_eq!(got, "unset", "launch must not leak TOKIO_WORKER_THREADS");
+    }
 }

@@ -16,9 +16,21 @@ use lume_shell_core::icons;
 /// An answer is good for a minute: an app installed meanwhile gets its icon
 /// without a restart of the bar.
 const FRESH: Duration = Duration::from_secs(60);
+/// Hard cap on each map so transient app classes/icon probes never grow forever.
+const MAX_ENTRIES: usize = 256;
 
 static FOUND: Mutex<Option<HashMap<String, (Instant, Option<PathBuf>)>>> = Mutex::new(None);
 static CLASSES: Mutex<Option<HashMap<String, (Instant, Option<PathBuf>)>>> = Mutex::new(None);
+
+fn insert_bounded(map: &mut HashMap<String, (Instant, Option<PathBuf>)>, key: String, val: Option<PathBuf>, now: Instant) {
+    if map.len() >= MAX_ENTRIES && !map.contains_key(&key) {
+        map.retain(|_, (at, _)| now.saturating_duration_since(*at) < FRESH);
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+    }
+    map.insert(key, (now, val));
+}
 
 /// `icons::lookup`, remembered.
 pub fn lookup(name: &str) -> Option<PathBuf> {
@@ -30,7 +42,7 @@ pub fn lookup(name: &str) -> Option<PathBuf> {
         return path.clone();
     }
     let path = icons::lookup(name);
-    found.insert(name.to_string(), (Instant::now(), path.clone()));
+    insert_bounded(found, name.to_string(), path.clone(), Instant::now());
     path
 }
 
@@ -44,6 +56,32 @@ pub fn for_class(class: &str) -> Option<PathBuf> {
         return path.clone();
     }
     let path = icons::for_class(class);
-    found.insert(class.to_string(), (Instant::now(), path.clone()));
+    insert_bounded(found, class.to_string(), path.clone(), Instant::now());
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_cache_purges_expired_and_enforces_hard_cap() {
+        let mut map = HashMap::new();
+        let now = Instant::now();
+        let stale = now - FRESH - Duration::from_secs(1);
+        for i in 0..MAX_ENTRIES {
+            map.insert(format!("old-{i}"), (stale, None));
+        }
+        // Inserting one fresh key past the cap purges all expired entries first.
+        insert_bounded(&mut map, "fresh".into(), None, now);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("fresh"));
+
+        // Filling past the cap with fresh entries never exceeds MAX_ENTRIES.
+        for i in 0..(MAX_ENTRIES + 32) {
+            insert_bounded(&mut map, format!("live-{i}"), None, now);
+            assert!(map.len() <= MAX_ENTRIES);
+        }
+        assert!(map.contains_key(&format!("live-{}", MAX_ENTRIES + 31)));
+    }
 }

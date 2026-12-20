@@ -2833,12 +2833,8 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        std::thread::spawn(move || {
-            let path = lume_settings_core::store::default_path();
-            let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
-                let _ = tx.send(());
-            });
-        });
+        let path = lume_settings_core::store::default_path();
+        tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-dock-settings", path, tx, || ()));
         while rx.recv().await.is_some() {
             while rx.try_recv().is_ok() {}
             let now = core::DockConfig::read();

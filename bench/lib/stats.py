@@ -1,8 +1,10 @@
 """bench/lib/stats.py: noise-aware paired comparison for bench/compare.
 
-Compares repeated alternating runs of `base` and `new`. Supports four verdicts:
+Compares repeated alternating runs of `base` and `new`. Supports five verdicts:
   - better  (melhor)
-  - same    (igual)     -> "no regression larger than the reported limit was seen"
+  - same    (igual)     -> "no regression larger than the floor or total limit was seen"
+  - review  (olhar)     -> candidate worsened past the metric floor inside wide noise
+                           (delta <= threshold); inspect or re-run with more pairs (-n 3)
   - worse   (pior)      -> fails gate (exit code 1)
   - no_data (sem dados) -> missing scene/metric, < 2 pairs, or mismatched sources;
                            never counts as passed (exit code 1)
@@ -85,6 +87,7 @@ def no_data_metric(
 ) -> dict:
     med_a = round(statistics.median(base_vals), 4) if base_vals else None
     med_b = round(statistics.median(new_vals), 4) if new_vals else None
+    tot_lim = round(med_a + rule.abs_floor, 4) if med_a is not None else None
     return {
         "metric": rule.key,
         "label": rule.label,
@@ -93,7 +96,9 @@ def no_data_metric(
         "new_median": med_b,
         "delta": None,
         "noise": None,
+        "floor": round(rule.abs_floor, 4),
         "threshold": round(rule.abs_floor, 4),
+        "total_limit": tot_lim,
         "base_samples": [round(x, 4) for x in base_vals],
         "new_samples": [round(x, 4) for x in new_vals],
         "verdict": "no_data",
@@ -137,7 +142,9 @@ def judge_metric(
     se = max(sd_d, 0.5 * math.hypot(sd_a, sd_b)) / math.sqrt(n)
     noise_margin = t_factor_for(n) * se
     rel_limit = rule.rel_floor * max(abs(med_a), 1e-6)
-    threshold = max(noise_margin, rule.abs_floor, rel_limit)
+    floor = max(rule.abs_floor, rel_limit)
+    threshold = max(noise_margin, floor)
+    total_limit = (med_a + threshold) if rule.higher_is_worse else (med_a - threshold)
 
     # Directional consistency check: avoid single-run VM spikes flipping verdict.
     pos = sum(1 for d in diffs if d > 0)
@@ -155,6 +162,13 @@ def judge_metric(
             verdict = "worse" if rule.higher_is_worse else "better"
         elif delta < 0 and consistent_neg:
             verdict = "better" if rule.higher_is_worse else "worse"
+    elif threshold > floor:
+        # Candidate worsened beyond the metric floor, but wide noise prevented
+        # proving `worse` at 95% confidence: flag as `review` ("olhar").
+        if rule.higher_is_worse and delta > floor and med_b > med_a + floor:
+            verdict = "review"
+        elif not rule.higher_is_worse and delta < -floor and med_b < med_a - floor:
+            verdict = "review"
 
     return {
         "metric": rule.key,
@@ -164,7 +178,9 @@ def judge_metric(
         "new_median": round(med_b, 4),
         "delta": round(delta, 4),
         "noise": round(noise, 4),
+        "floor": round(floor, 4),
         "threshold": round(threshold, 4),
+        "total_limit": round(total_limit, 4),
         "base_samples": [round(x, 4) for x in a],
         "new_samples": [round(x, 4) for x in b],
         "verdict": verdict,
@@ -204,6 +220,7 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
     scenes_out = {}
     worse_scenes = []
     no_data_scenes = []
+    review_scenes = []
     better_scenes = []
 
     for scene in scene_names:
@@ -225,6 +242,7 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
                 "reason": reason,
                 "worse_metrics": [],
                 "no_data_metrics": [reason],
+                "review_metrics": [],
                 "better_metrics": [],
                 "metrics": [],
             }
@@ -269,10 +287,90 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
                 "reason": reason,
                 "worse_metrics": [reason] if verdict == "worse" else [],
                 "no_data_metrics": [reason] if verdict == "no_data" else [],
+                "review_metrics": [],
                 "better_metrics": [reason] if verdict == "better" else [],
                 "metrics": [],
                 "base_leak": base_evals[-1] if base_evals else None,
                 "new_leak": new_evals[-1] if new_evals else None,
+            }
+            continue
+
+        if scene == "quadros-a-toa":
+            # Strict empty-frame gate: limit is 0 extra empty frames over baseline per screen.
+            empty_rules = [
+                MetricRule("empty_frames.per_output.Virtual-1", "empty_V1", "f", abs_floor=0.0, rel_floor=0.0, needs_frame_stats=True),
+                MetricRule("empty_frames.per_output.Virtual-2", "empty_V2", "f", abs_floor=0.0, rel_floor=0.0, needs_frame_stats=True),
+                MetricRule("empty_frames.total", "empty_tot", "f", abs_floor=0.0, rel_floor=0.0, needs_frame_stats=True),
+            ]
+            sources_ok, source_reason = _check_frame_stats_sources(base_present, new_present)
+            metric_reports = []
+            scene_worse = []
+            scene_no_data = []
+            scene_better = []
+            for rule in empty_rules:
+                a_vals = [v for s in base_present if (v := extract_metric(s, rule.key)) is not None]
+                b_vals = [v for s in new_present if (v := extract_metric(s, rule.key)) is not None]
+                if not sources_ok:
+                    rep = no_data_metric(rule, source_reason, a_vals, b_vals)
+                elif repeats < 2:
+                    rep = no_data_metric(rule, "insufficient_pairs", a_vals, b_vals)
+                elif len(a_vals) != repeats or len(b_vals) != repeats:
+                    reason = "missing_in_new" if len(a_vals) > len(b_vals) else "missing_in_base"
+                    rep = no_data_metric(rule, reason, a_vals, b_vals)
+                else:
+                    med_a = statistics.median(a_vals)
+                    med_b = statistics.median(b_vals)
+                    diffs = [y - x for x, y in zip(a_vals, b_vals)]
+                    delta = statistics.median(diffs)
+                    noise = max(sample_std(a_vals), sample_std(b_vals), sample_std(diffs))
+                    # Limit = 0 extra empty frames over baseline: any increase fails immediately.
+                    if med_b > med_a or delta > 0:
+                        v = "worse"
+                    elif med_b < med_a and delta < 0:
+                        v = "better"
+                    else:
+                        v = "same"
+                    rep = {
+                        "metric": rule.key,
+                        "label": rule.label,
+                        "unit": rule.unit,
+                        "base_median": round(med_a, 4),
+                        "new_median": round(med_b, 4),
+                        "delta": round(delta, 4),
+                        "noise": round(noise, 4),
+                        "floor": 0.0,
+                        "threshold": 0.0,
+                        "total_limit": round(med_a, 4),
+                        "base_samples": [round(x, 4) for x in a_vals],
+                        "new_samples": [round(x, 4) for x in b_vals],
+                        "verdict": v,
+                    }
+                metric_reports.append(rep)
+                if rep["verdict"] == "worse":
+                    scene_worse.append(rep)
+                elif rep["verdict"] == "no_data":
+                    scene_no_data.append(rep)
+                elif rep["verdict"] == "better":
+                    scene_better.append(rep)
+
+            if scene_worse:
+                verdict = "worse"
+                worse_scenes.append(scene)
+            elif scene_no_data:
+                verdict = "no_data"
+                no_data_scenes.append(scene)
+            elif scene_better:
+                verdict = "better"
+                better_scenes.append(scene)
+            else:
+                verdict = "same"
+            scenes_out[scene] = {
+                "verdict": verdict,
+                "worse_metrics": [m["label"] for m in scene_worse],
+                "no_data_metrics": [f"{m['label']}({m.get('reason', 'no_data')})" for m in scene_no_data],
+                "review_metrics": [],
+                "better_metrics": [m["label"] for m in scene_better],
+                "metrics": metric_reports,
             }
             continue
 
@@ -281,6 +379,7 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
         metric_reports = []
         scene_worse = []
         scene_no_data = []
+        scene_review = []
         scene_better = []
 
         for rule in METRIC_RULES:
@@ -304,6 +403,8 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
                 scene_worse.append(rep)
             elif rep["verdict"] == "no_data":
                 scene_no_data.append(rep)
+            elif rep["verdict"] == "review":
+                scene_review.append(rep)
             elif rep["verdict"] == "better":
                 scene_better.append(rep)
 
@@ -313,6 +414,9 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
         elif scene_no_data:
             verdict = "no_data"
             no_data_scenes.append(scene)
+        elif scene_review:
+            verdict = "review"
+            review_scenes.append(scene)
         elif scene_better:
             verdict = "better"
             better_scenes.append(scene)
@@ -323,6 +427,7 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
             "verdict": verdict,
             "worse_metrics": [m["label"] for m in scene_worse],
             "no_data_metrics": [f"{m['label']}({m.get('reason', 'no_data')})" for m in scene_no_data],
+            "review_metrics": [m["label"] for m in scene_review],
             "better_metrics": [m["label"] for m in scene_better],
             "metrics": metric_reports,
         }
@@ -332,13 +437,15 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
         overall = "worse"
     elif repeats < 2 or not scene_names or no_data_scenes:
         overall = "no_data"
+    elif review_scenes:
+        overall = "review"
     elif better_scenes:
         overall = "better"
     else:
         overall = "same"
 
-    # Only `same` and `better` pass the gate; `worse` and `no_data` both fail.
-    passed = overall in ("same", "better")
+    # `same`, `better`, and `review` ("olhar") pass exit 0; `worse` and `no_data` fail exit 1.
+    passed = overall in ("same", "better", "review")
 
     vm_meta = None
     for r in paired_new + paired_base:
@@ -355,9 +462,16 @@ def compare_runs(base_runs: list[dict], new_runs: list[dict]) -> dict:
         "panics": {"base": base_panics, "new": new_panics, "regression": panic_regression},
         "worse_scenes": worse_scenes,
         "no_data_scenes": no_data_scenes,
+        "review_scenes": review_scenes,
         "better_scenes": better_scenes,
         "scenes": scenes_out,
     }
+
+
+def _metric_total_limit(m: dict) -> float:
+    if m.get("total_limit") is not None:
+        return float(m["total_limit"])
+    return float(m.get("base_median") or 0.0) + float(m.get("threshold") or 0.0)
 
 
 def _fmt_metric_brief(m: dict) -> str:
@@ -365,18 +479,26 @@ def _fmt_metric_brief(m: dict) -> str:
     if m["verdict"] == "no_data":
         return f"{m['label']}=NO_DATA({m.get('reason', '?')})"
     sign = "+" if (m["delta"] or 0.0) > 0 else ""
+    tot = _metric_total_limit(m)
     if m["verdict"] in ("worse", "better"):
         return (
             f"{m['label']}: {m['base_median']:.1f}->{m['new_median']:.1f}{u} "
-            f"({sign}{m['delta']:.1f}, limit={m['threshold']:.1f}{u})"
+            f"({sign}{m['delta']:.1f}, <={tot:.1f}{u})"
         )
-    return f"{m['label']}={m['base_median']:.1f}/{m['new_median']:.1f}(≤{m['threshold']:.1f}{u})"
+    if m["verdict"] == "review":
+        fl = float(m.get("floor") or 0.0)
+        return (
+            f"{m['label']}: {m['base_median']:.1f}->{m['new_median']:.1f}{u} "
+            f"({sign}{m['delta']:.1f}, floor={fl:.1f}, <={tot:.1f}{u})"
+        )
+    return f"{m['label']}={m['base_median']:.1f}/{m['new_median']:.1f}(<={tot:.1f}{u})"
 
 
 def format_compare_table(report: dict) -> str:
     pt_verdict = {
         "better": "melhor",
         "same": "igual",
+        "review": "olhar",
         "worse": "pior",
         "no_data": "sem dados",
     }
@@ -384,7 +506,7 @@ def format_compare_table(report: dict) -> str:
     lines = [
         f"Compare ({report['repeats']} alternating pairs) -> overall: {ov} ({pt_verdict[ov]}) "
         f"| passed={report['passed']} | panics: base={report['panics']['base']} new={report['panics']['new']}",
-        "Legend: metric=base/new(≤limit) — 'igual' means no regression larger than the shown limit.",
+        "Legend: metric=base/new(<=total_limit) where total_limit=base+threshold; 'olhar' = exceeded floor inside wide noise.",
     ]
     hdr = f"{'SCENE':16} {'VERDICT':19} {'LIMITS & DETAILS'}"
     lines.append(hdr)

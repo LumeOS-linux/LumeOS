@@ -105,6 +105,12 @@ impl<A: crate::app::Application> BootFn<cosmic::Cosmic<A>, crate::Action<A::Mess
         let mut data = self.0.borrow_mut();
         let mut data = data.take().unwrap();
         let mut tasks = Vec::new();
+        // lume: not before the event loop is there. It loads libraries too, and
+        // they would wait for this one.
+        #[cfg(all(feature = "wgpu", target_os = "linux"))]
+        if data.core.main_window_id().is_some() {
+            iced_wgpu::window::driver::load_ahead();
+        }
         #[cfg(feature = "multi-window")]
         if data.core.main_window_id().is_some() {
             let window_task = iced_runtime::task::oneshot(|channel| {
@@ -130,6 +136,12 @@ impl<A: crate::app::Application> BootFn<cosmic::Cosmic<A>, crate::Action<A::Mess
 pub fn run<App: Application>(settings: Settings, flags: App::Flags) -> iced::Result {
     #[cfg(feature = "desktop")]
     image_extras::register();
+
+    // lume: see `BootData::boot`. It is here that the end of the program is waited for.
+    #[cfg(all(feature = "wgpu", target_os = "linux"))]
+    let _driver = settings
+        .load_driver_ahead
+        .then(iced_wgpu::window::driver::allow);
 
     #[cfg(all(target_env = "gnu", not(target_os = "windows")))]
     if let Some(threshold) = settings.default_mmap_threshold {

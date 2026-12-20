@@ -5,6 +5,8 @@
 # Checks before/after every VM run (never deletes another front's files in /tmp):
 #   1. /tmp has at least MIN_TMP_MB (default 800 MB) free; if not, prints top /tmp consumers and fails in `pre`.
 #   2. ~/.local/bin/lume-comp is an ELF binary matching ~/.local/bin/lume-comp.antes.
+#   2b. If ~/.local/bin/lume-bar carries the `bench-wrapper` marker, restore it from
+#       ~/.local/share/lume-bancada/bench-backup/lume-bar.bak (only if that backup is ELF).
 #   3. ~/.config/lumeos/motion.json is valid JSON matching the reference in ~/.local/share/lume-bancada/ref/.
 #   4. ~/.local/state/cosmic-comp/outputs.ron is valid and matches the reference in ~/.local/share/lume-bancada/ref/.
 #   5. No leftover /tmp/t-*/motion.antes or /tmp/t-*/outputs.antes remain.
@@ -28,6 +30,8 @@ run_remote_guard() {
   local ref_dir="$HOME/.local/share/lume-bancada/ref"
   local bin_comp="$HOME/.local/bin/lume-comp"
   local bin_orig="$HOME/.local/bin/lume-comp.antes"
+  local bin_bar="$HOME/.local/bin/lume-bar"
+  local bar_bak="$HOME/.local/share/lume-bancada/bench-backup/lume-bar.bak"
   local motion="$HOME/.config/lumeos/motion.json"
   local outputs="$HOME/.local/state/cosmic-comp/outputs.ron"
   local test_motion='{"enabled":true,"global_speed":1.0,"open":{"style":"popin 92%","dur_ms":250,"pts":[0.29,0.92,0.61,1.08]},"spring":{"settle_ms":220.0,"bounce_pct":0.5},"genie":{"style":"genie","duration_ms":310,"curve":0.95,"grid":16}}'
@@ -45,6 +49,9 @@ run_remote_guard() {
   }
   is_elf() {
     [ -s "$1" ] && [ "$(head -c4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
+  }
+  has_bench_wrapper() {
+    [ -f "$1" ] && ! is_elf "$1" && head -c 512 "$1" 2>/dev/null | /usr/bin/grep -q 'bench-wrapper'
   }
   safe_copy() {
     local src="$1" dst="$2"
@@ -113,6 +120,19 @@ run_remote_guard() {
     fatal=1
   fi
 
+  # 2b. Check ~/.local/bin/lume-bar: if left as a bench-wrapper (e.g. after reboot
+  #     wiped /tmp/lume-bench-cache/*), restore from bench-backup/lume-bar.bak (ELF only).
+  if has_bench_wrapper "$bin_bar"; then
+    if is_elf "$bar_bak" && safe_copy "$bar_bak" "$bin_bar"; then
+      chmod +x "$bin_bar"
+      fixed+=("lume-bar restored from bench-backup")
+      need_restart=1
+    else
+      echo "vm-guard [$phase] ($label): ERROR — lume-bar is a bench-wrapper and $bar_bak is missing or not ELF" >&2
+      fatal=1
+    fi
+  fi
+
   # 3. Check motion.json is valid JSON and matches canonical reference.
   if is_json "$ref_dir/motion.json"; then
     if ! is_json "$motion" || ! cmp -s "$motion" "$ref_dir/motion.json"; then
@@ -159,6 +179,7 @@ run_remote_guard() {
     pgrep -x lume-bar >/dev/null 2>&1 || session_ok=0
 
     if [ "$need_restart" -eq 1 ] || [ "$session_ok" -eq 0 ]; then
+      pkill -x lume-bar >/dev/null 2>&1 || true
       pkill -x lume-comp >/dev/null 2>&1 || true
       sleep 0.6
       sudo -n systemctl reset-failed getty@tty1 >/dev/null 2>&1 || true

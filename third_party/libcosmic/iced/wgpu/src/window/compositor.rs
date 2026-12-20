@@ -65,6 +65,15 @@ impl Compositor {
                 .or_else(|| get_x11_device_ids(window))
         });
 
+        // lume: made while the application was starting. With it, there is no
+        // driver left to load; without it, nobody else is loading one, so the
+        // environment can be changed.
+        #[cfg(target_os = "linux")]
+        let ahead = super::driver::take_instance()
+            .filter(|_| settings.backends.contains(Backends::VULKAN));
+        #[cfg(not(target_os = "linux"))]
+        let ahead = None;
+
         // HACK:
         //  1. If we specifically didn't select an nvidia gpu
         //  2. and the user didn't specifically request an nvidia gpu
@@ -72,7 +81,8 @@ impl Compositor {
         //  4. and the user didn't request the high power pref
         // => don't load the nvidia icd, as it might power on the gpu in hybrid setups causing severe delays
         #[cfg(wayland_platform)]
-        if !matches!(ids, Some((0x10de, _)))
+        if ahead.is_none()
+            && !matches!(ids, Some((0x10de, _)))
             && std::env::var_os("__NV_PRIME_RENDER_OFFLOAD")
                 .is_none_or(|var| var == "0")
             && std::env::var_os("WGPU_ADAPTER_NAME").is_none()
@@ -87,24 +97,30 @@ impl Compositor {
         // Otherwise it will panic when it drops the available adapters!
         let non_gl_backends = settings.backends.difference(Backends::GL);
         // only load the instance after setting environment variables, this initializes the vulkan loader
-        let mut instance = wgpu::util::new_instance_with_webgpu_detection(
-            &wgpu::InstanceDescriptor {
-                backends: non_gl_backends,
-                flags: if cfg!(feature = "strict-assertions") {
-                    wgpu::InstanceFlags::debugging()
-                } else {
-                    wgpu::InstanceFlags::empty()
+        let mut instance = if let Some(ahead) = ahead {
+            ahead
+        } else {
+            let instance = wgpu::util::new_instance_with_webgpu_detection(
+                &wgpu::InstanceDescriptor {
+                    backends: non_gl_backends,
+                    flags: if cfg!(feature = "strict-assertions") {
+                        wgpu::InstanceFlags::debugging()
+                    } else {
+                        wgpu::InstanceFlags::empty()
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-        )
-        .await;
+            )
+            .await;
+
+            unsafe {
+                std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+            }
+
+            instance
+        };
 
         log::info!("{settings:#?}");
-
-        unsafe {
-            std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
-        }
 
         // #[cfg(not(target_arch = "wasm32"))]
         // if log::max_level() >= log::LevelFilter::Info {

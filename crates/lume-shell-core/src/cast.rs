@@ -7,12 +7,14 @@
 //!   `DeviceType == 30` and `State == 100` over D-Bus) or Chromecast control
 //!   channel (TCP `ESTABLISHED` socket to remote port 8009 in `/proc/net/tcp{,6}`).
 //!
-//! Adaptive polling interval matching `Cast.qml`: 15 s while off, 1 s while
-//! running (picker open), 3 s while casting.
+//! Event-driven while idle (wakes on `toggle()` or `org.gnome.NetworkDisplays`
+//! appearing on the session bus); adaptive polling only while running: 1 s
+//! while the picker is open, 3 s while casting.
 
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use tokio::sync::watch;
 
 use crate::dbus;
@@ -21,6 +23,7 @@ use crate::hypr::publish;
 const PROCESS_NAME: &str = "gnome-network-displays";
 /// Linux truncates `/proc/<pid>/comm` to `TASK_COMM_LEN - 1` (15 bytes).
 const PROCESS_COMM: &str = "gnome-network-d";
+const GND_BUS_NAME: &str = "org.gnome.NetworkDisplays";
 const NM: &str = "org.freedesktop.NetworkManager";
 const NM_DEVICE_TYPE_WIFI_P2P: u32 = 30;
 const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
@@ -161,30 +164,78 @@ async fn read(conn: &mut Option<zbus::Connection>) -> State {
     State { supported: true, running: true, casting }
 }
 
+/// Polling cadence for the cast loop: `None` while idle so the loop sleeps on
+/// `WAKE` / session D-Bus `NameOwnerChanged` without touching `/proc`.
+fn poll_interval(state: &State) -> Option<Duration> {
+    if state.casting {
+        Some(Duration::from_secs(3))
+    } else if state.running {
+        Some(Duration::from_secs(1))
+    } else {
+        None
+    }
+}
+
 pub fn spawn() -> watch::Receiver<State> {
     let (tx, rx) = watch::channel(State::default());
     tokio::spawn(async move {
         if !has_binary(PROCESS_NAME) {
             log::warn!("cast: {PROCESS_NAME} not installed — feature disabled");
-            std::future::pending::<()>().await;
+            tx.closed().await;
             return;
         }
-        let mut conn: Option<zbus::Connection> = None;
+        let mut sys_conn: Option<zbus::Connection> = None;
+        let session_conn = zbus::Connection::session().await.ok();
+        let gnd_proxy = match session_conn.as_ref() {
+            Some(c) => zbus::Proxy::new(c, GND_BUS_NAME, "/", GND_BUS_NAME).await.ok(),
+            None => None,
+        };
+        let mut owners = match gnd_proxy.as_ref() {
+            Some(p) => p.receive_owner_changed().await.ok(),
+            None => None,
+        };
         loop {
-            let state = read(&mut conn).await;
-            let wait = if state.casting {
-                Duration::from_secs(3)
-            } else if state.running {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_secs(15)
-            };
+            let state = read(&mut sys_conn).await;
+            let wait = poll_interval(&state);
             publish(&tx, state);
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = WAKE.notified() => tokio::time::sleep(Duration::from_millis(300)).await,
+                () = tx.closed() => return,
+                () = async {
+                    match wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+                owner = async {
+                    match owners.as_mut() {
+                        Some(s) => s.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if owner.is_none() {
+                        owners = None;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+                () = WAKE.notified() => tokio::time::sleep(Duration::from_millis(300)).await,
             }
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_state_has_no_periodic_poll_interval() {
+        let idle = State { supported: true, running: false, casting: false };
+        let picker = State { supported: true, running: true, casting: false };
+        let casting = State { supported: true, running: true, casting: true };
+        assert_eq!(poll_interval(&idle), None);
+        assert_eq!(poll_interval(&picker), Some(Duration::from_secs(1)));
+        assert_eq!(poll_interval(&casting), Some(Duration::from_secs(3)));
+    }
 }

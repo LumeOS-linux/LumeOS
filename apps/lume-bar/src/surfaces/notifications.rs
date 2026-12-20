@@ -11,11 +11,13 @@ mod deck;
 pub mod pill;
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate};
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Subscription, Vector};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::notifications::{self, Command, Group, Id, Notification, apps};
@@ -32,6 +34,8 @@ const HEADER_H: f32 = 30.0;
 const GROUP_HEADER_H: f32 = 28.0;
 const ROW_SPACING: f32 = 6.0;
 const WIDTH: f32 = pill::CARD_W + 2.0 * PAD_H;
+/// Idle grace window after closing before releasing screenshot thumbnails.
+const IDLE_EVICT_AFTER: Duration = Duration::from_secs(180);
 
 fn center_width(card_w: f32) -> f32 {
     card_w + 2.0 * PAD_H
@@ -66,6 +70,8 @@ pub enum Msg {
     CalSelect(u32),
     /// A screenshot thumbnail finished decoding (only redraws).
     ThumbReady,
+    /// Fires after `IDLE_EVICT_AFTER` closed to release screenshot thumbnails.
+    IdleEvict(u64),
 }
 
 #[derive(Default)]
@@ -86,6 +92,8 @@ pub struct NotificationCenter {
     cal_year: i32,
     cal_month: u32,
     cal_selected: Option<(i32, u32, u32)>,
+    open: bool,
+    idle_gen: u64,
 }
 
 /// The card's height on `screen` (NotificationCenter.qml `cardH`: the bar,
@@ -123,6 +131,8 @@ impl Surface for NotificationCenter {
     }
 
     fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
+        self.open = true;
+        self.idle_gen = self.idle_gen.wrapping_add(1);
         self.card_h = card_height(screen);
         let today = Local::now().date_naive();
         self.cal_year = today.year();
@@ -149,7 +159,19 @@ impl Surface for NotificationCenter {
             self.color_copied = None;
         }
         self.hovered = None;
-        Task::none()
+        // Prune screenshot thumbnails whose notifications have left history/toasts.
+        let evicted = pill::shot_thumbs::prune(&live_shot_paths(&shared.sv.notifications));
+        if evicted.is_empty() { Task::none() } else { image_cache::evict(evicted) }
+    }
+
+    fn on_close_task(&mut self) -> Task<Msg> {
+        self.open = false;
+        self.idle_gen = self.idle_gen.wrapping_add(1);
+        let epoch = self.idle_gen;
+        cosmic::task::future(async move {
+            tokio::time::sleep(IDLE_EVICT_AFTER).await;
+            Msg::IdleEvict(epoch)
+        })
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
@@ -345,6 +367,17 @@ impl Surface for NotificationCenter {
             }
             // The well keeps its size: nothing to remeasure, the message itself redraws.
             Msg::ThumbReady => return Task::none(),
+            Msg::IdleEvict(epoch) => {
+                if !self.open && epoch == self.idle_gen {
+                    // Keep thumbnails for both active toasts and history so reopening
+                    // the Notification Center does not re-decode full screenshots.
+                    let evicted = pill::shot_thumbs::prune(&live_shot_paths(&cx.shared.sv.notifications));
+                    if !evicted.is_empty() {
+                        return image_cache::evict(evicted);
+                    }
+                }
+                return Task::none();
+            }
         }
         cx.remeasure();
         Task::none()
@@ -981,6 +1014,16 @@ fn nc_ctrl_style(bg: Color, fg: Color) -> widget::button::Style {
     }
 }
 
+/// Screenshot paths still referenced by either history or live toasts.
+fn live_shot_paths(state: &notifications::State) -> HashSet<PathBuf> {
+    state
+        .list
+        .iter()
+        .chain(state.popups.iter().flat_map(|p| p.members.iter()))
+        .filter_map(|n| pill::shot_thumbs::path_for(n))
+        .collect()
+}
+
 /// Whether a body wraps past two lines at the card's width (12 px Callout text,
 /// ~6.3 px a character): the QML measured a hidden twin; iced lays out in
 /// the view, so the estimate decides only whether the expand chevron shows.
@@ -1015,5 +1058,43 @@ mod tests {
         assert_eq!(body_width(540.0), 475.0);
         assert_eq!(center_width(320.0) - 2.0 * PAD_H, 320.0);
         assert_eq!(body_width(320.0), 255.0);
+    }
+
+    #[test]
+    fn live_shot_paths_keeps_both_history_and_toasts() {
+        use std::sync::Arc;
+        use lume_shell_core::notifications::{Hint, Image, Popup};
+
+        let make_shot = |id: Id, path: &str| {
+            let mut n = Notification {
+                id,
+                app_name: "Screenshot".into(),
+                image: Image::File(PathBuf::from(path)),
+                ..Notification::default()
+            };
+            n.hints.insert("x-lume-shot".into(), Hint::Str("image".into()));
+            n.hints.insert("image-path".into(), Hint::Str(path.into()));
+            Arc::new(n)
+        };
+
+        let state = notifications::State {
+            list: vec![
+                make_shot(1, "/tmp/hist-shot.png"),
+                Arc::new(Notification { id: 2, app_name: "Mail".into(), ..Notification::default() }),
+            ],
+            popups: vec![Popup {
+                key: "screenshot".into(),
+                screen: "eDP-1".into(),
+                members: vec![make_shot(3, "/tmp/toast-shot.png")],
+                count: 1,
+                touched: 0,
+            }],
+            ..notifications::State::default()
+        };
+
+        let live = live_shot_paths(&state);
+        assert!(live.contains(&PathBuf::from("/tmp/hist-shot.png")), "history screenshot must stay live on idle evict");
+        assert!(live.contains(&PathBuf::from("/tmp/toast-shot.png")), "toast screenshot must stay live on idle evict");
+        assert_eq!(live.len(), 2);
     }
 }
