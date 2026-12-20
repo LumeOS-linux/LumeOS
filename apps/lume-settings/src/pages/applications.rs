@@ -2,34 +2,46 @@
 //! a link to Default Apps, and per app a detail view (icon, name, Launch)
 //! with the file types it declares and which of them it opens by default.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use cosmic::Element;
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Color, Length, Subscription, Task, mouse};
 use cosmic::widget;
+use lume_ui::virtual_list;
 
-use super::Ctx;
+use super::{Ctx, PageScroll};
 use crate::sections::Section;
 use crate::icons::glyph;
 use crate::widgets::{self, DARK_CARD_SURFACE, badge, card_pad, card_raw, fill, group, label, page, text, text_button};
 use lume_settings_core::apps::{self, DesktopEntry};
 
+/// Uniform row height inside the Installed card: 1 px divider (blank above row 0) + 44 px button.
+const APP_ROW_H: f32 = 45.0;
+
 pub struct Page {
     entries: Vec<DesktopEntry>,
+    /// Indices into `entries` matching `query`, cached so scrolling never re-filters strings.
+    filtered: Vec<usize>,
     loaded: bool,
     icons: HashMap<String, widget::icon::Handle>,
     query: String,
     selected: Option<String>,
     /// The selected app's declared types and their default app ids.
     defaults: HashMap<String, String>,
+    list_state: virtual_list::State,
+    /// Logical y-offset of the `VirtualList` inside `PAGE_SCROLL`.
+    list_top: Rc<Cell<f32>>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Read(Vec<DesktopEntry>),
     Query(String),
+    ListRange(virtual_list::Update),
     Open(String),
     Back,
     GotoDefaults,
@@ -66,18 +78,58 @@ impl Page {
     pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
         let page = Page {
             entries: Vec::new(),
+            filtered: Vec::new(),
             loaded: false,
             icons: HashMap::new(),
             query: String::new(),
             selected: crate::profile::demo_app(),
             defaults: HashMap::new(),
+            list_state: virtual_list::State::new(16),
+            list_top: Rc::new(Cell::new(0.0)),
         };
         (page, read())
     }
 
     /// Apps may have been installed or removed meanwhile.
-    pub fn shown(&mut self, _ctx: &Ctx) -> Task<Msg> {
+    pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        self.sync_scroll(&ctx.page_scroll);
         read()
+    }
+
+    fn rebuild_filtered(&mut self) {
+        let q = self.query.trim().to_lowercase();
+        self.filtered.clear();
+        self.filtered.extend(self.entries.iter().enumerate().filter_map(|(idx, e)| {
+            let hit = q.is_empty()
+                || e.name.to_lowercase().contains(&q)
+                || e.id.to_lowercase().contains(&q)
+                || e.generic_name.to_lowercase().contains(&q)
+                || e.comment.to_lowercase().contains(&q);
+            hit.then_some(idx)
+        }));
+    }
+
+    fn sync_scroll(&mut self, scroll: &PageScroll) {
+        let (offset, vh) = scroll.get();
+        if vh <= 0.0 {
+            self.list_state.reset();
+            return;
+        }
+        let count = self.filtered.len();
+        let visible_y = (offset - self.list_top.get()).max(0.0);
+        let range = virtual_list::compute_range(count, APP_ROW_H, 0.0, 0.0, self.list_state.slack(), visible_y, vh);
+        let pool_len = virtual_list::compute_pool_len(self.list_state.pool_len(), range.len(), self.list_state.slack());
+        self.list_state.apply(virtual_list::Update { range, pool_len });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_range(&self) -> virtual_list::Range {
+        self.list_state.range(self.filtered.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_id(&self) -> Option<&str> {
+        self.selected.as_deref()
     }
 
     fn selected_entry(&self) -> Option<&DesktopEntry> {
@@ -99,11 +151,20 @@ impl Page {
                 }
                 self.entries = entries;
                 self.loaded = true;
+                self.rebuild_filtered();
                 if let Some(e) = self.selected_entry() {
                     return read_defaults(unique_mimes(e));
                 }
             }
-            Msg::Query(q) => self.query = q,
+            Msg::Query(q) => {
+                self.query = q;
+                self.rebuild_filtered();
+                self.list_state.reset();
+                self.sync_scroll(&ctx.page_scroll);
+            }
+            Msg::ListRange(update) => {
+                self.list_state.apply(update);
+            }
             Msg::Open(id) => {
                 self.selected = Some(id);
                 self.defaults.clear();
@@ -111,7 +172,10 @@ impl Page {
                     return read_defaults(unique_mimes(e));
                 }
             }
-            Msg::Back => self.selected = None,
+            Msg::Back => {
+                self.selected = None;
+                self.sync_scroll(&ctx.page_scroll);
+            }
             Msg::GotoDefaults => ctx.goto = Some(Section::Defaults),
             Msg::Launch => {
                 if let Some(e) = self.selected_entry().cloned() {
@@ -150,18 +214,6 @@ impl Page {
 
     fn list<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
-        let q = self.query.trim().to_lowercase();
-        let shown: Vec<&DesktopEntry> = self
-            .entries
-            .iter()
-            .filter(|e| {
-                q.is_empty()
-                    || e.name.to_lowercase().contains(&q)
-                    || e.id.to_lowercase().contains(&q)
-                    || e.generic_name.to_lowercase().contains(&q)
-                    || e.comment.to_lowercase().contains(&q)
-            })
-            .collect();
 
         let search = widgets::search_field("Search applications", &self.query, Msg::Query, look);
 
@@ -186,8 +238,9 @@ impl Page {
         .interaction(mouse::Interaction::Pointer)
         .on_press(Msg::GotoDefaults);
 
-        let title = if shown.is_empty() { "Installed".to_string() } else { format!("Installed · {}", shown.len()) };
-        let list: Element<'a, Msg> = if shown.is_empty() {
+        let count = self.filtered.len();
+        let title = if count == 0 { "Installed".to_string() } else { format!("Installed · {count}") };
+        let list: Element<'a, Msg> = if count == 0 {
             let t = if !self.loaded { "Loading…" } else { "No applications match the search" };
             widget::container(label(t, 12.0, look.fg_subtle)).center_x(Length::Fill).padding([12, 0]).into()
         } else {
@@ -198,8 +251,8 @@ impl Page {
                 s.border_radius = 9.0.into(); // Theme.radiusRow
                 s
             };
-            let mut col = widget::column::with_capacity(shown.len() * 2);
-            for (i, e) in shown.into_iter().enumerate() {
+            let vlist = virtual_list::virtual_list(&self.list_state, count, APP_ROW_H, Msg::ListRange, |i| {
+                let e = &self.entries[self.filtered[i]];
                 let sub = if e.generic_name.is_empty() { e.comment.as_str() } else { e.generic_name.as_str() };
                 let mut names = widget::column::with_capacity(2).push(label(e.name.as_str(), 13.0, look.fg));
                 if !sub.is_empty() {
@@ -213,21 +266,28 @@ impl Page {
                 .spacing(10)
                 .padding([0, 6])
                 .align_y(Alignment::Center);
+                let top: Element<'a, Msg> = if i == 0 {
+                    widget::Space::new().width(Length::Fill).height(1).into()
+                } else {
+                    fill(look.row_divider, Length::Fill, 1)
+                };
                 // 45 px a row: the divider's pixel (blank above the first) and 44 px.
-                col = col.push(fill(if i == 0 { Color::TRANSPARENT } else { look.row_divider }, Length::Fill, 1)).push(
-                    widget::button::custom(widget::container(row).center_y(44).width(Length::Fill))
-                        .padding(0)
-                        .width(Length::Fill)
-                        .on_press(Msg::Open(e.id.clone()))
-                        .class(cosmic::style::Button::Custom {
-                            active: Box::new(move |_, _| row_style(None)),
-                            disabled: Box::new(move |_| row_style(None)),
-                            hovered: Box::new(move |_, _| row_style(Some(hover))),
-                            pressed: Box::new(move |_, _| row_style(Some(hover))),
-                        }),
-                );
-            }
-            col.into()
+                let btn = widget::button::custom(widget::container(row).center_y(44).width(Length::Fill))
+                    .padding(0)
+                    .width(Length::Fill)
+                    .on_press(Msg::Open(e.id.clone()))
+                    .class(cosmic::style::Button::Custom {
+                        active: Box::new(move |_, _| row_style(None)),
+                        disabled: Box::new(move |_| row_style(None)),
+                        hovered: Box::new(move |_, _| row_style(Some(hover))),
+                        pressed: Box::new(move |_, _| row_style(Some(hover))),
+                    });
+                widget::column::with_children(vec![top, btn.into()])
+                    .width(Length::Fill)
+                    .height(APP_ROW_H)
+                    .into()
+            });
+            widgets::bounds_y_spy(vlist.into(), self.list_top.clone())
         };
 
         page(vec![

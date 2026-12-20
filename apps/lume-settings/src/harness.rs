@@ -180,7 +180,7 @@ impl Bench {
             select_popup: None,
             select_flush: 0,
             shortcut_recording: None,
-            ctx: Ctx { store, look, goto: None },
+            ctx: Ctx { store, look, goto: None, page_scroll: pages::PageScroll::default() },
             pages: Pages::default(),
             section,
             back: section.parent().into_iter().collect(),
@@ -938,4 +938,93 @@ fn pixel_parity_all_pages_light_and_dark() {
     if mode == "compare" {
         assert_eq!(total_mismatches, 0, "pixel parity failed with {total_mismatches} differing pixels");
     }
+}
+
+#[test]
+fn applications_virtual_list_scroll_search_tab_enter_and_return() {
+    let mut b = Bench::new(Section::Applications);
+    let apps = sample_apps(200);
+    let first_id = apps[0].id.clone();
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(apps))));
+    let stats = b.draw();
+    assert!(stats.merged_visible <= 7, "Applications must stay <= 7 layers, got {}", stats.merged_visible);
+
+    // 1. Only the visible slice + overscan is built (nowhere near 200).
+    let r0 = b.app.pages.applications().unwrap().visible_range();
+    assert_eq!(r0.start, 0);
+    assert!(r0.len() <= 24, "expected bounded virtual window for 200 apps, got {r0:?}");
+
+    // 2. Tab + Enter reaches and activates the first virtualized application row.
+    // Focus order: 1. sidebar search, 2. page search, 3. first app button.
+    b.focus_next();
+    b.focus_next();
+    b.focus_next();
+    let enter = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Enter),
+        modified_key: Key::Named(Named::Enter),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let (msgs, _) = b.send(enter);
+    assert!(
+        msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::Applications(pages::applications::Msg::Open(id))) if *id == first_id)),
+        "Tab x3 + Enter must open first application row ({first_id}), got {msgs:?}"
+    );
+    assert_eq!(b.app.pages.applications().unwrap().selected_id(), Some(first_id.as_str()));
+
+    // Return from detail back to list cleanly.
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Back)));
+    let _ = b.draw();
+    assert_eq!(b.app.pages.applications().unwrap().selected_id(), None);
+
+    // 3. Scroll far down: visible window advances cleanly while staying bounded.
+    b.cursor = mouse::Cursor::Available(Point::new(600.0, 420.0));
+    for _ in 0..8 {
+        let _ = b.send(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+        }));
+    }
+    b.now = Instant::now() + Duration::from_secs(2);
+    let _ = b.frame(16);
+    let _ = b.frame(16);
+    let (offset_scrolled, _) = b.app.ctx.page_scroll.get();
+    let r_scrolled = b.app.pages.applications().unwrap().visible_range();
+    assert!(offset_scrolled > 400.0, "expected Applications to scroll past 400 px, got {offset_scrolled}");
+    assert!(r_scrolled.start >= 5, "expected virtual window to advance with scroll, got {r_scrolled:?}");
+    assert!(r_scrolled.len() <= 24, "expected bounded virtual window after scroll, got {r_scrolled:?}");
+
+    // 4. Switch to another tall page (Shortcuts) and back: scroll position & visible range stay preserved.
+    let _ = b.app.update(Message::Select(Section::Shortcuts));
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(keybinds::lume_comp_defaults()))));
+    let _ = b.draw();
+    let _ = b.app.update(Message::Select(Section::Applications));
+    let r_returned = b.app.pages.applications().unwrap().visible_range();
+    let (offset_returned, _) = b.app.ctx.page_scroll.get();
+    assert!(
+        (offset_returned - offset_scrolled).abs() < 1.0,
+        "scroll position must survive visiting Shortcuts and returning: before={offset_scrolled} after={offset_returned}"
+    );
+    assert_eq!(
+        r_returned.start, r_scrolled.start,
+        "virtual range must stay synced immediately on return: before={r_scrolled:?} after={r_returned:?}"
+    );
+
+    // 5. Switch to a short page (About -> FastWheel clamps scroll to 0) and back:
+    // virtual range must immediately re-sync to row 0 (no blank top).
+    let _ = b.app.update(Message::Select(Section::About));
+    let _ = b.frame(16);
+    let _ = b.app.update(Message::Select(Section::Applications));
+    let r_after_short = b.app.pages.applications().unwrap().visible_range();
+    assert_eq!(r_after_short.start, 0, "returning after short page must sync virtual range to top, got {r_after_short:?}");
+
+    // 6. Search filters cleanly and clearing restores full list.
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Query("Application 199".into()))));
+    let _ = b.draw();
+    assert_eq!(b.app.pages.applications().unwrap().visible_range(), lume_ui::virtual_list::Range { start: 0, end: 1 });
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Query(String::new()))));
+    let _ = b.draw();
+    assert!(b.app.pages.applications().unwrap().visible_range().len() >= 10);
 }

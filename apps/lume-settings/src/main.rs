@@ -430,6 +430,7 @@ impl App {
             return popup_close;
         };
         self.applied_blur = None;
+        self.ctx.page_scroll.reset();
         self.pages.left(self.section);
         self.pages.before_exit();
         self.lights = lume_ui::lights::State::default();
@@ -866,9 +867,13 @@ impl App {
         let page = widget::container(page).max_width(widgets::PAGE_MAX_W).width(Length::Fill);
         let page = widget::container(page).center_x(Length::Fill);
         let body = lume_ui::shell::fast_wheel::fast_wheel(
-            widget::container(page)
-                .padding([STRIP_H + PAGE_TOP + 10.0, 26.0, 32.0, 26.0 - SIDEBAR_INSET])
-                .width(Length::Fill),
+            widgets::viewport_spy(
+                widget::container(page)
+                    .padding([STRIP_H + PAGE_TOP + 10.0, 26.0, 32.0, 26.0 - SIDEBAR_INSET])
+                    .width(Length::Fill)
+                    .into(),
+                self.ctx.page_scroll.clone(),
+            ),
         )
         .id(PAGE_SCROLL.clone())
         .locked(self.select_popup.is_some() || self.pages.has_modal(self.section))
@@ -924,7 +929,7 @@ impl Application for App {
             select_popup: None,
             select_flush: 0,
             shortcut_recording: None,
-            ctx: Ctx { store, look, goto: None },
+            ctx: Ctx { store, look, goto: None, page_scroll: pages::PageScroll::default() },
             pages: Pages::default(),
             section,
             // A page inside General opened by name (deep link) goes back to
