@@ -221,6 +221,12 @@ pub struct FontSystem {
     /// Sorted unique ID's of all Monospace fonts in DB per script.
     /// A font may support multiple scripts of course, so the same ID
     /// may appear in multiple map value vecs.
+    /// Populated lazily under `std` so `FontSystem::new()` does not open every
+    /// monospace font file on disk at startup (even when workspace feature
+    /// unification enables `monospace_fallback` across non-terminal apps).
+    #[cfg(feature = "std")]
+    per_script_monospace_font_ids: std::sync::OnceLock<HashMap<[u8; 4], Vec<fontdb::ID>>>,
+    #[cfg(not(feature = "std"))]
     per_script_monospace_font_ids: HashMap<[u8; 4], Vec<fontdb::ID>>,
 
     /// Cache for font codepoint support info
@@ -228,6 +234,12 @@ pub struct FontSystem {
 
     /// Cache for font matches.
     font_matches_cache: HashMap<FontMatchAttrs, Arc<Vec<FontMatchKey>>>,
+
+    /// Cache for BMP PUA (`U+E000..=U+F8FF`) and Plane 15 (`U+F0000..=U+FFFFD`)
+    /// fallback lookups (Nerd Fonts / Powerline): maps `(char, weight, style,
+    /// stretch, is_mono)` to the first fallback face that contains the glyph,
+    /// or `None` when no installed font covers it.
+    pub(crate) pua_fallback_cache: HashMap<(char, u16, u8, u16, bool), Option<fontdb::ID>>,
 
     /// Each face's `wght` axis, read once (see `weight_axis`).
     weight_axes: WeightAxes,
@@ -303,34 +315,11 @@ impl FontSystem {
             .collect::<Vec<_>>();
         monospace_font_ids.sort();
 
-        let mut per_script_monospace_font_ids: HashMap<[u8; 4], BTreeSet<fontdb::ID>> =
-            HashMap::default();
-
-        if cfg!(feature = "monospace_fallback") {
-            for &id in &monospace_font_ids {
-                db.with_face_data(id, |font_data, face_index| {
-                    let face = skrifa::FontRef::from_index(font_data, face_index)?;
-                    for script in face
-                        .gpos()?
-                        .script_list()?
-                        .script_records()
-                        .iter()
-                        .chain(face.gsub()?.script_list()?.script_records().iter())
-                    {
-                        per_script_monospace_font_ids
-                            .entry(script.script_tag().into_bytes())
-                            .or_default()
-                            .insert(id);
-                    }
-                    Ok::<_, ReadError>(())
-                });
-            }
-        }
-
-        let per_script_monospace_font_ids = per_script_monospace_font_ids
-            .into_iter()
-            .map(|(k, v)| (k, Vec::from_iter(v)))
-            .collect();
+        #[cfg(feature = "std")]
+        let per_script_monospace_font_ids = std::sync::OnceLock::new();
+        #[cfg(not(feature = "std"))]
+        let per_script_monospace_font_ids =
+            Self::build_per_script_monospace_font_ids(&db, &monospace_font_ids);
 
         let fallbacks = Fallbacks::new(&impl_fallback, &[], &locale);
 
@@ -341,6 +330,7 @@ impl FontSystem {
             per_script_monospace_font_ids,
             font_cache: HashMap::default(),
             font_matches_cache: HashMap::default(),
+            pua_fallback_cache: HashMap::default(),
             weight_axes: WeightAxes::default(),
             font_codepoint_support_info_cache: HashMap::default(),
             monospace_fallbacks_buffer: BTreeSet::default(),
@@ -367,10 +357,20 @@ impl FontSystem {
         &self.db
     }
 
+    /// Number of font faces opened and cached by this [`FontSystem`].
+    pub fn loaded_font_count(&self) -> usize {
+        self.font_cache.len()
+    }
+
     /// Get a mutable reference to the database.
     pub fn db_mut(&mut self) -> &mut fontdb::Database {
         self.font_matches_cache.clear();
+        self.pua_fallback_cache.clear();
         self.weight_axes.clear();
+        #[cfg(feature = "std")]
+        {
+            self.per_script_monospace_font_ids = std::sync::OnceLock::new();
+        }
         &mut self.db
     }
 
@@ -405,12 +405,49 @@ impl FontSystem {
         self.monospace_font_ids.binary_search(&id).is_ok()
     }
 
+    fn build_per_script_monospace_font_ids(
+        db: &fontdb::Database,
+        monospace_font_ids: &[fontdb::ID],
+    ) -> HashMap<[u8; 4], Vec<fontdb::ID>> {
+        let mut per_script: HashMap<[u8; 4], BTreeSet<fontdb::ID>> = HashMap::default();
+        if cfg!(feature = "monospace_fallback") {
+            for &id in monospace_font_ids {
+                db.with_face_data(id, |font_data, face_index| {
+                    let face = skrifa::FontRef::from_index(font_data, face_index)?;
+                    for script in face
+                        .gpos()?
+                        .script_list()?
+                        .script_records()
+                        .iter()
+                        .chain(face.gsub()?.script_list()?.script_records().iter())
+                    {
+                        per_script
+                            .entry(script.script_tag().into_bytes())
+                            .or_default()
+                            .insert(id);
+                    }
+                    Ok::<_, ReadError>(())
+                });
+            }
+        }
+        per_script
+            .into_iter()
+            .map(|(k, v)| (k, Vec::from_iter(v)))
+            .collect()
+    }
+
     pub fn get_monospace_ids_for_scripts(
         &self,
         scripts: impl Iterator<Item = [u8; 4]>,
     ) -> Vec<fontdb::ID> {
+        #[cfg(feature = "std")]
+        let map = self.per_script_monospace_font_ids.get_or_init(|| {
+            Self::build_per_script_monospace_font_ids(&self.db, &self.monospace_font_ids)
+        });
+        #[cfg(not(feature = "std"))]
+        let map = &self.per_script_monospace_font_ids;
         let mut ret = scripts
-            .filter_map(|script| self.per_script_monospace_font_ids.get(&script))
+            .filter_map(|script| map.get(&script))
             .flat_map(|ids| ids.iter().copied())
             .collect::<Vec<_>>();
         ret.sort();
