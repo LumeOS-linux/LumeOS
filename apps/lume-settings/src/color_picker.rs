@@ -6,7 +6,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use cosmic::Element;
 use cosmic::iced::font::Weight;
 use cosmic::iced::gradient::Linear;
-use cosmic::iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke};
+use cosmic::iced::widget::canvas::{self, Action, Canvas, Geometry, Path, Stroke};
 use cosmic::iced::widget::{Stack, mouse_area};
 use cosmic::iced::{Alignment, Background, Border, Color, Event, Length, Point, Radians, Rectangle, Shadow, Vector, mouse};
 use cosmic::widget;
@@ -373,6 +373,18 @@ impl PickerState {
     }
 }
 
+/// A picker knob's state: held or not, and its drawing, kept until it moves.
+struct Knob<K> {
+    dragging: bool,
+    drawn: crate::demo::Drawn<K>,
+}
+
+impl<K> Default for Knob<K> {
+    fn default() -> Self {
+        Self { dragging: false, drawn: crate::demo::Drawn::default() }
+    }
+}
+
 struct SvCanvas<F> {
     sat: f32,
     val: f32,
@@ -384,11 +396,11 @@ impl<M, F> canvas::Program<M, cosmic::Theme, cosmic::Renderer> for SvCanvas<F>
 where
     F: Fn(PickerMsg) -> M + Copy,
 {
-    type State = bool; // dragging
+    type State = Knob<(f32, f32, Color)>;
 
     fn update(
         &self,
-        dragging: &mut Self::State,
+        state: &mut Self::State,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -401,17 +413,17 @@ where
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(p) = cursor.position_over(bounds) {
-                    *dragging = true;
+                    state.dragging = true;
                     return Some(Action::publish(pick(p)).and_capture());
                 }
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) if *dragging => {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
                 if let Some(p) = cursor.position() {
                     return Some(Action::publish(pick(p)).and_capture());
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if *dragging => {
-                *dragging = false;
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+                state.dragging = false;
                 return Some(Action::capture());
             }
             _ => {}
@@ -421,34 +433,34 @@ where
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let cx = (self.sat * bounds.width).clamp(7.0, bounds.width - 7.0);
-        let cy = ((1.0 - self.val) * bounds.height).clamp(7.0, bounds.height - 7.0);
-        let center = Point::new(cx, cy);
+        vec![state.drawn.draw(renderer, bounds.size(), (self.sat, self.val, self.live), |frame| {
+            let cx = (self.sat * bounds.width).clamp(7.0, bounds.width - 7.0);
+            let cy = ((1.0 - self.val) * bounds.height).clamp(7.0, bounds.height - 7.0);
+            let center = Point::new(cx, cy);
 
-        // Soft dark halo for visibility on white corners
-        frame.stroke(
-            &Path::circle(center, 8.0),
-            Stroke::default().with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.35)).with_width(1.5),
-        );
-        // Live color center
-        frame.fill(&Path::circle(center, 6.0), self.live);
-        // Crisp white ring
-        frame.stroke(
-            &Path::circle(center, 6.8),
-            Stroke::default().with_color(Color::WHITE).with_width(2.2),
-        );
-        vec![frame.into_geometry()]
+            // Soft dark halo for visibility on white corners
+            frame.stroke(
+                &Path::circle(center, 8.0),
+                Stroke::default().with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.35)).with_width(1.5),
+            );
+            // Live color center
+            frame.fill(&Path::circle(center, 6.0), self.live);
+            // Crisp white ring
+            frame.stroke(
+                &Path::circle(center, 6.8),
+                Stroke::default().with_color(Color::WHITE).with_width(2.2),
+            );
+        })]
     }
 
-    fn mouse_interaction(&self, dragging: &Self::State, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
-        if *dragging || cursor.is_over(bounds) {
+    fn mouse_interaction(&self, state: &Self::State, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        if state.dragging || cursor.is_over(bounds) {
             mouse::Interaction::Crosshair
         } else {
             mouse::Interaction::default()
@@ -466,11 +478,11 @@ impl<M, F> canvas::Program<M, cosmic::Theme, cosmic::Renderer> for HueCanvas<F>
 where
     F: Fn(PickerMsg) -> M + Copy,
 {
-    type State = bool; // dragging
+    type State = Knob<(f32, Color)>;
 
     fn update(
         &self,
-        dragging: &mut Self::State,
+        state: &mut Self::State,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -482,17 +494,17 @@ where
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(p) = cursor.position_over(bounds) {
-                    *dragging = true;
+                    state.dragging = true;
                     return Some(Action::publish(pick(p)).and_capture());
                 }
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) if *dragging => {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
                 if let Some(p) = cursor.position() {
                     return Some(Action::publish(pick(p)).and_capture());
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if *dragging => {
-                *dragging = false;
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+                state.dragging = false;
                 return Some(Action::capture());
             }
             _ => {}
@@ -502,25 +514,25 @@ where
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &cosmic::Renderer,
         _theme: &cosmic::Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let cx = ((self.hue / 360.0) * bounds.width).clamp(9.0, bounds.width - 9.0);
-        let cy = bounds.height / 2.0;
-        let center = Point::new(cx, cy);
+        vec![state.drawn.draw(renderer, bounds.size(), (self.hue, self.pure_hue), |frame| {
+            let cx = ((self.hue / 360.0) * bounds.width).clamp(9.0, bounds.width - 9.0);
+            let cy = bounds.height / 2.0;
+            let center = Point::new(cx, cy);
 
-        frame.fill(&Path::circle(Point::new(cx, cy + 1.0), 9.2), Color::from_rgba(0.0, 0.0, 0.0, 0.28));
-        frame.fill(&Path::circle(center, 8.8), Color::WHITE);
-        frame.fill(&Path::circle(center, 5.4), self.pure_hue);
-        vec![frame.into_geometry()]
+            frame.fill(&Path::circle(Point::new(cx, cy + 1.0), 9.2), Color::from_rgba(0.0, 0.0, 0.0, 0.28));
+            frame.fill(&Path::circle(center, 8.8), Color::WHITE);
+            frame.fill(&Path::circle(center, 5.4), self.pure_hue);
+        })]
     }
 
-    fn mouse_interaction(&self, dragging: &Self::State, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
-        if *dragging || cursor.is_over(bounds) {
+    fn mouse_interaction(&self, state: &Self::State, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        if state.dragging || cursor.is_over(bounds) {
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::default()
