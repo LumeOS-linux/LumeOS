@@ -1,3 +1,4 @@
+use super::take_where;
 use crate::{
     Control,
     event_loop::popup::{self, PopupManager},
@@ -1222,27 +1223,7 @@ impl SctkState {
                             }
                             if let Some(i) = self.layer_surfaces.iter().position(|l| l.id == id) {
                                 let l = self.layer_surfaces.remove(i);
-                                _ = self.kbd_leave_to_own_popup.remove(&l.surface.wl_surface().id());
-
                                 self.forget_surface(l.id, l.surface.wl_surface());
-
-                                let (removed, remaining): (Vec<_>, Vec<_>) =  self
-                                    .subsurfaces
-                                    .drain(..)
-                                    .partition(|s| {
-                                        s.instance.parent == *l.surface.wl_surface()
-                                    });
-
-                                self.subsurfaces = remaining;
-                                for s in removed
-                                {
-                                    crate::subsurface_widget::remove_iced_subsurface(
-                                        &s.instance.wl_surface,
-                                    );
-                                    send_event(&self.events_sender, &self.proxy,
-                                        SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
-                                    );
-                                }
 
                                 send_event(&self.events_sender, &self.proxy, SctkEvent::LayerSurfaceEvent {
                                             variant: LayerSurfaceEventVariant::Done { asked: true },
@@ -1901,7 +1882,8 @@ impl SctkState {
     }
 
     /// lume: lets go of what is kept for a layer surface or a popup that
-    /// closes. Its window may still be there: see [`Self::surface_dropped`].
+    /// closes, whoever closed it, and of its subsurfaces. Its window may still
+    /// be there: see [`Self::surface_dropped`].
     pub(crate) fn forget_surface(
         &mut self,
         id: core::window::Id,
@@ -1911,7 +1893,24 @@ impl SctkState {
             blurred.destroy();
         }
         _ = self.corner_radii.remove(&id);
+        for s in
+            take_where(&mut self.subsurfaces, |s| s.instance.parent == *surface)
+        {
+            crate::subsurface_widget::remove_iced_subsurface(
+                &s.instance.wl_surface,
+            );
+            send_event(
+                &self.events_sender,
+                &self.proxy,
+                SctkEvent::SubsurfaceEvent(
+                    crate::sctk_event::SubsurfaceEventVariant::Destroyed(
+                        s.instance,
+                    ),
+                ),
+            );
+        }
         let surface = surface.id();
+        _ = self.kbd_leave_to_own_popup.remove(&surface);
         _ = self.frame_status.remove(&surface);
         if self.id_map.remove(&surface).is_some() {
             _ = self.destroyed.insert(surface);
@@ -1987,27 +1986,6 @@ impl SctkState {
 
         for popup in to_destroy {
             self.forget_surface(popup.data.id, popup.popup.wl_surface());
-
-            let (removed, remaining): (Vec<_>, Vec<_>) = self
-                .subsurfaces
-                .drain(..)
-                .partition(|s| s.instance.parent == *popup.popup.wl_surface());
-
-            self.subsurfaces = remaining;
-            for s in removed {
-                crate::subsurface_widget::remove_iced_subsurface(
-                    &s.instance.wl_surface,
-                );
-                send_event(
-                    &self.events_sender,
-                    &self.proxy,
-                    SctkEvent::SubsurfaceEvent(
-                        crate::sctk_event::SubsurfaceEventVariant::Destroyed(
-                            s.instance,
-                        ),
-                    ),
-                );
-            }
             _ = send_event(
                 &self.events_sender,
                 &self.proxy,
