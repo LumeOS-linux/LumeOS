@@ -3402,12 +3402,9 @@ fn compute_top_margin(screen_h: f64) -> i32 {
 }
 
 fn spawn(args: &[&str]) {
-    let Some((program, rest)) = args.split_first() else { return };
-    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-    lume_wm::lume_comp::spawn_exec_command(program, rest, move || {
-        let _ = std::process::Command::new("setsid").arg("-f").args(&owned)
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-    });
+    if let Some((program, rest)) = args.split_first() {
+        lume_shell_core::detached::launch(program, rest);
+    }
 }
 
 fn dispatch_wm_action_async(lume_action: lume_wm::WmAction, hypr_args: String) {
