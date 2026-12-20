@@ -585,6 +585,16 @@ pub(crate) fn receive_frame(
     }
 }
 
+/// lume: as if the frame callback had come, for who waits for one.
+pub(crate) fn draw_now(
+    frame_status: &mut HashMap<ObjectId, FrameStatus>,
+    surface: &ObjectId,
+) {
+    if let Some(e) = frame_status.get_mut(surface) {
+        *e = FrameStatus::Ready;
+    }
+}
+
 impl SctkState {
     /// What a surface wants the pointer over it to be.
     pub(crate) fn record_cursor(
@@ -1920,6 +1930,38 @@ impl SctkState {
         }
     }
 
+    /// lume: closes a layer surface as the compositor would.
+    pub(crate) fn close_layer(&mut self, surface: &ObjectId) {
+        let Some(pos) = self
+            .layer_surfaces
+            .iter()
+            .position(|s| s.surface.wl_surface().id() == *surface)
+        else {
+            return;
+        };
+        let layer = self.layer_surfaces.remove(pos);
+
+        _ = self.close_popups(layer.surface.wl_surface());
+        self.forget_surface(layer.id, layer.surface.wl_surface());
+
+        self.sctk_events.push(SctkEvent::LayerSurfaceEvent {
+            variant: LayerSurfaceEventVariant::Done { asked: false },
+            id: layer.surface.wl_surface().clone(),
+        })
+    }
+
+    /// lume: closes a layer surface that could not be drawn, if it has the
+    /// keyboard. Without one it is in nobody's way.
+    pub(crate) fn give_up_layer(&mut self, surface: &ObjectId) {
+        if self.layer_surfaces.iter().any(|s| {
+            s.surface.wl_surface().id() == *surface
+                && s.keyboard_interactivity != KeyboardInteractivity::None
+        }) {
+            log::error!("Closing a layer that has the keyboard and no frame");
+            self.close_layer(surface);
+        }
+    }
+
     /// lume: the window of a surface is gone, the last to speak of it.
     ///
     /// Only what is kept by surface goes. Another one may be on its way with
@@ -2382,6 +2424,23 @@ mod tests {
             attempt: 0,
             parent,
         }
+    }
+
+    #[test]
+    fn a_window_is_drawn_without_a_frame_callback_if_it_is_waiting() {
+        let surface = ObjectId::null();
+        let mut frame_status = HashMap::new();
+
+        // It is gone, or is not drawn by the frame callbacks of its own.
+        draw_now(&mut frame_status, &surface);
+        assert!(frame_status.is_empty());
+
+        _ = frame_status.insert(surface.clone(), FrameStatus::RequestedRedraw);
+        draw_now(&mut frame_status, &surface);
+        assert!(matches!(
+            frame_status.get(&surface),
+            Some(FrameStatus::Ready)
+        ));
     }
 
     #[test]

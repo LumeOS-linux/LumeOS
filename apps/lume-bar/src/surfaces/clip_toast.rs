@@ -526,6 +526,10 @@ impl Overlay for ClipToast {
         Self::SERVICES.contains(&changed) && self.motion.is_some()
     }
 
+    fn draws_on(&self, output: &str) -> bool {
+        self.shown_on(output)
+    }
+
     fn outputs(&self) -> Vec<String> {
         self.warm.clone()
     }

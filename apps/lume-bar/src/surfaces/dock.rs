@@ -1227,6 +1227,12 @@ impl Overlay for Dock {
         changed == "hypr" && self.up.is_some()
     }
 
+    /// Elsewhere there is only the strip, which shows nothing: it changes when
+    /// a wait to show begins or ends on it.
+    fn draws_on(&self, output: &str) -> bool {
+        self.up.as_ref().is_some_and(|u| u.output == output) || self.dwell.as_ref().is_some_and(|(o, _)| o == output)
+    }
+
     fn outputs(&self) -> Vec<String> {
         if !self.cfg.enabled {
             return Vec::new();
@@ -2930,6 +2936,22 @@ fn glass_span(start: f32, len: f32) -> (f32, f32) {
     let from = ((start - 1.0) / STEP).floor() * STEP;
     let to = ((start + len + 1.0) / STEP).ceil() * STEP;
     (from.max(0.0), to - from.max(0.0))
+}
+
+#[cfg(test)]
+impl Dock {
+    /// Up on the first of `outputs`, a strip on the others.
+    pub(super) fn up_for_test(outputs: &[&str]) -> Dock {
+        Dock {
+            monitors: outputs.iter().map(|o| o.to_string()).collect(),
+            up: Some(Up::new(outputs[0].into(), Glide::still(1.0))),
+            ..Dock::default()
+        }
+    }
+
+    pub(super) fn gone_for_test(&mut self) {
+        self.up = None;
+    }
 }
 
 #[cfg(test)]

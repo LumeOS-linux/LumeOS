@@ -156,7 +156,7 @@ impl Osd {
         self.reveal.is_some_and(|r| !r.done_closing())
     }
 
-    fn shown_on(&self, output: &str) -> bool {
+    pub(super) fn shown_on(&self, output: &str) -> bool {
         self.output.as_deref() == Some(output) && self.is_shown()
     }
 
@@ -415,6 +415,10 @@ impl Overlay for VolumeOsd {
 
     fn view_affected_by(&self, changed: &'static str) -> bool {
         changed == "audio" && self.osd.is_shown()
+    }
+
+    fn draws_on(&self, output: &str) -> bool {
+        self.osd.shown_on(output)
     }
 
     fn outputs(&self) -> Vec<String> {
