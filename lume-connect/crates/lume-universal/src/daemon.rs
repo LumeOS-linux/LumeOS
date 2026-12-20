@@ -593,6 +593,16 @@ mod tests {
         }
     }
 
+    /// `dx` of a mouse `report` line (bytes 1..3, little-endian).
+    fn report_dx(line: &str) -> i16 {
+        let at = line.find("\"report\":[").expect("a report") + "\"report\":[".len();
+        let b: Vec<u8> = line[at..line.len() - 2]
+            .split(',')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        i16::from_le_bytes([b[1], b[2]])
+    }
+
     async fn send(s: &mut UnixStream, m: FromComp) {
         let mut b = Vec::new();
         m.encode(&mut b);
@@ -727,8 +737,11 @@ mod tests {
         // Parked in the top-left corner, then placed 800 px down the left edge.
         assert_eq!(lines[2], "{\"id\":1,\"command\":\"report\",\"report\":[0,1,128,1,128,0,0]}");
         assert_eq!(lines[3], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,32,3,0,0]}");
-        // Then leftward motion, and parked again on leave.
-        assert!(lines[4].contains("[0,252,255,0,0,0,0]"), "{}", lines[4]);
+        // Then leftward motion (however the scheduler bunched it: 12 × −4 px,
+        // at most one report per 4 ms), and parked again on leave.
+        let moves: Vec<i16> = lines[4..lines.len() - 1].iter().map(|l| report_dx(l)).collect();
+        assert!(!moves.is_empty() && moves.iter().all(|&dx| dx < 0), "{moves:?}");
+        assert_eq!(moves.iter().map(|&dx| dx as i32).sum::<i32>(), -48, "{moves:?}");
         assert!(lines.last().unwrap().ends_with("[0,1,128,1,128,0,0]}"));
         let k: Vec<&str> = keyboard.lines().collect();
         assert!(k[0].contains("\"command\":\"register\""), "{keyboard}");
