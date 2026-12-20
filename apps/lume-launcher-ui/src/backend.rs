@@ -70,8 +70,10 @@ pub fn client_command(cmd: &str) {
             let _ = s.write_all(format!("{cmd}\n").as_bytes());
         }
         Err(_) if cmd == "toggle" || cmd == "open" => {
-            if let Ok(exe) = std::env::current_exe() {
-                lume_shell_core::detached::spawn_ui_scope(exe.as_os_str(), ["--open"]);
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(h) = lume_shell_core::detached::spawn_ui_scope(exe.as_os_str(), ["--open"])
+            {
+                let _ = h.join();
             }
         }
         Err(_) => {}

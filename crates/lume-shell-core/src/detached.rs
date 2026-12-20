@@ -129,16 +129,43 @@ where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
 /// Copies UTF-8 `text` to the Wayland clipboard in `app.slice` via `memfd_create` stdin.
 pub fn copy_text(text: &str) { launch_with_input("wl-copy", ["--type", "text/plain;charset=utf-8"], text.as_bytes()); }
 
-pub fn spawn_ui_scope<I, S>(program: &std::ffi::OsStr, args: I)
+fn spawn_direct_detached(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) {
+    let mut c = std::process::Command::new(program);
+    detach_std(&mut c);
+    let _ = c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+/// Starts a UI daemon in `lume-ui.slice` as a transient `.scope` (keeping the
+/// caller's session env and `oom_score_adj`), checking the result off the
+/// caller thread and falling back to a direct detached spawn once on
+/// `systemd-run` failure. Short CLI callers (`toggle`/`open`) should join the
+/// returned handle so fallback completes before process exit.
+pub fn spawn_ui_scope<I, S>(program: &std::ffi::OsStr, args: I) -> Option<std::thread::JoinHandle<()>>
 where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
-    let prog_str = program.to_string_lossy();
-    let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-    if has_user_manager() {
-        let mut c = std::process::Command::new("systemd-run"); detach_std(&mut c);
-        if c.args(scope_prefix(UI_SLICE, &prog_str)).arg(program).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok() { return; }
+    let srun = has_user_manager().then_some(std::ffi::OsStr::new("systemd-run"));
+    spawn_ui_scope_using(srun, program, args.into_iter().map(|a| a.as_ref().to_owned()).collect())
+}
+
+fn spawn_ui_scope_using(
+    srun: Option<&std::ffi::OsStr>,
+    program: &std::ffi::OsStr,
+    args: Vec<std::ffi::OsString>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let (srun, prog, args_t) = (srun.map(std::ffi::OsStr::to_owned), program.to_owned(), args.clone());
+    match std::thread::Builder::new().name("lume-ui-scope".into()).spawn(move || {
+        if let Some(srun_bin) = srun {
+            let prog_str = prog.to_string_lossy();
+            let mut all: Vec<std::ffi::OsString> = scope_prefix(UI_SLICE, &prog_str).into_iter().map(Into::into).collect();
+            all.extend(["setsid".into(), "-f".into(), "--".into(), prog.clone()]);
+            all.extend(args_t.iter().cloned());
+            if matches!(launch_blocking(&srun_bin, &all, None), Ok(done) if done.status.success()) { return; }
+            eprintln!("detached: no UI scope for {}, launching inline", program_basename(&prog_str));
+        }
+        spawn_direct_detached(&prog, &args_t);
+    }) {
+        Ok(h) => Some(h),
+        Err(err) => { eprintln!("detached: no thread for UI scope: {err}"); spawn_direct_detached(program, &args); None }
     }
-    let mut c = std::process::Command::new(program); detach_std(&mut c);
-    let _ = c.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
 pub fn launch_in_slice<I, S>(slice: &str, program: &str, args: I)
@@ -332,30 +359,60 @@ mod tests {
     async fn memfd_stdin_handles_large_payload_and_raw_file_without_argv_leak() {
         let marker = "LUME_SECRET_CLIP_MARKER_991";
         let payload = format!("{marker}{}", "a".repeat(1024 * 1024 - marker.len()));
-        let done = run("sh", &["-c", "tr '\\0' ' ' < /proc/self/cmdline; printf '\\n'; wc -c"], payload.as_bytes()).await.unwrap();
+        let done = spawn("sh", &["-c", "tr '\\0' ' ' < /proc/self/cmdline; printf '\\n'; wc -c"], payload.as_bytes()).await.unwrap();
         let mut lines = done.stdout.lines();
         assert!(done.status.success() && !lines.next().unwrap_or("").contains(marker));
         assert_eq!(lines.next().unwrap_or("").trim().parse::<usize>().unwrap(), 1024 * 1024);
         let path = std::env::temp_dir().join(format!("lume-raw-png-{}.bin", std::process::id()));
         std::fs::write(&path, b"PNG_RAW_PAYLOAD").unwrap();
-        let raw = run_with_file("sh", &["-c", "readlink /proc/self/fd/0; cat"], Some(File::open(&path).unwrap())).await.unwrap();
+        let raw = spawn_with_file("sh", &["-c", "readlink /proc/self/fd/0; cat"], Some(File::open(&path).unwrap())).await.unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(raw.status.success() && raw.stdout.starts_with(path.to_string_lossy().as_ref()) && raw.stdout.ends_with("PNG_RAW_PAYLOAD"));
     }
 
     #[test]
-    fn spawn_ui_scope_keeps_session_env_oom_and_slice() {
-        let out = std::env::temp_dir().join(format!("lume-ui-scope-{}.txt", std::process::id()));
-        let _ = std::fs::remove_file(&out);
+    fn spawn_ui_scope_uses_stub_scope_and_falls_back_once_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-ui-scope-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_exe = |name: &str, body: &str| -> PathBuf {
+            let tmp = dir.join(format!("{name}.tmp"));
+            let dst = dir.join(name);
+            { let mut f = File::create(&tmp).unwrap(); f.write_all(body.as_bytes()).unwrap(); f.sync_all().unwrap(); }
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp, &dst).unwrap();
+            dst
+        };
         let (oom, path) = (std::fs::read_to_string("/proc/self/oom_score_adj").unwrap_or_default(), std::env::var("PATH").unwrap_or_default());
-        let script = r#"printf 'path=%s\noom=%s\ntty=%s\ncg=%s\n' "$PATH" "$(cat /proc/self/oom_score_adj)" "$(awk '{print $7}' /proc/self/stat)" "$(cat /proc/self/cgroup)" > "$1""#;
-        spawn_ui_scope(std::ffi::OsStr::new("/bin/sh"), ["-c", script, "_", out.to_str().unwrap()]);
-        let dl = std::time::Instant::now() + Duration::from_secs(5);
-        while !out.exists() && std::time::Instant::now() < dl { std::thread::sleep(Duration::from_millis(20)); }
-        let body = std::fs::read_to_string(&out).expect("spawn_ui_scope output missing");
-        let _ = std::fs::remove_file(&out);
-        assert!(body.contains(&format!("path={path}\n")) && body.contains(&format!("oom={}\n", oom.trim())) && body.contains("tty=0\n"), "{body}");
-        if has_user_manager() { assert!(body.contains("/lume-ui.slice/") && body.trim_end().ends_with(".scope"), "{body}"); }
+        let flags_log = dir.join("flags.log");
+        let ok_srun = write_exe("srun-ok", &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nwhile [ $# -gt 0 ]; do a=$1; shift; [ \"$a\" = '--' ] && break; done\nexec \"$@\"\n",
+            flags_log.display()
+        ));
+        let fail_srun = write_exe("srun-fail", "#!/bin/sh\necho 'Failed to connect to user scope bus' >&2\nexit 1\n");
+        let script = r#"printf 'run path=%s oom=%s tty=%s\n' "$PATH" "$(cat /proc/self/oom_score_adj)" "$(awk '{print $7}' /proc/self/stat)" >> "$1""#;
+        let run_case = |srun: &PathBuf, out: &PathBuf| {
+            let h = spawn_ui_scope_using(
+                Some(srun.as_os_str()),
+                std::ffi::OsStr::new("/bin/sh"),
+                vec!["-c".into(), script.into(), "_".into(), out.as_os_str().to_owned()],
+            );
+            h.expect("watcher thread").join().unwrap();
+            let dl = std::time::Instant::now() + Duration::from_secs(5);
+            while std::fs::read_to_string(out).map_or(true, |s| s.is_empty()) && std::time::Instant::now() < dl {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            let body = std::fs::read_to_string(out).expect("output missing");
+            assert_eq!(body.lines().count(), 1, "expected exactly 1 launch, got:\n{body}");
+            assert!(body.contains(&format!("path={path} ")) && body.contains(&format!("oom={} ", oom.trim())) && body.contains("tty=0"), "{body}");
+        };
+        run_case(&ok_srun, &dir.join("ok.out"));
+        let flags = std::fs::read_to_string(&flags_log).unwrap();
+        assert!(flags.starts_with("--user --scope --slice=lume-ui.slice --collect --quiet --description=sh -- setsid -f -- /bin/sh"), "{flags}");
+        run_case(&fail_srun, &dir.join("fail.out"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
