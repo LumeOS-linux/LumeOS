@@ -28,6 +28,7 @@ pub const KEYBOARD_GRACE: Duration = Duration::from_secs(10);
 /// Lets Android open a new input device before the first report reaches it.
 const REGISTER_DELAY_MS: u32 = 150;
 const COMP_RETRY: Duration = Duration::from_secs(3);
+const HID_SETTLE: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -339,14 +340,23 @@ impl Daemon {
             hid::MOUSE_DESCRIPTOR,
         );
         register.push_str(&hid::delay_line(1, REGISTER_DELAY_MS));
-        match HidProc::spawn(serial, &register).await {
-            Ok(p) => d.mouse = Some(p),
+        let mut proc = match HidProc::spawn(serial, &register).await {
+            Ok(p) => p,
             Err(e) => {
                 warn!(%serial, error = %e, "cannot start the mouse");
                 d.failed = true;
                 return;
             }
+        };
+        // Never arm an edge for a device whose `hid` died on the spot: the
+        // pointer would cross into nothing and come straight back.
+        tokio::time::sleep(HID_SETTLE).await;
+        if proc.exited() {
+            warn!(%serial, "adb shell hid exited: /system/bin/hid missing or /dev/uhid refused; device not linked");
+            d.failed = true;
+            return;
         }
+        d.mouse = Some(proc);
         info!(%serial, w, h, "mouse ready");
         let outs = ctl.connected(self.t0.elapsed());
         d.ctl = Some(ctl);
@@ -549,7 +559,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lume-universal-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let list = "R52T device usb:1-4 product:gta7lite model:SM_T735 transport_id:3\n";
+        // DEAD stands for a device without a usable `hid`: it must never be armed.
+        let list = "R52T device usb:1-4 product:gta7lite model:SM_T735 transport_id:3\nDEAD device usb:1-5 model:X transport_id:4\n";
         std::fs::write(dir.join("track"), format!("{:04x}{list}", list.len())).unwrap();
         std::fs::write(
             dir.join("display"),
@@ -560,7 +571,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell -T hid -') exec cat > \"$D/hid-$$\";;\n  esac;;\nesac\n",
+                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell -T hid -') exec cat > \"$D/hid-$$\";;\n  esac;;\nesac\n",
                 dir.display()
             ),
         )
@@ -571,7 +582,7 @@ mod tests {
         let cfg_path = dir.join("universal.json");
         std::fs::write(
             &cfg_path,
-            r#"{"devices":[{"serial":"R52T","output":"Virtual-1","edge":"right"}]}"#,
+            r#"{"devices":[{"serial":"R52T","output":"Virtual-1","edge":"right"},{"serial":"DEAD","output":"Virtual-1","edge":"left"}]}"#,
         )
         .unwrap();
         let sock = dir.join("comp.sock");

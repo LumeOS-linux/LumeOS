@@ -153,6 +153,11 @@ impl HidProc {
         Ok(Self { child, stdin })
     }
 
+    /// The tool exits at once when it is missing or cannot open `/dev/uhid`.
+    pub fn exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     pub async fn send(&mut self, line: &str) -> std::io::Result<()> {
         self.stdin.write_all(line.as_bytes()).await?;
         self.stdin.flush().await
