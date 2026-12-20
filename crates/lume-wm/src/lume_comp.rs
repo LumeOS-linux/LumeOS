@@ -32,6 +32,39 @@ pub fn socket_path() -> PathBuf {
     PathBuf::from(runtime).join("lume-comp.sock")
 }
 
+/// Why a `dive_*` request failed, as far as the caller must care.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiveFailure {
+    /// No `lume-comp` socket at all, or a `lume-comp` that predates `dive_*`: the only case in
+    /// which another way to give input may be used.
+    NoDiveProtocol,
+    /// `lume-comp` said no (`refused: ...`: session locked, the Dive off, no seat, another window):
+    /// nothing else may try.
+    Refused(String),
+    /// Anything else (timeout, broken socket, a rejected op): fail closed as well.
+    Other(String),
+}
+
+/// Sorts a `dive_*` error (see [`DiveFailure`]).
+pub fn classify_dive_error(err: &io::Error) -> DiveFailure {
+    let text = err.to_string();
+    let gone = matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused);
+    if gone || text.contains("unknown variant `dive_") {
+        DiveFailure::NoDiveProtocol
+    } else if let Some(why) = text.strip_prefix("refused: ") {
+        DiveFailure::Refused(why.to_string())
+    } else {
+        DiveFailure::Other(text)
+    }
+}
+
+/// Whether the lease is still good after `dive_input` failed: a batch `lume-comp` turned down
+/// (a bad op, another window) leaves it held, while a broken socket, a timeout or any word about
+/// the lease itself (revoked, unknown) means it is gone.
+pub fn lease_survives(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Other && !err.to_string().to_ascii_lowercase().contains("lease")
+}
+
 /// Client handle bound to a `lume-comp` IPC socket path.
 #[derive(Debug, Clone)]
 pub struct LumeCompBackend {
@@ -495,7 +528,13 @@ impl DiveLeaseClient {
 
     /// Sends a batch of synthetic input operations under this active `Act` lease.
     pub async fn send_input(&mut self, ops: Vec<DiveInputOp>) -> io::Result<()> {
-        let req = WmRequest::DiveInput { lease_id: self.lease_id, ops };
+        self.send_input_to(ops, None).await
+    }
+
+    /// Like [`Self::send_input`], for one window: `lume-comp` refuses the batch when a pointer op
+    /// would land elsewhere or the keyboard focus is on another window.
+    pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target_window_id: Option<String>) -> io::Result<()> {
+        let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id };
         let resp = roundtrip_persistent(&mut self.reader, &mut self.writer, &req).await?;
         if resp.ok {
             Ok(())
@@ -610,6 +649,43 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::UnixListener;
+
+    #[test]
+    fn only_a_missing_protocol_allows_another_input_path() {
+        // B3: an old lume-comp, or none at all
+        let old = io::Error::other("invalid request: unknown variant `dive_acquire`, expected one of `snapshot`");
+        assert_eq!(classify_dive_error(&old), DiveFailure::NoDiveProtocol);
+        assert_eq!(classify_dive_error(&io::Error::from(io::ErrorKind::NotFound)), DiveFailure::NoDiveProtocol);
+        // a refusal, a timeout or a rejected op fail closed
+        let locked = io::Error::other("refused: session locked");
+        assert_eq!(classify_dive_error(&locked), DiveFailure::Refused("session locked".into()));
+        let timeout = io::Error::new(io::ErrorKind::TimedOut, "lume-comp connect timed out");
+        assert!(matches!(classify_dive_error(&timeout), DiveFailure::Other(_)));
+        assert!(matches!(classify_dive_error(&io::Error::other("unknown keysym 'foo'")), DiveFailure::Other(_)));
+    }
+
+    #[test]
+    fn a_turned_down_batch_keeps_the_lease() {
+        // B4: a bad op must not drop the lease (that would read as `ClientDisconnected`)
+        assert!(lease_survives(&io::Error::other("unknown keysym 'foo'")));
+        assert!(lease_survives(&io::Error::other("refused: the pointer would land on another window")));
+        assert!(!lease_survives(&io::Error::other("dive lease 7 is not active")));
+        assert!(!lease_survives(&io::Error::new(io::ErrorKind::UnexpectedEof, "closed")));
+        assert!(!lease_survives(&io::Error::new(io::ErrorKind::TimedOut, "timed out")));
+    }
+
+    #[test]
+    fn a_batch_names_its_window_and_a_lock_is_a_user_stop() {
+        let req = WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: Some("42".into()) };
+        let line = serde_json::to_value(&req).unwrap();
+        assert_eq!(line["target_window_id"], "42");
+        let plain = serde_json::to_value(WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: None }).unwrap();
+        assert!(plain.get("target_window_id").is_none());
+        let ev: WmEvent = serde_json::from_str(r#"{"event":"dive_aborted","lease_id":3,"reason":"session_locked"}"#).unwrap();
+        assert_eq!(ev, WmEvent::DiveAborted { lease_id: 3, reason: DiveAbortReason::SessionLocked });
+        assert!(DiveAbortReason::SessionLocked.is_user_stop() && DiveAbortReason::DoubleEscape.is_user_stop());
+        assert!(!DiveAbortReason::ClientDisconnected.is_user_stop() && !DiveAbortReason::Superseded.is_user_stop());
+    }
 
     fn sample_state(active_ws: i32, focused_win: Option<&str>) -> WmState {
         WmState {
@@ -894,7 +970,7 @@ mod tests {
                         expected_lease = 7;
                         WmResponse { ok: true, state: None, lease_id: Some(7), error: None }
                     }
-                    WmRequest::DiveInput { lease_id, ops } => {
+                    WmRequest::DiveInput { lease_id, ops, .. } => {
                         assert_eq!(lease_id, expected_lease);
                         received_ops += ops.len();
                         WmResponse { ok: true, state: None, lease_id: None, error: None }

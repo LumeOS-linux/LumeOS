@@ -27,6 +27,10 @@ pub enum WmRequest {
     DiveInput {
         lease_id: u64,
         ops: Vec<DiveInputOp>,
+        /// The window the batch is meant for: `lume-comp` refuses the whole batch when a pointer
+        /// op would land on another window or the keyboard focus is elsewhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_window_id: Option<String>,
     },
 }
 
@@ -122,6 +126,19 @@ pub enum DiveAbortReason {
     ClientDisconnected,
     ManualRelease,
     Superseded,
+    /// The session was locked: nothing may reach the lock screen.
+    SessionLocked,
+}
+
+impl DiveAbortReason {
+    /// The user (or the system for them) took the controls back: the task stops. The other
+    /// reasons are the lease's own bookkeeping and never stop anything by themselves.
+    pub const fn is_user_stop(self) -> bool {
+        matches!(
+            self,
+            Self::DoubleEscape | Self::PhysicalPointerMotion | Self::PhysicalPointerButton | Self::SessionLocked
+        )
+    }
 }
 
 /// Public snapshot of the active Lume Dive lease.
