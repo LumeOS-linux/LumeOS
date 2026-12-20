@@ -196,7 +196,11 @@ async fn run(tx: watch::Sender<State>, mut inputs: mpsc::UnboundedReceiver<Input
             match input {
                 Input::Settings => {
                     if let Err(e) = settings.reload() {
-                        log::warn!("decorations: settings.json: {e}");
+                        if e.is_not_found() {
+                            log::debug!("decorations: settings.json: {e}");
+                        } else {
+                            log::warn!("decorations: settings.json: {e}");
+                        }
                         continue;
                     }
                     let now = overrides(&settings).get("activeOpacity").cloned();

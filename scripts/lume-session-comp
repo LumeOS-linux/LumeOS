@@ -28,9 +28,44 @@ if [[ -z "${XCURSOR_THEME:-}" || -z "${XCURSOR_SIZE:-}" || -z "${QS_ICON_THEME:-
         esac
     done < <(gsettings list-recursively org.gnome.desktop.interface 2>/dev/null || true)
 fi
-export XCURSOR_THEME="${XCURSOR_THEME:-${_cursor_theme:-Adwaita}}"
+_has_cursor_theme() {
+    local theme="$1" d
+    for d in "$HOME/.local/share/icons" "$HOME/.icons" /usr/local/share/icons /usr/share/icons; do
+        if [[ -d "$d/$theme/cursors" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+_has_icon_theme() {
+    local theme="$1" d
+    for d in "$HOME/.local/share/icons" "$HOME/.icons" /usr/local/share/icons /usr/share/icons; do
+        if [[ -f "$d/$theme/index.theme" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+_want_cursor="${XCURSOR_THEME:-${_cursor_theme:-}}"
+if [[ -z "$_want_cursor" ]]; then
+    if _has_cursor_theme "Adwaita"; then
+        _want_cursor="Adwaita"
+    else
+        _want_cursor="default"
+    fi
+fi
+export XCURSOR_THEME="$_want_cursor"
 export XCURSOR_SIZE="${XCURSOR_SIZE:-${_cursor_size:-24}}"
-export QS_ICON_THEME="${QS_ICON_THEME:-${_icon_theme:-WhiteSur-yaru}}"
+_want_icons="${QS_ICON_THEME:-${_icon_theme:-}}"
+if [[ -z "$_want_icons" ]]; then
+    for _cand in WhiteSur-yaru Papirus-Dark Papirus cosmic Adwaita; do
+        if _has_icon_theme "$_cand"; then
+            _want_icons="$_cand"
+            break
+        fi
+    done
+fi
+export QS_ICON_THEME="${_want_icons:-Adwaita}"
 if [[ -n "$_color_scheme" ]]; then
     export _LUME_BOOT_COLOR_SCHEME="$_color_scheme"
 fi
@@ -45,6 +80,30 @@ export COSMIC_DISABLE_OVERLAY_SCANOUT="${COSMIC_DISABLE_OVERLAY_SCANOUT:-1}"
 export ICED_PRESENT_MODE="${ICED_PRESENT_MODE:-mailbox}"
 
 mkdir -p "$HOME/.config/lumeos" "$HOME/.cache/lumeos"
+
+# Seed a clean first-boot settings.json when starting on a fresh account so
+# lume-bar, lume-cosmic-theme and settings watchers start cleanly without noise.
+if [[ ! -e "$HOME/.config/lumeos/settings.json" && ! -L "$HOME/.config/lumeos/settings.json" ]]; then
+    _tmp_settings="$HOME/.config/lumeos/.settings.json.init.$$"
+    cat > "$_tmp_settings" <<'JSONEOF'
+{
+  "theme": "dark",
+  "blur_enabled": true,
+  "dock_favorites": [
+    "org.lumeos.files",
+    "org.lumeos.term",
+    "org.lumeos.settings",
+    "org.lumeos.monitor",
+    "org.lumeos.edit",
+    "org.lumeos.calc"
+  ]
+}
+JSONEOF
+    # GNU coreutils >= 9.2 exits 0 from `mv -n` when the destination already
+    # exists, so always clean up the temporary file afterward.
+    mv -n "$_tmp_settings" "$HOME/.config/lumeos/settings.json" 2>/dev/null || true
+    rm -f "$_tmp_settings"
+fi
 
 # Ensure COSMIC theme matches LumeOS settings.json
 if command -v lume-cosmic-theme >/dev/null 2>&1; then
@@ -64,15 +123,37 @@ if [[ -z "$COMP_BIN" ]]; then
     exit 1
 fi
 
-INNER="${XDG_RUNTIME_DIR:-/tmp}/lume-session-comp-inner.sh"
-cat > "$INNER" <<'EOF'
+# Require a private, user-owned XDG_RUNTIME_DIR rather than falling back to a
+# predictable path in world-writable /tmp.
+if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "$XDG_RUNTIME_DIR" || -L "$XDG_RUNTIME_DIR" || ! -O "$XDG_RUNTIME_DIR" || ! -w "$XDG_RUNTIME_DIR" || -k "$XDG_RUNTIME_DIR" ]]; then
+    echo "lume-session-comp: XDG_RUNTIME_DIR must be a private writable directory owned by the current user" >&2
+    exit 1
+fi
+
+INNER="$XDG_RUNTIME_DIR/lume-session-comp-inner.sh"
+_inner_tmp="$XDG_RUNTIME_DIR/.lume-session-comp-inner.sh.$$"
+rm -f "$_inner_tmp"
+_old_umask=$(umask)
+umask 077
+cat > "$_inner_tmp" <<'EOF'
 #!/usr/bin/env bash
 export PATH="$HOME/.local/bin:$PATH"
 unset HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE
 _BOOT_COLOR_SCHEME="${_LUME_BOOT_COLOR_SCHEME:-}"
 unset _LUME_BOOT_COLOR_SCHEME
-LOGDIR="${XDG_RUNTIME_DIR:-/tmp}/lume-session"
-mkdir -p "$LOGDIR"
+if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "$XDG_RUNTIME_DIR" || -L "$XDG_RUNTIME_DIR" || ! -O "$XDG_RUNTIME_DIR" || ! -w "$XDG_RUNTIME_DIR" || -k "$XDG_RUNTIME_DIR" ]]; then
+    echo "lume-session-comp-inner: XDG_RUNTIME_DIR must be a private writable directory owned by the current user" >&2
+    exit 1
+fi
+LOGDIR="$XDG_RUNTIME_DIR/lume-session"
+if [[ ! -e "$LOGDIR" && ! -L "$LOGDIR" ]]; then
+    mkdir -m 0700 "$LOGDIR"
+fi
+if [[ ! -d "$LOGDIR" || -L "$LOGDIR" || ! -O "$LOGDIR" || ! -w "$LOGDIR" ]]; then
+    echo "lume-session-comp-inner: refusing unsafe log directory: $LOGDIR" >&2
+    exit 1
+fi
+chmod 0700 "$LOGDIR"
 
 SETPRIV="$(command -v setpriv 2>/dev/null || true)"
 if [[ -z "$SETPRIV" && -x /usr/bin/setpriv ]]; then
@@ -352,6 +433,21 @@ if [[ ( -z "$WALL" || ! -f "$WALL" ) && -f "$HOME/.config/lumeos/wallpaper" ]]; 
     WALL=$(awk '!/^[[:space:]]*#/ && /[^[:space:]]/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$HOME/.config/lumeos/wallpaper")
     WALL="${WALL/#\~/$HOME}"
 fi
+if [[ -z "$WALL" || ! -f "$WALL" ]]; then
+    for _sys_wall in \
+        /usr/local/share/lumeos/wallpaper.jpg \
+        /usr/local/share/lumeos/wallpaper.png \
+        /usr/local/share/lumeos/wallpaper.webp \
+        /usr/share/lumeos/wallpaper.jpg \
+        /usr/share/lumeos/wallpaper.png \
+        /usr/share/lumeos/wallpaper.webp \
+        /etc/lumeos/greeter-wallpaper; do
+        if [[ -f "$_sys_wall" ]]; then
+            WALL="$_sys_wall"
+            break
+        fi
+    done
+fi
 case "${FIT_MODE:-cover}" in
     contain|fit) SWAYBG_MODE="fit" ;;
     tile)        SWAYBG_MODE="tile" ;;
@@ -381,76 +477,86 @@ fi
 if _launcherd_bin="$(command -v lume-launcherd 2>/dev/null)" && [[ -n "$_launcherd_bin" ]]; then
     # lume-launcherd does not connect to Wayland, so an older binary can
     # survive logout and hold $XDG_RUNTIME_DIR/lume-launcher.sock (causing the
-    # new binary to exit quietly). Terminate any leftover same-user
-    # lume-launcherd running a different binary (verified per-PID via
-    # /proc/<pid>/exe, never by loose process name; SIGTERM, wait up to 1 s)
-    # inside the tied child before exec'ing serve so lume-bar is never delayed.
-    _spawn_ui "$LOGDIR/launcherd.log" lume-launcherd "${BASH:-bash}" -c '
-        session_pid=$1
-        new_bin=$2
-        want_xrd="${XDG_RUNTIME_DIR:-/tmp}"
-        [[ "$want_xrd" != "/" ]] && want_xrd="${want_xrd%/}"
+    # new binary to exit quietly). Write the helper to a file instead of passing
+    # inline `bash -c` to `systemd-run --user --scope`, because systemd expands
+    # `${...}` tokens in scope command arguments before bash ever sees them.
+    _LAUNCHERD_HELPER="$LOGDIR/launcherd-exec.sh"
+    _launcher_tmp="$LOGDIR/.launcherd-exec.sh.$$"
+    rm -f "$_launcher_tmp"
+    _old_umask=$(umask)
+    umask 077
+    cat > "$_launcher_tmp" <<'LAUNCHERD_EOF'
+#!/usr/bin/env bash
+session_pid=$1
+new_bin=$2
+want_xrd="${XDG_RUNTIME_DIR:-}"
+[[ -n "$want_xrd" ]] || exit 1
+[[ "$want_xrd" != "/" ]] && want_xrd="${want_xrd%/}"
 
-        is_stale_launcherd() {
-            local p=$1 exe="" exe_clean="" ruid="" ppid="" state="" key val _ entry xrd=""
-            [[ "$p" == "$$" || "$p" == "$session_pid" ]] && return 1
-            {
-                while read -r key val _; do
-                    case "$key" in
-                        State:) state=$val ;;
-                        PPid:)  ppid=$val ;;
-                        Uid:)   ruid=$val ;;
-                    esac
-                done < "/proc/$p/status"
-            } 2>/dev/null
-            [[ "$ruid" == "$UID" && "$ppid" != "$session_pid" && "$state" != "Z" && -n "$state" ]] || return 1
-            exe=$(readlink "/proc/$p/exe" 2>/dev/null) || return 1
-            exe_clean=${exe% (deleted)}
-            [[ "${exe_clean##*/}" == "lume-launcherd" ]] || return 1
-            [[ "$exe" == *" (deleted)" || ! "/proc/$p/exe" -ef "$new_bin" ]] || return 1
-            if ! {
-                while IFS= read -r -d "" entry || [[ -n "$entry" ]]; do
-                    if [[ "$entry" == XDG_RUNTIME_DIR=* ]]; then
-                        xrd=${entry#XDG_RUNTIME_DIR=}
-                        break
-                    fi
-                done < "/proc/$p/environ"
-            } 2>/dev/null; then
-                return 1
+is_stale_launcherd() {
+    local p=$1 exe="" exe_clean="" ruid="" ppid="" state="" key val _ entry xrd=""
+    [[ "$p" == "$$" || "$p" == "$session_pid" ]] && return 1
+    {
+        while read -r key val _; do
+            case "$key" in
+                State:) state=$val ;;
+                PPid:)  ppid=$val ;;
+                Uid:)   ruid=$val ;;
+            esac
+        done < "/proc/$p/status"
+    } 2>/dev/null
+    [[ "$ruid" == "$UID" && "$ppid" != "$session_pid" && "$state" != "Z" && -n "$state" ]] || return 1
+    exe=$(readlink "/proc/$p/exe" 2>/dev/null) || return 1
+    exe_clean=${exe% (deleted)}
+    [[ "${exe_clean##*/}" == "lume-launcherd" ]] || return 1
+    [[ "$exe" == *" (deleted)" || ! "/proc/$p/exe" -ef "$new_bin" ]] || return 1
+    if ! {
+        while IFS= read -r -d "" entry || [[ -n "$entry" ]]; do
+            if [[ "$entry" == XDG_RUNTIME_DIR=* ]]; then
+                xrd=${entry#XDG_RUNTIME_DIR=}
+                break
             fi
-            xrd="${xrd:-/tmp}"
-            [[ "$xrd" != "/" ]] && xrd="${xrd%/}"
-            [[ "$xrd" == "$want_xrd" ]]
-        }
+        done < "/proc/$p/environ"
+    } 2>/dev/null; then
+        return 1
+    fi
+    [[ -n "$xrd" ]] || return 1
+    [[ "$xrd" != "/" ]] && xrd="${xrd%/}"
+    [[ "$xrd" == "$want_xrd" ]]
+}
 
-        stale=()
-        while read -r u path rest; do
-            [[ "$u" == "$UID" && "$rest" == *lume-launcherd* ]] || continue
-            pid=${path#/proc/}
-            pid=${pid%/exe}
-            [[ "$pid" =~ ^[0-9]+$ ]] || continue
+stale=()
+while read -r u path rest; do
+    [[ "$u" == "$UID" && "$rest" == *lume-launcherd* ]] || continue
+    pid=${path#/proc/}
+    pid=${pid%/exe}
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    if is_stale_launcherd "$pid"; then
+        stale+=("$pid")
+    fi
+done < <(stat -c "%u %n %N" /proc/[0-9]*/exe 2>/dev/null || true)
+
+if (( ${#stale[@]} > 0 )); then
+    kill -TERM "${stale[@]}" 2>/dev/null || true
+    for (( i = 0; i < 50; i++ )); do
+        alive=0
+        for pid in "${stale[@]}"; do
             if is_stale_launcherd "$pid"; then
-                stale+=("$pid")
+                alive=1
+                break
             fi
-        done < <(stat -c "%u %n %N" /proc/[0-9]*/exe 2>/dev/null || true)
+        done
+        (( alive == 0 )) && break
+        sleep 0.02 || true
+    done
+fi
 
-        if (( ${#stale[@]} > 0 )); then
-            kill -TERM "${stale[@]}" 2>/dev/null || true
-            for (( i = 0; i < 50; i++ )); do
-                alive=0
-                for pid in "${stale[@]}"; do
-                    if is_stale_launcherd "$pid"; then
-                        alive=1
-                        break
-                    fi
-                done
-                (( alive == 0 )) && break
-                sleep 0.02 || true
-            done
-        fi
-
-        exec "$new_bin" serve
-    ' _ "$$" "$_launcherd_bin"
+exec "$new_bin" serve
+LAUNCHERD_EOF
+    umask "$_old_umask"
+    chmod 700 "$_launcher_tmp"
+    mv -f "$_launcher_tmp" "$_LAUNCHERD_HELPER"
+    _spawn_ui "$LOGDIR/launcherd.log" lume-launcherd "${BASH:-bash}" "$_LAUNCHERD_HELPER" "$$" "$_launcherd_bin"
 fi
 if command -v lume-launcher-ui >/dev/null 2>&1; then
     _spawn_ui "$LOGDIR/launcher-ui.log" lume-launcher-ui lume-launcher-ui
@@ -527,6 +633,8 @@ _watch_ui_slice_fallbacks
 # Keep session child alive while compositor runs
 wait
 EOF
-chmod 700 "$INNER"
+umask "$_old_umask"
+chmod 700 "$_inner_tmp"
+mv -f "$_inner_tmp" "$INNER"
 
 exec "$COMP_BIN" "$INNER"

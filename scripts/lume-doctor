@@ -19,8 +19,9 @@ usage() {
   cat <<'EOF'
 Usage: lume-doctor [OPTIONS]
 
-Diagnose the LumeOS installation, Hyprland session, GPU/Vulkan stack,
-systemd user units, dependencies, icons, fonts, portals, and configuration.
+Diagnose the LumeOS installation, Wayland compositor (lume-comp or Hyprland),
+GPU/Vulkan stack, systemd user units, dependencies, icons, fonts, portals,
+and configuration.
 
 Options:
   -m, --markdown   Emit GitHub-ready Markdown with $HOME and $USER redacted
@@ -174,7 +175,7 @@ else
   printf '%sLumeOS Doctor%s — system & installation diagnostics\n' "${C_BOLD}" "${C_RESET}"
 fi
 
-# --- 1. System & Wayland / Hyprland session ---------------------------------
+# --- 1. System & Wayland / Compositor session -------------------------------
 
 section "System & Session"
 
@@ -187,8 +188,21 @@ if [[ -r /etc/os-release ]]; then
   OS_ID="$(. /etc/os-release && printf '%s' "${ID:-unknown}")"
 fi
 
+# Detect compositor mode: prefer active session, then installed lume-comp, then Hyprland.
+COMP_MODE="lume-comp"
+if [[ -n "${LUME_COMP_SOCK:-}" || "${XDG_CURRENT_DESKTOP:-}" == *"LumeOS"* ]]; then
+  COMP_MODE="lume-comp"
+elif [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+  COMP_MODE="hyprland"
+elif find_bin_path lume-comp >/dev/null 2>&1; then
+  COMP_MODE="lume-comp"
+elif has_cmd Hyprland || has_cmd start-hyprland; then
+  COMP_MODE="hyprland"
+fi
+
 item_info "OS / Distro" "${OS_PRETTY} (${OS_ID})"
 item_info "Kernel" "$(uname -r) ($(uname -m))"
+item_info "Compositor Mode" "${COMP_MODE}"
 item_info "Session Type" "${XDG_SESSION_TYPE:-unset} (desktop: ${XDG_CURRENT_DESKTOP:-unset})"
 
 if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
@@ -197,26 +211,49 @@ else
   item_warn "WAYLAND_DISPLAY" "not set (not inside an active Wayland session)"
 fi
 
-if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-  item_ok "Hyprland session" "active"
+if [[ "$COMP_MODE" == "lume-comp" ]]; then
+  if comp_path="$(find_bin_path lume-comp)"; then
+    item_ok "lume-comp" "$comp_path"
+  else
+    item_fail "lume-comp" "not found in PATH, /usr/local/bin, or ~/.local/bin"
+  fi
+  if sess_path="$(find_bin_path lume-session-comp)"; then
+    item_ok "lume-session-comp" "$sess_path"
+  else
+    item_fail "lume-session-comp" "not found in PATH, /usr/local/bin, or ~/.local/bin"
+  fi
+  if [[ -f /usr/share/wayland-sessions/lumeos-comp.desktop ]]; then
+    item_ok "wayland session entry" "/usr/share/wayland-sessions/lumeos-comp.desktop"
+  else
+    item_warn "wayland session entry" "/usr/share/wayland-sessions/lumeos-comp.desktop missing"
+  fi
+  if [[ -n "${LUME_COMP_SOCK:-}" ]]; then
+    item_ok "lume-comp IPC" "${LUME_COMP_SOCK}"
+  else
+    item_warn "lume-comp IPC" "LUME_COMP_SOCK not set (not inside an active lume-comp session)"
+  fi
 else
-  item_warn "Hyprland session" "HYPRLAND_INSTANCE_SIGNATURE not set"
-fi
+  if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+    item_ok "Hyprland session" "active"
+  else
+    item_warn "Hyprland session" "HYPRLAND_INSTANCE_SIGNATURE not set"
+  fi
 
-HYPR_VER=""
-if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && has_cmd hyprctl; then
-  HYPR_VER="$(hyprctl version 2>/dev/null | head -n 1 || true)"
-fi
-if [[ -z "$HYPR_VER" ]] && has_cmd Hyprland; then
-  HYPR_VER="$(Hyprland --version 2>/dev/null | head -n 1 || true)"
-fi
-if [[ -z "$HYPR_VER" ]] && has_cmd start-hyprland; then
-  HYPR_VER="$(start-hyprland --version 2>/dev/null | head -n 1 || true)"
-fi
-if [[ -n "$HYPR_VER" ]]; then
-  item_ok "Hyprland" "$HYPR_VER"
-else
-  item_fail "Hyprland" "not found in PATH"
+  HYPR_VER=""
+  if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && has_cmd hyprctl; then
+    HYPR_VER="$(hyprctl version 2>/dev/null | head -n 1 || true)"
+  fi
+  if [[ -z "$HYPR_VER" ]] && has_cmd Hyprland; then
+    HYPR_VER="$(Hyprland --version 2>/dev/null | head -n 1 || true)"
+  fi
+  if [[ -z "$HYPR_VER" ]] && has_cmd start-hyprland; then
+    HYPR_VER="$(start-hyprland --version 2>/dev/null | head -n 1 || true)"
+  fi
+  if [[ -n "$HYPR_VER" ]]; then
+    item_ok "Hyprland" "$HYPR_VER"
+  else
+    item_fail "Hyprland" "not found in PATH"
+  fi
 fi
 
 # --- 2. GPU & Vulkan --------------------------------------------------------
@@ -255,18 +292,23 @@ fi
 section "LumeOS Binaries & PATH"
 
 LOCAL_BIN="${HOME}/.local/bin"
-case ":${PATH}:" in
-  *":${LOCAL_BIN}:"*)
-    item_ok '$HOME/.local/bin in PATH' "present"
-    ;;
-  *)
-    item_warn '$HOME/.local/bin in PATH' "missing — add 'export PATH=\"\$HOME/.local/bin:\$PATH\"' to your shell profile"
-    ;;
-esac
+if [[ -x "/usr/local/bin/lume-bar" || -x "/usr/bin/lume-bar" ]]; then
+  item_ok "install scope" "system-wide ($(dirname "$(find_bin_path lume-bar)"))"
+else
+  case ":${PATH}:" in
+    *":${LOCAL_BIN}:"*)
+      item_ok '$HOME/.local/bin in PATH' "present"
+      ;;
+    *)
+      item_warn '$HOME/.local/bin in PATH' "missing — add 'export PATH=\"\$HOME/.local/bin:\$PATH\"' to your shell profile"
+      ;;
+  esac
+fi
 
 LUME_BINARIES=(
   lume-bar
   lume-launcher-ui
+  lume-launchpad
   lume-launcherd
   lume-settings
   lume-monitor
@@ -274,7 +316,6 @@ LUME_BINARIES=(
   lume-term
   lume-edit
   lume-player
-  lume-viewer
   lume-calc
   lume-cosmic-theme
 )
@@ -287,13 +328,23 @@ for bin in "${LUME_BINARIES[@]}"; do
   fi
 done
 
+for opt_bin in lume-viewer lume-greeter; do
+  if bin_path="$(find_bin_path "$opt_bin")"; then
+    item_ok "$opt_bin" "$bin_path"
+  else
+    item_warn "$opt_bin" "not installed (optional)"
+  fi
+done
+
 SCRIPTS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/lumeos/scripts"
 if [[ -d "$SCRIPTS_DIR" ]]; then
   item_ok "helper scripts" "$SCRIPTS_DIR"
+elif [[ -d "/usr/local/share/lumeos/scripts" ]]; then
+  item_ok "helper scripts" "/usr/local/share/lumeos/scripts"
 elif [[ -d "/usr/share/lumeos/scripts" ]]; then
   item_ok "helper scripts" "/usr/share/lumeos/scripts"
 else
-  item_warn "helper scripts" "not found in ~/.local/share/lumeos/scripts or /usr/share/lumeos/scripts"
+  item_warn "helper scripts" "not found in ~/.local/share/lumeos/scripts or /usr/{local/,}share/lumeos/scripts"
 fi
 
 # --- 4. Systemd User Units --------------------------------------------------
@@ -301,13 +352,15 @@ fi
 section "Systemd User Units"
 
 SYSTEMD_UNITS=(
-  lume-bar.service
-  lume-launcherd.service
+  lume-ui.slice
   lume-accent-sync.service
   lume-accent-sync.path
   lume-cosmic-theme.service
   lume-cosmic-theme.path
 )
+if [[ "$COMP_MODE" == "hyprland" ]]; then
+  SYSTEMD_UNITS=(lume-bar.service lume-launcherd.service "${SYSTEMD_UNITS[@]}")
+fi
 
 if has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
   for unit in "${SYSTEMD_UNITS[@]}"; do
@@ -371,11 +424,24 @@ else
   item_fail "libheif" "missing (required for HEIC/HEIF images in lume-viewer)"
 fi
 
-# xdg-desktop-portal-hyprland
-if [[ -x /usr/lib/xdg-desktop-portal-hyprland || -x /usr/libexec/xdg-desktop-portal-hyprland ]] || has_cmd xdg-desktop-portal-hyprland; then
-  item_ok "xdg-desktop-portal-hyprland" "installed"
+# XDG desktop portal backend (compositor-aware)
+if [[ "$COMP_MODE" == "hyprland" ]]; then
+  if [[ -x /usr/lib/xdg-desktop-portal-hyprland || -x /usr/libexec/xdg-desktop-portal-hyprland ]] || has_cmd xdg-desktop-portal-hyprland; then
+    item_ok "xdg-desktop-portal-hyprland" "installed"
+  else
+    item_fail "xdg-desktop-portal-hyprland" "missing (required for screen sharing & portals)"
+  fi
 else
-  item_fail "xdg-desktop-portal-hyprland" "missing (required for screen sharing & portals)"
+  if [[ -x /usr/lib/xdg-desktop-portal-gtk || -x /usr/libexec/xdg-desktop-portal-gtk ]]; then
+    item_ok "xdg-desktop-portal-gtk" "installed"
+  else
+    item_fail "xdg-desktop-portal-gtk" "missing (required for settings/theme portal)"
+  fi
+  if [[ -x /usr/lib/xdg-desktop-portal-cosmic || -x /usr/libexec/xdg-desktop-portal-cosmic ]]; then
+    item_ok "xdg-desktop-portal-cosmic" "installed (screencast/screenshot portal)"
+  else
+    item_warn "xdg-desktop-portal-cosmic" "not installed (recommended for screencast/screenshot portals)"
+  fi
 fi
 
 # --- 6. Optional Dependencies -----------------------------------------------
@@ -391,9 +457,15 @@ check_opt_cmd() {
   fi
 }
 
-check_opt_cmd hyprpaper     "hyprpaper"      "wallpaper preset disabled without a wallpaper daemon"
-check_opt_cmd hyprlock      "hyprlock"       "lock screen shortcuts will be unavailable"
-check_opt_cmd hypridle      "hypridle"       "automatic idle lock/suspend disabled"
+if [[ "$COMP_MODE" == "hyprland" ]]; then
+  check_opt_cmd hyprpaper     "hyprpaper"      "wallpaper preset disabled without a wallpaper daemon"
+  check_opt_cmd hyprlock      "hyprlock"       "lock screen shortcuts will be unavailable"
+  check_opt_cmd hypridle      "hypridle"       "automatic idle lock/suspend disabled"
+else
+  check_opt_cmd swaybg        "swaybg"         "wallpaper daemon for lume-comp"
+  check_opt_cmd swayidle      "swayidle"       "automatic idle lock/suspend daemon"
+  check_opt_cmd greetd        "greetd"         "login manager for lume-greeter"
+fi
 check_opt_cmd brightnessctl "brightnessctl"  "laptop backlight slider falls back/disabled"
 check_opt_cmd playerctl     "playerctl"      "MPRIS media controls unavailable"
 check_opt_cmd python3       "python3"        "needed for helper scripts (pick-path, icon overlay)"
@@ -402,18 +474,20 @@ check_opt_cmd kvantummanager "kvantum"       "Qt/Kvantum theme integration optio
 check_opt_cmd qt6ct         "qt6ct"          "Qt6 style integration optional"
 check_opt_cmd xsettingsd    "xsettingsd"     "XWayland GTK theme sync optional"
 
-# Optional Hyprland plugins
-PLUGIN_DIR="${HOME}/.local/lib/hyprland"
-if [[ -f "${PLUGIN_DIR}/libhyprbars.so" || -f "/usr/lib/lumeos/plugins/libhyprbars.so" ]]; then
-  item_ok "hyprbars plugin" "installed"
-else
-  item_warn "hyprbars plugin" "not installed — macOS-style titlebars disabled (install with --with-plugins)"
-fi
+if [[ "$COMP_MODE" == "hyprland" ]]; then
+  # Optional Hyprland plugins
+  PLUGIN_DIR="${HOME}/.local/lib/hyprland"
+  if [[ -f "${PLUGIN_DIR}/libhyprbars.so" || -f "/usr/lib/lumeos/plugins/libhyprbars.so" ]]; then
+    item_ok "hyprbars plugin" "installed"
+  else
+    item_warn "hyprbars plugin" "not installed — macOS-style titlebars disabled (install with --with-plugins)"
+  fi
 
-if [[ -f "${PLUGIN_DIR}/liblume-winanim.so" || -f "/usr/lib/lumeos/plugins/liblume-winanim.so" ]]; then
-  item_ok "lume-winanim plugin" "installed"
-else
-  item_warn "lume-winanim plugin" "not installed — genie minimize animation disabled (install with --with-plugins)"
+  if [[ -f "${PLUGIN_DIR}/liblume-winanim.so" || -f "/usr/lib/lumeos/plugins/liblume-winanim.so" ]]; then
+    item_ok "lume-winanim plugin" "installed"
+  else
+    item_warn "lume-winanim plugin" "not installed — genie minimize animation disabled (install with --with-plugins)"
+  fi
 fi
 
 # --- 7. Icons, Fonts & XDG Portals ------------------------------------------
@@ -442,19 +516,56 @@ if has_cmd fc-list; then
   check_font "Inter"                   '^Inter($|,| )'                  "UI typography fallback"
   check_font "Adwaita Sans"            'Adwaita Sans'                   "recommended UI font (adwaita-fonts)"
   check_font "JetBrainsMono Nerd Font" 'JetBrainsMono.*Nerd|JetBrains Mono' "terminal & tray glyphs"
-  check_font "Material Symbols"        'Material Symbols'               "shell icon glyphs (ttf-material-symbols-variable)"
 else
   item_warn "fontconfig (fc-list)" "not installed; cannot verify fonts"
 fi
 
-PORTAL_USER="${XDG_DATA_HOME:-$HOME/.local/share}/xdg-desktop-portal/portals/lume-files.portal"
-PORTAL_SYS="/usr/share/xdg-desktop-portal/portals/lume-files.portal"
-if [[ -f "$PORTAL_USER" ]]; then
-  item_ok "lume-files.portal" "$PORTAL_USER"
-elif [[ -f "$PORTAL_SYS" ]]; then
-  item_ok "lume-files.portal" "$PORTAL_SYS"
+PORTAL_FOUND=""
+for _p in \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/xdg-desktop-portal/portals/lume-files.portal" \
+  "/usr/local/share/xdg-desktop-portal/portals/lume-files.portal" \
+  "/usr/share/xdg-desktop-portal/portals/lume-files.portal"; do
+  if [[ -f "$_p" ]]; then
+    PORTAL_FOUND="$_p"
+    break
+  fi
+done
+if [[ -n "$PORTAL_FOUND" ]]; then
+  if [[ "$COMP_MODE" == "lume-comp" ]] && ! grep -q 'LumeOS' "$PORTAL_FOUND" 2>/dev/null; then
+    item_warn "lume-files.portal" "${PORTAL_FOUND} found, but UseIn lacks LumeOS"
+  else
+    item_ok "lume-files.portal" "$PORTAL_FOUND"
+  fi
 else
   item_warn "lume-files.portal" "not installed (native FileChooser portal disabled)"
+fi
+
+PORTAL_CONF_FOUND=""
+for _pc in \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/lumeos-portals.conf" \
+  "/etc/xdg/xdg-desktop-portal/lumeos-portals.conf"; do
+  if [[ -f "$_pc" ]]; then
+    PORTAL_CONF_FOUND="$_pc"
+    break
+  fi
+done
+if [[ -n "$PORTAL_CONF_FOUND" ]]; then
+  item_ok "lumeos-portals.conf" "$PORTAL_CONF_FOUND"
+elif [[ "$COMP_MODE" == "lume-comp" ]]; then
+  item_warn "lumeos-portals.conf" "not installed (portal routing for XDG_CURRENT_DESKTOP=LumeOS)"
+fi
+
+WALL_FOUND=""
+for _w in /usr/local/share/lumeos/wallpaper.jpg /usr/share/lumeos/wallpaper.jpg "${XDG_DATA_HOME:-$HOME/.local/share}/lumeos/wallpaper.jpg" /etc/lumeos/greeter-wallpaper; do
+  if [[ -f "$_w" ]]; then
+    WALL_FOUND="$_w"
+    break
+  fi
+done
+if [[ -n "$WALL_FOUND" ]]; then
+  item_ok "default wallpaper" "$WALL_FOUND"
+else
+  item_warn "default wallpaper" "none installed under /usr/{local/,}share/lumeos/wallpaper.jpg"
 fi
 
 if has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
@@ -498,10 +609,12 @@ else
   item_warn "settings.json" "not found at ${SETTINGS_FILE} (will be created on install/first run)"
 fi
 
-if [[ -d "${CONFIG_DIR}/hypr" ]]; then
-  item_ok "Hyprland preset" "${CONFIG_DIR}/hypr"
-else
-  item_warn "Hyprland preset" "not installed in ${CONFIG_DIR}/hypr (optional: install.sh --with-hypr)"
+if [[ "$COMP_MODE" == "hyprland" ]]; then
+  if [[ -d "${CONFIG_DIR}/hypr" ]]; then
+    item_ok "Hyprland preset" "${CONFIG_DIR}/hypr"
+  else
+    item_warn "Hyprland preset" "not installed in ${CONFIG_DIR}/hypr (optional: install.sh --with-hypr)"
+  fi
 fi
 
 # --- Summary ----------------------------------------------------------------

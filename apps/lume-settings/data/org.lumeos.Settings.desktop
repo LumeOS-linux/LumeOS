@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LumeOS Settings
+GenericName=System Settings
+Comment=LumeOS native compositor and desktop settings
+Exec=lume-settings
+Icon=preferences-system
+Terminal=false
+StartupWMClass=org.lumeos.Settings
+Categories=Settings;
+Keywords=settings;preferences;displays;monitors;keyboard;mouse;touchpad;appearance;theme;decorations;bluetooth;wifi;audio;shortcuts;

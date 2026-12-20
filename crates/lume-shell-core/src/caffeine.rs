@@ -77,6 +77,7 @@ pub fn spawn() -> watch::Receiver<State> {
                     publish(&tx, State { active });
                 }
                 // A write in progress or a hand edit: the locks stay as they are.
+                Err(e) if e.is_not_found() => log::debug!("caffeine: reload skipped: {e}"),
                 Err(e) => log::warn!("caffeine: reload failed: {e}"),
             }
         }

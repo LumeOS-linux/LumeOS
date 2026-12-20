@@ -21,9 +21,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- Defaults & CLI state ---------------------------------------------------
 
 PREFIX="${HOME}/.local"
-MODE=""            # "", "source", "release"
+MODE=""            # "", "source", "release", "bin-dir"
+CUSTOM_BIN_DIR=""
+COMPOSITOR="auto"  # "auto", "lume-comp", "hyprland"
 RUN_CHECK=0
 WITH_HYPR=0
+WITH_GREETER=0
 WITH_THEMES=0
 WITH_ICONS=0
 WITH_PLUGINS=0
@@ -46,9 +49,17 @@ BINARIES=(
   lume-viewer
   lume-calc
   lume-cosmic-theme
+  lume-greeter
+)
+
+OPTIONAL_BINARIES=(
+  lume-comp
+  lume-dive
+  lume-dived
 )
 
 HELPER_SCRIPTS=(
+  lume-session-comp
   lume-doctor
   lume-dpms
   pick-path.py
@@ -60,6 +71,7 @@ HELPER_SCRIPTS=(
 )
 
 PATH_BIN_SCRIPTS=(
+  lume-session-comp
   lume-doctor
   lume-dpms
   toggle-theme
@@ -77,9 +89,10 @@ SYSTEMD_UNITS=(
   lume-cosmic-theme.path
 )
 
+# Units enabled unconditionally; Hyprland mode also enables lume-bar.service
+# and lume-launcherd.service after resolve_compositor (in lume-comp mode,
+# lume-session-comp launches them directly inside lume-ui.slice).
 ENABLE_UNITS=(
-  lume-bar.service
-  lume-launcherd.service
   lume-accent-sync.path
   lume-cosmic-theme.path
 )
@@ -145,9 +158,12 @@ Install or uninstall LumeOS.
 Install source options:
       --from-source      Build workspace locally with `cargo build --release --workspace`
       --from-release     Download latest GitHub Release tarball and verify SHA256SUMS
-      --prefix DIR       Installation prefix (default: ~/.local)
+      --bin-dir DIR      Install prebuilt binaries from an existing directory
+      --prefix DIR       Installation prefix (default: ~/.local; use /usr/local for system-wide)
+      --compositor MODE  Target compositor: auto (default), lume-comp, or hyprland
 
 Optional components:
+      --with-greeter     Install greetd + lume-greeter login screen (requires root/sudo)
       --with-hypr        Install Hyprland Lua preset to ~/.config/lumeos/hypr (never
                          overwrites ~/.config/hypr; prints include instructions)
       --with-themes      Run themes/install-themes.sh (GTK/Qt/Kvantum/xsettingsd)
@@ -179,12 +195,29 @@ while [[ $# -gt 0 ]]; do
     --check)           RUN_CHECK=1 ;;
     --from-source)     MODE="source" ;;
     --from-release)    MODE="release" ;;
+    --bin-dir)
+      [[ $# -ge 2 ]] || die "--bin-dir requires a directory argument"
+      MODE="bin-dir"
+      CUSTOM_BIN_DIR="$2"
+      shift
+      ;;
+    --bin-dir=*)
+      MODE="bin-dir"
+      CUSTOM_BIN_DIR="${1#*=}"
+      ;;
+    --compositor)
+      [[ $# -ge 2 ]] || die "--compositor requires auto, lume-comp, or hyprland"
+      COMPOSITOR="$2"
+      shift
+      ;;
+    --compositor=*)    COMPOSITOR="${1#*=}" ;;
     --prefix)
       [[ $# -ge 2 ]] || die "--prefix requires a directory argument"
       PREFIX="$2"
       shift
       ;;
     --prefix=*)        PREFIX="${1#*=}" ;;
+    --with-greeter)    WITH_GREETER=1 ;;
     --with-hypr)       WITH_HYPR=1 ;;
     --with-themes)     WITH_THEMES=1 ;;
     --with-icons)      WITH_ICONS=1 ;;
@@ -212,9 +245,29 @@ LUME_SCRIPTS_DIR="${SHARE_DIR}/lumeos/scripts"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lumeos"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+PORTAL_CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal"
 if [[ "$PREFIX" == "/usr" || "$PREFIX" == "/usr/local" ]]; then
-  SYSTEMD_USER_DIR="${PREFIX}/lib/systemd/user"
+  SYSTEMD_USER_DIR="/etc/systemd/user"
+  PORTAL_CONF_DIR="/etc/xdg/xdg-desktop-portal"
 fi
+
+resolve_compositor() {
+  case "$COMPOSITOR" in
+    lume-comp|hyprland) return 0 ;;
+    auto)
+      if [[ "$WITH_HYPR" -eq 1 || -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+        COMPOSITOR="hyprland"
+      elif has_cmd lume-comp || [[ -x "${BIN_DIR}/lume-comp" ]] || [[ -n "$CUSTOM_BIN_DIR" && -x "${CUSTOM_BIN_DIR}/lume-comp" ]]; then
+        COMPOSITOR="lume-comp"
+      elif has_cmd Hyprland || has_cmd hyprctl; then
+        COMPOSITOR="hyprland"
+      else
+        COMPOSITOR="lume-comp"
+      fi
+      ;;
+    *) die "Unknown --compositor value: $COMPOSITOR (expected auto, lume-comp, or hyprland)" ;;
+  esac
+}
 
 # --- Quick --check mode -----------------------------------------------------
 
@@ -243,7 +296,7 @@ uninstall_lumeos() {
   fi
 
   # Remove installed binaries
-  for bin in "${BINARIES[@]}" "${PATH_BIN_SCRIPTS[@]}"; do
+  for bin in "${BINARIES[@]}" "${OPTIONAL_BINARIES[@]}" "${PATH_BIN_SCRIPTS[@]}"; do
     if [[ -e "${BIN_DIR}/${bin}" || -L "${BIN_DIR}/${bin}" ]]; then
       rm -f "${BIN_DIR}/${bin}"
       ok "removed ${BIN_DIR}/${bin}"
@@ -272,10 +325,18 @@ uninstall_lumeos() {
   fi
   shopt -u nullglob
 
-  # Remove portal registration
+  # Remove portal registration & config
   if [[ -e "${PORTALS_DIR}/lume-files.portal" || -L "${PORTALS_DIR}/lume-files.portal" ]]; then
     rm -f "${PORTALS_DIR}/lume-files.portal"
     ok "removed ${PORTALS_DIR}/lume-files.portal"
+  fi
+  if [[ -e "${PORTAL_CONF_DIR}/lumeos-portals.conf" || -L "${PORTAL_CONF_DIR}/lumeos-portals.conf" ]]; then
+    rm -f "${PORTAL_CONF_DIR}/lumeos-portals.conf"
+    ok "removed ${PORTAL_CONF_DIR}/lumeos-portals.conf"
+  fi
+  if [[ -e "${SHARE_DIR}/lumeos/wallpaper.jpg" ]]; then
+    rm -f "${SHARE_DIR}/lumeos/wallpaper.jpg"
+    ok "removed ${SHARE_DIR}/lumeos/wallpaper.jpg"
   fi
 
   # Remove helper scripts directory
@@ -383,8 +444,17 @@ check_dependencies() {
     fi
   }
 
-  check_dep "has_cmd Hyprland || has_cmd hyprctl" \
-    "hyprland" "hyprland" "hyprland" "hyprland"
+  if [[ "$COMPOSITOR" == "hyprland" ]]; then
+    check_dep "has_cmd Hyprland || has_cmd hyprctl" \
+      "hyprland" "hyprland" "hyprland" "hyprland"
+  else
+    check_dep "has_cmd swaybg || has_cmd cosmic-bg" \
+      "swaybg" "swaybg" "swaybg" "swaybg"
+    check_dep "has_cmd swayidle || has_cmd hypridle" \
+      "swayidle" "swayidle" "swayidle" "swayidle"
+    check_dep "[[ -x /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 || -x /usr/lib/hyprpolkitagent/hyprpolkitagent || -x /usr/lib/polkit-kde-authentication-agent-1 || -x /usr/libexec/polkit-gnome-authentication-agent-1 ]]" \
+      "polkit-agent" "polkit-gnome" "polkit-gnome" "policykit-1-gnome"
+  fi
   check_dep "has_cmd nmcli" \
     "networkmanager" "networkmanager" "NetworkManager" "network-manager"
   check_dep "has_cmd bluetoothctl" \
@@ -409,8 +479,13 @@ check_dependencies() {
     "fd" "fd" "fd-find" "fd-find"
   check_dep "has_cmd fzf" \
     "fzf" "fzf" "fzf" "fzf"
-  check_dep "[[ -x /usr/lib/xdg-desktop-portal-hyprland || -x /usr/libexec/xdg-desktop-portal-hyprland ]] || has_cmd xdg-desktop-portal-hyprland" \
-    "xdg-desktop-portal-hyprland" "xdg-desktop-portal xdg-desktop-portal-hyprland" "xdg-desktop-portal xdg-desktop-portal-hyprland" "xdg-desktop-portal xdg-desktop-portal-hyprland"
+  if [[ "$COMPOSITOR" == "hyprland" ]]; then
+    check_dep "[[ -x /usr/lib/xdg-desktop-portal-hyprland || -x /usr/libexec/xdg-desktop-portal-hyprland ]] || has_cmd xdg-desktop-portal-hyprland" \
+      "xdg-desktop-portal-hyprland" "xdg-desktop-portal xdg-desktop-portal-hyprland" "xdg-desktop-portal xdg-desktop-portal-hyprland" "xdg-desktop-portal xdg-desktop-portal-hyprland"
+  else
+    check_dep "[[ -x /usr/lib/xdg-desktop-portal-gtk || -x /usr/libexec/xdg-desktop-portal-gtk || -x /usr/lib/xdg-desktop-portal-cosmic || -x /usr/libexec/xdg-desktop-portal-cosmic ]]" \
+      "xdg-desktop-portal-gtk" "xdg-desktop-portal xdg-desktop-portal-gtk" "xdg-desktop-portal xdg-desktop-portal-gtk" "xdg-desktop-portal xdg-desktop-portal-gtk"
+  fi
 
   if [[ ${#missing_cmds[@]} -eq 0 ]]; then
     ok "All core runtime dependencies are present."
@@ -598,11 +673,23 @@ install_binaries() {
   local installed=0
   for bin in "${BINARIES[@]}"; do
     if [[ -x "${BIN_SRC_DIR}/${bin}" ]]; then
-      install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
+      if [[ ! "${BIN_SRC_DIR}/${bin}" -ef "${BIN_DIR}/${bin}" ]]; then
+        install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
+      fi
       ok "${bin}"
       installed=$((installed + 1))
     else
       warn "binary not found in ${BIN_SRC_DIR}: ${bin}"
+    fi
+  done
+
+  for bin in "${OPTIONAL_BINARIES[@]}"; do
+    if [[ -x "${BIN_SRC_DIR}/${bin}" ]]; then
+      if [[ ! "${BIN_SRC_DIR}/${bin}" -ef "${BIN_DIR}/${bin}" ]]; then
+        install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
+      fi
+      ok "${bin}"
+      installed=$((installed + 1))
     fi
   done
 
@@ -659,6 +746,47 @@ install_desktop_dbus_portal() {
   if [[ -n "$portal_src" ]]; then
     install -Dm644 "$portal_src" "${PORTALS_DIR}/lume-files.portal"
     ok "portal: lume-files.portal"
+  fi
+
+  # Portal routing config for XDG_CURRENT_DESKTOP=LumeOS
+  local portal_conf_src=""
+  if [[ -f "${ASSETS_ROOT}/apps/lume-files/data/lumeos-portals.conf" ]]; then
+    portal_conf_src="${ASSETS_ROOT}/apps/lume-files/data/lumeos-portals.conf"
+  elif [[ -f "${ASSETS_ROOT}/share/xdg-desktop-portal/lumeos-portals.conf" ]]; then
+    portal_conf_src="${ASSETS_ROOT}/share/xdg-desktop-portal/lumeos-portals.conf"
+  fi
+  if [[ -n "$portal_conf_src" ]]; then
+    mkdir -p "${PORTAL_CONF_DIR}"
+    install -Dm644 "$portal_conf_src" "${PORTAL_CONF_DIR}/lumeos-portals.conf"
+    ok "portal config: ${PORTAL_CONF_DIR}/lumeos-portals.conf"
+  fi
+
+  # Bundled default wallpaper (used by lume-greeter and lume-session-comp fallback)
+  local wall_src=""
+  if [[ -f "${ASSETS_ROOT}/assets/wallpapers/lume-default.jpg" ]]; then
+    wall_src="${ASSETS_ROOT}/assets/wallpapers/lume-default.jpg"
+  elif [[ -f "${ASSETS_ROOT}/share/lumeos/wallpaper.jpg" ]]; then
+    wall_src="${ASSETS_ROOT}/share/lumeos/wallpaper.jpg"
+  fi
+  if [[ -n "$wall_src" ]]; then
+    install -Dm644 "$wall_src" "${SHARE_DIR}/lumeos/wallpaper.jpg"
+    ok "default wallpaper: ${SHARE_DIR}/lumeos/wallpaper.jpg"
+  fi
+
+  # Wayland session entry for display managers (greetd / SDDM / GDM)
+  local session_src="${ASSETS_ROOT}/scripts/lumeos-comp.desktop"
+  if [[ -f "$session_src" ]]; then
+    local session_dst="/usr/share/wayland-sessions/lumeos-comp.desktop"
+    if [[ $EUID -eq 0 || -w "/usr/share/wayland-sessions" ]]; then
+      rewrite_exec_prefix "$session_src" "$session_dst"
+      chmod 644 "$session_dst"
+      ok "wayland session: ${session_dst}"
+    else
+      rewrite_exec_prefix "$session_src" "${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop"
+      chmod 644 "${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop"
+      info "To register LumeOS in system display managers, run:"
+      info "  sudo install -Dm644 '${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop' '${session_dst}'"
+    fi
   fi
 
   shopt -u nullglob
@@ -729,20 +857,101 @@ install_systemd_units() {
   fi
 }
 
+_mkdir_owned() {
+  local dir="$1" owner="$2" parent
+  if [[ -d "$dir" ]]; then
+    return 0
+  fi
+  parent="$(dirname "$dir")"
+  if [[ "$parent" != "$dir" ]]; then
+    _mkdir_owned "$parent" "$owner"
+  fi
+  mkdir -m 0755 "$dir"
+  if [[ -n "$owner" ]]; then
+    chown "$owner" "$dir"
+  fi
+}
+
 seed_default_config() {
   step "Ensuring LumeOS user configuration"
-  mkdir -p "${CONFIG_DIR}" "${CACHE_DIR}"
+  local target_config_dir="${CONFIG_DIR}"
+  local target_cache_dir="${CACHE_DIR}"
+  local target_owner=""
 
-  local settings_file="${CONFIG_DIR}/settings.json"
-  if [[ ! -f "$settings_file" ]]; then
+  if [[ $EUID -eq 0 ]]; then
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      local sudo_entry="" sudo_uid="" sudo_gid="" sudo_home=""
+      sudo_entry="$(getent passwd "${SUDO_USER}" 2>/dev/null || true)"
+      IFS=: read -r _ _ sudo_uid sudo_gid _ sudo_home _ <<< "$sudo_entry"
+      if [[ -z "$sudo_home" || "$sudo_home" == "/" || ! -d "$sudo_home" || -z "$sudo_uid" || -z "$sudo_gid" ]]; then
+        info "Could not resolve home directory for SUDO_USER=${SUDO_USER}; skipping user config seeding."
+        return 0
+      fi
+      target_config_dir="${sudo_home}/.config/lumeos"
+      target_cache_dir="${sudo_home}/.cache/lumeos"
+      target_owner="${sudo_uid}:${sudo_gid}"
+    else
+      info "Running as root without SUDO_USER; skipping user config seeding (lume-session-comp seeds on first login)."
+      return 0
+    fi
+  fi
+
+  _mkdir_owned "${target_config_dir}" "${target_owner}"
+  _mkdir_owned "${target_cache_dir}" "${target_owner}"
+
+  local settings_file="${target_config_dir}/settings.json"
+  if [[ ! -e "$settings_file" && ! -L "$settings_file" ]]; then
     cat > "$settings_file" <<'EOF'
 {
-  "theme": "dark"
+  "theme": "dark",
+  "blur_enabled": true,
+  "dock_favorites": [
+    "org.lumeos.files",
+    "org.lumeos.term",
+    "org.lumeos.settings",
+    "org.lumeos.monitor",
+    "org.lumeos.edit",
+    "org.lumeos.calc"
+  ]
 }
 EOF
+    chmod 0644 "$settings_file"
+    if [[ -n "$target_owner" ]]; then
+      chown "$target_owner" "$settings_file"
+    fi
     ok "created default ${settings_file}"
   else
     ok "existing ${settings_file} preserved"
+  fi
+
+  local wall_file="${target_config_dir}/wallpaper"
+  if [[ ! -e "$wall_file" && ! -L "$wall_file" && -f "${SHARE_DIR}/lumeos/wallpaper.jpg" ]]; then
+    printf '%s\n' "${SHARE_DIR}/lumeos/wallpaper.jpg" > "$wall_file"
+    chmod 0644 "$wall_file"
+    if [[ -n "$target_owner" ]]; then
+      chown "$target_owner" "$wall_file"
+    fi
+    ok "seeded default wallpaper in ${wall_file}"
+  fi
+}
+
+install_greeter() {
+  step "Installing LumeOS greetd + lume-greeter"
+  local greeter_script="${ASSETS_ROOT}/scripts/greeter/install-greeter.sh"
+  [[ -x "$greeter_script" ]] || { warn "Greeter installer not found at ${greeter_script}"; return 0; }
+  local comp_bin="${LUME_COMP_BIN:-}" greeter_bin="${LUME_GREETER_BIN:-}"
+  if [[ -x "${BIN_DIR}/lume-comp" ]]; then
+    comp_bin="${BIN_DIR}/lume-comp"
+  fi
+  if [[ -x "${BIN_DIR}/lume-greeter" ]]; then
+    greeter_bin="${BIN_DIR}/lume-greeter"
+  fi
+  if [[ $EUID -eq 0 ]]; then
+    LUME_COMP_BIN="$comp_bin" LUME_GREETER_BIN="$greeter_bin" "$greeter_script"
+  elif has_cmd sudo; then
+    sudo env "LUME_COMP_BIN=$comp_bin" "LUME_GREETER_BIN=$greeter_bin" "$greeter_script"
+  else
+    warn "Root privileges required to install greetd/lume-greeter; run: sudo env LUME_COMP_BIN=\"${comp_bin}\" LUME_GREETER_BIN=\"${greeter_bin}\" ${greeter_script}"
   fi
 }
 
@@ -863,10 +1072,20 @@ enable_systemd_services() {
 # --- Main flow --------------------------------------------------------------
 
 detect_distro
+resolve_compositor
+if [[ "$COMPOSITOR" == "hyprland" ]]; then
+  ENABLE_UNITS=(lume-bar.service lume-launcherd.service "${ENABLE_UNITS[@]}")
+fi
 check_dependencies
 choose_install_mode
 
 case "$MODE" in
+  bin-dir)
+    [[ -d "$CUSTOM_BIN_DIR" ]] || die "--bin-dir directory does not exist: ${CUSTOM_BIN_DIR}"
+    step "Using prebuilt binaries in ${CUSTOM_BIN_DIR}"
+    BIN_SRC_DIR="${CUSTOM_BIN_DIR}"
+    ASSETS_ROOT="${SCRIPT_DIR}"
+    ;;
   local-target)
     step "Using existing local build in ${SCRIPT_DIR}/target/release"
     BIN_SRC_DIR="${SCRIPT_DIR}/target/release"
@@ -889,6 +1108,7 @@ install_scripts
 install_systemd_units
 seed_default_config
 
+[[ "$WITH_GREETER" -eq 1 ]]    && install_greeter
 [[ "$WITH_HYPR" -eq 1 ]]       && install_hypr_preset
 [[ "$WITH_THEMES" -eq 1 ]]     && install_themes
 [[ "$WITH_ICONS" -eq 1 ]]      && install_icons

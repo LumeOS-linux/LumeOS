@@ -14,15 +14,63 @@ if [[ -f /etc/lumeos/greeter.env ]]; then
     source /etc/lumeos/greeter.env
 fi
 
-export XCURSOR_THEME="${XCURSOR_THEME:-MacTahoe-shadow}"
+# Resolve a cursor theme that actually exists on this system (fall back to Adwaita).
+_has_cursor_theme() {
+    local theme="$1" d
+    for d in /usr/share/icons /usr/local/share/icons; do
+        if [[ -d "$d/$theme/cursors" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+_want_cursor="${XCURSOR_THEME:-MacTahoe-shadow}"
+if ! _has_cursor_theme "$_want_cursor"; then
+    if _has_cursor_theme "Adwaita"; then
+        _want_cursor="Adwaita"
+    else
+        _want_cursor="default"
+    fi
+fi
+export XCURSOR_THEME="$_want_cursor"
 export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+
+# Never rely on $HOME being writable: Arch/CachyOS greetd creates user `greeter`
+# with HOME=/, which breaks `mkdir -p "$HOME/.config/..."` under `set -e`.
+if [[ -z "${XDG_CONFIG_HOME:-}" ]]; then
+    if [[ -n "${HOME:-}" && "$HOME" != "/" && -d "$HOME" && -w "$HOME" ]]; then
+        export XDG_CONFIG_HOME="$HOME/.config"
+        export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+        export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+    else
+        if [[ -d /var/cache/lume-greeter && -w /var/cache/lume-greeter ]]; then
+            _GREETER_BASE="/var/cache/lume-greeter"
+        elif [[ -d /var/lib/lume-greeter && -w /var/lib/lume-greeter ]]; then
+            _GREETER_BASE="/var/lib/lume-greeter"
+        elif [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" && ! -k "$XDG_RUNTIME_DIR" ]]; then
+            _GREETER_BASE="$XDG_RUNTIME_DIR/lume-greeter"
+        else
+            _GREETER_BASE="$(mktemp -d /tmp/lume-greeter.XXXXXX)"
+            if [[ ! -d "$_GREETER_BASE" || -L "$_GREETER_BASE" || ! -O "$_GREETER_BASE" ]]; then
+                echo "lume-greeter-session: refusing unsafe runtime directory: $_GREETER_BASE" >&2
+                exit 1
+            fi
+        fi
+        export HOME="$_GREETER_BASE"
+        export XDG_CONFIG_HOME="$_GREETER_BASE/config"
+        export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$_GREETER_BASE/cache}"
+        export XDG_STATE_HOME="${XDG_STATE_HOME:-$_GREETER_BASE/state}"
+    fi
+fi
 
 # Seed saved monitor layout + cursor theme into greeter's XDG_CONFIG_HOME so
 # 4K fractional scale and multi-monitor 2D arrangement match the user's desktop.
-GREETER_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
+GREETER_CFG="$XDG_CONFIG_HOME"
 mkdir -p "$GREETER_CFG/cosmic/com.system76.CosmicComp/v1" \
          "$GREETER_CFG/cosmic/com.system76.CosmicTheme.Dark/v1" \
-         "$GREETER_CFG/lumeos"
+         "$GREETER_CFG/lumeos" \
+         "${XDG_CACHE_HOME:-$GREETER_CFG/cache}" \
+         "${XDG_STATE_HOME:-$GREETER_CFG/state}"
 
 printf '"%s"\n' "$XCURSOR_THEME" > "$GREETER_CFG/cosmic/com.system76.CosmicTheme.Dark/v1/cursor_theme"
 printf '%s\n' "$XCURSOR_SIZE" > "$GREETER_CFG/cosmic/com.system76.CosmicComp/v1/cursor_size"
@@ -31,7 +79,19 @@ if [[ -f /etc/lumeos/outputs.ron ]]; then
     cp -f /etc/lumeos/outputs.ron "$GREETER_CFG/cosmic/com.system76.CosmicComp/v1/outputs" 2>/dev/null || true
 fi
 
-LUME_COMP="/usr/local/bin/lume-comp"
-LUME_GREETER="/usr/local/bin/lume-greeter"
+_find_bin() {
+    local name="$1" p
+    for p in "/usr/local/bin/$name" "/usr/bin/$name" "$(command -v "$name" 2>/dev/null || true)"; do
+        if [[ -n "$p" && -x "$p" ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    echo "lume-greeter-session: missing executable $name" >&2
+    return 1
+}
+
+LUME_COMP="$(_find_bin lume-comp)"
+LUME_GREETER="$(_find_bin lume-greeter)"
 
 exec "$LUME_COMP" "$LUME_GREETER"

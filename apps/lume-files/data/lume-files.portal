@@ -1,4 +1,4 @@
 [portal]
 DBusName=org.freedesktop.impl.portal.desktop.lume-files
 Interfaces=org.freedesktop.impl.portal.FileChooser
-UseIn=Hyprland
+UseIn=LumeOS;Hyprland

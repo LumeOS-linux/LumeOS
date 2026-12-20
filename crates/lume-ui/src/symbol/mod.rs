@@ -123,10 +123,83 @@ pub fn symbol<'a>(s: Symbol, size: f32, weight: Weight) -> Text<'a, cosmic::Them
     scaled(s, size, weight, Scale::Medium)
 }
 
+/// Crisp standard Unicode fallback when Apple's proprietary SF Pro font is
+/// not installed (clean Linux installs without SF Pro would otherwise render
+/// Plane-16 Private Use Area codepoints as missing-glyph tofu boxes).
+pub fn fallback_glyph(s: Symbol) -> &'static str {
+    let name = sym::ALL.iter().find_map(|&(n, sym)| (sym == s).then_some(n)).unwrap_or("");
+    match name {
+        "checkmark" => "✓",
+        "chevron.down" => "▾",
+        "chevron.up" => "▴",
+        "chevron.left" => "‹",
+        "chevron.right" => "›",
+        "plus" | "folder.badge.plus" | "plus.square.on.square" => "+",
+        "minus" => "−",
+        "xmark" | "xmark.circle.fill" => "✕",
+        "ellipsis" => "⋯",
+        "magnifyingglass" => "⌕",
+        "arrow.up" => "↑",
+        "arrow.down" | "arrow.down.circle" => "↓",
+        "arrow.left" | "arrow.uturn.left" => "←",
+        "arrow.right" | "arrowshape.turn.up.right" => "→",
+        "arrow.up.arrow.down" => "⇅",
+        "arrow.clockwise" | "rotate.right" => "↻",
+        "arrow.counterclockwise" | "rotate.left" => "↺",
+        "arrow.up.right.square" | "square.and.arrow.up" => "↗",
+        "arrow.up.left.and.arrow.down.right" => "⤢",
+        "arrow.down.right.and.arrow.up.left" => "⤡",
+        "star" => "☆",
+        "star.fill" => "★",
+        "house" => "⌂",
+        "gearshape" | "gearshape.fill" => "⚙",
+        "sun.max" | "sun.max.fill" => "☀",
+        "moon" | "moon.fill" => "☾",
+        "circle.lefthalf.filled" => "◐",
+        "speaker.wave.3.fill" | "speaker.wave.2.fill" | "speaker.fill" => "♪",
+        "speaker.slash.fill" => "×",
+        "music.note" => "♫",
+        "info.circle" => "ℹ",
+        "clock" | "clock.fill" => "◷",
+        "trash" | "trash.slash" => "⌫",
+        "eject" => "⏏",
+        "pencil" => "✎",
+        "eye" => "◉",
+        "link" => "⛓",
+        "envelope" => "✉",
+        "divide" => "÷",
+        "multiply" => "×",
+        "equal" => "=",
+        "square.grid.2x2" => "⊞",
+        "rectangle.grid.1x2" | "rectangle.stack" | "menubar.dock.rectangle" => "▤",
+        "sidebar.left" => "◧",
+        "slider.horizontal.3" => "≡",
+        "greaterthan.square" => ">_",
+        "folder" | "archivebox" => "▸",
+        "doc" | "doc.text" | "doc.on.doc" | "doc.on.clipboard" | "doc.append" => "▤",
+        "photo" | "photo.on.rectangle" | "film" => "▣",
+        "wifi" | "network" => "◈",
+        "bell" | "bell.badge" | "bell.badge.fill" => "●",
+        "battery.100percent" | "battery.75percent" | "battery.50percent" | "battery.25percent" | "battery.0percent" => "▮",
+        "keyboard" | "computermouse" | "computermouse.fill" => "⌨",
+        "desktopcomputer" | "display" | "laptopcomputer" | "iphone" | "ipad" | "laptopcomputer.and.iphone" => "▭",
+        "externaldrive" | "externaldrive.fill" => "⛁",
+        "hare" | "bolt" | "bolt.fill" => "⚡",
+        _ => "•",
+    }
+}
+
 /// As [`symbol`], at one of the image scales.
 pub fn scaled<'a>(s: Symbol, size: f32, weight: Weight, scale: Scale) -> Text<'a, cosmic::Theme, cosmic::Renderer> {
     let size = size * scale.factor();
-    Text::new(s.char().to_string()).size(size).font(font(size, weight))
+    let (has_text, has_display, has_pro) = installed_sf_families();
+    if has_text || has_display || has_pro {
+        Text::new(s.char().to_string()).size(size).font(font(size, weight))
+    } else {
+        Text::new(fallback_glyph(s))
+            .size(size)
+            .font(Font { weight, ..Font::DEFAULT })
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +223,21 @@ mod tests {
         }
         assert_eq!(Symbol::named("gearshape"), Some(sym::GEARSHAPE));
         assert_eq!(Symbol::named("bluetooth"), None);
+    }
+
+    #[test]
+    fn fallback_glyph_never_returns_pua() {
+        assert_eq!(fallback_glyph(sym::CHECKMARK), "✓");
+        assert_eq!(fallback_glyph(sym::CHEVRON_DOWN), "▾");
+        assert_eq!(fallback_glyph(sym::GEARSHAPE), "⚙");
+        for &(_name, sym_val) in sym::ALL {
+            let g = fallback_glyph(sym_val);
+            assert!(!g.is_empty());
+            assert!(
+                g.chars().all(|c| (c as u32) < 0xE000 || (c as u32) > 0x10_FFFF),
+                "fallback glyph must not be a private-use codepoint: {g:?}"
+            );
+        }
     }
 
     #[test]

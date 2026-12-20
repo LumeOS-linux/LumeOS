@@ -342,6 +342,7 @@ pub fn spawn() -> watch::Receiver<State> {
                             publish(&tx, current.clone());
                             runner.sync(effective_temperature(&current, local_minutes_since_midnight())).await;
                         }
+                        Err(e) if e.is_not_found() => log::debug!("bluelight: reload skipped: {e}"),
                         Err(e) => log::warn!("bluelight: reload failed: {e}"),
                     }
                 }
