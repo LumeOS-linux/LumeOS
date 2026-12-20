@@ -35,12 +35,51 @@ static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// receives frequent liveness without hurting fast NVMe.
 pub const CHUNK_SYNC_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Minimum file size eligible for Linux `FICLONE` reflink.
+///
+/// Measured on btrfs (kernel 7.3.9, test VM, 3 alternated repetitions per
+/// point, source at rest and freshly written): cloning was faster than the
+/// streaming copy at every size from 200 B to 4 MiB (-10% at 1-2 KB, -27% at
+/// 4 KiB, -41% at 128 KiB, -84% at 4 MiB), and 5,000 x 1 KB went from 10.3 s
+/// to 8.7 s. Any cutoff above 1 byte only made copies slower, so every
+/// non-empty file is tried. Kept as a knob (`reflink_min_bytes_for_test`) in
+/// case another kernel or filesystem shows the opposite.
+pub const REFLINK_MIN_BYTES: u64 = 1;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflinkErrorClass {
+    /// Filesystem/device pair does not support reflink (cache in `no_reflink_devs`).
+    UnsupportedFs,
+    /// Transient or per-file error: fall back to streaming copy without caching.
+    Fallback,
+    /// Fatal storage/memory error (`EIO`, `ENOMEM`, `ENOSPC`, `EDQUOT`): abort op.
+    Fatal,
+}
+
+/// Classifies a Linux `ioctl(FICLONE)` errno:
+/// - `EOPNOTSUPP`/`EXDEV`/`ENOTTY`/`ENOSYS`: filesystem pair unsupported (cache + fallback);
+/// - `EIO`/`ENOMEM`/`ENOSPC`/`EDQUOT`: hard I/O/space/memory error (abort);
+/// - everything else (`EINTR`, `EAGAIN`, `EBUSY`, `EROFS`, `ETIMEDOUT`, `ESTALE`,
+///   `EINVAL`, `EPERM`, `EACCES`, `ETXTBSY`, `EBADF`, `EISDIR`, etc.): fall back
+///   to regular streaming copy without blacklisting the device pair.
+#[cfg(target_os = "linux")]
+pub const fn classify_reflink_errno(errno: Option<i32>) -> ReflinkErrorClass {
+    match errno {
+        Some(libc::EOPNOTSUPP | libc::EXDEV | libc::ENOTTY | libc::ENOSYS) => {
+            ReflinkErrorClass::UnsupportedFs
+        }
+        Some(libc::EIO | libc::ENOMEM | libc::ENOSPC | libc::EDQUOT) => ReflinkErrorClass::Fatal,
+        _ => ReflinkErrorClass::Fallback,
+    }
+}
+
 #[cfg(target_os = "linux")]
 enum ReflinkOutcome {
     Cloned,
     /// Filesystem/device pair does not support reflink (cache in `no_reflink_devs`).
     UnsupportedFs,
-    /// Only this file could not be reflinked (fall back to streaming copy).
+    /// Only this file/attempt could not be reflinked (fall back to streaming copy).
     UnsupportedFile,
     Err(std::io::Error),
 }
@@ -49,6 +88,7 @@ enum ReflinkOutcome {
 async fn try_reflink(
     from_file: &compio::fs::File,
     to_file: &compio::fs::File,
+    test_delay: Option<std::time::Duration>,
 ) -> ReflinkOutcome {
     use std::os::fd::{AsRawFd, BorrowedFd};
 
@@ -61,6 +101,9 @@ async fn try_reflink(
         Err(_) => return ReflinkOutcome::UnsupportedFile,
     };
     let op = AsyncifyFd::new(to_file.to_shared_fd(), move |dst: &std::fs::File| {
+        if let Some(delay) = test_delay {
+            std::thread::sleep(delay);
+        }
         let src_fd = from_owned.as_raw_fd();
         let dst_fd = dst.as_raw_fd();
         let rc = unsafe { libc::ioctl(dst_fd, libc::FICLONE, src_fd as libc::c_int) };
@@ -72,19 +115,10 @@ async fn try_reflink(
     });
     match compio::runtime::submit(op).await.0 {
         Ok(_) => ReflinkOutcome::Cloned,
-        Err(err) => match err.raw_os_error() {
-            Some(libc::EOPNOTSUPP | libc::EXDEV | libc::ENOTTY | libc::ENOSYS) => {
-                ReflinkOutcome::UnsupportedFs
-            }
-            Some(
-                libc::EINVAL
-                | libc::EPERM
-                | libc::EACCES
-                | libc::ETXTBSY
-                | libc::EBADF
-                | libc::EISDIR,
-            ) => ReflinkOutcome::UnsupportedFile,
-            _ => ReflinkOutcome::Err(err),
+        Err(err) => match classify_reflink_errno(err.raw_os_error()) {
+            ReflinkErrorClass::UnsupportedFs => ReflinkOutcome::UnsupportedFs,
+            ReflinkErrorClass::Fallback => ReflinkOutcome::UnsupportedFile,
+            ReflinkErrorClass::Fatal => ReflinkOutcome::Err(err),
         },
     }
 }
@@ -978,6 +1012,13 @@ pub struct Context {
     /// `(from_dev, to_dev)` pairs already known not to support Linux `FICLONE`.
     #[cfg(target_os = "linux")]
     no_reflink_devs: HashSet<(u64, u64)>,
+    /// Minimum file size eligible for `FICLONE` reflink (`REFLINK_MIN_BYTES` by default).
+    #[cfg(target_os = "linux")]
+    reflink_min_bytes: u64,
+    /// Test-only artificial delay injected inside `try_reflink` to simulate
+    /// a slow `FICLONE` flush on a newly written large file.
+    #[cfg(target_os = "linux")]
+    reflink_delay: Option<std::time::Duration>,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -1015,6 +1056,10 @@ impl Context {
             chunk_sync_devs: HashMap::new(),
             #[cfg(target_os = "linux")]
             no_reflink_devs: HashSet::new(),
+            #[cfg(target_os = "linux")]
+            reflink_min_bytes: REFLINK_MIN_BYTES,
+            #[cfg(target_os = "linux")]
+            reflink_delay: None,
         }
     }
 
@@ -1048,6 +1093,24 @@ impl Context {
     #[doc(hidden)]
     pub fn assume_unstable_inodes_for_test(mut self, yes: bool) -> Self {
         self.assume_unstable_inodes = yes;
+        self
+    }
+
+    /// Test helper: overrides the minimum file size threshold for attempting
+    /// Linux `FICLONE` reflink (`u64::MAX` disables reflink altogether).
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn reflink_min_bytes_for_test(mut self, bytes: u64) -> Self {
+        self.reflink_min_bytes = bytes;
+        self
+    }
+
+    /// Test helper: injects a sleep inside `try_reflink` to simulate a slow
+    /// `FICLONE` flushing dirty pages on a slow filesystem.
+    #[doc(hidden)]
+    #[cfg(target_os = "linux")]
+    pub fn reflink_delay_for_test(mut self, delay: std::time::Duration) -> Self {
+        self.reflink_delay = Some(delay);
         self
     }
 
@@ -2128,16 +2191,32 @@ impl Op {
                     false
                 }
             };
-            if !skip_gvfs && !need_source_hash && progress.total_bytes.is_none_or(|t| t > 0) {
+            if !skip_gvfs
+                && !need_source_hash
+                && progress
+                    .total_bytes
+                    .is_some_and(|t| t > 0 && t >= ctx.reflink_min_bytes)
+            {
                 let reflink_pair = from_pre.map(|(id, _)| id.dev).zip(to_open_dev);
                 if reflink_pair.is_none_or(|pair| !ctx.no_reflink_devs.contains(&pair)) {
-                    match try_reflink(&from_file, &to_file).await {
+                    // `FICLONE` on btrfs flushes dirty source pages before
+                    // sharing extents, which can hold progress at 0% for tens
+                    // of seconds on a slow drive. Mark `Syncing` so the UI
+                    // stall detector uses its 60 s slow-phase threshold while
+                    // keeping normal progress text.
+                    let prev_phase = ctx.controller.phase();
+                    ctx.controller.set_phase(ControllerPhase::Syncing);
+                    let outcome = try_reflink(&from_file, &to_file, ctx.reflink_delay).await;
+                    if ctx.controller.phase() == ControllerPhase::Syncing {
+                        ctx.controller.set_phase(prev_phase);
+                    }
+                    ctx.controller.bump_activity();
+                    match outcome {
                         ReflinkOutcome::Cloned => {
                             reflinked = true;
                             if let Some(total) = progress.total_bytes {
                                 progress.current_bytes = total;
                             }
-                            ctx.controller.bump_activity();
                             (ctx.on_progress)(self, &progress);
                         }
                         ReflinkOutcome::UnsupportedFs => {

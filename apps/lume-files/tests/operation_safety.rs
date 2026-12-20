@@ -4812,3 +4812,214 @@ fn cancel_copy_in_locked_dest_reports_leftover_tmp_file_as_incomplete() {
     );
     assert!(!dst_file.exists(), "final destination name must not exist");
 }
+
+/// Regression tests for Defects 2, 4, and 5 (`FICLONE` reflink):
+/// - Defect 2: `try_reflink` enters `ControllerPhase::Syncing` while running
+///   so slow dirty-page flushes during `FICLONE` use the 60 s slow-phase stall
+///   threshold instead of triggering a false 6 s stall alarm at 0%;
+/// - Defect 4: only `EIO`, `ENOMEM`, `ENOSPC`, and `EDQUOT` are fatal;
+///   transient errors (`EINTR`, `EAGAIN`, `EBUSY`, `EROFS`, `ETIMEDOUT`,
+///   `ESTALE`, etc.) fall back to regular streaming copy without blacklisting
+///   the device pair;
+/// - Defect 5: files below the minimum size (`reflink_min_bytes_for_test`;
+///   `REFLINK_MIN_BYTES` is 1 byte, as measured) skip `FICLONE` completely.
+#[cfg(target_os = "linux")]
+#[test]
+fn reflink_syncing_phase_errno_classification_and_small_file_cutoff() {
+    use cosmic_files::operation::ControllerPhase;
+    use cosmic_files::operation::recursive::{
+        REFLINK_MIN_BYTES, ReflinkErrorClass, classify_reflink_errno,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    // Defect 4: errno classification table.
+    // Linux errno numbers (x86_64/aarch64): EOPNOTSUPP=95, EXDEV=18, ENOTTY=25, ENOSYS=38
+    for e in [95, 18, 25, 38] {
+        assert_eq!(
+            classify_reflink_errno(Some(e)),
+            ReflinkErrorClass::UnsupportedFs,
+            "errno {e} should classify as UnsupportedFs"
+        );
+    }
+    // Fatal only: EIO=5, ENOMEM=12, ENOSPC=28, EDQUOT=122.
+    for e in [5, 12, 28, 122] {
+        assert_eq!(
+            classify_reflink_errno(Some(e)),
+            ReflinkErrorClass::Fatal,
+            "errno {e} should classify as Fatal"
+        );
+    }
+    // Transient / per-file errors must fall back to regular copy (never abort):
+    // EINTR=4, EAGAIN=11, EBUSY=16, EROFS=30, ETIMEDOUT=110, ESTALE=116, EINVAL=22, EPERM=1, EACCES=13
+    for e in [4, 11, 16, 30, 110, 116, 22, 1, 13] {
+        assert_eq!(
+            classify_reflink_errno(Some(e)),
+            ReflinkErrorClass::Fallback,
+            "transient/per-file errno {e} must fall back to streaming copy, not abort"
+        );
+    }
+    assert_eq!(classify_reflink_errno(None), ReflinkErrorClass::Fallback);
+
+    let root_dir = TempDir::new("reflink-phase-and-cutoff");
+    let root = root_dir.path();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    // Defect 2: a file eligible for reflink enters `ControllerPhase::Syncing`
+    // while `try_reflink` is in flight, then restores `Transfer` afterwards.
+    let big_src = src.join("big.bin");
+    let big_dst = dst.join("big.bin");
+    let big_src2 = src.join("big2.bin");
+    let big_dst2 = dst.join("big2.bin");
+    const BIG: usize = 256 * 1024;
+    assert!(REFLINK_MIN_BYTES <= BIG as u64);
+    fs::write(&big_src, vec![0x5Au8; BIG]).unwrap();
+    fs::write(&big_src2, vec![0x5Bu8; BIG]).unwrap();
+
+    let ctrl = Controller::default();
+    let ctrl_obs = ctrl.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_obs = done.clone();
+    let saw_syncing = Arc::new(AtomicBool::new(false));
+    let saw_syncing_obs = saw_syncing.clone();
+
+    let obs = std::thread::spawn(move || {
+        while !done_obs.load(Ordering::Relaxed) {
+            if ctrl_obs.phase() == ControllerPhase::Syncing {
+                saw_syncing_obs.store(true, Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    });
+
+    let saw_transfer_after_reflink = Arc::new(AtomicBool::new(false));
+    let saw_transfer_cb = saw_transfer_after_reflink.clone();
+    let ctrl_cb = ctrl.clone();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone())
+            .reflink_delay_for_test(Duration::from_millis(80))
+            .on_progress(move |op, _p| {
+                if op.from.file_name().and_then(|n| n.to_str()) == Some("big2.bin")
+                    && ctrl_cb.phase() == ControllerPhase::Transfer
+                {
+                    saw_transfer_cb.store(true, Ordering::SeqCst);
+                }
+            });
+        ctx.recursive_copy_or_move(
+            vec![
+                (big_src.clone(), big_dst.clone()),
+                (big_src2.clone(), big_dst2.clone()),
+            ],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    done.store(true, Ordering::SeqCst);
+    obs.join().unwrap();
+
+    assert!(res.is_ok(), "copy must succeed: {:?}", res.as_ref().err());
+    assert!(
+        saw_syncing.load(Ordering::SeqCst),
+        "try_reflink must set ControllerPhase::Syncing while in flight (Defect 2)"
+    );
+    assert!(
+        saw_transfer_after_reflink.load(Ordering::SeqCst),
+        "phase must return to Transfer after try_reflink finishes"
+    );
+    assert_eq!(fs::read(&big_dst).unwrap().len(), BIG);
+    assert_eq!(fs::read(&big_dst2).unwrap().len(), BIG);
+
+    // Defect 5: a file below the minimum skips try_reflink completely
+    // (finishes in a few ms despite an 80 ms reflink delay), whereas setting
+    // `reflink_min_bytes_for_test(0)` enters try_reflink and pays the 80 ms delay.
+    let small_src = src.join("small.txt");
+    let small_dst = dst.join("small.txt");
+    fs::write(&small_src, vec![0x33u8; 4096]).unwrap();
+
+    let t0 = Instant::now();
+    let res_s = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default())
+            .reflink_min_bytes_for_test(8 * 1024)
+            .reflink_delay_for_test(Duration::from_millis(80));
+        ctx.recursive_copy_or_move(
+            vec![(small_src.clone(), small_dst.clone())],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    let elapsed_s = t0.elapsed();
+    assert!(res_s.is_ok(), "small file copy failed: {:?}", res_s.as_ref().err());
+    assert!(
+        elapsed_s < Duration::from_millis(60),
+        "4 KiB file below an 8 KiB minimum must skip try_reflink (elapsed={elapsed_s:?})"
+    );
+    assert_eq!(fs::read(&small_dst).unwrap(), vec![0x33u8; 4096]);
+
+    // Control: with threshold lowered to 0, the exact same 4 KiB file enters try_reflink.
+    let small_dst2 = dst.join("small2.txt");
+    let t1 = Instant::now();
+    let res_s2 = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default())
+            .reflink_min_bytes_for_test(0)
+            .reflink_delay_for_test(Duration::from_millis(80));
+        ctx.recursive_copy_or_move(
+            vec![(small_src.clone(), small_dst2.clone())],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    let elapsed_s2 = t1.elapsed();
+    assert!(res_s2.is_ok(), "control copy failed: {:?}", res_s2.as_ref().err());
+    assert!(
+        elapsed_s2 >= Duration::from_millis(75),
+        "control with min=0 must enter try_reflink (elapsed={elapsed_s2:?})"
+    );
+}
+
+/// Manual benchmark harness (run on VM3 over real btrfs via `LUME_BTRFS_BENCH_DIR`)
+/// comparing `CopyContext` copy times for small and medium file batches across
+/// `REFLINK_MIN_BYTES` candidates (`u64::MAX` = baseline no-reflink, `0` = c3af713,
+/// and `REFLINK_MIN_BYTES`).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn bench_btrfs_copy_context_reflink_cutoff() {
+    use std::time::Instant;
+
+    let base_dir = PathBuf::from(
+        std::env::var("LUME_BTRFS_BENCH_DIR").expect("set LUME_BTRFS_BENCH_DIR to a btrfs mount"),
+    );
+    let mode = std::env::var("LUME_BTRFS_BENCH_MODE").unwrap_or_else(|_| "default".into());
+    let min_bytes: u64 = match mode.as_str() {
+        "none" => u64::MAX,
+        "all" => 0,
+        "default" => cosmic_files::operation::recursive::REFLINK_MIN_BYTES,
+        other => other.parse().expect("invalid LUME_BTRFS_BENCH_MODE"),
+    };
+    let src_dir = base_dir.join("src");
+    let dst_dir = base_dir.join("dst");
+    let _ = fs::remove_dir_all(&dst_dir);
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let mut pairs: Vec<(PathBuf, PathBuf)> = fs::read_dir(&src_dir)
+        .unwrap()
+        .map(|e| {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_os_string();
+            (p, dst_dir.join(name))
+        })
+        .collect();
+    pairs.sort();
+
+    let t0 = Instant::now();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default()).reflink_min_bytes_for_test(min_bytes);
+        ctx.recursive_copy_or_move(pairs, CopyMethod::Copy).await
+    });
+    let elapsed = t0.elapsed();
+    assert!(res.is_ok(), "bench copy failed: {:?}", res.as_ref().err());
+    println!("BENCH mode={mode} min={min_bytes} secs={:.3}", elapsed.as_secs_f64());
+}
