@@ -21,6 +21,9 @@ use std::env;
 use std::time::{Duration, Instant};
 
 use cosmic::app::{Core, Settings, Task};
+use cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
+use cosmic::iced::core::event::PlatformSpecific;
+use cosmic::iced::core::event::wayland::{Event as WlEvent, LayerEvent, OutputEvent};
 use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
     IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
@@ -55,6 +58,11 @@ pub enum StartupMode {
 pub enum Message {
     Ipc(String),
     ThemeChanged,
+    Output {
+        name: Option<String>,
+        output: WlOutput,
+        alive: bool,
+    },
     WarmFrame(window::Id),
     WarmDone,
     OverlayDrawn(window::Id),
@@ -81,6 +89,7 @@ pub enum Message {
 struct LumeHintsApp {
     core: Core,
     palette: Palette,
+    outputs: Vec<(Option<String>, WlOutput)>,
     warm: Option<window::Id>,
     overlay: Option<window::Id>,
     overlay_drawn: bool,
@@ -159,8 +168,14 @@ fn focused_output_bounds(wm: &WmState) -> (String, Rect) {
         } else {
             1.0
         };
-        let w = (f64::from(o.width) / scale).round().max(1.0);
-        let h = (f64::from(o.height) / scale).round().max(1.0);
+        let rotated = o.transform.rem_euclid(2) == 1;
+        let (phys_w, phys_h) = if rotated {
+            (o.height, o.width)
+        } else {
+            (o.width, o.height)
+        };
+        let w = (f64::from(phys_w) / scale).round().max(1.0);
+        let h = (f64::from(phys_h) / scale).round().max(1.0);
         (
             o.name.clone(),
             Rect {
@@ -265,6 +280,7 @@ impl Application for LumeHintsApp {
         let mut app = Self {
             core,
             palette: current_palette(),
+            outputs: Vec::new(),
             warm: None,
             overlay: None,
             overlay_drawn: false,
@@ -302,6 +318,28 @@ impl Application for LumeHintsApp {
             lume_ui::theme::subscription().map(|_| Message::ThemeChanged),
             Subscription::run(client::ipc_server),
             Subscription::run(a11y_event_stream),
+            event::listen_with(|ev, _, _| match ev {
+                Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Output(e, output))) => {
+                    match e {
+                        OutputEvent::Created(info) => Some(Message::Output {
+                            name: info.and_then(|i| i.name),
+                            output,
+                            alive: true,
+                        }),
+                        OutputEvent::InfoUpdate(info) => Some(Message::Output {
+                            name: info.name,
+                            output,
+                            alive: true,
+                        }),
+                        OutputEvent::Removed => Some(Message::Output {
+                            name: None,
+                            output,
+                            alive: false,
+                        }),
+                    }
+                }
+                _ => None,
+            }),
             if is_open && !self.overlay_drawn {
                 event::listen_raw(|ev, _, id| match ev {
                     Event::Window(window::Event::RedrawRequested(_)) => {
@@ -330,13 +368,11 @@ impl Application for LumeHintsApp {
                     Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
                         Some(Message::ModifiersChanged(m))
                     }
-                    Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                        event::wayland::Event::Layer(
-                            event::wayland::LayerEvent::Done,
-                            _,
-                            layer_id,
-                        ),
-                    )) => Some(Message::SurfaceClosed(layer_id)),
+                    Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Layer(
+                        LayerEvent::Done,
+                        _,
+                        layer_id,
+                    ))) => Some(Message::SurfaceClosed(layer_id)),
                     Event::Window(window::Event::Closed) => Some(Message::SurfaceClosed(id)),
                     _ => None,
                 })
@@ -350,6 +386,24 @@ impl Application for LumeHintsApp {
         match message {
             Message::ThemeChanged => {
                 self.palette = current_palette();
+                Task::none()
+            }
+            Message::Output {
+                name,
+                output,
+                alive,
+            } => {
+                if alive {
+                    if let Some(slot) = self.outputs.iter_mut().find(|(_, o)| o == &output) {
+                        if name.is_some() {
+                            slot.0 = name;
+                        }
+                    } else {
+                        self.outputs.push((name, output));
+                    }
+                } else {
+                    self.outputs.retain(|(_, o)| o != &output);
+                }
                 Task::none()
             }
             Message::WarmFrame(id) => {
@@ -652,6 +706,16 @@ impl LumeHintsApp {
             self.a11y_note = Some("compositor snapshot unavailable".into());
         }
 
+        let target_output = self
+            .outputs
+            .iter()
+            .find_map(|(name, wl)| {
+                (!self.active_output.is_empty()
+                    && name.as_deref() == Some(self.active_output.as_str()))
+                .then(|| IcedOutput::Output(wl.clone()))
+            })
+            .unwrap_or(IcedOutput::Active);
+
         let id = window::Id::unique();
         self.overlay = Some(id);
         let big = Limits::NONE
@@ -665,7 +729,7 @@ impl LumeHintsApp {
             keyboard_interactivity: KeyboardInteractivity::Exclusive,
             input_zone: Some(Vec::new()),
             anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-            output: IcedOutput::Active,
+            output: target_output,
             namespace: NAMESPACE.to_string(),
             margin: IcedMargin::default(),
             size: Some((None, None)),
@@ -1017,4 +1081,79 @@ fn main() -> cosmic::iced::Result {
             .transparent(true),
     );
     cosmic::app::run::<LumeHintsApp>(settings, (startup, a11y_on_demand))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lume_wm::WmOutput;
+
+    fn mk_output(name: &str, x: i32, y: i32, w: i32, h: i32, scale: f64, transform: i32, focused: bool) -> WmOutput {
+        WmOutput {
+            id: 1,
+            name: name.into(),
+            make: String::new(),
+            model: String::new(),
+            serial: String::new(),
+            x,
+            y,
+            width: w,
+            height: h,
+            refresh_hz: 60.0,
+            scale,
+            transform,
+            focused,
+            active_workspace: 1,
+            modes: vec![],
+        }
+    }
+
+    #[test]
+    fn focused_output_bounds_respects_rotation_and_multi_monitor() {
+        let wm = WmState {
+            compositor: "lume-comp".into(),
+            outputs: vec![
+                mk_output("DP-1", 0, 0, 3840, 2160, 1.5, 0, false),
+                mk_output("HDMI-A-1", 2560, 0, 3840, 2160, 1.5, 1, true),
+            ],
+            workspaces: vec![],
+            windows: vec![],
+            focused_output: "HDMI-A-1".into(),
+            focused_window: None,
+        };
+        let (name, bounds) = focused_output_bounds(&wm);
+        assert_eq!(name, "HDMI-A-1");
+        assert_eq!(
+            bounds,
+            Rect {
+                x: 2560.0,
+                y: 0.0,
+                w: 1440.0,
+                h: 2560.0,
+            }
+        );
+
+        // 180° keeps landscape, 270° and Flipped90/270 swap dimensions.
+        for (transform, expected_w, expected_h) in [
+            (0, 2560.0, 1440.0),
+            (1, 1440.0, 2560.0),
+            (2, 2560.0, 1440.0),
+            (3, 1440.0, 2560.0),
+            (4, 2560.0, 1440.0),
+            (5, 1440.0, 2560.0),
+            (6, 2560.0, 1440.0),
+            (7, 1440.0, 2560.0),
+        ] {
+            let wm_rot = WmState {
+                compositor: "lume-comp".into(),
+                outputs: vec![mk_output("DP-1", 0, 0, 3840, 2160, 1.5, transform, true)],
+                workspaces: vec![],
+                windows: vec![],
+                focused_output: "DP-1".into(),
+                focused_window: None,
+            };
+            let (_, b) = focused_output_bounds(&wm_rot);
+            assert_eq!((b.w, b.h), (expected_w, expected_h), "transform={transform}");
+        }
+    }
 }
