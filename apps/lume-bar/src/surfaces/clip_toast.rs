@@ -9,10 +9,13 @@
 //!   silences these, only these);
 //! - the phone's screen mirroring starting, or why it could not;
 //! - a noise mode picked on the Buds themselves;
-//! - a media player going from playing to paused, or back.
+//! - a media player going from playing to paused, or back;
+//! - the focused window becoming a stack, or windows again.
 //!
-//! The first two come from files (`clip_events`), the others from the buds
-//! and media services. An event of the same seq updates the card in place.
+//! The first two come from files (`clip_events`), the next two from the buds
+//! and media services, the last one from the compositor over the bar's socket
+//! (`stack on`, `stack off`). An event of the same seq updates the card in
+//! place.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -60,6 +63,8 @@ pub enum Msg {
     /// A player's state held since the change numbered here.
     MediaHeld(String, u64),
     Thumb(Key, image::Handle),
+    /// Windows were put on a stack, or taken off it.
+    Stacked(bool),
     Hide(u64),
     Settle(u64),
     Spin,
@@ -79,6 +84,7 @@ enum Content {
     File(Event),
     Noise(i32),
     Media { playing: bool, title: String, artist: String },
+    Stack { on: bool },
 }
 
 /// What the card says, and for how long.
@@ -132,6 +138,11 @@ impl Content {
             Content::Media { playing, title, artist } => {
                 (card.heading, card.glyph) = if *playing { ("Playing", "play_fill") } else { ("Paused", "pause_fill") };
                 card.line = [title.as_str(), artist].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" — ");
+                card.hold = 900;
+            }
+            Content::Stack { on } => {
+                (card.heading, card.glyph) =
+                    if *on { ("Stacked", "rectangle_fill_on_rectangle_fill") } else { ("Unstacked", "rectangle_on_rectangle") };
                 card.hold = 900;
             }
             Content::File(e) if e.kind == "mirror" => {
@@ -580,6 +591,10 @@ impl Overlay for ClipToast {
                 }
                 return Task::batch([task, thumb(key, async move { media::art_file(&art).await })]);
             }
+            Msg::Stacked(on) => {
+                let key = self.own_key();
+                return self.present(key, Content::Stack { on }, cx.shared);
+            }
             Msg::Thumb(key, handle) => {
                 if self.shown.as_ref().is_some_and(|(k, _)| *k == key) {
                     self.thumb = Some((key, handle));
@@ -623,6 +638,14 @@ impl Overlay for ClipToast {
             .height(TOP_GAP + CARD_H + TRAVEL + BLEED_BELOW)
             .align_x(Alignment::Center);
         lume_ui::pace::paced(body, busy, |_| Msg::Step)
+    }
+
+    fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
+        match (verb, arg) {
+            ("stack", "on") => Some(Msg::Stacked(true)),
+            ("stack", "off") => Some(Msg::Stacked(false)),
+            _ => None,
+        }
     }
 
     fn take_absorbed(&mut self) -> bool {
@@ -767,6 +790,22 @@ mod tests {
         assert_eq!(hold("mirror", "connecting", ""), 30_000);
         assert_eq!(hold("mirror", "failed", ""), 2500);
         assert_eq!(hold("mirror", "started", ""), 1000);
+    }
+
+    #[test]
+    fn stacking_says_so_for_as_long_as_the_buds() {
+        let card = |arg: &str| match ClipToast::default().ipc("stack", arg) {
+            Some(Msg::Stacked(on)) => Some(Content::Stack { on }.card()),
+            _ => None,
+        };
+        let (on, off) = (card("on").unwrap(), card("off").unwrap());
+        assert_eq!((on.heading, off.heading), ("Stacked", "Unstacked"));
+        assert_ne!(on.glyph, off.glyph);
+        for c in [&on, &off] {
+            assert_eq!(c.hold, Content::Noise(1).card().hold);
+            assert!(c.line.is_empty() && c.detail.is_empty());
+        }
+        assert!(card("").is_none() && ClipToast::default().ipc("toggle", "on").is_none());
     }
 
     fn player(playing: bool, stopped: bool) -> media::Player {
