@@ -210,57 +210,74 @@ def collect_host_vm_meta(vm_name: str = DEFAULT_VM_NAME) -> dict:
     }
 
 
+def run_vm_guard(phase: str, label: str) -> None:
+    """Invoke bench/vm-guard.sh (pre/post health check) while holding the VM lock."""
+    if os.environ.get("LUME_VM_SKIP_GUARD") == "1":
+        return
+    guard = BENCH_DIR / "vm-guard.sh"
+    if not guard.is_file():
+        return
+    proc = subprocess.run([str(guard), phase, label], capture_output=False)
+    if phase == "pre" and proc.returncode != 0:
+        raise RuntimeError(f"vm-guard pre check refused to run '{label}' (rc={proc.returncode})")
+
+
 def run_benchmark_once(
     bar_bin: Path,
     comp_bin: Path,
     launcher_bin: Path | None = None,
     scenes: list[str] | None = None,
+    label: str = "bench/run",
 ) -> dict:
-    """Acquire VM lock, upload binaries if needed, execute vm_harness.py, return parsed JSON."""
+    """Acquire VM lock, run pre/post vm-guard, upload binaries, run vm_harness.py, return JSON."""
     host_meta = collect_host_vm_meta()
     with vm_lock():
-        vm = VmClient()
-        vm.sync_vm_helpers()
-        remote_bar = vm.upload_binary_cached(bar_bin, "bar")
-        remote_comp = vm.upload_binary_cached(comp_bin, "comp")
-        cmd_parts = [
-            "python3",
-            f"'{REMOTE_WORK_DIR}/vm_harness.py'",
-            "--work-dir",
-            f"'{REMOTE_WORK_DIR}'",
-            "--bar",
-            f"'{remote_bar}'",
-            "--comp",
-            f"'{remote_comp}'",
-        ]
-        if launcher_bin is not None:
-            remote_lch = vm.upload_binary_cached(launcher_bin, "launcher")
-            cmd_parts.extend(["--launcher", f"'{remote_lch}'"])
-        if scenes:
-            cmd_parts.extend(["--scenes", f"'{','.join(scenes)}'"])
+        run_vm_guard("pre", label)
+        try:
+            vm = VmClient()
+            vm.sync_vm_helpers()
+            remote_bar = vm.upload_binary_cached(bar_bin, "bar")
+            remote_comp = vm.upload_binary_cached(comp_bin, "comp")
+            cmd_parts = [
+                "python3",
+                f"'{REMOTE_WORK_DIR}/vm_harness.py'",
+                "--work-dir",
+                f"'{REMOTE_WORK_DIR}'",
+                "--bar",
+                f"'{remote_bar}'",
+                "--comp",
+                f"'{remote_comp}'",
+            ]
+            if launcher_bin is not None:
+                remote_lch = vm.upload_binary_cached(launcher_bin, "launcher")
+                cmd_parts.extend(["--launcher", f"'{remote_lch}'"])
+            if scenes:
+                cmd_parts.extend(["--scenes", f"'{','.join(scenes)}'"])
 
-        proc = vm.ssh(" ".join(cmd_parts), check=False, capture=True)
-        stdout = proc.stdout.decode("utf-8", errors="replace")
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            raise RuntimeError(f"vm_harness failed (rc={proc.returncode}):\nSTDOUT:\n{stdout[-1500:]}\nSTDERR:\n{stderr[-1500:]}")
+            proc = vm.ssh(" ".join(cmd_parts), check=False, capture=True)
+            stdout = proc.stdout.decode("utf-8", errors="replace")
+            stderr = proc.stderr.decode("utf-8", errors="replace")
+            if proc.returncode != 0:
+                raise RuntimeError(f"vm_harness failed (rc={proc.returncode}):\nSTDOUT:\n{stdout[-1500:]}\nSTDERR:\n{stderr[-1500:]}")
 
-        start_marker = "__BENCH_JSON_START__"
-        end_marker = "__BENCH_JSON_END__"
-        i0 = stdout.find(start_marker)
-        i1 = stdout.find(end_marker)
-        if i0 < 0 or i1 < 0 or i1 <= i0:
-            raise RuntimeError(f"missing JSON markers in vm_harness output:\n{stdout[-1500:]}\nSTDERR:\n{stderr[-1500:]}")
-        data = json.loads(stdout[i0 + len(start_marker) : i1].strip())
-        data["local_time"] = host_meta["host_local_time"]
-        vm_meta = data.setdefault("vm_meta", {})
-        vm_meta.update(host_meta)
-        data["binaries"] = {
-            "bar": str(bar_bin.resolve()),
-            "comp": str(comp_bin.resolve()),
-            "launcher": str(launcher_bin.resolve()) if launcher_bin else None,
-        }
-        return data
+            start_marker = "__BENCH_JSON_START__"
+            end_marker = "__BENCH_JSON_END__"
+            i0 = stdout.find(start_marker)
+            i1 = stdout.find(end_marker)
+            if i0 < 0 or i1 < 0 or i1 <= i0:
+                raise RuntimeError(f"missing JSON markers in vm_harness output:\n{stdout[-1500:]}\nSTDERR:\n{stderr[-1500:]}")
+            data = json.loads(stdout[i0 + len(start_marker) : i1].strip())
+            data["local_time"] = host_meta["host_local_time"]
+            vm_meta = data.setdefault("vm_meta", {})
+            vm_meta.update(host_meta)
+            data["binaries"] = {
+                "bar": str(bar_bin.resolve()),
+                "comp": str(comp_bin.resolve()),
+                "launcher": str(launcher_bin.resolve()) if launcher_bin else None,
+            }
+            return data
+        finally:
+            run_vm_guard("post", label)
 
 
 def resolve_version_spec(spec: str) -> tuple[Path, Path, Path | None]:

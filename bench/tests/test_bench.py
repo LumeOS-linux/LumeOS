@@ -447,5 +447,67 @@ class LeakGateTests(unittest.TestCase):
         self.assertEqual(ev["gpu_memory_method"], "drm_fdinfo_vram")
 
 
+class VmGuardTests(unittest.TestCase):
+    def test_guard_restores_dirty_state_and_refuses_low_tmp_space(self):
+        guard = str(BENCH_DIR / "vm-guard.sh")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            h = td_p / "home"
+            tmp_dir = td_p / "tmp"
+            (h / ".local/bin").mkdir(parents=True)
+            (h / ".config/lumeos").mkdir(parents=True)
+            (h / ".local/state/cosmic-comp").mkdir(parents=True)
+            tmp_dir.mkdir()
+
+            elf_bytes = b"\x7fELF" + b"\x00" * 60
+            comp = h / ".local/bin/lume-comp"
+            comp_orig = h / ".local/bin/lume-comp.antes"
+            comp.write_bytes(elf_bytes)
+            comp_orig.write_bytes(elf_bytes)
+            os.chmod(comp, 0o755)
+            os.chmod(comp_orig, 0o755)
+
+            motion = h / ".config/lumeos/motion.json"
+            outputs = h / ".local/state/cosmic-comp/outputs.ron"
+            m0 = '{"enabled":true,"global_speed":1.0}\n'
+            o0 = '(\n  mode: ((3840, 2160), Some(60000)),\n  scale: 1.5,\n)\n'
+            motion.write_text(m0)
+            outputs.write_text(o0)
+
+            env = dict(
+                os.environ,
+                HOME=str(h),
+                LUME_VM_GUARD_LOCAL="1",
+                LUME_GUARD_TMP_DIR=str(tmp_dir),
+                LUME_GUARD_SKIP_SESSION="1",
+                LUME_VM_MIN_TMP_MB="1",
+            )
+
+            # 1. Clean pre check seeds references and passes quietly.
+            r1 = subprocess.run([guard, "pre", "clean-script.sh"], capture_output=True, text=True, env=env)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertTrue((h / ".local/share/lume-bancada/ref/motion.json").is_file())
+
+            # 2. Simulate dirty script: wrapper in lume-comp, 0-byte motion.json, leftover /tmp/t-tiling/motion.antes.
+            comp.write_text("#!/bin/sh\nexec /tmp/bad\n")
+            motion.write_text("")
+            (tmp_dir / "t-tiling").mkdir()
+            leftover = tmp_dir / "t-tiling/motion.antes"
+            leftover.write_text("{}")
+
+            r2 = subprocess.run([guard, "post", "dirty-script.sh"], capture_output=True, text=True, env=env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("dirty-script.sh", r2.stderr)
+            self.assertEqual(comp.read_bytes(), elf_bytes)
+            self.assertEqual(motion.read_text(), m0)
+            self.assertFalse(leftover.exists())
+
+            # 3. Simulate low /tmp free space (require absurdly huge MB) -> pre must refuse with exit 8.
+            env_low = dict(env, LUME_VM_MIN_TMP_MB="999999999")
+            r3 = subprocess.run([guard, "pre", "blocked.sh"], capture_output=True, text=True, env=env_low)
+            self.assertEqual(r3.returncode, 8)
+            self.assertIn("REFUSING", r3.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

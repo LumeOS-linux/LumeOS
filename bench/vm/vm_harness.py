@@ -414,7 +414,8 @@ class VmHarness:
         self.comp_bin = args.comp
         self.launcher_bin = args.launcher or str(Path.home() / ".local/bin/lume-launcher-ui")
         self.scenes = args.scenes.split(",") if args.scenes else list(PERF_SCENES)
-        self.backup_dir = self.work_dir / "backup"
+        # Keep backups on persistent disk (~/.local/share/lume-bancada), NEVER in /tmp.
+        self.backup_dir = Path.home() / ".local/share/lume-bancada/bench-backup"
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         self.env: dict[str, str] = {}
         self.sock_path: str = ""
@@ -531,7 +532,21 @@ class VmHarness:
         outputs_ron = home / ".local/state/cosmic-comp/outputs.ron"
         motion_json = home / ".config/lumeos/motion.json"
 
-        # 1. Back up VM state so teardown always restores cleanly (never overwrite backup with our wrapper).
+        # 1. Check /tmp free space (>= 800 MiB) and back up VM state to persistent disk
+        #    (~/.local/share/lume-bancada/bench-backup), verifying byte equality before touching anything.
+        st_tmp = os.statvfs("/tmp")
+        avail_mb = (st_tmp.f_bavail * st_tmp.f_frsize) // (1024 * 1024)
+        if avail_mb < 800:
+            raise RuntimeError(f"/tmp has only {avail_mb} MiB free (minimum 800 MiB required)")
+
+        def safe_copy_verified(src: Path, dst: Path) -> None:
+            tmp = dst.with_name(dst.name + ".tmp")
+            shutil.copy2(src, tmp)
+            if tmp.read_bytes() != src.read_bytes():
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError(f"verified copy failed: {src} -> {dst}")
+            os.replace(tmp, dst)
+
         def backup_if_real(src: Path, dst: Path) -> None:
             if not src.exists():
                 return
@@ -541,14 +556,21 @@ class VmHarness:
                     return
             except OSError:
                 return
-            shutil.copy2(src, dst)
+            safe_copy_verified(src, dst)
 
         backup_if_real(comp_link, self.backup_dir / "lume-comp.bak")
         backup_if_real(bar_link, self.backup_dir / "lume-bar.bak")
         if outputs_ron.exists() and not (self.backup_dir / "outputs.ron.bak").exists():
-            shutil.copy2(outputs_ron, self.backup_dir / "outputs.ron.bak")
+            txt_o = outputs_ron.read_text(errors="replace")
+            if "mode: " not in txt_o:
+                raise RuntimeError("outputs.ron is empty or invalid before benchmark start")
+            safe_copy_verified(outputs_ron, self.backup_dir / "outputs.ron.bak")
         if motion_json.exists() and not (self.backup_dir / "motion.json.bak").exists():
-            shutil.copy2(motion_json, self.backup_dir / "motion.json.bak")
+            try:
+                json.loads(motion_json.read_text())
+            except Exception as exc:
+                raise RuntimeError(f"motion.json is empty or invalid before benchmark start: {exc}") from exc
+            safe_copy_verified(motion_json, self.backup_dir / "motion.json.bak")
 
         # 2. Apply Gabriel's approved motion config and deterministic dual-screen outputs.ron
         #    BEFORE restarting the session so lume-comp and lume-bar always anchor identically.
@@ -768,20 +790,23 @@ class VmHarness:
             time.sleep(0.5)
 
         home = Path.home()
-        if (self.backup_dir / "motion.json.bak").exists():
-            shutil.copy2(self.backup_dir / "motion.json.bak", home / ".config/lumeos/motion.json")
-            (self.backup_dir / "motion.json.bak").unlink(missing_ok=True)
-        if (self.backup_dir / "outputs.ron.bak").exists():
-            shutil.copy2(self.backup_dir / "outputs.ron.bak", home / ".local/state/cosmic-comp/outputs.ron")
-            (self.backup_dir / "outputs.ron.bak").unlink(missing_ok=True)
-        if (self.backup_dir / "lume-bar.bak").exists():
-            tmp = home / ".local/bin/lume-bar.restore"
-            shutil.copy2(self.backup_dir / "lume-bar.bak", tmp)
-            os.replace(tmp, home / ".local/bin/lume-bar")
-        if (self.backup_dir / "lume-comp.bak").exists():
-            tmp = home / ".local/bin/lume-comp.restore"
-            shutil.copy2(self.backup_dir / "lume-comp.bak", tmp)
-            os.replace(tmp, home / ".local/bin/lume-comp")
+
+        def restore_verified(bak: Path, dst: Path, unlink_bak: bool = False) -> None:
+            if not bak.exists() or bak.stat().st_size == 0:
+                return
+            tmp = dst.with_name(dst.name + ".restore")
+            shutil.copy2(bak, tmp)
+            if tmp.read_bytes() == bak.read_bytes():
+                os.replace(tmp, dst)
+                if unlink_bak:
+                    bak.unlink(missing_ok=True)
+            else:
+                tmp.unlink(missing_ok=True)
+
+        restore_verified(self.backup_dir / "motion.json.bak", home / ".config/lumeos/motion.json", unlink_bak=True)
+        restore_verified(self.backup_dir / "outputs.ron.bak", home / ".local/state/cosmic-comp/outputs.ron", unlink_bak=True)
+        restore_verified(self.backup_dir / "lume-bar.bak", home / ".local/bin/lume-bar")
+        restore_verified(self.backup_dir / "lume-comp.bak", home / ".local/bin/lume-comp")
         for name in (self.comp_comm, "lume-comp", self.bar_comm, "lume-bar"):
             subprocess.run(["pkill", "-x", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(0.8)
