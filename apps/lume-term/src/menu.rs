@@ -325,7 +325,9 @@ fn step_menu_focus(current: Option<usize>, nav: MenuNav, pane_count: usize, acti
     }
 }
 
-struct MenuBackdrop;
+struct MenuBackdrop {
+    active: bool,
+}
 
 impl Widget<Message, cosmic::Theme, cosmic::Renderer> for MenuBackdrop {
     fn size(&self) -> Size<Length> {
@@ -367,15 +369,25 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for MenuBackdrop {
                 if cursor.is_over(layout.bounds()) =>
             {
                 shell.capture_event();
-                shell.publish(Message::MenuClose);
+                if self.active {
+                    shell.publish(Message::MenuClose);
+                }
             }
-            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) => {
+            Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
+            ))
+            | Event::Touch(touch::Event::FingerLifted { .. })
+                if cursor.is_over(layout.bounds()) =>
+            {
+                shell.capture_event();
+            }
+            Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if self.active => {
                 if let Some(nav) = menu_nav_key(key, *modifiers) {
                     shell.capture_event();
                     shell.publish(Message::MenuNav(nav));
                 }
             }
-            Event::Keyboard(KeyEvent::KeyReleased { key, modifiers, .. }) => {
+            Event::Keyboard(KeyEvent::KeyReleased { key, modifiers, .. }) if self.active => {
                 if menu_nav_key(key, *modifiers).is_some() {
                     shell.capture_event();
                 }
@@ -386,11 +398,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for MenuBackdrop {
 }
 
 /// Transparent click-catcher and keyboard interceptor placed over the main
-/// window in `layered` while the menu is open: closes on presses outside the
-/// popup card and routes Tab/Arrow/Enter/Space into the menu popup without
-/// letting `keyboard_nav` focus background controls or waking the main window.
-pub(crate) fn menu_backdrop<'a>() -> Element<'a, Message> {
-    Element::new(MenuBackdrop)
+/// window in `layered` while the menu is visible (both open and during the
+/// 110 ms close dissolve):
+/// - While `active` (open), presses outside the popup card close the menu and
+///   Tab/Arrow/Enter/Space navigate the menu popup without waking the main window.
+/// - While closing (`active == false`), pointer releases and extra clicks are
+///   absorbed without publishing anything so nothing leaks to controls behind.
+pub(crate) fn menu_backdrop<'a>(active: bool) -> Element<'a, Message> {
+    Element::new(MenuBackdrop { active })
 }
 
 fn build_menu_card<'a>(
@@ -1203,7 +1218,7 @@ mod tests {
         let mut tree = Tree::new(closed.as_widget());
         set_marks(&mut tree, 7);
 
-        let mut open = layered(content(), Some(menu_backdrop()));
+        let mut open = layered(content(), Some(menu_backdrop(true)));
         tree.diff(open.as_widget_mut());
         let mut seen = Vec::new();
         marks(&mut tree, &mut seen);
@@ -1447,7 +1462,7 @@ mod tests {
             .on_press(Message::TabClose(None))
             .into();
         let mut ui = cosmic::iced::runtime::user_interface::UserInterface::build(
-            layered(bg_btn, Some(menu_backdrop())),
+            layered(bg_btn, Some(menu_backdrop(true))),
             Size::new(200.0, 100.0),
             Default::default(),
             &mut renderer,
@@ -1482,5 +1497,44 @@ mod tests {
         );
         assert_eq!(statuses, vec![iced::event::Status::Captured, iced::event::Status::Captured]);
         assert!(matches!(messages.as_slice(), [Message::MenuNav(MenuNav::Next), Message::MenuNav(MenuNav::Activate)]));
+    }
+
+    #[test]
+    fn closing_backdrop_absorbs_release_and_clicks_without_leaking_behind() {
+        use cosmic::iced::core::renderer::Headless;
+
+        let mut renderer = cosmic::iced::futures::executor::block_on(
+            <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia")),
+        )
+        .expect("tiny-skia headless renderer");
+        let bg_btn: Element<'_, Message> = widget::button::custom(lume_ui::text::body("Behind"))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .on_press(Message::TabClose(None))
+            .into();
+        let mut ui = cosmic::iced::runtime::user_interface::UserInterface::build(
+            layered(bg_btn, Some(menu_backdrop(false))),
+            Size::new(200.0, 100.0),
+            Default::default(),
+            &mut renderer,
+        );
+        let over = mouse::Cursor::Available(Point::new(50.0, 50.0));
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            &[
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            over,
+            &mut renderer,
+            &mut cosmic::iced::core::clipboard::Null,
+            &mut messages,
+        );
+        assert_eq!(
+            statuses,
+            vec![iced::event::Status::Captured, iced::event::Status::Captured, iced::event::Status::Captured]
+        );
+        assert!(messages.is_empty(), "closing backdrop must absorb clicks silently: {messages:?}");
     }
 }

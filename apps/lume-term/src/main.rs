@@ -1704,7 +1704,7 @@ impl Application for App {
         // Frames only while something in the main window animates (the `⋯`
         // menu is paced on its own `xdg_popup` surface).
         lume_ui::pace::paced(
-            layered(root, self.menu_active().then(menu::menu_backdrop)),
+            layered(root, self.menu.then(|| menu::menu_backdrop(self.menu_active()))),
             self.animating(now),
             |_| Message::Frame,
         )
