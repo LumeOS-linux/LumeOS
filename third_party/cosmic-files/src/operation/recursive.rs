@@ -69,6 +69,17 @@ fn record_preserved_ancestors(
     }
 }
 
+fn rollback_move_links(links: &[(PathBuf, PathBuf)], created_dirs: &[PathBuf]) {
+    for (from, to) in links.iter().rev() {
+        if fs_safe::is_safe_duplicate_hard_link(from, to) {
+            let _ = fs::remove_file(to);
+        }
+    }
+    for dir in created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
 struct ReplaceTarget {
     path: PathBuf,
     replace_existing: bool,
@@ -106,6 +117,8 @@ pub enum OpFlow {
 struct OpResult {
     flow: OpFlow,
     sync_file: Option<compio::fs::File>,
+    created_move_link: bool,
+    created_dir: bool,
 }
 
 impl OpResult {
@@ -113,6 +126,26 @@ impl OpResult {
         Self {
             flow: OpFlow::Continue,
             sync_file: file,
+            created_move_link: false,
+            created_dir: false,
+        }
+    }
+
+    const fn continue_move_link() -> Self {
+        Self {
+            flow: OpFlow::Continue,
+            sync_file: None,
+            created_move_link: true,
+            created_dir: false,
+        }
+    }
+
+    const fn continue_dir(created: bool) -> Self {
+        Self {
+            flow: OpFlow::Continue,
+            sync_file: None,
+            created_move_link: false,
+            created_dir: created,
         }
     }
 
@@ -120,6 +153,8 @@ impl OpResult {
         Self {
             flow: OpFlow::Skip,
             sync_file: None,
+            created_move_link: false,
+            created_dir: false,
         }
     }
 
@@ -127,6 +162,8 @@ impl OpResult {
         Self {
             flow: OpFlow::Cancelled,
             sync_file: None,
+            created_move_link: false,
+            created_dir: false,
         }
     }
 }
@@ -139,6 +176,7 @@ pub struct Context {
     pub(crate) op_sel: OperationSelection,
     replace_result_opt: Option<ReplaceResult>,
     remaining_conflicts: usize,
+    created_dests: HashSet<PathBuf>,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -164,7 +202,15 @@ impl Context {
             op_sel: OperationSelection::default(),
             replace_result_opt: None,
             remaining_conflicts: 0,
+            created_dests: HashSet::new(),
         }
+    }
+
+    /// Marks `path` as written by this operation so an earlier "Apply to all"
+    /// conflict response will still prompt again if another item in the same
+    /// batch collides with it.
+    pub fn record_created_dest(&mut self, path: &Path) {
+        self.created_dests.insert(fs_safe::normalize_path(path));
     }
 
     pub async fn recursive_copy_or_move(
@@ -177,6 +223,8 @@ impl Context {
         let mut dirty_fds = Vec::new();
         let mut dirty_dirs = HashSet::new();
         let mut preserved_source_dirs = HashSet::new();
+        let mut top_level_froms = HashSet::new();
+        let is_move_batch = matches!(method, Method::Move { .. });
         for (from_parent, to_parent) in from_to_pairs {
             self.controller
                 .check()
@@ -320,6 +368,7 @@ impl Context {
                 ops.push(op);
             }
 
+            top_level_froms.insert(from_parent.clone());
             self.op_sel.ignored.push(from_parent);
         }
 
@@ -340,12 +389,18 @@ impl Context {
             })
             .count();
 
+        let mut created_move_links: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+        let mut cleanup_started = false;
+
         let total_ops = ops.len();
         for (current_ops, mut op) in ops.into_iter().enumerate() {
-            self.controller
-                .check()
-                .await
-                .map_err(|s| OperationError::from_state(s, &self.controller))?;
+            if let Err(s) = self.controller.check().await {
+                if !cleanup_started {
+                    rollback_move_links(&created_move_links, &created_dirs);
+                }
+                return Err(OperationError::from_state(s, &self.controller));
+            }
 
             let progress = Progress {
                 current_ops,
@@ -355,7 +410,15 @@ impl Context {
             };
             (self.on_progress)(&op, &progress);
             if op.is_cleanup && !(dirty_fds.is_empty() && dirty_dirs.is_empty()) {
-                self.sync(&mut dirty_fds, &mut dirty_dirs).await?;
+                if let Err(err) = self.sync(&mut dirty_fds, &mut dirty_dirs).await {
+                    if !cleanup_started {
+                        rollback_move_links(&created_move_links, &created_dirs);
+                    }
+                    return Err(err);
+                }
+            }
+            if op.is_cleanup {
+                cleanup_started = true;
             }
             if op.is_cleanup
                 && matches!(op.kind, OpKind::Rmdir)
@@ -363,19 +426,30 @@ impl Context {
             {
                 continue;
             }
-            let result = op.run(self, progress).await.map_err(|err| {
-                OperationError::from_err(
-                    format!(
-                        "failed to {:?} {} to {}: {}",
-                        op.kind,
-                        op.from.display(),
-                        op.to.display(),
-                        err
-                    ),
-                    &self.controller,
-                )
-            })?;
-            let OpResult { flow, sync_file } = result;
+            let result = match op.run(self, progress).await {
+                Ok(res) => res,
+                Err(err) => {
+                    if !cleanup_started {
+                        rollback_move_links(&created_move_links, &created_dirs);
+                    }
+                    return Err(OperationError::from_err(
+                        format!(
+                            "failed to {:?} {} to {}: {}",
+                            op.kind,
+                            op.from.display(),
+                            op.to.display(),
+                            err
+                        ),
+                        &self.controller,
+                    ));
+                }
+            };
+            let OpResult {
+                flow,
+                sync_file,
+                created_move_link,
+                created_dir,
+            } = result;
 
             if !op.is_cleanup
                 && (flow == OpFlow::Skip
@@ -393,19 +467,42 @@ impl Context {
             if let Some(file) = sync_file {
                 dirty_fds.push((file, op.to.clone()));
                 if dirty_fds.len() >= SYNC_BATCH {
-                    self.flush(std::mem::take(&mut dirty_fds)).await?;
+                    if let Err(err) = self.flush(std::mem::take(&mut dirty_fds)).await {
+                        if !cleanup_started {
+                            rollback_move_links(&created_move_links, &created_dirs);
+                        }
+                        return Err(err);
+                    }
                 }
             }
 
             match flow {
-                OpFlow::Continue | OpFlow::Skip => {
-                    // The from path is ignored in the operation selection if it is a top level item
-                    if self.op_sel.ignored.contains(&op.from) {
-                        // So add the to path to the selection
-                        self.op_sel.selected.push(op.to);
+                OpFlow::Continue => {
+                    if !op.is_cleanup {
+                        if created_move_link {
+                            created_move_links.push((op.from.clone(), op.to.clone()));
+                        }
+                        if is_move_batch && created_dir {
+                            created_dirs.push(op.to.clone());
+                        }
+                        if matches!(
+                            op.kind,
+                            OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
+                        ) {
+                            self.record_created_dest(&op.to);
+                        }
+                        if top_level_froms.contains(&op.from) {
+                            self.op_sel.selected.push(op.to);
+                        }
                     }
                 }
-                OpFlow::Cancelled => return Ok(OpFlow::Cancelled),
+                OpFlow::Skip => {}
+                OpFlow::Cancelled => {
+                    if !cleanup_started {
+                        rollback_move_links(&created_move_links, &created_dirs);
+                    }
+                    return Ok(OpFlow::Cancelled);
+                }
             }
         }
 
@@ -465,9 +562,16 @@ impl Context {
         &mut self,
         op: &Op,
     ) -> Result<ControlFlow<OpResult, ReplaceTarget>, Box<dyn Error>> {
+        // Never silently reuse an earlier "Apply to all" answer when the
+        // target was created by this very same operation (intra-batch duplicate
+        // basename), so the user is explicitly prompted before overwriting a
+        // file from the same batch.
+        let target_created_by_op = self
+            .created_dests
+            .contains(&fs_safe::normalize_path(&op.to));
         let replace_result = match self.replace_result_opt {
-            Some(result) => result,
-            None => (self.on_replace)(op, self.remaining_conflicts).await,
+            Some(result) if !target_created_by_op => result,
+            _ => (self.on_replace)(op, self.remaining_conflicts).await,
         };
 
         match replace_result {
@@ -613,6 +717,7 @@ impl Op {
                                 _ = compio::fs::remove_file(&link_target).await;
                             }
                         }
+                        return Ok(OpResult::continue_move_link());
                     }
                     Err(err) => {
                         // https://docs.rs/windows-sys/latest/windows_sys/Win32/Foundation/constant.ERROR_NOT_SAME_DEVICE.html
@@ -682,7 +787,9 @@ impl Op {
                 }
             }
             OpKind::Mkdir => {
+                let existed = fs_safe::path_exists_no_follow(&self.to);
                 compio::fs::create_dir_all(&self.to).await?;
+                return Ok(OpResult::continue_dir(!existed));
             }
             OpKind::Remove => {
                 compio::fs::remove_file(&self.from).await?;

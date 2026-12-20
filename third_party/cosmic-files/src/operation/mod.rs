@@ -253,6 +253,9 @@ async fn copy_or_move(
         }
 
         let mut context = Context::new(controller.clone());
+        for created in &quick_op_sel.selected {
+            context.record_created_dest(created);
+        }
 
         {
             let controller = controller.clone();

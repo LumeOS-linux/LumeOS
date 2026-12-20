@@ -1051,3 +1051,355 @@ fn other_rename_free_target_and_self_succeed() {
     assert!(!a.exists());
     assert_eq!(fs::read_to_string(&b).unwrap(), "data");
 }
+
+/// Review defect 2: `rename_noreplace_fallback` must never delete `to` when
+/// `from` disappears between `linkat` and `unlink`, while still rolling back
+/// `to` when `from` remains on disk (e.g. read-only source directory).
+#[test]
+fn review_defect2_fallback_never_deletes_sole_copy_and_rolls_back_readonly() {
+    use cosmic_files::operation::fs_safe;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let root = TempDir::new("rev-defect2");
+
+    // 1. Concurrent unlink of `from` triggered right after `to` appears via linkat.
+    for i in 0..120 {
+        let from = root.path().join(format!("from_{i}.txt"));
+        let to = root.path().join(format!("to_{i}.txt"));
+        let payload = format!("precious-{i}");
+        fs::write(&from, &payload).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_t = done.clone();
+        let from_t = from.clone();
+        let to_t = to.clone();
+        let handle = std::thread::spawn(move || {
+            while !done_t.load(Ordering::Acquire) {
+                if fs::symlink_metadata(&to_t).is_ok() {
+                    let _ = fs::remove_file(&from_t);
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        });
+
+        let _ = fs_safe::rename_noreplace_fallback(&from, &to);
+        done.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        // Since the helper only removes `from` after `to` exists, `to` must
+        // ALWAYS survive with the original content intact.
+        assert!(
+            fs_safe::path_exists_no_follow(&to),
+            "iteration {i}: fallback deleted destination after concurrent unlink of source"
+        );
+        assert_eq!(fs::read_to_string(&to).unwrap(), payload);
+    }
+
+    // 2. Read-only source directory: `from` still exists with same inode, so
+    // rollback must remove `to` and preserve `from`.
+    let ro_dir = root.path().join("ro");
+    let dst_dir = root.path().join("dst");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    let ro_from = ro_dir.join("locked.txt");
+    let ro_to = dst_dir.join("locked.txt");
+    fs::write(&ro_from, "stay-here").unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let res = fs_safe::rename_noreplace_fallback(&ro_from, &ro_to);
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(res.is_err(), "unlink in read-only source dir must fail");
+    assert_eq!(fs::read_to_string(&ro_from).unwrap(), "stay-here");
+    assert!(
+        !fs_safe::path_exists_no_follow(&ro_to),
+        "rollback must remove `to` when `from` still exists with the same inode"
+    );
+
+    // 3. Distinct inodes or missing source never qualify as a removable duplicate link.
+    let other = dst_dir.join("other.txt");
+    fs::write(&other, "different-inode").unwrap();
+    assert!(!fs_safe::is_safe_duplicate_hard_link(&ro_from, &other));
+    assert!(!fs_safe::is_safe_duplicate_hard_link(&ro_from, &ro_from));
+}
+
+/// Review defect 3: "Apply to all" on an earlier pre-existing conflict must
+/// still prompt again when a later item collides with a destination created by
+/// this very same operation (both Move and Copy).
+#[test]
+fn review_defect3_apply_to_all_still_prompts_on_intra_batch_target() {
+    let root = TempDir::new("rev-defect3");
+
+    // Move case: [a/README.md, c/foo, b/README.md] -> dest (which already has foo).
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    let c = root.path().join("c");
+    let dest = root.path().join("dest");
+    for d in [&a, &b, &c, &dest] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(a.join("README.md"), "readme-a").unwrap();
+    fs::write(b.join("README.md"), "readme-b").unwrap();
+    fs::write(c.join("foo"), "new-foo").unwrap();
+    fs::write(dest.join("foo"), "old-foo").unwrap();
+
+    let mut prompted_names = Vec::new();
+    let (res, prompts) = run_operation(
+        Operation::Move {
+            paths: vec![a.join("README.md"), c.join("foo"), b.join("README.md")],
+            to: dest.clone(),
+            cross_device_copy: false,
+        },
+        |_from, to, _count| {
+            let name = to.file_name().unwrap().to_string_lossy().into_owned();
+            prompted_names.push(name.clone());
+            if name == "foo" {
+                ReplaceResult::Replace(true)
+            } else {
+                ReplaceResult::KeepBoth
+            }
+        },
+    );
+    res.expect("move should succeed");
+    assert_eq!(prompts, 2, "must prompt again for intra-batch README.md collision: {prompted_names:?}");
+    assert_eq!(prompted_names, vec!["foo".to_string(), "README.md".to_string()]);
+    assert_eq!(fs::read_to_string(dest.join("foo")).unwrap(), "new-foo");
+    let mut readmes: Vec<String> = fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("README"))
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect();
+    readmes.sort();
+    assert_eq!(readmes, vec!["readme-a".to_string(), "readme-b".to_string()]);
+
+    // Copy case: same batch into a fresh destination with pre-existing `foo`.
+    let dest2 = root.path().join("dest2");
+    fs::create_dir_all(&dest2).unwrap();
+    fs::write(a.join("README.md"), "copy-a").unwrap();
+    fs::write(b.join("README.md"), "copy-b").unwrap();
+    fs::write(c.join("foo"), "copy-foo").unwrap();
+    fs::write(dest2.join("foo"), "old-foo").unwrap();
+
+    let mut prompted2 = Vec::new();
+    let (res2, prompts2) = run_operation(
+        Operation::Copy {
+            paths: vec![a.join("README.md"), c.join("foo"), b.join("README.md")],
+            to: dest2.clone(),
+        },
+        |_from, to, _count| {
+            let name = to.file_name().unwrap().to_string_lossy().into_owned();
+            prompted2.push(name.clone());
+            if name == "foo" {
+                ReplaceResult::Replace(true)
+            } else {
+                ReplaceResult::KeepBoth
+            }
+        },
+    );
+    res2.expect("copy should succeed");
+    assert_eq!(prompts2, 2, "copy must also re-prompt on intra-batch target: {prompted2:?}");
+    assert_eq!(prompted2, vec!["foo".to_string(), "README.md".to_string()]);
+    let mut readmes2: Vec<String> = fs::read_dir(&dest2)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("README"))
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect();
+    readmes2.sort();
+    assert_eq!(readmes2, vec!["copy-a".to_string(), "copy-b".to_string()]);
+}
+
+/// Review defect 4 (side 1): Cancelling a folder move on the 3rd conflict rolls
+/// back hard links created during the cancelled attempt, so repeating the move
+/// with Replace moves every file and leaves 0 files behind in the source.
+#[test]
+fn review_defect4_retry_after_cancelled_move_clears_source_completely() {
+    let root = TempDir::new("rev-defect4-retry");
+    let src_parent = root.path().join("src_parent");
+    let dst_parent = root.path().join("dst_parent");
+    let src_pack = src_parent.join("pack");
+    let dst_pack = dst_parent.join("pack");
+    fs::create_dir_all(src_pack.join("nested")).unwrap();
+    fs::create_dir_all(&dst_pack).unwrap();
+
+    for i in 1..=40 {
+        fs::write(src_pack.join(format!("f{i:02}.txt")), format!("src-{i:02}")).unwrap();
+    }
+    fs::write(src_pack.join("nested/n.txt"), "src-nested").unwrap();
+    for conflict in [1, 20, 40] {
+        fs::write(
+            dst_pack.join(format!("f{conflict:02}.txt")),
+            format!("dst-old-{conflict:02}"),
+        )
+        .unwrap();
+    }
+
+    // Attempt 1: Replace on first two conflicts, Cancel on third.
+    let mut seen = 0usize;
+    let (res1, prompts1) = run_operation(
+        Operation::Move {
+            paths: vec![src_pack.clone()],
+            to: dst_parent.clone(),
+            cross_device_copy: false,
+        },
+        |_from, _to, _count| {
+            seen += 1;
+            if seen < 3 {
+                ReplaceResult::Replace(false)
+            } else {
+                ReplaceResult::Cancel
+            }
+        },
+    );
+    res1.expect("cancelled move returns Ok");
+    assert_eq!(prompts1, 3);
+
+    // Every source file must still be intact, and freshly created links/dirs rolled back.
+    for i in 1..=40 {
+        assert_eq!(
+            fs::read_to_string(src_pack.join(format!("f{i:02}.txt"))).unwrap(),
+            format!("src-{i:02}")
+        );
+    }
+    assert_eq!(fs::read_to_string(src_pack.join("nested/n.txt")).unwrap(), "src-nested");
+    assert!(
+        !dst_pack.join("nested").exists(),
+        "empty subfolder created during cancelled move should be cleaned up"
+    );
+
+    // Attempt 2: repeat the move with Replace(apply_to_all = true).
+    let (res2, _prompts2) = run_operation(
+        Operation::Move {
+            paths: vec![src_pack.clone()],
+            to: dst_parent.clone(),
+            cross_device_copy: false,
+        },
+        |_from, _to, _count| ReplaceResult::Replace(true),
+    );
+    res2.expect("retried move must succeed");
+    assert!(
+        !src_pack.exists(),
+        "source folder must be completely gone after retried move"
+    );
+    for i in 1..=40 {
+        assert_eq!(
+            fs::read_to_string(dst_pack.join(format!("f{i:02}.txt"))).unwrap(),
+            format!("src-{i:02}")
+        );
+    }
+    assert_eq!(fs::read_to_string(dst_pack.join("nested/n.txt")).unwrap(), "src-nested");
+}
+
+/// Review defect 4 (side 2): Moving onto the same entry via a symlinked folder
+/// (even when the file also has another hard link so `nlink >= 2`) or onto a
+/// pre-existing hard link must never delete the sole directory entry.
+#[test]
+fn review_defect4_never_deletes_sole_entry_via_symlink_or_preexisting_hardlink() {
+    use cosmic_files::operation::fs_safe;
+
+    let root = TempDir::new("rev-defect4-safe");
+    let real = root.path().join("real");
+    let pack = real.join("pack");
+    let extra = root.path().join("extra");
+    let link = root.path().join("link");
+    fs::create_dir_all(&pack).unwrap();
+    fs::create_dir_all(&extra).unwrap();
+    symlink(&real, &link).unwrap();
+
+    let f_real = pack.join("only.txt");
+    let f_link = link.join("pack/only.txt");
+    fs::write(&f_real, "keep-me").unwrap();
+    // Give `only.txt` a second hard link elsewhere (`nlink == 2`) to prove
+    // symlinked-folder / bind-mount detection does not rely solely on `nlink == 1`.
+    fs::hard_link(&f_real, extra.join("backup.txt")).unwrap();
+
+    assert!(
+        !fs_safe::is_safe_duplicate_hard_link(&f_link, &f_real),
+        "same entry seen through a symlinked directory must never be treated as removable duplicate"
+    );
+
+    let (res, prompts) = run_operation(
+        Operation::Move {
+            paths: vec![link.join("pack")],
+            to: real.clone(),
+            cross_device_copy: false,
+        },
+        |_from, _to, _count| ReplaceResult::Replace(true),
+    );
+    res.expect("symlinked same-folder move must be a safe no-op");
+    assert_eq!(prompts, 0);
+    assert_eq!(fs::read_to_string(&f_real).unwrap(), "keep-me");
+}
+
+/// Review defect 5: Returned selection after Move with Keep Both, Skip, and
+/// Replace must contain only newly placed destination paths (never the old
+/// untouched target, and never duplicated by the cleanup op).
+#[test]
+fn review_defect5_selection_accurate_after_keep_both_skip_and_replace() {
+    let root = TempDir::new("rev-defect5");
+
+    // 1. Keep Both: must select ONLY `x (Copy 1).txt`, never the old `x.txt`.
+    let s1 = root.path().join("s1");
+    let d1 = root.path().join("d1");
+    fs::create_dir_all(&s1).unwrap();
+    fs::create_dir_all(&d1).unwrap();
+    fs::write(s1.join("x.txt"), "new-kb").unwrap();
+    fs::write(d1.join("x.txt"), "old-kb").unwrap();
+    let (res1, _) = run_operation(
+        Operation::Move {
+            paths: vec![s1.join("x.txt")],
+            to: d1.clone(),
+            cross_device_copy: false,
+        },
+        |_f, _t, _c| ReplaceResult::KeepBoth,
+    );
+    let sel1 = res1.expect("KeepBoth move must succeed");
+    assert_eq!(
+        sel1.selected,
+        vec![d1.join("x (Copy 1).txt")],
+        "KeepBoth selection must not include pre-existing x.txt"
+    );
+
+    // 2. Skip: must select NOTHING (old `x.txt` was untouched).
+    let s2 = root.path().join("s2");
+    let d2 = root.path().join("d2");
+    fs::create_dir_all(&s2).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::write(s2.join("x.txt"), "new-skip").unwrap();
+    fs::write(d2.join("x.txt"), "old-skip").unwrap();
+    let (res2, _) = run_operation(
+        Operation::Move {
+            paths: vec![s2.join("x.txt")],
+            to: d2.clone(),
+            cross_device_copy: false,
+        },
+        |_f, _t, _c| ReplaceResult::Skip(false),
+    );
+    let sel2 = res2.expect("Skip move must succeed");
+    assert!(
+        sel2.selected.is_empty(),
+        "Skip selection must be empty, got {:?}",
+        sel2.selected
+    );
+
+    // 3. Replace: must select `x.txt` exactly once (not duplicated by cleanup op).
+    let s3 = root.path().join("s3");
+    let d3 = root.path().join("d3");
+    fs::create_dir_all(&s3).unwrap();
+    fs::create_dir_all(&d3).unwrap();
+    fs::write(s3.join("x.txt"), "new-rep").unwrap();
+    fs::write(d3.join("x.txt"), "old-rep").unwrap();
+    let (res3, _) = run_operation(
+        Operation::Move {
+            paths: vec![s3.join("x.txt")],
+            to: d3.clone(),
+            cross_device_copy: false,
+        },
+        |_f, _t, _c| ReplaceResult::Replace(false),
+    );
+    let sel3 = res3.expect("Replace move must succeed");
+    assert_eq!(sel3.selected, vec![d3.join("x.txt")]);
+}

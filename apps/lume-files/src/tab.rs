@@ -1802,10 +1802,10 @@ impl Tab {
     /// and maps the selection and keyboard cursor back by path.
     pub fn refilter(&mut self) {
         let from_pending = !self.select_after_scan.is_empty();
-        let keep: Vec<PathBuf> = if from_pending {
-            self.select_after_scan.clone()
+        let keep: HashSet<PathBuf> = if from_pending {
+            self.select_after_scan.iter().cloned().collect()
         } else {
-            self.selected_paths()
+            self.selected_paths().into_iter().collect()
         };
         let cursor_path = self.cursor.and_then(|c| self.path_at(c));
         let show_hidden = self.show_hidden;
@@ -1832,28 +1832,34 @@ impl Tab {
             .any(|&i| self.items.get(i).is_some_and(thumbs::watches_scroll));
         self.selected.clear();
         self.cursor = None;
-        for pos in 0..self.visible.len() {
-            let Some(path) = self.path_at(pos) else { continue };
-            if keep.contains(&path) {
+        let mut cursor_match = None;
+        for (pos, &item_idx) in self.visible.iter().enumerate() {
+            let Some(path) = self.items.get(item_idx).and_then(Item::path_opt) else { continue };
+            if keep.contains(path) {
                 self.selected.insert(pos);
                 self.cursor.get_or_insert(pos);
             }
-            if cursor_path.as_ref() == Some(&path) && keep.is_empty() {
-                self.cursor = Some(pos);
+            if cursor_match.is_none() && cursor_path.as_ref() == Some(path) {
+                cursor_match = Some(pos);
             }
         }
-        if !from_pending
-            && let Some(ref cp) = cursor_path
-            && let Some(pos) = (0..self.visible.len()).find(|&p| self.path_at(p).as_ref() == Some(cp))
+        if let Some(pos) = cursor_match
+            && (keep.is_empty() || !from_pending)
         {
             self.cursor = Some(pos);
         }
         self.anchor = self.cursor;
 
         if from_pending {
-            let all_found = self.select_after_scan.iter().all(|p| {
-                self.selected.iter().any(|&pos| self.path_at(pos).as_ref() == Some(p))
-            });
+            let selected_paths: HashSet<&Path> = self
+                .selected
+                .iter()
+                .filter_map(|&pos| self.item_at(pos).and_then(Item::path_opt).map(PathBuf::as_path))
+                .collect();
+            let all_found = self
+                .select_after_scan
+                .iter()
+                .all(|p| selected_paths.contains(p.as_path()));
             if all_found || !self.has_loading_folders() {
                 self.select_after_scan.clear();
             }
@@ -2401,6 +2407,59 @@ mod tests {
         assert_eq!(
             names(&tab),
             vec!["file2.txt", "file10.txt", "alpha", "z.png", "a.txt", "sub", "Beta"]
+        );
+    }
+
+    #[test]
+    fn refilter_with_10000_selected_items_stays_linear() {
+        const N: usize = 10_000;
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from("/big")), View::List);
+        let mut items = Vec::with_capacity(N);
+        let mut paths = Vec::with_capacity(N);
+        for i in 0..N {
+            let name = format!("file_{i:05}.txt");
+            let path = format!("/big/{name}");
+            paths.push(PathBuf::from(&path));
+            items.push(fake_item(&path, &name, false, i as u64, "text/plain"));
+        }
+        let scan_gen = tab.scan_gen;
+        tab.scanned(
+            Scan {
+                tab: 1,
+                scan_gen,
+                items,
+                modified: vec![String::new(); N],
+                modified_full: vec![String::new(); N],
+                free: None,
+            },
+            Columns::default(),
+        );
+
+        let t_none_start = Instant::now();
+        tab.refilter();
+        let t_none = t_none_start.elapsed();
+        assert!(tab.selected.is_empty());
+
+        tab.select_after_scan = paths;
+        let t_pending_start = Instant::now();
+        tab.refilter();
+        let t_pending = t_pending_start.elapsed();
+        assert_eq!(tab.selected.len(), N);
+        assert!(tab.select_after_scan.is_empty());
+
+        let t_keep_start = Instant::now();
+        tab.refilter();
+        let t_keep = t_keep_start.elapsed();
+        assert_eq!(tab.selected.len(), N);
+
+        eprintln!(
+            "refilter 10000 items: none={:?} pending_select={:?} keep_selected={:?}",
+            t_none, t_pending, t_keep
+        );
+        // Quadratic refilter took ~9s even in release mode; linear HashSet must stay well under 1s even unoptimized.
+        assert!(
+            t_pending < Duration::from_secs(1) && t_keep < Duration::from_secs(1),
+            "refilter regressed to quadratic: none={t_none:?}, pending={t_pending:?}, keep={t_keep:?}"
         );
     }
 }

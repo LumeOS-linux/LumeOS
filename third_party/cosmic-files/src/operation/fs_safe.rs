@@ -25,6 +25,46 @@ pub fn is_replaceable_entry(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_dir())
 }
 
+/// Normalizes lexical path components (`./`, redundant separators) without
+/// resolving symlinks or touching the filesystem.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+/// Returns `true` only when `from` and `to` are distinct non-directory entries
+/// sharing the same inode with `nlink >= 2`, and not the same entry seen
+/// through a symlinked directory or directory bind mount.
+pub fn is_safe_duplicate_hard_link(from: &Path, to: &Path) -> bool {
+    if from == to {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(mf), Ok(mt)) = (fs::symlink_metadata(from), fs::symlink_metadata(to)) else {
+            return false;
+        };
+        if mf.is_dir() || mt.is_dir() {
+            return false;
+        }
+        if mf.dev() != mt.dev() || mf.ino() != mt.ino() || mf.nlink() < 2 {
+            return false;
+        }
+        if from.file_name() == to.file_name()
+            && let (Some(fp), Some(tp)) = (from.parent(), to.parent())
+            && same_dir_id(fp, tp)
+        {
+            return false;
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (from, to);
+        false
+    }
+}
+
 /// Returns `true` when `a` and `b` refer to the exact same directory entry /
 /// inode (`lstat` device + inode match on Unix).
 pub fn same_inode(a: &Path, b: &Path) -> bool {
@@ -259,7 +299,15 @@ pub fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         match raw_linkat_no_follow(from, to) {
             Ok(()) => {
                 if let Err(err) = fs::remove_file(from) {
-                    let _ = fs::remove_file(to);
+                    // Only roll back `to` when `from` still exists and points
+                    // to the same inode; if `from` disappeared (concurrent
+                    // unlink or NFS/sshfs reply loss), `to` may be the sole
+                    // remaining copy of the file's data.
+                    if err.kind() != io::ErrorKind::NotFound
+                        && is_safe_duplicate_hard_link(from, to)
+                    {
+                        let _ = fs::remove_file(to);
+                    }
                     return Err(err);
                 }
                 return Ok(());

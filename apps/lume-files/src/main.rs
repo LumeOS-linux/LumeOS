@@ -2331,7 +2331,7 @@ impl App {
                         || tab.items.iter().any(|item| {
                             item.path_opt()
                                 .and_then(|p| p.parent())
-                                .is_some_and(|parent| affected.dirs.iter().any(|d| ops::same_dir(d, parent)))
+                                .is_some_and(|parent| affected.contains_dir(parent))
                         }));
                 if touches_starred {
                     let (scan_gen, target) = tab.rescan();
@@ -2342,7 +2342,7 @@ impl App {
             let root_hit = affected.matches(&tab.location);
             let expanded_hits: Vec<PathBuf> = if !root_hit && tab.use_tree() {
                 tab.expanded_dirs()
-                    .filter(|dir| affected.dirs.iter().any(|d| ops::same_dir(d, dir)))
+                    .filter(|dir| affected.contains_dir(dir))
                     .map(Path::to_path_buf)
                     .collect()
             } else {
@@ -2352,13 +2352,18 @@ impl App {
                 continue;
             }
             if !selected.is_empty() {
+                let mut tab_dirs = std::collections::HashSet::new();
+                if let Some(dir) = tab.location.path_opt() {
+                    tab_dirs.insert(ops::normalize_dir(dir));
+                }
+                for dir in tab.expanded_dirs() {
+                    tab_dirs.insert(ops::normalize_dir(dir));
+                }
                 let matching: Vec<PathBuf> = selected
                     .iter()
                     .filter(|p| {
-                        p.parent().is_some_and(|parent| {
-                            tab.location.path_opt().is_some_and(|dir| ops::same_dir(parent, dir))
-                                || tab.expanded_dirs().any(|dir| ops::same_dir(parent, dir))
-                        })
+                        p.parent()
+                            .is_some_and(|parent| tab_dirs.contains(&ops::normalize_dir(parent)))
                     })
                     .cloned()
                     .collect();
