@@ -805,8 +805,9 @@ fn item1_same_name_batch_skip_and_copy_preserve_both() {
     assert_eq!(vals, vec!["alpha2".to_string(), "beta".to_string()]);
 }
 
-/// Item 6c: Hard-linked files sharing an inode must also never be deleted when
-/// moved onto one another.
+/// Item 6c: Hard-linked files sharing an inode on the same mount must never
+/// lose content: Skip/Cancel keeps both links intact, and Replace moves the
+/// source link out while preserving the destination entry and data.
 #[test]
 fn item6_move_hard_linked_same_inode_never_deletes() {
     let root = TempDir::new("item6-hardlink");
@@ -819,7 +820,22 @@ fn item6_move_hard_linked_same_inode_never_deletes() {
     fs::write(&f1, "shared-data").unwrap();
     fs::hard_link(&f1, &f2).unwrap();
 
-    let (res, prompts) = run_operation(
+    // Skip / Cancel keeps both hard links untouched.
+    let (res_skip, prompts_skip) = run_operation(
+        Operation::Move {
+            paths: vec![f1.clone()],
+            to: d2.clone(),
+            cross_device_copy: false,
+        },
+        |_f, _t, _c| ReplaceResult::Skip(false),
+    );
+    res_skip.expect("skipping hard-link move should succeed");
+    assert_eq!(prompts_skip, 1);
+    assert_eq!(fs::read_to_string(&f1).unwrap(), "shared-data");
+    assert_eq!(fs::read_to_string(&f2).unwrap(), "shared-data");
+
+    // Replace removes the duplicate source link while preserving the file's data at `f2`.
+    let (res_rep, prompts_rep) = run_operation(
         Operation::Move {
             paths: vec![f1.clone()],
             to: d2.clone(),
@@ -827,9 +843,9 @@ fn item6_move_hard_linked_same_inode_never_deletes() {
         },
         |_f, _t, _c| ReplaceResult::Replace(false),
     );
-    res.expect("same-inode move should be a safe no-op");
-    assert_eq!(prompts, 0);
-    assert_eq!(fs::read_to_string(&f1).unwrap(), "shared-data");
+    res_rep.expect("replacing duplicate hard-link on same mount should succeed");
+    assert_eq!(prompts_rep, 1);
+    assert!(!f1.exists(), "source duplicate link should be removed after Replace");
     assert_eq!(fs::read_to_string(&f2).unwrap(), "shared-data");
 }
 
@@ -1098,7 +1114,8 @@ fn review_defect2_fallback_never_deletes_sole_copy_and_rolls_back_readonly() {
     }
 
     // 2. Read-only source directory: `from` still exists with same inode, so
-    // rollback must remove `to` and preserve `from`.
+    // rollback must remove `to` and preserve `from`. (Skip when running as
+    // root, which bypasses POSIX mode 0o555 via CAP_DAC_OVERRIDE.)
     let ro_dir = root.path().join("ro");
     let dst_dir = root.path().join("dst");
     fs::create_dir_all(&ro_dir).unwrap();
@@ -1106,17 +1123,19 @@ fn review_defect2_fallback_never_deletes_sole_copy_and_rolls_back_readonly() {
     let ro_from = ro_dir.join("locked.txt");
     let ro_to = dst_dir.join("locked.txt");
     fs::write(&ro_from, "stay-here").unwrap();
-    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    if !running_as_root() {
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
-    let res = fs_safe::rename_noreplace_fallback(&ro_from, &ro_to);
-    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let res = fs_safe::rename_noreplace_fallback(&ro_from, &ro_to);
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(res.is_err(), "unlink in read-only source dir must fail");
-    assert_eq!(fs::read_to_string(&ro_from).unwrap(), "stay-here");
-    assert!(
-        !fs_safe::path_exists_no_follow(&ro_to),
-        "rollback must remove `to` when `from` still exists with the same inode"
-    );
+        assert!(res.is_err(), "unlink in read-only source dir must fail");
+        assert_eq!(fs::read_to_string(&ro_from).unwrap(), "stay-here");
+        assert!(
+            !fs_safe::path_exists_no_follow(&ro_to),
+            "rollback must remove `to` when `from` still exists with the same inode"
+        );
+    }
 
     // 3. Distinct inodes or missing source never qualify as a removable duplicate link.
     let other = dst_dir.join("other.txt");
@@ -1402,4 +1421,890 @@ fn review_defect5_selection_accurate_after_keep_both_skip_and_replace() {
     );
     let sel3 = res3.expect("Replace move must succeed");
     assert_eq!(sel3.selected, vec![d3.join("x.txt")]);
+}
+
+/// Round-2 defect 1: Accepting Replace on several files and then cancelling
+/// must restore EVERY replaced destination file back to its original name and
+/// old content (for both Move and Copy), leaving zero missing names and zero
+/// stray `.cosmic-bak-*` files, while keeping a visible recognizable backup
+/// on disk while the operation is still in flight (so SIGKILL preserves it).
+#[test]
+fn round2_defect1_replace_then_cancel_restores_old_destination_for_move_and_copy() {
+    for is_move in [true, false] {
+        let label = if is_move { "move" } else { "copy" };
+        let root = TempDir::new(&format!("r2-d1-{label}"));
+        let src_parent = root.path().join("src");
+        let dst_parent = root.path().join("dst");
+        let src_pack = src_parent.join("pack");
+        let dst_pack = dst_parent.join("pack");
+        fs::create_dir_all(&src_pack).unwrap();
+        fs::create_dir_all(&dst_pack).unwrap();
+
+        for i in 0..6 {
+            fs::write(src_pack.join(format!("f{i}.txt")), format!("new-{i}")).unwrap();
+            fs::write(dst_pack.join(format!("f{i}.txt")), format!("old-{i}")).unwrap();
+        }
+
+        let op = if is_move {
+            Operation::Move {
+                paths: vec![src_pack.clone()],
+                to: dst_parent.clone(),
+                cross_device_copy: false,
+            }
+        } else {
+            Operation::Copy {
+                paths: vec![src_pack.clone()],
+                to: dst_parent.clone(),
+            }
+        };
+
+        let mut seen = 0usize;
+        let mut saw_visible_backup = false;
+        let dst_pack_check = dst_pack.clone();
+        let (res, prompts) = run_operation(op, |_from, _to, _count| {
+            seen += 1;
+            if seen == 2 {
+                // After the 1st Replace, verify an adjacent visible (non-dot)
+                // backup with the original filename prefix exists on disk.
+                let backups: Vec<String> = fs::read_dir(&dst_pack_check)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|n| !n.starts_with('.') && n.contains(".cosmic-bak-"))
+                    .collect();
+                if backups.len() == 1 && backups[0].starts_with('f') {
+                    let content = fs::read_to_string(dst_pack_check.join(&backups[0])).unwrap();
+                    if content.starts_with("old-") {
+                        saw_visible_backup = true;
+                    }
+                }
+            }
+            if seen <= 3 {
+                ReplaceResult::Replace(false)
+            } else {
+                ReplaceResult::Cancel
+            }
+        });
+        res.expect("cancelled op returns Ok");
+        assert_eq!(prompts, 4, "{label}: expected 4 prompts");
+        assert!(
+            saw_visible_backup,
+            "{label}: expected a visible recognizable .cosmic-bak-* file on disk mid-operation"
+        );
+
+        // Destination must have all 6 original names with their OLD contents and no stray backups.
+        let mut dst_names: Vec<String> = fs::read_dir(&dst_pack)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        dst_names.sort();
+        assert_eq!(
+            dst_names,
+            vec!["f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"],
+            "{label}: destination names must match pre-operation state after Replace+Cancel"
+        );
+        for i in 0..6 {
+            assert_eq!(
+                fs::read_to_string(dst_pack.join(format!("f{i}.txt"))).unwrap(),
+                format!("old-{i}"),
+                "{label}: f{i}.txt must be restored to old content"
+            );
+            assert_eq!(
+                fs::read_to_string(src_pack.join(format!("f{i}.txt"))).unwrap(),
+                format!("new-{i}"),
+                "{label}: source f{i}.txt must remain intact"
+            );
+        }
+    }
+}
+
+/// Round-2 defects 2 & 4:
+/// - Moving twin folders `[a/pack, c/foo, b/pack]` onto a dest containing `foo`
+///   with Replace+Apply-to-all on `foo` must still prompt before overwriting
+///   files inside `a/pack` (checking ancestor dirs in `created_dests`).
+/// - Moving 30 same-name `README.md` files (+ pre-existing `foo`) with
+///   Replace+Apply-to-all asks at most 2 times (once for `foo`, once for the
+///   intra-batch `README.md` collision), never 29 times.
+/// - Skip+Apply-to-all applies to both pre-existing and intra-batch targets (1 prompt).
+#[test]
+fn round2_defect2_and_4_apply_to_all_twin_folders_and_30_same_name_files() {
+    // 1. Twin folders [a/pack, c/foo, b/pack] with pre-existing dest/foo.
+    {
+        let root = TempDir::new("r2-d2-twin");
+        let a_pack = root.path().join("a/pack");
+        let b_pack = root.path().join("b/pack");
+        let c = root.path().join("c");
+        let dest = root.path().join("dest");
+        for d in [&a_pack, &b_pack, &c, &dest] {
+            fs::create_dir_all(d).unwrap();
+        }
+        for i in 0..5 {
+            fs::write(a_pack.join(format!("f{i}.txt")), format!("a-{i}")).unwrap();
+            fs::write(b_pack.join(format!("f{i}.txt")), format!("b-{i}")).unwrap();
+        }
+        fs::write(c.join("foo"), "new-foo").unwrap();
+        fs::write(dest.join("foo"), "old-foo").unwrap();
+
+        let mut prompted = Vec::new();
+        let (res, prompts) = run_operation(
+            Operation::Move {
+                paths: vec![a_pack.clone(), c.join("foo"), b_pack.clone()],
+                to: dest.clone(),
+                cross_device_copy: false,
+            },
+            |_from, to, _count| {
+                let name = to.file_name().unwrap().to_string_lossy().into_owned();
+                prompted.push(name.clone());
+                if name == "foo" {
+                    ReplaceResult::Replace(true)
+                } else {
+                    ReplaceResult::Skip(true)
+                }
+            },
+        );
+        res.expect("twin folder move must succeed");
+        assert_eq!(prompts, 2, "must re-prompt once for twin folder files: {prompted:?}");
+        assert_eq!(fs::read_to_string(dest.join("foo")).unwrap(), "new-foo");
+        for i in 0..5 {
+            assert_eq!(
+                fs::read_to_string(dest.join(format!("pack/f{i}.txt"))).unwrap(),
+                format!("a-{i}"),
+                "a/pack file must not be silently overwritten by b/pack"
+            );
+            assert_eq!(
+                fs::read_to_string(b_pack.join(format!("f{i}.txt"))).unwrap(),
+                format!("b-{i}"),
+                "skipped b/pack file must remain intact in source"
+            );
+        }
+    }
+
+    // 2. 30 README.md files + pre-existing `foo`, Replace(apply_to_all = true) -> 2 prompts max.
+    {
+        let root = TempDir::new("r2-d4-replace30");
+        let dest = root.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("foo"), "old-foo").unwrap();
+
+        let mut paths = Vec::new();
+        let d0 = root.path().join("d00");
+        fs::create_dir_all(&d0).unwrap();
+        fs::write(d0.join("README.md"), "readme-00").unwrap();
+        paths.push(d0.join("README.md"));
+
+        let c = root.path().join("c");
+        fs::create_dir_all(&c).unwrap();
+        fs::write(c.join("foo"), "new-foo").unwrap();
+        paths.push(c.join("foo"));
+
+        for i in 1..30 {
+            let d = root.path().join(format!("d{i:02}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("README.md"), format!("readme-{i:02}")).unwrap();
+            paths.push(d.join("README.md"));
+        }
+
+        let (res, prompts) = run_operation(
+            Operation::Move {
+                paths,
+                to: dest.clone(),
+                cross_device_copy: false,
+            },
+            |_from, _to, _count| ReplaceResult::Replace(true),
+        );
+        res.expect("30 README move with Replace(all) must succeed");
+        assert_eq!(
+            prompts, 2,
+            "expected exactly 2 prompts (1 for foo, 1 for intra-batch README.md), got {prompts}"
+        );
+        assert_eq!(fs::read_to_string(dest.join("foo")).unwrap(), "new-foo");
+        assert_eq!(fs::read_to_string(dest.join("README.md")).unwrap(), "readme-29");
+    }
+
+    // 3. 30 README.md files + pre-existing `foo`, Skip(apply_to_all = true) -> 1 prompt total.
+    {
+        let root = TempDir::new("r2-d4-skip30");
+        let dest = root.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("foo"), "old-foo").unwrap();
+
+        let mut paths = Vec::new();
+        let d0 = root.path().join("d00");
+        fs::create_dir_all(&d0).unwrap();
+        fs::write(d0.join("README.md"), "readme-00").unwrap();
+        paths.push(d0.join("README.md"));
+
+        let c = root.path().join("c");
+        fs::create_dir_all(&c).unwrap();
+        fs::write(c.join("foo"), "new-foo").unwrap();
+        paths.push(c.join("foo"));
+
+        for i in 1..30 {
+            let d = root.path().join(format!("d{i:02}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("README.md"), format!("readme-{i:02}")).unwrap();
+            paths.push(d.join("README.md"));
+        }
+
+        let (res, prompts) = run_operation(
+            Operation::Move {
+                paths,
+                to: dest.clone(),
+                cross_device_copy: false,
+            },
+            |_from, _to, _count| ReplaceResult::Skip(true),
+        );
+        res.expect("30 README move with Skip(all) must succeed");
+        assert_eq!(prompts, 1, "Skip(all) must apply everywhere with 1 prompt");
+        assert_eq!(fs::read_to_string(dest.join("foo")).unwrap(), "old-foo");
+        assert_eq!(fs::read_to_string(dest.join("README.md")).unwrap(), "readme-00");
+        for i in 1..30 {
+            assert_eq!(
+                fs::read_to_string(root.path().join(format!("d{i:02}/README.md"))).unwrap(),
+                format!("readme-{i:02}")
+            );
+        }
+    }
+}
+
+/// Round-2 defect 3:
+/// - Once cleanup starts, cancellation is ignored so all source links finish
+///   cleaning up instead of being stranded behind.
+/// - If cleanup encounters an error on some items, it still cleans the rest
+///   and returns an error stating how many items remained; retrying empties
+///   the source completely.
+#[test]
+fn round2_defect3_cleanup_ignores_cancel_continues_on_error_and_retry_empties_source() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    // Part A: Cancelling once cleanup begins must still complete cleanup and empty source.
+    {
+        let root = TempDir::new("r2-d3-cancel-cleanup");
+        let src_pack = root.path().join("src/pack");
+        let dst_pack = root.path().join("dst/pack");
+        fs::create_dir_all(&src_pack).unwrap();
+        fs::create_dir_all(&dst_pack).unwrap();
+        for i in 0..120 {
+            fs::write(src_pack.join(format!("f{i:03}.txt")), format!("v-{i:03}")).unwrap();
+        }
+        fs::write(dst_pack.join("f000.txt"), "old-000").unwrap();
+
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = tokio_rt.enter();
+        let compio_rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+
+        let controller = Controller::default();
+        let ctrl_cb = controller.clone();
+        let cancelled_once = Arc::new(AtomicBool::new(false));
+        let cancelled_cb = cancelled_once.clone();
+
+        let res = compio_rt.block_on(async move {
+            let mut ctx = CopyContext::new(controller);
+            ctx = ctx
+                .on_progress(move |op, _prog| {
+                    if op.is_cleanup && !cancelled_cb.swap(true, Ordering::SeqCst) {
+                        ctrl_cb.cancel();
+                    }
+                })
+                .on_replace(|_op, _count| Box::pin(async { ReplaceResult::Replace(true) }));
+            ctx.recursive_copy_or_move(
+                vec![(src_pack.clone(), dst_pack.clone())],
+                CopyMethod::Move {
+                    cross_device_copy: false,
+                },
+            )
+            .await
+        });
+        assert!(cancelled_once.load(Ordering::SeqCst), "must have triggered cancel during cleanup");
+        res.expect("cleanup must finish even when cancelled after point of no return");
+        assert!(
+            !root.path().join("src/pack").exists(),
+            "source folder must be completely removed when cancel arrives during cleanup"
+        );
+        for i in 0..120 {
+            assert_eq!(
+                fs::read_to_string(root.path().join(format!("dst/pack/f{i:03}.txt"))).unwrap(),
+                format!("v-{i:03}")
+            );
+        }
+    }
+
+    // Part B: Error on some items during cleanup must continue cleaning the rest,
+    // return Err mentioning the failure count, and retrying after fixing permissions
+    // must empty the source completely.
+    if !running_as_root() {
+        let root = TempDir::new("r2-d3-err-cleanup");
+        let src_pack = root.path().join("src/pack");
+        let dst_pack = root.path().join("dst/pack");
+        let ok_dir = src_pack.join("ok");
+        let locked_dir = src_pack.join("locked");
+        fs::create_dir_all(&ok_dir).unwrap();
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::create_dir_all(&dst_pack).unwrap();
+
+        for i in 0..20 {
+            fs::write(ok_dir.join(format!("o{i:02}.txt")), format!("ok-{i:02}")).unwrap();
+        }
+        for i in 0..5 {
+            fs::write(locked_dir.join(format!("l{i:02}.txt")), format!("lk-{i:02}")).unwrap();
+        }
+
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = tokio_rt.enter();
+        let compio_rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+
+        let locked_cb = locked_dir.clone();
+        let locked_once = Arc::new(AtomicBool::new(false));
+        let locked_flag = locked_once.clone();
+        let src_move = src_pack.clone();
+        let dst_move = dst_pack.clone();
+
+        let res1 = compio_rt.block_on(async move {
+            let mut ctx = CopyContext::new(Controller::default());
+            ctx = ctx
+                .on_progress(move |op, _prog| {
+                    if op.is_cleanup && !locked_flag.swap(true, Ordering::SeqCst) {
+                        let _ = fs::set_permissions(&locked_cb, fs::Permissions::from_mode(0o555));
+                    }
+                })
+                .on_replace(|_op, _count| Box::pin(async { ReplaceResult::Replace(true) }));
+            ctx.recursive_copy_or_move(
+                vec![(src_move, dst_move)],
+                CopyMethod::Move {
+                    cross_device_copy: false,
+                },
+            )
+            .await
+        });
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let Err(err) = res1 else {
+            panic!("cleanup error must return Err instead of silent success");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("5 source item(s)"),
+            "error should report how many source items remained, got: {msg}"
+        );
+        assert!(
+            !ok_dir.exists(),
+            "unrelated `ok/` files must still have been cleaned up despite `locked/` errors"
+        );
+        for i in 0..20 {
+            assert_eq!(
+                fs::read_to_string(dst_pack.join(format!("ok/o{i:02}.txt"))).unwrap(),
+                format!("ok-{i:02}")
+            );
+        }
+        for i in 0..5 {
+            assert_eq!(
+                fs::read_to_string(dst_pack.join(format!("locked/l{i:02}.txt"))).unwrap(),
+                format!("lk-{i:02}")
+            );
+        }
+
+        // Retry after fixing permissions must empty the source completely.
+        let (res2, _prompts2) = run_operation(
+            Operation::Move {
+                paths: vec![src_pack.clone()],
+                to: root.path().join("dst"),
+                cross_device_copy: false,
+            },
+            |_f, _t, _c| ReplaceResult::Replace(true),
+        );
+        res2.expect("retrying after cleanup error must succeed");
+        assert!(
+            !src_pack.exists(),
+            "retrying move after cleanup error must completely empty source"
+        );
+        for i in 0..5 {
+            assert_eq!(
+                fs::read_to_string(dst_pack.join(format!("locked/l{i:02}.txt"))).unwrap(),
+                format!("lk-{i:02}")
+            );
+        }
+    }
+}
+
+/// Deterministic fixed-seed randomized stress suite (6,000 rounds) mirroring
+/// the reviewer's fuzz harness: mixes files, nested folders, valid & broken
+/// symlinks, same-device & cross-device moves/copies, intra-batch duplicate
+/// names & twin folders, all Replace/KeepBoth/Skip/Cancel answers (with and
+/// without Apply to all), mid-operation cancellation & read-only errors, and
+/// retrying after stop.
+///
+/// Asserted invariants on every single round:
+/// 1. Zero content loss: no unique content vanishes without a Replace given
+///    for that conflict (and not rolled back).
+/// 2. Exact rollback on pre-cleanup cancel: cancelling before the point of no
+///    return leaves the destination tree byte-for-byte identical to before the
+///    operation (same paths, same types, same contents/symlink targets, zero
+///    stray `.cosmic-bak-*` / `.cosmic-tmp-*`).
+/// 3. Retry empties source: after a stopped same-device or cut+paste move,
+///    retrying with Replace(all) leaves the source completely empty (except
+///    incompatible file-vs-dir collisions which legitimately error).
+#[test]
+fn round2_randomized_6000_rounds_zero_loss_exact_cancel_and_retry_empties_source() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Clone)]
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn gen_range(&mut self, n: usize) -> usize {
+            (self.next_u64() as usize) % n
+        }
+        fn chance(&mut self, num: usize, den: usize) -> bool {
+            self.gen_range(den) < num
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum EntrySnap {
+        Dir,
+        File(Vec<u8>),
+        Symlink(PathBuf),
+    }
+
+    fn walk_snap(root: &Path, cur: &Path, map: &mut BTreeMap<PathBuf, EntrySnap>) {
+        let Ok(rd) = fs::read_dir(cur) else { return };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let rel = p.strip_prefix(root).unwrap().to_path_buf();
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                if let Ok(t) = fs::read_link(&p) {
+                    map.insert(rel, EntrySnap::Symlink(t));
+                }
+            } else if ft.is_dir() {
+                map.insert(rel, EntrySnap::Dir);
+                walk_snap(root, &p, map);
+            } else if ft.is_file() {
+                if let Ok(bytes) = fs::read(&p) {
+                    map.insert(rel, EntrySnap::File(bytes));
+                }
+            }
+        }
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, EntrySnap> {
+        let mut map = BTreeMap::new();
+        if root.exists() {
+            walk_snap(root, root, &mut map);
+        }
+        map
+    }
+
+    fn collect_tokens(trees: &[&BTreeMap<PathBuf, EntrySnap>]) -> BTreeSet<Vec<u8>> {
+        let mut out = BTreeSet::new();
+        for t in trees {
+            for v in t.values() {
+                match v {
+                    EntrySnap::File(b) => {
+                        out.insert(b.clone());
+                    }
+                    EntrySnap::Symlink(p) => {
+                        out.insert(p.as_os_str().as_encoded_bytes().to_vec());
+                    }
+                    EntrySnap::Dir => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_no_temp_leftovers(tree: &BTreeMap<PathBuf, EntrySnap>, round: usize, stage: &str) {
+        for rel in tree.keys() {
+            let name = rel.file_name().unwrap().to_string_lossy();
+            assert!(
+                !name.contains(".cosmic-tmp-") && !name.contains(".cosmic-bak-"),
+                "round {round} ({stage}): stray temp/backup entry {rel:?}"
+            );
+        }
+    }
+
+    let (dev_a, dev_b) = two_device_tempdirs("r2-fuzz6000");
+    let is_root = running_as_root();
+
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = tokio_rt.enter();
+    let compio_rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+
+    let mut rng = Rng(0x2026_1220_CAFE_BABEu64);
+    let names = ["a.txt", "b.txt", "c.txt", "README.md", "link"];
+    let folder_names = ["pack", "sub"];
+    const ROUNDS: usize = 6_000;
+
+    for round in 0..ROUNDS {
+        let cross_dev = rng.chance(1, 3);
+        let src_root = dev_a.path().join(format!("r{round}_s"));
+        let dst_root = if cross_dev {
+            dev_b.path().join(format!("r{round}_d"))
+        } else {
+            dev_a.path().join(format!("r{round}_d"))
+        };
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&dst_root).unwrap();
+
+        // Populate destination with pre-existing files, folders, and broken symlinks.
+        let mut token_seq = 0u32;
+        let mut next_token = |prefix: &str| {
+            token_seq += 1;
+            format!("{prefix}-r{round}-t{token_seq}")
+        };
+
+        let dst_count = rng.gen_range(4);
+        for _ in 0..dst_count {
+            if rng.chance(1, 3) {
+                let fn_ = folder_names[rng.gen_range(folder_names.len())];
+                let d = dst_root.join(fn_);
+                let _ = fs::create_dir_all(&d);
+                for _ in 0..rng.gen_range(3) {
+                    let n = names[rng.gen_range(names.len())];
+                    let p = d.join(n);
+                    if !fs_safe_exists(&p) {
+                        if n == "link" && rng.chance(1, 2) {
+                            let target = next_token("broken-dst");
+                            let _ = symlink(&target, &p);
+                        } else {
+                            let _ = fs::write(&p, next_token("dst").into_bytes());
+                        }
+                    }
+                }
+            } else {
+                let n = names[rng.gen_range(names.len())];
+                let p = dst_root.join(n);
+                if !fs_safe_exists(&p) {
+                    if n == "link" && rng.chance(1, 2) {
+                        let target = next_token("broken-dst-root");
+                        let _ = symlink(&target, &p);
+                    } else {
+                        let _ = fs::write(&p, next_token("dst").into_bytes());
+                    }
+                }
+            }
+        }
+
+        // Populate 1..=3 source batches (enabling duplicate basenames and twin folders).
+        let mut op_paths = Vec::new();
+        let mut ro_dirs_to_restore: Vec<PathBuf> = Vec::new();
+        let batch_cnt = 1 + rng.gen_range(3);
+        for b in 0..batch_cnt {
+            let holder = src_root.join(format!("b{b}"));
+            fs::create_dir_all(&holder).unwrap();
+            let make_dir = rng.chance(1, 2);
+            if make_dir {
+                let fn_ = folder_names[rng.gen_range(folder_names.len())];
+                let d = holder.join(fn_);
+                fs::create_dir_all(&d).unwrap();
+                let items = 1 + rng.gen_range(4);
+                for _ in 0..items {
+                    let n = names[rng.gen_range(names.len())];
+                    let p = d.join(n);
+                    if !fs_safe_exists(&p) {
+                        if n == "link" {
+                            let target = next_token("sym-src");
+                            let _ = symlink(&target, &p);
+                        } else {
+                            let _ = fs::write(&p, next_token("src").into_bytes());
+                        }
+                    }
+                }
+                // Optionally add a nested empty subfolder.
+                if rng.chance(1, 4) {
+                    let _ = fs::create_dir_all(d.join("empty"));
+                }
+                op_paths.push(d);
+            } else {
+                let n = names[rng.gen_range(names.len())];
+                let p = holder.join(n);
+                if n == "link" {
+                    let target = next_token("sym-file");
+                    let _ = symlink(&target, &p);
+                } else {
+                    let _ = fs::write(&p, next_token("src").into_bytes());
+                }
+                op_paths.push(p);
+            }
+        }
+
+        let is_move = rng.chance(2, 3);
+        let cross_device_copy = is_move && rng.chance(1, 3);
+        let inject_mid_cancel = rng.chance(1, 5);
+        let cancel_on_step = 1 + rng.gen_range(6);
+        let inject_cleanup_err = !is_root && is_move && !cross_device_copy && rng.chance(1, 20);
+
+        // Pre-choose a deterministic answer schedule for prompts in this round.
+        let mut answers = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let ans = match rng.gen_range(6) {
+                0 => ReplaceResult::Replace(false),
+                1 => ReplaceResult::Replace(true),
+                2 => ReplaceResult::KeepBoth,
+                3 => ReplaceResult::Skip(false),
+                4 => ReplaceResult::Skip(true),
+                _ => ReplaceResult::Cancel,
+            };
+            answers.push(ans);
+        }
+
+        let src_before = snapshot_tree(&src_root);
+        let dst_before = snapshot_tree(&dst_root);
+        let all_tokens_before = collect_tokens(&[&src_before, &dst_before]);
+        let dst_tokens_before = collect_tokens(&[&dst_before]);
+
+        // Run round 1, tracking exactly which tokens were explicitly authorized
+        // for replacement (pre-existing vs intra-batch).
+        let replaced_tokens: Arc<std::sync::Mutex<BTreeSet<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let allow_replace_preexisting = Arc::new(AtomicBool::new(false));
+        let allow_replace_intrabatch = Arc::new(AtomicBool::new(false));
+        let dialog_cancelled = Arc::new(AtomicBool::new(false));
+        let dialog_cancelled_flag = dialog_cancelled.clone();
+        let cleanup_seen = Arc::new(AtomicBool::new(false));
+        let cleanup_seen_flag = cleanup_seen.clone();
+        let mid_cancelled_before_cleanup = Arc::new(AtomicBool::new(false));
+        let mid_cancel_flag = mid_cancelled_before_cleanup.clone();
+        let locked_target = op_paths.first().cloned().unwrap();
+        let locked_parent = locked_target.parent().unwrap().to_path_buf();
+        let lock_applied = Arc::new(AtomicBool::new(false));
+        let lock_flag = lock_applied.clone();
+        let controller = Controller::default();
+
+        let record_replace = |to: &Path,
+                              apply_all: bool,
+                              dst_tokens: &BTreeSet<Vec<u8>>,
+                              rep_set: &Arc<std::sync::Mutex<BTreeSet<Vec<u8>>>>,
+                              allow_pre: &Arc<AtomicBool>,
+                              allow_intra: &Arc<AtomicBool>| {
+            let tok = if fs::symlink_metadata(to).is_ok_and(|m| m.file_type().is_symlink()) {
+                fs::read_link(to)
+                    .ok()
+                    .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
+            } else {
+                fs::read(to).ok()
+            };
+            let is_preexisting = tok.as_ref().is_some_and(|t| dst_tokens.contains(t));
+            if let Some(t) = tok {
+                rep_set.lock().unwrap().insert(t);
+            }
+            if apply_all {
+                if is_preexisting {
+                    allow_pre.store(true, Ordering::SeqCst);
+                } else {
+                    allow_intra.store(true, Ordering::SeqCst);
+                }
+            }
+        };
+
+        // Use Operation::perform for standard Move/Copy paths, or direct
+        // CopyContext when testing mid-op progress cancel / cleanup error.
+        let op_res = if inject_mid_cancel || inject_cleanup_err {
+            let ctrl_cb = controller.clone();
+            let ctrl_run = controller.clone();
+            let step_counter = Arc::new(AtomicUsize::new(0));
+            let step_cb = step_counter.clone();
+            let lock_dir_cb = locked_parent.clone();
+            let pairs: Vec<(PathBuf, PathBuf)> = op_paths
+                .iter()
+                .map(|p| (p.clone(), dst_root.join(p.file_name().unwrap())))
+                .collect();
+            let method = if is_move {
+                CopyMethod::Move { cross_device_copy }
+            } else {
+                CopyMethod::Copy
+            };
+            let ans_idx = AtomicUsize::new(0);
+            let rep_set_cb = replaced_tokens.clone();
+            let allow_pre_cb = allow_replace_preexisting.clone();
+            let allow_intra_cb = allow_replace_intrabatch.clone();
+            let dst_tok_cb = dst_tokens_before.clone();
+            compio_rt.block_on(async move {
+                let mut ctx = CopyContext::new(ctrl_run);
+                ctx = ctx
+                    .on_progress(move |op, _prog| {
+                        if op.is_cleanup {
+                            cleanup_seen_flag.store(true, Ordering::SeqCst);
+                            if inject_cleanup_err && !lock_flag.swap(true, Ordering::SeqCst) {
+                                let _ = fs::set_permissions(
+                                    &lock_dir_cb,
+                                    fs::Permissions::from_mode(0o555),
+                                );
+                            }
+                        } else if inject_mid_cancel {
+                            let s = step_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                            if s == cancel_on_step {
+                                mid_cancel_flag.store(true, Ordering::SeqCst);
+                                ctrl_cb.cancel();
+                            }
+                        }
+                    })
+                    .on_replace(move |op, _count| {
+                        let idx = ans_idx.fetch_add(1, Ordering::SeqCst);
+                        let a = answers[idx % answers.len()];
+                        if let ReplaceResult::Replace(all) = a {
+                            record_replace(
+                                &op.to,
+                                all,
+                                &dst_tok_cb,
+                                &rep_set_cb,
+                                &allow_pre_cb,
+                                &allow_intra_cb,
+                            );
+                        }
+                        if matches!(a, ReplaceResult::Cancel) {
+                            dialog_cancelled_flag.store(true, Ordering::SeqCst);
+                        }
+                        Box::pin(async move { a })
+                    });
+                ctx.recursive_copy_or_move(pairs, method).await.map(|_| ())
+            })
+        } else {
+            let op = if is_move {
+                Operation::Move {
+                    paths: op_paths.clone(),
+                    to: dst_root.clone(),
+                    cross_device_copy,
+                }
+            } else {
+                Operation::Copy {
+                    paths: op_paths.clone(),
+                    to: dst_root.clone(),
+                }
+            };
+            let mut ans_idx = 0usize;
+            let rep_set_cb = replaced_tokens.clone();
+            let allow_pre_cb = allow_replace_preexisting.clone();
+            let allow_intra_cb = allow_replace_intrabatch.clone();
+            let (res, _prompts) = run_operation(op, |_f, to, _c| {
+                let a = answers[ans_idx % answers.len()];
+                ans_idx += 1;
+                if let ReplaceResult::Replace(all) = a {
+                    record_replace(
+                        &to,
+                        all,
+                        &dst_tokens_before,
+                        &rep_set_cb,
+                        &allow_pre_cb,
+                        &allow_intra_cb,
+                    );
+                }
+                if matches!(a, ReplaceResult::Cancel) {
+                    dialog_cancelled_flag.store(true, Ordering::SeqCst);
+                }
+                a
+            });
+            res.map(|_| ())
+        };
+
+        if lock_applied.load(Ordering::SeqCst) {
+            ro_dirs_to_restore.push(locked_parent.clone());
+            let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755));
+        }
+
+        let src_after = snapshot_tree(&src_root);
+        let dst_after = snapshot_tree(&dst_root);
+        assert_no_temp_leftovers(&dst_after, round, "after-op");
+
+        // Invariant 2: cancelling (or failing) before the point of no return
+        // must leave the destination identical to before the operation.
+        let cancelled_before_cleanup = (dialog_cancelled.load(Ordering::SeqCst)
+            || mid_cancelled_before_cleanup.load(Ordering::SeqCst))
+            && !cleanup_seen.load(Ordering::SeqCst);
+        let stopped_before_cleanup =
+            cancelled_before_cleanup || (op_res.is_err() && !cleanup_seen.load(Ordering::SeqCst));
+        if stopped_before_cleanup {
+            assert_eq!(
+                dst_after, dst_before,
+                "round {round}: destination changed after pre-cleanup stop (is_move={is_move}, cross_dev={cross_dev}, res={op_res:?})"
+            );
+        }
+
+        // Invariant 1: no unique content may vanish unless a Replace was
+        // explicitly given for that exact target (or for its category via
+        // Apply-to-all, and never when rolled back before cleanup).
+        let tokens_after = collect_tokens(&[&src_after, &dst_after]);
+        let explicitly_replaced = replaced_tokens.lock().unwrap();
+        let allow_pre = allow_replace_preexisting.load(Ordering::SeqCst);
+        let allow_intra = allow_replace_intrabatch.load(Ordering::SeqCst);
+        for tok in &all_tokens_before {
+            if tokens_after.contains(tok) {
+                continue;
+            }
+            let authorized = !stopped_before_cleanup
+                && (explicitly_replaced.contains(tok)
+                    || (allow_pre && dst_tokens_before.contains(tok))
+                    || (allow_intra && !dst_tokens_before.contains(tok)));
+            assert!(
+                authorized,
+                "round {round}: unauthorized content loss! token={:?} (is_move={is_move}, cross_dev={cross_dev}, allow_pre={allow_pre}, allow_intra={allow_intra}, res={op_res:?})",
+                String::from_utf8_lossy(tok)
+            );
+        }
+
+        // Invariant 3: retrying a stopped non-cross_device_copy Move with
+        // Replace(true) must completely empty the remaining source paths
+        // (unless a legitimate file-vs-dir collision exists).
+        if is_move && !cross_device_copy && (cancelled_before_cleanup || op_res.is_err()) {
+            let remaining_paths: Vec<PathBuf> = op_paths
+                .iter()
+                .filter(|p| fs_safe_exists(p))
+                .cloned()
+                .collect();
+            if !remaining_paths.is_empty() {
+                let (retry_res, _) = run_operation(
+                    Operation::Move {
+                        paths: remaining_paths.clone(),
+                        to: dst_root.clone(),
+                        cross_device_copy: false,
+                    },
+                    |_f, _t, _c| ReplaceResult::Replace(true),
+                );
+                let dst_after_retry = snapshot_tree(&dst_root);
+                assert_no_temp_leftovers(&dst_after_retry, round, "after-retry");
+                if retry_res.is_ok() {
+                    let still_in_src: Vec<PathBuf> = remaining_paths
+                        .into_iter()
+                        .filter(|p| fs_safe_exists(p))
+                        .collect();
+                    assert!(
+                        still_in_src.is_empty(),
+                        "round {round}: retrying Move with Replace(true) returned Ok but left {still_in_src:?} in source"
+                    );
+                }
+            }
+        }
+
+        for d in ro_dirs_to_restore {
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o755));
+        }
+        let _ = fs::remove_dir_all(&src_root);
+        let _ = fs::remove_dir_all(&dst_root);
+    }
+}
+
+fn fs_safe_exists(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+fn running_as_root() -> bool {
+    fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }

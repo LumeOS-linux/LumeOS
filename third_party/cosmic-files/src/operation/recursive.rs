@@ -56,6 +56,28 @@ pub(crate) fn unique_staging_path(dest: &Path) -> PathBuf {
     }
 }
 
+/// Adjacent visible backup path for an existing destination entry being
+/// replaced: keeps the original filename up front (no added leading dot) so if
+/// the process is killed mid-operation the replaced file remains recognizable
+/// in the same folder.
+pub(crate) fn unique_backup_path(dest: &Path) -> PathBuf {
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    let pid = std::process::id();
+    let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let suffix = format!(".cosmic-bak-{pid}-{seq}");
+    let raw_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let max_prefix = 240usize.saturating_sub(suffix.len());
+    let prefix = truncate_utf8_bytes(raw_name, max_prefix);
+    if prefix.is_empty() {
+        dir.join(format!("file{suffix}"))
+    } else {
+        dir.join(format!("{prefix}{suffix}"))
+    }
+}
+
 fn record_preserved_ancestors(
     entry: &Path,
     stop_root: &Path,
@@ -69,14 +91,238 @@ fn record_preserved_ancestors(
     }
 }
 
-fn rollback_move_links(links: &[(PathBuf, PathBuf)], created_dirs: &[PathBuf]) {
-    for (from, to) in links.iter().rev() {
-        if fs_safe::is_safe_duplicate_hard_link(from, to) {
-            let _ = fs::remove_file(to);
+enum RollbackEntry {
+    /// A newly created destination entry (same-device move hard link, copy, or symlink).
+    CreatedNew {
+        to: PathBuf,
+        new_id: Option<fs_safe::EntryId>,
+        move_source: Option<PathBuf>,
+    },
+    /// A destination entry replaced after saving the old entry into `backup`.
+    Replaced {
+        to: PathBuf,
+        backup: PathBuf,
+        new_id: Option<fs_safe::EntryId>,
+        backup_id: Option<fs_safe::EntryId>,
+        move_source: Option<PathBuf>,
+    },
+    /// An entry moved directly by rename (quick-rename or no-hardlink fallback).
+    MovedDirect {
+        from: PathBuf,
+        to: PathBuf,
+        backup: Option<(PathBuf, Option<fs_safe::EntryId>)>,
+        new_id: Option<fs_safe::EntryId>,
+    },
+}
+
+struct ReplaceBackup {
+    path: PathBuf,
+    id: Option<fs_safe::EntryId>,
+}
+
+/// Atomically publishes `staged` at `to`. When `replace_existing` is true, any
+/// pre-existing entry at `to` is first moved to an adjacent recognizable backup
+/// path (`<name>.cosmic-bak-<pid>-<seq>`) via `rename_noreplace` and only
+/// deleted once the entire operation passes the point of no return.
+fn publish_staged_with_backup(
+    staged: &Path,
+    to: &Path,
+    replace_existing: bool,
+    move_source: Option<PathBuf>,
+) -> std::io::Result<(RollbackEntry, Option<ReplaceBackup>)> {
+    if !replace_existing {
+        fs_safe::rename_noreplace(staged, to)?;
+        let new_id = fs_safe::entry_id(to);
+        return Ok((
+            RollbackEntry::CreatedNew {
+                to: to.to_path_buf(),
+                new_id,
+                move_source,
+            },
+            None,
+        ));
+    }
+
+    let backup = unique_backup_path(to);
+    let backup_info = match fs_safe::rename_noreplace(to, &backup) {
+        Ok(()) => Some((backup.clone(), fs_safe::entry_id(&backup))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+
+    if let Err(err) = fs_safe::rename_noreplace(staged, to) {
+        if let Some((ref bak, bak_id)) = backup_info {
+            let _ = match bak_id {
+                Some(id) => fs_safe::rename_noreplace_if_entry_id(bak, to, id).map(|_| ()),
+                None => fs_safe::rename_noreplace(bak, to),
+            };
+        }
+        return Err(err);
+    }
+
+    let new_id = fs_safe::entry_id(to);
+    match backup_info {
+        Some((bak, backup_id)) => Ok((
+            RollbackEntry::Replaced {
+                to: to.to_path_buf(),
+                backup: bak.clone(),
+                new_id,
+                backup_id,
+                move_source,
+            },
+            Some(ReplaceBackup {
+                path: bak,
+                id: backup_id,
+            }),
+        )),
+        None => Ok((
+            RollbackEntry::CreatedNew {
+                to: to.to_path_buf(),
+                new_id,
+                move_source,
+            },
+            None,
+        )),
+    }
+}
+
+/// Moves `from` directly to `to` (for filesystems without hard links), saving
+/// any replaced destination into an adjacent visible backup first.
+fn rename_direct_with_backup(
+    from: &Path,
+    to: &Path,
+    replace_existing: bool,
+) -> std::io::Result<(RollbackEntry, Option<ReplaceBackup>)> {
+    if !replace_existing {
+        fs_safe::rename_noreplace(from, to)?;
+        let new_id = fs_safe::entry_id(to);
+        return Ok((
+            RollbackEntry::MovedDirect {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                backup: None,
+                new_id,
+            },
+            None,
+        ));
+    }
+
+    let backup = unique_backup_path(to);
+    let backup_info = match fs_safe::rename_noreplace(to, &backup) {
+        Ok(()) => Some((backup.clone(), fs_safe::entry_id(&backup))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+
+    if let Err(err) = fs_safe::rename_noreplace(from, to) {
+        if let Some((ref bak, bak_id)) = backup_info {
+            let _ = match bak_id {
+                Some(id) => fs_safe::rename_noreplace_if_entry_id(bak, to, id).map(|_| ()),
+                None => fs_safe::rename_noreplace(bak, to),
+            };
+        }
+        return Err(err);
+    }
+
+    let new_id = fs_safe::entry_id(to);
+    let backup_record = backup_info.as_ref().map(|(bak, bid)| ReplaceBackup {
+        path: bak.clone(),
+        id: *bid,
+    });
+    Ok((
+        RollbackEntry::MovedDirect {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            backup: backup_info,
+            new_id,
+        },
+        backup_record,
+    ))
+}
+
+/// Rolls back all changes recorded before the point of no return in reverse
+/// order: removes newly created destination entries (verified by entry id /
+/// same-mount duplicate hard link via parent dirfd), restores replaced backups
+/// without overwriting anything, returns direct renames to source, and prunes
+/// newly created empty directories.
+fn rollback_journal(entries: &mut Vec<RollbackEntry>, created_dirs: &mut Vec<PathBuf>) {
+    for entry in entries.drain(..).rev() {
+        match entry {
+            RollbackEntry::CreatedNew {
+                to,
+                new_id,
+                move_source,
+            } => {
+                if let Some(src) = move_source {
+                    let _ = fs_safe::unlink_duplicate_hard_link(&src, &to, new_id);
+                } else if let Some(id) = new_id {
+                    let _ = fs_safe::unlink_if_entry_id(&to, id);
+                }
+            }
+            RollbackEntry::Replaced {
+                to,
+                backup,
+                new_id,
+                backup_id,
+                move_source,
+            } => {
+                let to_cleared = if !fs_safe::path_exists_no_follow(&to) {
+                    true
+                } else if let Some(src) = move_source {
+                    fs_safe::unlink_duplicate_hard_link(&src, &to, new_id)
+                } else if let Some(id) = new_id {
+                    fs_safe::unlink_if_entry_id(&to, id)
+                } else {
+                    false
+                };
+                if to_cleared {
+                    let _ = match backup_id {
+                        Some(bid) => fs_safe::rename_noreplace_if_entry_id(&backup, &to, bid)
+                            .map(|_| ()),
+                        None => fs_safe::rename_noreplace(&backup, &to),
+                    };
+                }
+            }
+            RollbackEntry::MovedDirect {
+                from,
+                to,
+                backup,
+                new_id,
+            } => {
+                let moved_back = match new_id {
+                    Some(id) => fs_safe::rename_noreplace_if_entry_id(&to, &from, id)
+                        .unwrap_or(false),
+                    None => fs_safe::rename_noreplace(&to, &from).is_ok(),
+                };
+                if (moved_back || !fs_safe::path_exists_no_follow(&to))
+                    && let Some((bak, bak_id)) = backup
+                {
+                    let _ = match bak_id {
+                        Some(bid) => fs_safe::rename_noreplace_if_entry_id(&bak, &to, bid)
+                            .map(|_| ()),
+                        None => fs_safe::rename_noreplace(&bak, &to),
+                    };
+                }
+            }
         }
     }
-    for dir in created_dirs.iter().rev() {
+    for dir in created_dirs.drain(..).rev() {
         let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Removes saved Replace backups once the operation has committed past the
+/// point of no return (verified by entry id so an unrelated file is never removed).
+fn delete_replace_backups(backups: &mut Vec<ReplaceBackup>) {
+    for ReplaceBackup { path, id } in backups.drain(..) {
+        match id {
+            Some(entry_id) => {
+                let _ = fs_safe::unlink_if_entry_id(&path, entry_id);
+            }
+            None => {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
 }
 
@@ -117,7 +363,8 @@ pub enum OpFlow {
 struct OpResult {
     flow: OpFlow,
     sync_file: Option<compio::fs::File>,
-    created_move_link: bool,
+    rollback: Option<RollbackEntry>,
+    backup: Option<ReplaceBackup>,
     created_dir: bool,
 }
 
@@ -126,16 +373,22 @@ impl OpResult {
         Self {
             flow: OpFlow::Continue,
             sync_file: file,
-            created_move_link: false,
+            rollback: None,
+            backup: None,
             created_dir: false,
         }
     }
 
-    const fn continue_move_link() -> Self {
+    const fn continue_journaled(
+        file: Option<compio::fs::File>,
+        rollback: RollbackEntry,
+        backup: Option<ReplaceBackup>,
+    ) -> Self {
         Self {
             flow: OpFlow::Continue,
-            sync_file: None,
-            created_move_link: true,
+            sync_file: file,
+            rollback: Some(rollback),
+            backup,
             created_dir: false,
         }
     }
@@ -144,7 +397,8 @@ impl OpResult {
         Self {
             flow: OpFlow::Continue,
             sync_file: None,
-            created_move_link: false,
+            rollback: None,
+            backup: None,
             created_dir: created,
         }
     }
@@ -153,7 +407,8 @@ impl OpResult {
         Self {
             flow: OpFlow::Skip,
             sync_file: None,
-            created_move_link: false,
+            rollback: None,
+            backup: None,
             created_dir: false,
         }
     }
@@ -162,7 +417,8 @@ impl OpResult {
         Self {
             flow: OpFlow::Cancelled,
             sync_file: None,
-            created_move_link: false,
+            rollback: None,
+            backup: None,
             created_dir: false,
         }
     }
@@ -174,9 +430,16 @@ pub struct Context {
     on_progress: Box<dyn OnProgress>,
     on_replace: Pin<Box<dyn OnReplace>>,
     pub(crate) op_sel: OperationSelection,
+    /// Cached "Apply to all" response for pre-existing destination conflicts.
     replace_result_opt: Option<ReplaceResult>,
+    /// Separate cached "Apply to all" response for conflicts against targets
+    /// created by this very same operation (intra-batch duplicates / twin dirs).
+    intra_batch_replace_opt: Option<ReplaceResult>,
     remaining_conflicts: usize,
     created_dests: HashSet<PathBuf>,
+    /// Pre-seeded rollback entries (e.g. quick renames completed in `copy_or_move`
+    /// before falling back to recursive operations).
+    initial_rollback: Vec<RollbackEntry>,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -201,16 +464,39 @@ impl Context {
             on_replace: Box::pin(|_op, _count| Box::pin(async { ReplaceResult::Cancel })),
             op_sel: OperationSelection::default(),
             replace_result_opt: None,
+            intra_batch_replace_opt: None,
             remaining_conflicts: 0,
             created_dests: HashSet::new(),
+            initial_rollback: Vec::new(),
         }
     }
 
-    /// Marks `path` as written by this operation so an earlier "Apply to all"
-    /// conflict response will still prompt again if another item in the same
-    /// batch collides with it.
+    /// Marks `path` (file or newly created/moved folder) as written by this
+    /// operation so an earlier pre-existing "Apply to all" Replace answer will
+    /// prompt again before overwriting anything inside this batch.
     pub fn record_created_dest(&mut self, path: &Path) {
         self.created_dests.insert(fs_safe::normalize_path(path));
+    }
+
+    /// Records a quick-renamed top-level entry so cancelling or failing before
+    /// the point of no return rolls it back to `from`.
+    pub(crate) fn record_quick_move(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        new_id: Option<fs_safe::EntryId>,
+    ) {
+        self.initial_rollback.push(RollbackEntry::MovedDirect {
+            from,
+            to,
+            backup: None,
+            new_id,
+        });
+    }
+
+    fn is_target_created_by_op(&self, path: &Path) -> bool {
+        let norm = fs_safe::normalize_path(path);
+        norm.ancestors().any(|anc| self.created_dests.contains(anc))
     }
 
     pub async fn recursive_copy_or_move(
@@ -224,15 +510,17 @@ impl Context {
         let mut dirty_dirs = HashSet::new();
         let mut preserved_source_dirs = HashSet::new();
         let mut top_level_froms = HashSet::new();
-        let is_move_batch = matches!(method, Method::Move { .. });
+        let mut rollback_log = std::mem::take(&mut self.initial_rollback);
+        let mut replace_backups: Vec<ReplaceBackup> = Vec::new();
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
         for (from_parent, to_parent) in from_to_pairs {
-            self.controller
-                .check()
-                .await
-                .map_err(|s| OperationError::from_state(s, &self.controller))?;
+            if let Err(s) = self.controller.check().await {
+                rollback_journal(&mut rollback_log, &mut created_dirs);
+                return Err(OperationError::from_state(s, &self.controller));
+            }
 
-            if from_parent == to_parent || fs_safe::same_inode(&from_parent, &to_parent) {
-                // Skip matching source and destination (including across symlinks)
+            if from_parent == to_parent || fs_safe::is_same_entry_alias(&from_parent, &to_parent) {
+                // Skip matching source and destination (including symlinked dirs and bind mounts)
                 continue;
             }
 
@@ -244,6 +532,7 @@ impl Context {
                     Method::Copy => "copy",
                     Method::Move { .. } => "move",
                 };
+                rollback_journal(&mut rollback_log, &mut created_dirs);
                 return Err(OperationError::from_err(
                     format!(
                         "Cannot {verb} folder {} into itself ({})",
@@ -269,43 +558,51 @@ impl Context {
             };
 
             for entry in WalkDir::new(&from_parent).follow_root_links(false) {
-                self.controller
-                    .check()
-                    .await
-                    .map_err(|s| OperationError::from_state(s, &self.controller))?;
+                if let Err(s) = self.controller.check().await {
+                    rollback_journal(&mut rollback_log, &mut created_dirs);
+                    return Err(OperationError::from_state(s, &self.controller));
+                }
 
-                let entry = entry.map_err(|err| {
-                    OperationError::from_err(
-                        format!(
-                            "failed to walk directory {}: {}",
-                            from_parent.display(),
-                            err
-                        ),
-                        &self.controller,
-                    )
-                })?;
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        rollback_journal(&mut rollback_log, &mut created_dirs);
+                        return Err(OperationError::from_err(
+                            format!(
+                                "failed to walk directory {}: {}",
+                                from_parent.display(),
+                                err
+                            ),
+                            &self.controller,
+                        ));
+                    }
+                };
                 let file_type = entry.file_type();
                 let from = entry.into_path();
                 let to = if from == from_parent {
                     // When copying a file, from matches from_parent, and to_parent must be used
                     to_parent.clone()
                 } else {
-                    let relative = from.strip_prefix(&from_parent).map_err(|err| {
-                        OperationError::from_err(
-                            format!(
-                                "failed to remove prefix {} from {}: {}",
-                                from_parent.display(),
-                                from.display(),
-                                err
-                            ),
-                            &self.controller,
-                        )
-                    })?;
+                    let relative = match from.strip_prefix(&from_parent) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            rollback_journal(&mut rollback_log, &mut created_dirs);
+                            return Err(OperationError::from_err(
+                                format!(
+                                    "failed to remove prefix {} from {}: {}",
+                                    from_parent.display(),
+                                    from.display(),
+                                    err
+                                ),
+                                &self.controller,
+                            ));
+                        }
+                    };
                     //TODO: ensure to is inside of to_parent?
                     to_parent.join(relative)
                 };
 
-                if from == to || fs_safe::same_inode(&from, &to) {
+                if from == to || fs_safe::is_same_entry_alias(&from, &to) {
                     record_preserved_ancestors(&from, &from_parent, &mut preserved_source_dirs);
                     continue;
                 }
@@ -333,14 +630,19 @@ impl Context {
                         Method::Move { cross_device_copy } => OpKind::Move { cross_device_copy },
                     }
                 } else if file_type.is_symlink() {
-                    let target = fs::read_link(&from).map_err(|err| {
-                        OperationError::from_err(
-                            format!("failed to read link {}: {}", from_parent.display(), err),
-                            &self.controller,
-                        )
-                    })?;
+                    let target = match fs::read_link(&from) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            rollback_journal(&mut rollback_log, &mut created_dirs);
+                            return Err(OperationError::from_err(
+                                format!("failed to read link {}: {}", from_parent.display(), err),
+                                &self.controller,
+                            ));
+                        }
+                    };
                     OpKind::Symlink { target }
                 } else {
+                    rollback_journal(&mut rollback_log, &mut created_dirs);
                     //TODO: present dialog and allow continue
                     return Err(OperationError::from_err(
                         format!("{} is not a known file type", from.display()),
@@ -389,17 +691,21 @@ impl Context {
             })
             .count();
 
-        let mut created_move_links: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut created_dirs: Vec<PathBuf> = Vec::new();
         let mut cleanup_started = false;
+        let mut cleanup_failed: usize = 0;
+        let mut first_cleanup_err: Option<String> = None;
 
         let total_ops = ops.len();
         for (current_ops, mut op) in ops.into_iter().enumerate() {
-            if let Err(s) = self.controller.check().await {
-                if !cleanup_started {
-                    rollback_move_links(&created_move_links, &created_dirs);
+            // Once cleanup begins (past the point of no return), every file is
+            // already safely synced at the destination; ignore cancellation so
+            // source links are cleanly removed instead of stranded behind.
+            if !cleanup_started {
+                if let Err(s) = self.controller.check().await {
+                    dirty_fds.clear();
+                    rollback_journal(&mut rollback_log, &mut created_dirs);
+                    return Err(OperationError::from_state(s, &self.controller));
                 }
-                return Err(OperationError::from_state(s, &self.controller));
             }
 
             let progress = Progress {
@@ -409,29 +715,52 @@ impl Context {
                 total_bytes: None,
             };
             (self.on_progress)(&op, &progress);
-            if op.is_cleanup && !(dirty_fds.is_empty() && dirty_dirs.is_empty()) {
-                if let Err(err) = self.sync(&mut dirty_fds, &mut dirty_dirs).await {
-                    if !cleanup_started {
-                        rollback_move_links(&created_move_links, &created_dirs);
+
+            if op.is_cleanup && !cleanup_started {
+                if !(dirty_fds.is_empty() && dirty_dirs.is_empty()) {
+                    if let Err(err) = self.sync(&mut dirty_fds, &mut dirty_dirs).await {
+                        dirty_fds.clear();
+                        rollback_journal(&mut rollback_log, &mut created_dirs);
+                        return Err(err);
                     }
-                    return Err(err);
                 }
-            }
-            if op.is_cleanup {
+                // Commit point (point of no return): all destination entries
+                // are in place and synced. Remove saved Replace backups and
+                // enter uninterrupted source cleanup.
+                delete_replace_backups(&mut replace_backups);
+                rollback_log.clear();
+                created_dirs.clear();
                 cleanup_started = true;
             }
+
             if op.is_cleanup
                 && matches!(op.kind, OpKind::Rmdir)
                 && preserved_source_dirs.contains(&op.from)
             {
                 continue;
             }
+
             let result = match op.run(self, progress).await {
                 Ok(res) => res,
                 Err(err) => {
-                    if !cleanup_started {
-                        rollback_move_links(&created_move_links, &created_dirs);
+                    if cleanup_started {
+                        // Continue cleaning the remaining source items and
+                        // report the failure count at the end.
+                        cleanup_failed += 1;
+                        first_cleanup_err.get_or_insert_with(|| {
+                            format!("failed to {:?} {}: {err}", op.kind, op.from.display())
+                        });
+                        if matches!(op.kind, OpKind::Remove) {
+                            for anc in op.from.ancestors().skip(1) {
+                                if !preserved_source_dirs.insert(anc.to_path_buf()) {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
                     }
+                    dirty_fds.clear();
+                    rollback_journal(&mut rollback_log, &mut created_dirs);
                     return Err(OperationError::from_err(
                         format!(
                             "failed to {:?} {} to {}: {}",
@@ -447,7 +776,8 @@ impl Context {
             let OpResult {
                 flow,
                 sync_file,
-                created_move_link,
+                rollback,
+                backup,
                 created_dir,
             } = result;
 
@@ -469,7 +799,8 @@ impl Context {
                 if dirty_fds.len() >= SYNC_BATCH {
                     if let Err(err) = self.flush(std::mem::take(&mut dirty_fds)).await {
                         if !cleanup_started {
-                            rollback_move_links(&created_move_links, &created_dirs);
+                            dirty_fds.clear();
+                            rollback_journal(&mut rollback_log, &mut created_dirs);
                         }
                         return Err(err);
                     }
@@ -479,11 +810,17 @@ impl Context {
             match flow {
                 OpFlow::Continue => {
                     if !op.is_cleanup {
-                        if created_move_link {
-                            created_move_links.push((op.from.clone(), op.to.clone()));
+                        if let Some(entry) = rollback {
+                            rollback_log.push(entry);
                         }
-                        if is_move_batch && created_dir {
+                        if let Some(bak) = backup {
+                            replace_backups.push(bak);
+                        }
+                        if created_dir {
                             created_dirs.push(op.to.clone());
+                            // Newly created directories belong to this batch so
+                            // twin folders in the same batch re-prompt on conflict.
+                            self.record_created_dest(&op.to);
                         }
                         if matches!(
                             op.kind,
@@ -499,14 +836,41 @@ impl Context {
                 OpFlow::Skip => {}
                 OpFlow::Cancelled => {
                     if !cleanup_started {
-                        rollback_move_links(&created_move_links, &created_dirs);
+                        dirty_fds.clear();
+                        rollback_journal(&mut rollback_log, &mut created_dirs);
+                        self.op_sel.selected.clear();
+                        self.op_sel.ignored.clear();
                     }
                     return Ok(OpFlow::Cancelled);
                 }
             }
         }
 
-        self.sync(&mut dirty_fds, &mut dirty_dirs).await?;
+        if !cleanup_started {
+            if let Err(s) = self.controller.check().await {
+                dirty_fds.clear();
+                rollback_journal(&mut rollback_log, &mut created_dirs);
+                return Err(OperationError::from_state(s, &self.controller));
+            }
+            if let Err(err) = self.sync(&mut dirty_fds, &mut dirty_dirs).await {
+                dirty_fds.clear();
+                rollback_journal(&mut rollback_log, &mut created_dirs);
+                return Err(err);
+            }
+            // Commit point for operations without source cleanup (Copy,
+            // cross-device Move in copy mode, etc.).
+            delete_replace_backups(&mut replace_backups);
+            rollback_log.clear();
+            created_dirs.clear();
+        } else if cleanup_failed > 0 {
+            return Err(OperationError::from_err(
+                format!(
+                    "Moved files to destination, but failed to remove {cleanup_failed} source item(s): {}",
+                    first_cleanup_err.unwrap_or_default()
+                ),
+                &self.controller,
+            ));
+        }
 
         Ok(OpFlow::Continue)
     }
@@ -562,26 +926,39 @@ impl Context {
         &mut self,
         op: &Op,
     ) -> Result<ControlFlow<OpResult, ReplaceTarget>, Box<dyn Error>> {
-        // Never silently reuse an earlier "Apply to all" answer when the
-        // target was created by this very same operation (intra-batch duplicate
-        // basename), so the user is explicitly prompted before overwriting a
-        // file from the same batch.
-        let target_created_by_op = self
-            .created_dests
-            .contains(&fs_safe::normalize_path(&op.to));
-        let replace_result = match self.replace_result_opt {
-            Some(result) if !target_created_by_op => result,
-            _ => (self.on_replace)(op, self.remaining_conflicts).await,
+        // Check both `op.to` and every ancestor directory against `created_dests`
+        // so twin folders moved/copied in the same batch cannot silently
+        // overwrite one another via an earlier pre-existing "Apply to all".
+        // `Skip(apply_to_all = true)` never loses data so it applies everywhere;
+        // `Replace(apply_to_all = true)` on intra-batch targets is prompted once
+        // and cached separately from pre-existing targets.
+        let target_created_by_op = self.is_target_created_by_op(&op.to);
+        let cached = if target_created_by_op {
+            match (self.intra_batch_replace_opt, self.replace_result_opt) {
+                (Some(res), _) => Some(res),
+                (None, Some(res @ ReplaceResult::Skip(true))) => Some(res),
+                _ => None,
+            }
+        } else {
+            self.replace_result_opt
+        };
+        let replace_result = match cached {
+            Some(result) => result,
+            None => (self.on_replace)(op, self.remaining_conflicts).await,
         };
 
         match replace_result {
             ReplaceResult::Replace(apply_to_all) => {
                 if apply_to_all {
-                    self.replace_result_opt = Some(replace_result);
+                    if target_created_by_op {
+                        self.intra_batch_replace_opt = Some(replace_result);
+                    } else {
+                        self.replace_result_opt = Some(replace_result);
+                    }
                 }
-                // Do not delete `op.to` up front: copy/link into a sibling staging
-                // path and atomically rename over `op.to` only once the transfer
-                // succeeds, preserving the original destination on failure/cancel.
+                // Do not delete `op.to` up front: move the old target to an
+                // adjacent visible backup and publish the new staged entry
+                // atomically, restoring the old entry on cancel/failure.
                 Ok(ControlFlow::Continue(ReplaceTarget {
                     path: op.to.clone(),
                     replace_existing: true,
@@ -597,6 +974,7 @@ impl Context {
             ReplaceResult::Skip(apply_to_all) => {
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
+                    self.intra_batch_replace_opt = Some(replace_result);
                 }
                 op.skipped.normal.set(true);
                 Ok(ControlFlow::Break(OpResult::skip()))
@@ -683,7 +1061,7 @@ impl Op {
         match self.kind {
             OpKind::Copy => return self.run_inner_copy(ctx, progress, None).await,
             OpKind::Move { cross_device_copy } => {
-                if self.from == self.to || fs_safe::same_inode(&self.from, &self.to) {
+                if self.from == self.to || fs_safe::is_same_entry_alias(&self.from, &self.to) {
                     self.skipped.cleanup.set(true);
                     return Ok(OpResult::skip());
                 }
@@ -697,8 +1075,17 @@ impl Op {
                         ControlFlow::Break(flow) => return Ok(flow),
                     }
                 }
+                // When source and destination are already distinct hard links
+                // to the same inode on the same mount (e.g. retrying a move
+                // after a cleanup failure) and the user accepted Replace, the
+                // destination already holds the exact file; leave `self.to`
+                // untouched and let the cleanup phase unlink `self.from`.
+                if replace_existing && fs_safe::is_safe_duplicate_hard_link(&self.from, &self.to) {
+                    return Ok(OpResult::continue_with(None));
+                }
                 // Link to a sibling staging path when replacing an existing file so
-                // `self.to` is never deleted before the replacement succeeds.
+                // `self.to` is moved to a recognizable backup rather than destroyed
+                // before the point of no return.
                 let link_target = if replace_existing {
                     unique_staging_path(&self.to)
                 } else {
@@ -707,17 +1094,34 @@ impl Op {
                 match compio::fs::hard_link(&self.from, &link_target).await {
                     Ok(()) => {
                         if replace_existing {
-                            if let Err(err) = compio::fs::rename(&link_target, &self.to).await {
-                                _ = compio::fs::remove_file(&link_target).await;
-                                return Err(err.into());
-                            }
-                            // If `from` and `to` were already hard links to the same inode,
-                            // POSIX rename is a no-op and leaves the staging link behind.
-                            if fs_safe::path_exists_no_follow(&link_target) {
-                                _ = compio::fs::remove_file(&link_target).await;
+                            let staged = link_target.clone();
+                            let dst = self.to.clone();
+                            let src = self.from.clone();
+                            let pub_res = compio::runtime::spawn_blocking(move || {
+                                publish_staged_with_backup(&staged, &dst, true, Some(src))
+                            })
+                            .await
+                            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+                            match pub_res {
+                                Ok((entry, bak)) => {
+                                    return Ok(OpResult::continue_journaled(None, entry, bak));
+                                }
+                                Err(err) => {
+                                    _ = compio::fs::remove_file(&link_target).await;
+                                    return Err(err.into());
+                                }
                             }
                         }
-                        return Ok(OpResult::continue_move_link());
+                        let new_id = fs_safe::entry_id(&self.to);
+                        return Ok(OpResult::continue_journaled(
+                            None,
+                            RollbackEntry::CreatedNew {
+                                to: self.to.clone(),
+                                new_id,
+                                move_source: Some(self.from.clone()),
+                            },
+                            None,
+                        ));
                     }
                     Err(err) => {
                         // https://docs.rs/windows-sys/latest/windows_sys/Win32/Foundation/constant.ERROR_NOT_SAME_DEVICE.html
@@ -747,21 +1151,17 @@ impl Op {
                             Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EMLINK)
                         ) {
                             if fs_safe::same_device(&self.from, &self.to) == Some(true) {
-                                let rename_res = if replace_existing {
-                                    compio::fs::rename(&self.from, &self.to).await
-                                } else {
-                                    let from_c = self.from.clone();
-                                    let to_c = self.to.clone();
-                                    compio::runtime::spawn_blocking(move || {
-                                        fs_safe::rename_noreplace(&from_c, &to_c)
-                                    })
-                                    .await
-                                    .map_err(|e| std::io::Error::other(format!("{e:?}")))?
-                                };
+                                let from_c = self.from.clone();
+                                let to_c = self.to.clone();
+                                let rename_res = compio::runtime::spawn_blocking(move || {
+                                    rename_direct_with_backup(&from_c, &to_c, replace_existing)
+                                })
+                                .await
+                                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
                                 match rename_res {
-                                    Ok(()) => {
+                                    Ok((entry, bak)) => {
                                         self.skipped.cleanup.set(true);
-                                        return Ok(OpResult::continue_with(None));
+                                        return Ok(OpResult::continue_journaled(None, entry, bak));
                                     }
                                     Err(rerr) if rerr.raw_os_error() == Some(EXDEV) => {
                                         if cross_device_copy {
@@ -792,13 +1192,30 @@ impl Op {
                 return Ok(OpResult::continue_dir(!existed));
             }
             OpKind::Remove => {
-                compio::fs::remove_file(&self.from).await?;
+                if fs_safe::same_inode(&self.from, &self.to) {
+                    let keep = self.to.clone();
+                    let rem = self.from.clone();
+                    let removed = compio::runtime::spawn_blocking(move || {
+                        fs_safe::unlink_duplicate_hard_link(&keep, &rem, None)
+                    })
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+                    if !removed && fs_safe::path_exists_no_follow(&self.from) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("failed to remove duplicate source link {}", self.from.display()),
+                        )
+                        .into());
+                    }
+                } else {
+                    compio::fs::remove_file(&self.from).await?;
+                }
             }
             OpKind::Rmdir => {
                 compio::fs::remove_dir(&self.from).await?;
             }
             OpKind::Symlink { ref target } => {
-                if self.from == self.to || fs_safe::same_inode(&self.from, &self.to) {
+                if self.from == self.to || fs_safe::is_same_entry_alias(&self.from, &self.to) {
                     self.skipped.cleanup.set(true);
                     return Ok(OpResult::skip());
                 }
@@ -812,11 +1229,7 @@ impl Op {
                         ControlFlow::Break(flow) => return Ok(flow),
                     }
                 }
-                let link_path = if replace_existing {
-                    unique_staging_path(&self.to)
-                } else {
-                    self.to.clone()
-                };
+                let link_path = unique_staging_path(&self.to);
                 #[cfg(unix)]
                 {
                     std::os::unix::fs::symlink(target, &link_path)?;
@@ -829,11 +1242,21 @@ impl Op {
                         std::os::windows::fs::symlink_file(target, &link_path)?;
                     }
                 }
-                if replace_existing
-                    && let Err(err) = compio::fs::rename(&link_path, &self.to).await
-                {
-                    _ = compio::fs::remove_file(&link_path).await;
-                    return Err(err.into());
+                let staged = link_path.clone();
+                let dst = self.to.clone();
+                let pub_res = compio::runtime::spawn_blocking(move || {
+                    publish_staged_with_backup(&staged, &dst, replace_existing, None)
+                })
+                .await
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+                match pub_res {
+                    Ok((entry, bak)) => {
+                        return Ok(OpResult::continue_journaled(None, entry, bak));
+                    }
+                    Err(err) => {
+                        _ = compio::fs::remove_file(&link_path).await;
+                        return Err(err.into());
+                    }
                 }
             }
         }
@@ -859,7 +1282,7 @@ impl Op {
         mut progress: Progress,
         resolved_replace: Option<bool>,
     ) -> Result<OpResult, Box<dyn Error>> {
-        if self.from == self.to || fs_safe::same_inode(&self.from, &self.to) {
+        if self.from == self.to || fs_safe::is_same_entry_alias(&self.from, &self.to) {
             return Ok(OpResult::skip());
         }
 
@@ -1059,30 +1482,31 @@ impl Op {
             }
         }
 
-        let publish_res = if replace_existing {
-            compio::fs::rename(&write_path, &self.to).await
-        } else {
-            let src = write_path.clone();
-            let dst = self.to.clone();
-            compio::runtime::spawn_blocking(move || fs_safe::rename_noreplace(&src, &dst))
-                .await
-                .map_err(|e| std::io::Error::other(format!("{e:?}")))?
+        let src = write_path.clone();
+        let dst = self.to.clone();
+        let publish_res = compio::runtime::spawn_blocking(move || {
+            publish_staged_with_backup(&src, &dst, replace_existing, None)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let (entry, bak) = match publish_res {
+            Ok(pair) => pair,
+            Err(why) => {
+                _ = to_file.close().await;
+                _ = compio::fs::remove_file(&write_path).await;
+                return Err(why)
+                    .with_context(|| {
+                        format!(
+                            "failed to move staged copy {} into place at {}",
+                            write_path.display(),
+                            self.to.display()
+                        )
+                    })
+                    .map_err(Into::into);
+            }
         };
-        if let Err(why) = publish_res {
-            _ = to_file.close().await;
-            _ = compio::fs::remove_file(&write_path).await;
-            return Err(why)
-                .with_context(|| {
-                    format!(
-                        "failed to move staged copy {} into place at {}",
-                        write_path.display(),
-                        self.to.display()
-                    )
-                })
-                .map_err(Into::into);
-        }
 
-        Ok(OpResult::continue_with(Some(to_file)))
+        Ok(OpResult::continue_journaled(Some(to_file), entry, bak))
     }
 
     /// Fallback mechanism in the event that unsupported I/O error errors occur.

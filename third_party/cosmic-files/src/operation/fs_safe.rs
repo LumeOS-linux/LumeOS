@@ -12,6 +12,31 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Platform entry identity (`lstat` device + inode on Unix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryId {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Reads the `(dev, ino)` identity of `path` without following symlinks.
+pub fn entry_id(path: &Path) -> Option<EntryId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some(EntryId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Returns `true` if any directory entry exists at `path`, including a broken
 /// symlink (`lstat`, never following the final component).
 pub fn path_exists_no_follow(path: &Path) -> bool {
@@ -31,38 +56,261 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
+#[cfg(unix)]
+struct DirEntry {
+    dirfd: std::os::unix::io::OwnedFd,
+    name: std::ffi::CString,
+}
+
+#[cfg(unix)]
+struct EntryStat {
+    id: EntryId,
+    is_dir: bool,
+    nlink: u64,
+    mnt_id: Option<u64>,
+}
+
+#[cfg(unix)]
+fn open_parent_dir(path: &Path) -> Option<DirEntry> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_c = CString::new(parent.as_os_str().as_bytes()).ok()?;
+    let name_c = CString::new(name.as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let dirfd = unsafe { OwnedFd::from_raw_fd(fd) };
+    Some(DirEntry {
+        dirfd,
+        name: name_c,
+    })
+}
+
+#[cfg(unix)]
+fn dirfd_id(dirfd: std::os::unix::io::RawFd) -> Option<EntryId> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dirfd, &mut st) } != 0 {
+        return None;
+    }
+    Some(EntryId {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+    })
+}
+
+#[cfg(unix)]
+fn stat_entry_at(entry: &DirEntry) -> Option<EntryStat> {
+    use std::os::unix::io::AsRawFd;
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::statx(
+                entry.dirfd.as_raw_fd(),
+                entry.name.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+                libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+                &mut stx,
+            )
+        };
+        if rc == 0 {
+            let dev = libc::makedev(stx.stx_dev_major, stx.stx_dev_minor) as u64;
+            let is_dir = (u32::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFDIR;
+            let mnt_id = ((stx.stx_mask & libc::STATX_MNT_ID) != 0).then_some(stx.stx_mnt_id);
+            return Some(EntryStat {
+                id: EntryId {
+                    dev,
+                    ino: stx.stx_ino,
+                },
+                is_dir,
+                nlink: u64::from(stx.stx_nlink),
+                mnt_id,
+            });
+        }
+    }
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            entry.dirfd.as_raw_fd(),
+            entry.name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    Some(EntryStat {
+        id: EntryId {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        },
+        is_dir,
+        nlink: st.st_nlink as u64,
+        mnt_id: None,
+    })
+}
+
+#[cfg(unix)]
+fn check_duplicate_hard_link_fds(
+    keep_entry: &DirEntry,
+    rem_entry: &DirEntry,
+    expected_rem: Option<EntryId>,
+) -> bool {
+    use std::os::unix::io::AsRawFd;
+
+    let (Some(ks), Some(rs)) = (stat_entry_at(keep_entry), stat_entry_at(rem_entry)) else {
+        return false;
+    };
+    if ks.is_dir || rs.is_dir {
+        return false;
+    }
+    if ks.id != rs.id || rs.nlink < 2 {
+        return false;
+    }
+    if let Some(exp) = expected_rem
+        && rs.id != exp
+    {
+        return false;
+    }
+    // Reject file or directory bind mounts (`STATX_MNT_ID` differs across mounts).
+    if let (Some(km), Some(rm)) = (ks.mnt_id, rs.mnt_id)
+        && km != rm
+    {
+        return false;
+    }
+    // Reject the same directory entry seen through a symlinked folder.
+    if keep_entry.name == rem_entry.name {
+        let (Some(kd), Some(rd)) = (
+            dirfd_id(keep_entry.dirfd.as_raw_fd()),
+            dirfd_id(rem_entry.dirfd.as_raw_fd()),
+        ) else {
+            return false;
+        };
+        if kd == rd {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns `true` only when `from` and `to` are distinct non-directory entries
-/// sharing the same inode with `nlink >= 2`, and not the same entry seen
-/// through a symlinked directory or directory bind mount.
+/// on the same mount sharing the same inode with `nlink >= 2`, and not the same
+/// entry seen through a symlinked directory or bind mount (directory or file).
 pub fn is_safe_duplicate_hard_link(from: &Path, to: &Path) -> bool {
     if from == to {
         return false;
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let (Ok(mf), Ok(mt)) = (fs::symlink_metadata(from), fs::symlink_metadata(to)) else {
+        let (Some(fe), Some(te)) = (open_parent_dir(from), open_parent_dir(to)) else {
             return false;
         };
-        if mf.is_dir() || mt.is_dir() {
-            return false;
-        }
-        if mf.dev() != mt.dev() || mf.ino() != mt.ino() || mf.nlink() < 2 {
-            return false;
-        }
-        if from.file_name() == to.file_name()
-            && let (Some(fp), Some(tp)) = (from.parent(), to.parent())
-            && same_dir_id(fp, tp)
-        {
-            return false;
-        }
-        true
+        check_duplicate_hard_link_fds(&fe, &te, None)
     }
     #[cfg(not(unix))]
     {
         let _ = (from, to);
         false
     }
+}
+
+/// Returns `true` when `from` and `to` refer to the exact same directory entry
+/// (same path, symlinked folder, bind mount of a folder or single file, same
+/// directory, or a single-link entry), as opposed to two distinct hard links
+/// on the same mount.
+pub fn is_same_entry_alias(from: &Path, to: &Path) -> bool {
+    if from == to {
+        return true;
+    }
+    same_inode(from, to) && !is_safe_duplicate_hard_link(from, to)
+}
+
+/// Unlinks `remove` via its parent directory fd only if it still refers to
+/// `expected` (shrinking the check-to-unlink window and eliminating parent-dir
+/// symlink TOCTOU). Returns `true` if the entry was unlinked.
+pub fn unlink_if_entry_id(remove: &Path, expected: EntryId) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let Some(entry) = open_parent_dir(remove) else {
+            return false;
+        };
+        let Some(st) = stat_entry_at(&entry) else {
+            return false;
+        };
+        if st.is_dir || st.id != expected {
+            return false;
+        }
+        unsafe { libc::unlinkat(entry.dirfd.as_raw_fd(), entry.name.as_ptr(), 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (remove, expected);
+        false
+    }
+}
+
+/// Unlinks `remove` via its parent directory fd only if `keep` still exists on
+/// the same mount as a distinct hard link to the same inode (`nlink >= 2`) and
+/// `remove` matches `expected_remove` (when provided).
+pub fn unlink_duplicate_hard_link(
+    keep: &Path,
+    remove: &Path,
+    expected_remove: Option<EntryId>,
+) -> bool {
+    if keep == remove {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let (Some(ke), Some(re)) = (open_parent_dir(keep), open_parent_dir(remove)) else {
+            return false;
+        };
+        if !check_duplicate_hard_link_fds(&ke, &re, expected_remove) {
+            return false;
+        }
+        unsafe { libc::unlinkat(re.dirfd.as_raw_fd(), re.name.as_ptr(), 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (keep, remove, expected_remove);
+        false
+    }
+}
+
+/// Moves `from` to `to` without overwriting only if `from` still has `expected`
+/// entry identity. Returns `Ok(true)` if moved, `Ok(false)` if `from` changed
+/// or vanished, or `Err` on rename failure.
+pub fn rename_noreplace_if_entry_id(
+    from: &Path,
+    to: &Path,
+    expected: EntryId,
+) -> io::Result<bool> {
+    if entry_id(from) != Some(expected) {
+        return Ok(false);
+    }
+    rename_noreplace(from, to)?;
+    Ok(true)
 }
 
 /// Returns `true` when `a` and `b` refer to the exact same directory entry /
@@ -299,14 +547,11 @@ pub fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         match raw_linkat_no_follow(from, to) {
             Ok(()) => {
                 if let Err(err) = fs::remove_file(from) {
-                    // Only roll back `to` when `from` still exists and points
-                    // to the same inode; if `from` disappeared (concurrent
-                    // unlink or NFS/sshfs reply loss), `to` may be the sole
-                    // remaining copy of the file's data.
-                    if err.kind() != io::ErrorKind::NotFound
-                        && is_safe_duplicate_hard_link(from, to)
-                    {
-                        let _ = fs::remove_file(to);
+                    // Only roll back `to` when `from` still exists on the same
+                    // mount and points to the same inode as a distinct link;
+                    // unlink via parent dirfd to shrink the check-to-unlink window.
+                    if err.kind() != io::ErrorKind::NotFound {
+                        let _ = unlink_duplicate_hard_link(from, to, None);
                     }
                     return Err(err);
                 }

@@ -181,7 +181,7 @@ async fn copy_or_move(
                 raw_pairs.push((from, dest));
             } else if let Some(name) = from.file_name() {
                 let dest = to.join(name);
-                if from == dest || fs_safe::same_inode(&from, &dest) {
+                if from == dest || fs_safe::is_same_entry_alias(&from, &dest) {
                     log::info!(
                         "skipping same-file operation {} -> {}",
                         from.display(),
@@ -200,16 +200,25 @@ async fn copy_or_move(
         // closes the check-then-rename race against concurrent writers and
         // dangling symlinks.
         let mut quick_op_sel = OperationSelection::default();
+        let mut quick_moves: Vec<(PathBuf, PathBuf, Option<fs_safe::EntryId>)> = Vec::new();
         let from_to_pairs: Vec<(PathBuf, PathBuf)> =
             if let Method::Move { cross_device_copy } = method {
                 let mut remaining = Vec::new();
                 for (from, dest) in raw_pairs {
-                    controller
-                        .check()
-                        .await
-                        .map_err(|s| OperationError::from_state(s, &controller))?;
+                    if let Err(s) = controller.check().await {
+                        // Roll back any quick renames already completed before
+                        // this cancellation.
+                        for (q_from, q_dest, q_id) in quick_moves.into_iter().rev() {
+                            let _ = match q_id {
+                                Some(id) => fs_safe::rename_noreplace_if_entry_id(&q_dest, &q_from, id)
+                                    .map(|_| ()),
+                                None => fs_safe::rename_noreplace(&q_dest, &q_from),
+                            };
+                        }
+                        return Err(OperationError::from_state(s, &controller));
+                    }
 
-                    if from == dest || fs_safe::same_inode(&from, &dest) {
+                    if from == dest || fs_safe::is_same_entry_alias(&from, &dest) {
                         continue;
                     }
 
@@ -221,14 +230,16 @@ async fn copy_or_move(
                     let from_c = from.clone();
                     let dest_c = dest.clone();
                     let rename_res = compio::runtime::spawn_blocking(move || {
-                        fs_safe::rename_noreplace(&from_c, &dest_c)
+                        fs_safe::rename_noreplace(&from_c, &dest_c)?;
+                        Ok::<Option<fs_safe::EntryId>, std::io::Error>(fs_safe::entry_id(&dest_c))
                     })
                     .await
                     .map_err(wrap_compio_spawn_error)?;
 
                     match rename_res {
-                        Ok(()) => {
+                        Ok(dest_id) => {
                             log::info!("renamed {} to {}", from.display(), dest.display());
+                            quick_moves.push((from.clone(), dest.clone(), dest_id));
                             quick_op_sel.ignored.push(from);
                             quick_op_sel.selected.push(dest);
                         }
@@ -253,8 +264,9 @@ async fn copy_or_move(
         }
 
         let mut context = Context::new(controller.clone());
-        for created in &quick_op_sel.selected {
-            context.record_created_dest(created);
+        for (from, dest, dest_id) in quick_moves {
+            context.record_created_dest(&dest);
+            context.record_quick_move(from, dest, dest_id);
         }
 
         {
@@ -290,12 +302,14 @@ async fn copy_or_move(
             });
         }
 
-        context
+        let flow = context
             .recursive_copy_or_move(from_to_pairs, method)
             .await?;
 
-        context.op_sel.ignored.extend(quick_op_sel.ignored);
-        context.op_sel.selected.extend(quick_op_sel.selected);
+        if flow != recursive::OpFlow::Cancelled {
+            context.op_sel.ignored.extend(quick_op_sel.ignored);
+            context.op_sel.selected.extend(quick_op_sel.selected);
+        }
 
         Result::<OperationSelection, OperationError>::Ok(context.op_sel)
     })
