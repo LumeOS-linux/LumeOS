@@ -543,6 +543,20 @@ pub fn lume_boost(boost: f32, since: Option<Duration>, lines: f32) -> f32 {
 const LUME_SHOW: Duration = Duration::from_millis(700);
 const LUME_FADE: Duration = Duration::from_millis(300);
 
+/// lume: the next frame an autohiding scrollbar needs once the content moved:
+/// nothing changes until it starts to fade out, and then every frame does.
+fn lume_hide_frame(moved_at: Instant, now: Instant) -> Option<window::RedrawRequest> {
+    let elapsed = now.saturating_duration_since(moved_at);
+
+    if elapsed < LUME_SHOW {
+        Some(window::RedrawRequest::At(moved_at + LUME_SHOW))
+    } else if elapsed < LUME_SHOW + LUME_FADE {
+        Some(window::RedrawRequest::NextFrame)
+    } else {
+        None
+    }
+}
+
 /// lume: whether any scrollbar of `direction` autohides.
 fn autohides(direction: &Direction) -> bool {
     direction.vertical().is_some_and(|s| s.autohide) || direction.horizontal().is_some_and(|s| s.autohide)
@@ -754,16 +768,6 @@ where
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
         let cursor_over_scrollable = cursor.position_over(bounds);
-
-        // lume: frames while an autohiding scrollbar is fading out.
-        if let Event::Window(window::Event::RedrawRequested(_)) = event
-            && autohides(&self.direction)
-            && state
-                .lume_moved_at
-                .is_some_and(|at| at.elapsed() < LUME_SHOW + LUME_FADE)
-        {
-            shell.request_redraw();
-        }
 
         let content = layout.children().next().unwrap();
         let content_bounds = content.bounds();
@@ -1453,8 +1457,17 @@ where
             }
         };
 
-        if let Event::Window(window::Event::RedrawRequested(_now)) = event {
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
             self.last_status = Some(status);
+
+            // lume: last, for the frame itself may have moved the content.
+            if autohides(&self.direction)
+                && let Some(next) = state
+                    .lume_moved_at
+                    .and_then(|at| lume_hide_frame(at, *now))
+            {
+                shell.request_redraw_at(next);
+            }
         }
 
         if last_offsets != (state.offset_x, state.offset_y)
@@ -3076,5 +3089,24 @@ mod lume_tests {
         assert_eq!((0..50).fold(1.0, |b, _| lume_boost(b, soon, 1.0)), LUME_BOOST_MAX);
         assert_eq!(lume_boost(1.5, Some(LUME_BURST), 1.0), 1.0);
         assert_eq!(lume_boost(1.5, None, 1.0), 1.0);
+    }
+
+    #[test]
+    fn a_scrollbar_about_to_hide_waits_for_the_fade() {
+        use window::RedrawRequest::{At, NextFrame};
+
+        let moved = Instant::now();
+        let next = |after: Duration| lume_hide_frame(moved, moved + after);
+        let ms = Duration::from_millis;
+
+        assert_eq!(next(Duration::ZERO), Some(At(moved + LUME_SHOW)));
+        assert_eq!(next(LUME_SHOW - ms(1)), Some(At(moved + LUME_SHOW)));
+        assert_eq!(next(LUME_SHOW), Some(NextFrame));
+        assert_eq!(next(LUME_SHOW + LUME_FADE - ms(1)), Some(NextFrame));
+        assert_eq!(next(LUME_SHOW + LUME_FADE), None);
+
+        // The content moved in this very frame, after it was asked for.
+        let before = moved.checked_sub(ms(5)).unwrap_or(moved);
+        assert_eq!(lume_hide_frame(moved, before), Some(At(moved + LUME_SHOW)));
     }
 }

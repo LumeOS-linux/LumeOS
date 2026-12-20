@@ -61,3 +61,12 @@ pub enum ScrollDelta {
         y: f32,
     },
 }
+
+impl ScrollDelta {
+    /// lume: Whether the fingers just left the touchpad.
+    ///
+    /// It scrolls nothing, so whoever only follows the fingers can ignore it.
+    pub fn is_release(&self) -> bool {
+        matches!(self, Self::Pixels { x, y } if *x == 0.0 && *y == 0.0)
+    }
+}

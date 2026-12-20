@@ -321,24 +321,11 @@ pub fn window_event(
             Some(position),
             scale_factor,
         ))),
-        WindowEvent::MouseWheel { delta, .. } => match delta {
-            winit::event::MouseScrollDelta::LineDelta(delta_x, delta_y) => {
-                Some(Event::Mouse(mouse::Event::WheelScrolled {
-                    delta: mouse::ScrollDelta::Lines {
-                        x: delta_x,
-                        y: delta_y,
-                    },
-                }))
-            }
-            winit::event::MouseScrollDelta::PixelDelta(position) => {
-                Some(Event::Mouse(mouse::Event::WheelScrolled {
-                    delta: mouse::ScrollDelta::Pixels {
-                        x: position.x as f32,
-                        y: position.y as f32,
-                    },
-                }))
-            }
-        },
+        WindowEvent::MouseWheel { delta, .. } => {
+            Some(Event::Mouse(mouse::Event::WheelScrolled {
+                delta: scroll_delta(delta, scale_factor),
+            }))
+        }
         // lume: touchpad pinch (winit reports it on Wayland and macOS).
         WindowEvent::PinchGesture { delta, .. } if delta.is_finite() => {
             Some(Event::Mouse(mouse::Event::Pinched {
@@ -707,6 +694,33 @@ pub fn mouse_button(mouse_button: winit::event::MouseButton) -> mouse::Button {
         winit::event::MouseButton::Back => mouse::Button::Back,
         winit::event::MouseButton::Forward => mouse::Button::Forward,
         other => mouse::Button::Other(other as u16),
+    }
+}
+
+/// Converts a `MouseScrollDelta` from [`winit`] to an [`iced`] scroll delta.
+///
+/// lume: the pixels of [`winit`] are physical, those of [`iced`] are logical.
+/// The fingers leaving the touchpad come through as a delta of zero, see
+/// [`mouse::ScrollDelta::is_release`].
+///
+/// [`winit`]: https://github.com/rust-windowing/winit
+/// [`iced`]: https://github.com/iced-rs/iced/tree/0.12
+pub fn scroll_delta(
+    delta: winit::event::MouseScrollDelta,
+    scale_factor: f64,
+) -> mouse::ScrollDelta {
+    match delta {
+        winit::event::MouseScrollDelta::LineDelta(x, y) => {
+            mouse::ScrollDelta::Lines { x, y }
+        }
+        winit::event::MouseScrollDelta::PixelDelta(delta) => {
+            let delta = delta.to_logical::<f64>(scale_factor);
+
+            mouse::ScrollDelta::Pixels {
+                x: delta.x as f32,
+                y: delta.y as f32,
+            }
+        }
     }
 }
 
@@ -1680,4 +1694,46 @@ pub(crate) fn a11y(
         u128::from(event.target_node.0) as u64
     );
     Event::A11y(id, event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::LogicalPosition;
+    use winit::event::MouseScrollDelta;
+
+    /// What winit makes of a finger that moves by this much on Wayland.
+    fn finger(x: f64, y: f64, scale_factor: f64) -> MouseScrollDelta {
+        MouseScrollDelta::PixelDelta(
+            LogicalPosition::new(x, y).to_physical(scale_factor),
+        )
+    }
+
+    #[test]
+    fn the_touchpad_scrolls_the_same_at_every_scale() {
+        for scale_factor in [1.0, 1.25, 1.5, 2.0] {
+            assert_eq!(
+                scroll_delta(finger(-3.0, 12.0, scale_factor), scale_factor),
+                mouse::ScrollDelta::Pixels { x: -3.0, y: 12.0 },
+            );
+        }
+    }
+
+    #[test]
+    fn a_notch_is_a_notch_at_every_scale() {
+        assert_eq!(
+            scroll_delta(MouseScrollDelta::LineDelta(0.0, -1.0), 1.5),
+            mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        );
+    }
+
+    #[test]
+    fn the_fingers_leaving_the_touchpad_come_through() {
+        let release = |delta| scroll_delta(delta, 1.5).is_release();
+
+        assert!(release(finger(0.0, 0.0, 1.5)));
+        // One axis stopped, the other goes on.
+        assert!(!release(finger(0.0, 2.0, 1.5)));
+        assert!(!release(MouseScrollDelta::LineDelta(0.0, 1.0)));
+    }
 }
