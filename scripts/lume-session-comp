@@ -46,8 +46,8 @@ _has_icon_theme() {
     done
     return 1
 }
-_want_cursor="${XCURSOR_THEME:-${_cursor_theme:-Adwaita}}"
-if ! _has_cursor_theme "$_want_cursor"; then
+_want_cursor="${XCURSOR_THEME:-${_cursor_theme:-}}"
+if [[ -z "$_want_cursor" ]]; then
     if _has_cursor_theme "Adwaita"; then
         _want_cursor="Adwaita"
     else
@@ -57,7 +57,7 @@ fi
 export XCURSOR_THEME="$_want_cursor"
 export XCURSOR_SIZE="${XCURSOR_SIZE:-${_cursor_size:-24}}"
 _want_icons="${QS_ICON_THEME:-${_icon_theme:-}}"
-if [[ -z "$_want_icons" ]] || ! _has_icon_theme "$_want_icons"; then
+if [[ -z "$_want_icons" ]]; then
     for _cand in WhiteSur-yaru Papirus-Dark Papirus cosmic Adwaita; do
         if _has_icon_theme "$_cand"; then
             _want_icons="$_cand"

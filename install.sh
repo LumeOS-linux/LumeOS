@@ -670,7 +670,9 @@ install_binaries() {
   local installed=0
   for bin in "${BINARIES[@]}"; do
     if [[ -x "${BIN_SRC_DIR}/${bin}" ]]; then
-      install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
+      if [[ ! "${BIN_SRC_DIR}/${bin}" -ef "${BIN_DIR}/${bin}" ]]; then
+        install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
+      fi
       ok "${bin}"
       installed=$((installed + 1))
     else
@@ -680,7 +682,9 @@ install_binaries() {
 
   for bin in "${OPTIONAL_BINARIES[@]}"; do
     if [[ -x "${BIN_SRC_DIR}/${bin}" ]]; then
-      install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
+      if [[ ! "${BIN_SRC_DIR}/${bin}" -ef "${BIN_DIR}/${bin}" ]]; then
+        install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
+      fi
       ok "${bin}"
       installed=$((installed + 1))
     fi
