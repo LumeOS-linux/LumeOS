@@ -12,8 +12,10 @@ use crate::{
         Event,
         wayland::{
             handlers::{
-                wp_fractional_scaling::FractionalScalingManager,
-                wp_viewporter::ViewporterState,
+                wp_fractional_scaling::{
+                    FractionalScalingManager, SurfaceFractionalScale,
+                },
+                wp_viewporter::{SurfaceViewport, ViewporterState},
             },
             sctk_event::{LayerSurfaceEventVariant, SctkEvent},
         },
@@ -110,13 +112,11 @@ use wayland_protocols::{
         ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
     },
     wp::{
-        fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
         keyboard_shortcuts_inhibit::zv1::client::{
             zwp_keyboard_shortcuts_inhibit_manager_v1,
             zwp_keyboard_shortcuts_inhibitor_v1,
         },
         text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3,
-        viewporter::client::wp_viewport::WpViewport,
     },
     xdg::shell::client::{xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel},
 };
@@ -188,7 +188,7 @@ impl SctkSeat {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SctkLayerSurface {
     pub(crate) id: core::window::Id,
     pub(crate) surface: LayerSurface,
@@ -201,7 +201,7 @@ pub struct SctkLayerSurface {
     pub(crate) last_configure: Option<LayerSurfaceConfigure>,
     pub(crate) _pending_requests:
         Vec<platform_specific::wayland::layer_surface::Action>,
-    pub(crate) wp_fractional_scale: Option<WpFractionalScaleV1>,
+    pub(crate) wp_fractional_scale: Option<SurfaceFractionalScale>,
     pub(crate) common: Arc<Mutex<Common>>,
 }
 
@@ -267,7 +267,7 @@ impl CommonSurface {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Common {
     pub(crate) fractional_scale: Option<f64>,
     pub(crate) has_focus: bool,
@@ -275,7 +275,7 @@ pub struct Common {
     pub(crate) ime_size: LogicalSize<u32>,
     pub(crate) size: LogicalSize<u32>,
     pub(crate) requested_size: (Option<u32>, Option<u32>),
-    pub(crate) wp_viewport: Option<WpViewport>,
+    pub(crate) wp_viewport: Option<SurfaceViewport>,
 }
 
 impl Default for Common {
@@ -306,7 +306,7 @@ pub struct SctkLockSurface {
     pub(crate) id: core::window::Id,
     pub(crate) session_lock_surface: SessionLockSurface,
     pub(crate) last_configure: Option<SessionLockSurfaceConfigure>,
-    pub(crate) wp_fractional_scale: Option<WpFractionalScaleV1>,
+    pub(crate) wp_fractional_scale: Option<SurfaceFractionalScale>,
     pub(crate) common: Arc<Mutex<Common>>,
     pub(crate) output: WlOutput,
 }
@@ -428,8 +428,6 @@ pub struct SctkState {
     pub(crate) overlap_notifications:
         HashMap<ObjectId, ZcosmicOverlapNotificationV1>,
 
-    /// all present outputs
-    pub(crate) outputs: Vec<WlOutput>,
     // though (for now) only one seat will be active in an iced application at a time, all ought to be tracked
     // Active seat is the first seat in the list
     pub(crate) seats: Vec<SctkSeat>,
@@ -484,8 +482,8 @@ pub struct SctkState {
     pub(crate) session_lock: Option<SessionLock>,
     pub(crate) id_map: HashMap<ObjectId, core::window::Id>,
     pub(crate) cursor_requests: HashMap<ObjectId, CursorRequest>,
-    pub(crate) to_commit: HashMap<core::window::Id, WlSurface>,
-    pub(crate) destroyed: HashSet<core::window::Id>,
+    /// Surfaces that closed and whose window is still to be dropped.
+    pub(crate) destroyed: HashSet<ObjectId>,
     pub(crate) pending_popup: Option<(SctkPopupSettings, usize)>,
     pub(crate) overlap_notify: Option<OverlapNotifyV1>,
     pub(crate) toplevel_info: Option<ToplevelInfoState>,
@@ -958,7 +956,7 @@ impl SctkState {
                 fsm.fractional_scaling(popup.wl_surface(), &self.queue_handle)
             });
         let mut common: Common = LogicalSize::new(size.0, size.1).into();
-        common.wp_viewport = wp_viewport;
+        common.wp_viewport = wp_viewport.map(SurfaceViewport::from);
         let common = Arc::new(Mutex::new(common));
         let positioner = Arc::new(positioner);
 
@@ -974,7 +972,8 @@ impl SctkState {
             },
             last_configure: None,
             _pending_requests: Default::default(),
-            wp_fractional_scale,
+            wp_fractional_scale: wp_fractional_scale
+                .map(SurfaceFractionalScale::from),
             common: common.clone(),
             close_with_children: settings.close_with_children,
         });
@@ -1106,7 +1105,7 @@ impl SctkState {
             size.1.unwrap_or(1),
         ));
         common.requested_size = size;
-        common.wp_viewport = wp_viewport;
+        common.wp_viewport = wp_viewport.map(SurfaceViewport::from);
         let common = Arc::new(Mutex::new(common));
         self.layer_surfaces.push(SctkLayerSurface {
             id,
@@ -1120,7 +1119,8 @@ impl SctkState {
             exclusive_zone,
             last_configure: None,
             _pending_requests: Vec::new(),
-            wp_fractional_scale,
+            wp_fractional_scale: wp_fractional_scale
+                .map(SurfaceFractionalScale::from),
             common: common.clone(),
         });
         if let Some(corners) = self.pending_corner_radius.remove(&id) {
@@ -1161,13 +1161,14 @@ impl SctkState {
                     fsm.fractional_scaling(&wl_surface, &self.queue_handle)
                 });
             let mut common = Common::from(LogicalSize::new(1, 1));
-            common.wp_viewport = wp_viewport;
+            common.wp_viewport = wp_viewport.map(SurfaceViewport::from);
             let common = Arc::new(Mutex::new(common));
             self.lock_surfaces.push(SctkLockSurface {
                 id,
                 session_lock_surface: session_lock_surface.clone(),
                 last_configure: None,
-                wp_fractional_scale,
+                wp_fractional_scale: wp_fractional_scale
+                    .map(SurfaceFractionalScale::from),
                 common: common.clone(),
                 output: output.clone(),
             });
@@ -1215,17 +1216,15 @@ impl SctkState {
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::Destroy(id) => {
-                            if let Some(id) = self.layer_surfaces.iter().find_map(|l| if l.id == id {self.popmgr.popups().find_map(|p| (p.data.parent.wl_surface() == l.surface.wl_surface()).then(|| p.data.id))} else {None}).clone() {
-                                _ = self.handle_action(Action::Popup(platform_specific::wayland::popup::Action::Destroy { id }));
+                            self.forget_pending(id);
+                            if let Some(popup) = self.layer_surfaces.iter().find_map(|l| if l.id == id {self.popmgr.popups().find_map(|p| (p.data.parent.wl_surface() == l.surface.wl_surface()).then(|| p.data.id))} else {None}).clone() {
+                                _ = self.destroy_popup(popup, false, id);
                             }
                             if let Some(i) = self.layer_surfaces.iter().position(|l| l.id == id) {
                                 let l = self.layer_surfaces.remove(i);
                                 _ = self.kbd_leave_to_own_popup.remove(&l.surface.wl_surface().id());
 
-                                if let Some(blurred) = self.blur_surfaces.remove(&l.id) {
-                                    blurred.destroy();
-                                }
-                                _ = self.corner_radii.remove(&id);
+                                self.forget_surface(l.id, l.surface.wl_surface());
 
                                 let (removed, remaining): (Vec<_>, Vec<_>) =  self
                                     .subsurfaces
@@ -1245,12 +1244,8 @@ impl SctkState {
                                     );
                                 }
 
-                                if let Some(destroyed) = self.id_map.remove(&l.surface.wl_surface().id()) {
-                                    _ = self.destroyed.insert(destroyed);
-                                }
-
                                 send_event(&self.events_sender, &self.proxy, SctkEvent::LayerSurfaceEvent {
-                                            variant: LayerSurfaceEventVariant::Done,
+                                            variant: LayerSurfaceEventVariant::Done { asked: true },
                                             id: l.surface.wl_surface().clone(),
                                     }
                                 );
@@ -1260,8 +1255,6 @@ impl SctkState {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.anchor = anchor;
                                 layer_surface.surface.set_anchor(anchor);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
-
                             }
                         }
                         platform_specific::wayland::layer_surface::Action::ExclusiveZone {
@@ -1271,7 +1264,6 @@ impl SctkState {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.exclusive_zone = exclusive_zone;
                                 layer_surface.surface.set_exclusive_zone(exclusive_zone);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::Margin {
@@ -1281,15 +1273,12 @@ impl SctkState {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.margin = margin;
                                 layer_surface.surface.set_margin(margin.top, margin.right, margin.bottom, margin.left);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::KeyboardInteractivity { id, keyboard_interactivity } => {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.keyboard_interactivity = keyboard_interactivity;
                                 layer_surface.surface.set_keyboard_interactivity(keyboard_interactivity);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
-
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::InputZone { id, zone } => {
@@ -1312,15 +1301,12 @@ impl SctkState {
                                 } else{
                                     layer_surface.surface.set_input_region(None);
                                 }
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
                             }
                         }
                         platform_specific::wayland::layer_surface::Action::Layer { id, layer } => {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.layer = layer;
                                 layer_surface.surface.set_layer(layer);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
-
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::Padding { id, padding } => {
@@ -1340,7 +1326,6 @@ impl SctkState {
                                         } else {
                                             manager.unset_show_on_lock(wlr);
                                         }
-                                        _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
                                     }
                                 }
                             }
@@ -1424,11 +1409,11 @@ impl SctkState {
                                 None
                             };
                             if let Some(to_destroy) = to_destroy {
-                                _ = self.destroy_popup(to_destroy, true);
+                                _ = self.destroy_popup(to_destroy, true, settings.id);
                             }
 
                             if self.popmgr.popup_id(settings.id).is_some() {
-                                let _  = self.handle_action(Action::Popup(platform_specific::wayland::popup::Action::Destroy { id: settings.id }));
+                                _ = self.destroy_popup(settings.id, false, settings.id);
                             }
                             if self.pending_popup.replace((settings, 0)).is_none() {
                                 let timer = cctk::sctk::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(30));
@@ -1489,7 +1474,8 @@ impl SctkState {
                     // XXX popup destruction must be done carefully
                     // first destroy the uppermost popup, then work down to the requested popup
                     platform_specific::wayland::popup::Action::Destroy { id } => {
-                        if let Some(value) = self.destroy_popup(id, false) {
+                        self.forget_pending(id);
+                        if let Some(value) = self.destroy_popup(id, false, id) {
                             return value;
                         }
                     },
@@ -1655,8 +1641,9 @@ impl SctkState {
                                 SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
                             );
                         }
-                        if let Some(id) = self.id_map.remove(&surface.session_lock_surface.wl_surface().id()) {
-                            _ = self.destroyed.insert(id);
+                        let surface_id = surface.session_lock_surface.wl_surface().id();
+                        if self.id_map.remove(&surface_id).is_some() {
+                            _ = self.destroyed.insert(surface_id);
                         }
 
                         send_event(&self.events_sender, &self.proxy, SctkEvent::SessionLockSurfaceDone { surface: surface.session_lock_surface.wl_surface().clone() });
@@ -1889,10 +1876,47 @@ impl SctkState {
         Ok(())
     }
 
+    /// lume: lets go of what is kept for a layer surface or a popup that
+    /// closes. Its window may still be there: see [`Self::surface_dropped`].
+    pub(crate) fn forget_surface(
+        &mut self,
+        id: core::window::Id,
+        surface: &WlSurface,
+    ) {
+        if let Some(blurred) = self.blur_surfaces.remove(&id) {
+            blurred.destroy();
+        }
+        _ = self.corner_radii.remove(&id);
+        let surface = surface.id();
+        _ = self.frame_status.remove(&surface);
+        if self.id_map.remove(&surface).is_some() {
+            _ = self.destroyed.insert(surface);
+        }
+    }
+
+    /// lume: the window of a surface is gone, the last to speak of it.
+    ///
+    /// Only what is kept by surface goes. Another one may be on its way with
+    /// the same window id, and the blur and the corner radius that wait under
+    /// that id are then its own.
+    pub(crate) fn surface_dropped(&mut self, surface: &ObjectId) {
+        _ = self.destroyed.remove(surface);
+        _ = self.frame_status.remove(surface);
+    }
+
+    /// lume: lets go of what was asked for a surface that was not created. The
+    /// program closes it, and has not asked for anything for the next one yet.
+    fn forget_pending(&mut self, id: core::window::Id) {
+        _ = self.pending_blur.remove(&id);
+        _ = self.pending_corner_radius.remove(&id);
+    }
+
+    /// `asked` is the surface the program speaks of: the others go with it.
     fn destroy_popup(
         &mut self,
         id: core::window::Id,
         ignore_children: bool,
+        asked: core::window::Id,
     ) -> Option<Result<(), Infallible>> {
         let Some(to_destroy) = self.popmgr.popup_id(id) else {
             if self.pending_popup.take().is_none_or(|p_id| p_id.0.id != id) {
@@ -1914,15 +1938,7 @@ impl SctkState {
         };
 
         for popup in to_destroy {
-            if let Some(id) = self.id_map.remove(&popup.popup.wl_surface().id())
-            {
-                _ = self.destroyed.insert(id);
-            }
-
-            if let Some(blurred) = self.blur_surfaces.remove(&id) {
-                blurred.destroy();
-            }
-            _ = self.corner_radii.remove(&id);
+            self.forget_surface(popup.data.id, popup.popup.wl_surface());
 
             let (removed, remaining): (Vec<_>, Vec<_>) = self
                 .subsurfaces
@@ -1948,7 +1964,9 @@ impl SctkState {
                 &self.events_sender,
                 &self.proxy,
                 SctkEvent::PopupEvent {
-                    variant: crate::sctk_event::PopupEventVariant::Done,
+                    variant: crate::sctk_event::PopupEventVariant::Done {
+                        asked: popup.data.id == asked,
+                    },
                     parent_window: popup.data.parent_window,
                     toplevel_id: popup.data.toplevel.clone(),
                     parent_id: popup.data.parent.wl_surface().clone(),
@@ -2218,7 +2236,7 @@ impl SctkState {
             z: settings.z,
             parent: parent_wl_surface.clone(),
         };
-        common.wp_viewport = Some(wp_viewport);
+        common.wp_viewport = Some(wp_viewport.into());
         let common = Arc::new(Mutex::new(common));
 
         for focus in &mut self.seats {

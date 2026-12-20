@@ -69,6 +69,11 @@ impl PlatformSpecific {
         match action {
             #[cfg(wayland_platform)]
             iced_runtime::platform_specific::Action::Wayland(a) => {
+                // Here and not when the surface says it is gone: by then the
+                // next one with the same id may have asked for its entrance.
+                if let Some(id) = wayland::motion::closes(&a) {
+                    self.window_closed(id);
+                }
                 self.send_wayland(wayland::Action::Action(a));
             }
         }
@@ -87,7 +92,7 @@ impl PlatformSpecific {
         {
             self.wayland
                 .motions
-                .retain(|id, motions| motions.is_early() || keep(*id));
+                .retain(|id, motions| keep(*id) || motions.outlive_window());
             self.wayland.retain_subsurfaces(keep);
         }
     }
@@ -141,6 +146,12 @@ impl PlatformSpecific {
         }
 
         false
+    }
+
+    /// lume: the program closes a window, a popup or a layer surface.
+    #[cfg(wayland_platform)]
+    pub(crate) fn window_closed(&mut self, id: window::Id) {
+        wayland::motion::window_closed(&mut self.wayland.motions, id);
     }
 
     /// lume: what is to reach the compositor together with the frame about to

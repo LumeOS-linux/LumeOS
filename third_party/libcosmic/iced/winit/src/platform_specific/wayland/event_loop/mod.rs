@@ -24,7 +24,7 @@ use crate::{
 };
 
 use cctk::{
-    cosmic_protocols::corner_radius::v1::client::cosmic_corner_radius_manager_v1::CosmicCornerRadiusManagerV1, sctk::reexports::calloop_wayland_source::WaylandSource, toplevel_info::ToplevelInfoState
+    cosmic_protocols::corner_radius::v1::client::cosmic_corner_radius_manager_v1::CosmicCornerRadiusManagerV1, sctk::reexports::calloop_wayland_source::WaylandSource
 };
 use cctk::{
     sctk::{
@@ -44,7 +44,6 @@ use cctk::{
         shell::{WaylandSurface, wlr_layer::LayerShell, xdg::XdgShell},
         shm::Shm,
     },
-    toplevel_management::ToplevelManagerState,
 };
 use raw_window_handle::HasDisplayHandle;
 use state::{FrameStatus, SctkWindow, send_event};
@@ -154,6 +153,7 @@ impl SctkEventLoop {
                                     old.destroy();
                                 }
                                 _ = state.pending_blur.remove(&id);
+                                _ = state.pending_corner_radius.remove(&id);
                                 // TODO clean up popups matching the window.
                                 if let Some(pos) = state
                                     .windows
@@ -161,6 +161,11 @@ impl SctkEventLoop {
                                     .position(|window| id == window.id)
                                 {
                                     let w = state.windows.remove(pos);
+                                    state.frame_status.retain(|surface, _| {
+                                        winit::window::WindowId::from_raw(
+                                            surface.as_ptr() as usize,
+                                        ) != w.window.id()
+                                    });
                                     for subsurface_id in state
                                         .subsurfaces
                                         .iter()
@@ -185,6 +190,9 @@ impl SctkEventLoop {
                                         );
                                     }
                                 }
+                                // After the window: a live one whose radius
+                                // goes is square in the next frame it sends.
+                                _ = state.corner_radii.remove(&id);
                             }
                             crate::platform_specific::Action::SetCursor(
                                 surface,
@@ -233,8 +241,8 @@ impl SctkEventLoop {
                                     *e = FrameStatus::Ready;
                                 }
                             }
-                            crate::platform_specific::Action::Dropped(id) => {
-                                _ = state.destroyed.remove(&id.inner());
+                            crate::platform_specific::Action::Dropped(surface) => {
+                                state.surface_dropped(&surface);
                             }
                             crate::platform_specific::Action::SetImeAllowed(allowed) => {
                                 if let Some(text_input) = state.text_input.as_ref() {
@@ -380,19 +388,16 @@ impl SctkEventLoop {
                         session_lock: None,
                         overlap_notify: OverlapNotifyV1::bind(&globals, &qh)
                             .ok(),
-                        toplevel_info: ToplevelInfoState::try_new(
-                            &registry_state,
-                            &qh,
-                        ),
+                        // lume: nobody here asks about other windows, and to
+                        // be told of them wakes every app each time any of
+                        // them changes its title, its focus or its geometry.
+                        toplevel_info: None,
                         corner_radius_manager: registry_state.bind_one::<CosmicCornerRadiusManagerV1, _, _>(
                             &qh,
                             1..=2,
                             (),
                         ).ok(),
-                        toplevel_manager: ToplevelManagerState::try_new(
-                            &registry_state,
-                            &qh,
-                        ),
+                        toplevel_manager: None,
                         inhibitor_manager: registry_state.bind_one::<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1, _, _>(
                             &qh,
                             1..=1,
@@ -410,7 +415,6 @@ impl SctkEventLoop {
                         inhibited: false,
                         _cursor_surface: None,
                         _multipool: None,
-                        outputs: Vec::new(),
                         seats: Vec::new(),
                         windows: Vec::new(),
                         blur_surfaces: HashMap::new(),
@@ -430,7 +434,6 @@ impl SctkEventLoop {
                         events_sender: winit_event_sender,
                         proxy,
                         id_map: Default::default(),
-                        to_commit: HashMap::new(),
                         destroyed: HashSet::new(),
                         pending_popup: Default::default(),
                         activation_token_ctr: 0,

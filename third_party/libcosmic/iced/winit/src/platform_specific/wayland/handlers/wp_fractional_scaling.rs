@@ -27,6 +27,23 @@ pub struct FractionalScaling {
     surface: WlSurface,
 }
 
+/// lume: the scale one surface is told, until the surface is closed: to drop a
+/// proxy tells the compositor nothing.
+#[derive(Debug)]
+pub struct SurfaceFractionalScale(WpFractionalScaleV1);
+
+impl From<WpFractionalScaleV1> for SurfaceFractionalScale {
+    fn from(scale: WpFractionalScaleV1) -> Self {
+        Self(scale)
+    }
+}
+
+impl Drop for SurfaceFractionalScale {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
 impl FractionalScalingManager {
     /// Create new viewporter.
     pub fn new(
