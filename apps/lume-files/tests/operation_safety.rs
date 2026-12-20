@@ -4695,3 +4695,70 @@ fn cancel_after_replacing_two_moved_hard_links_restores_both_cleanly() {
     assert!(!dst.join("link2.txt").exists(), "link2 must not remain in dst after cancel");
     assert!(leftover_temp_or_backup(&dst).is_empty());
 }
+
+/// Regression test for Item 6: if the destination folder becomes read-only
+/// while a copy is in progress and the user cancels, failing to remove the
+/// leftover `.cosmic-tmp-*` staging file must return a typed `Incomplete`
+/// error naming that leftover file instead of silent cancellation.
+#[test]
+fn cancel_copy_in_locked_dest_reports_leftover_tmp_file_as_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    if running_as_root() {
+        return;
+    }
+
+    let root_dir = TempDir::new("locked-tmp-cancel");
+    let root = root_dir.path();
+    let src = root.join("src");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    // 4 MiB file with 512 KiB chunks ensures mid-transfer cancellation runs
+    // while `write_path` (`.cosmic-tmp-*`) is already created in `dst`.
+    let src_file = src.join("big.bin");
+    let dst_file = dst.join("big.bin");
+    fs::write(&src_file, vec![0xABu8; 4 * 1024 * 1024]).unwrap();
+
+    let ctrl = Controller::default();
+    let ctrl_cb = ctrl.clone();
+    let dst_cb = dst.clone();
+    let triggered = Arc::new(AtomicBool::new(false));
+    let triggered_cb = triggered.clone();
+
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone())
+            .chunk_sync_bytes_for_test(512 * 1024)
+            .on_progress(move |_op, p| {
+                if p.current_bytes >= 512 * 1024 && !triggered_cb.swap(true, Ordering::SeqCst) {
+                    fs::set_permissions(&dst_cb, fs::Permissions::from_mode(0o555)).unwrap();
+                    ctrl_cb.cancel();
+                }
+            });
+        ctx.recursive_copy_or_move(vec![(src_file.clone(), dst_file.clone())], CopyMethod::Copy)
+            .await
+    });
+
+    let leftovers = leftover_temp_or_backup(&dst);
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(triggered.load(Ordering::SeqCst), "cancellation hook must fire mid-copy");
+    assert!(
+        !leftovers.is_empty(),
+        "expected leftover .cosmic-tmp-* in locked destination"
+    );
+    let err = res
+        .err()
+        .expect("cancelling with locked dest leaving .cosmic-tmp-* must return Err");
+    assert!(
+        err.is_incomplete(),
+        "leftover .cosmic-tmp-* on cancel must return typed Incomplete error, got: {err}"
+    );
+    assert!(
+        err.to_string().contains(".cosmic-tmp-"),
+        "error message must name the leftover .cosmic-tmp-* path, got: {err}"
+    );
+    assert!(!dst_file.exists(), "final destination name must not exist");
+}

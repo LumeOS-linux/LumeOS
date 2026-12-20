@@ -198,6 +198,34 @@ async fn wait_chunk_sync(
     res
 }
 
+/// Closes both descriptors and removes the operation-private staging file
+/// `.cosmic-tmp-*` when a copy is cancelled mid-transfer. If the staging file
+/// cannot be removed (for example because the destination directory became
+/// read-only), returns a typed `OperationError::incomplete` warning naming the
+/// leftover path instead of silently reporting clean cancellation.
+async fn cleanup_staged_on_cancel(
+    from_file: compio::fs::File,
+    to_file: compio::fs::File,
+    write_path: &Path,
+    state: super::ControllerState,
+    controller: &Controller,
+) -> Box<dyn Error> {
+    _ = futures::future::join(from_file.close(), to_file.close()).await;
+    if let Err(rm_err) = compio::fs::remove_file(write_path).await
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        return OperationError::incomplete(
+            format!(
+                "Operation cancelled, but temporary file could not be removed: {} ({rm_err})",
+                write_path.display()
+            ),
+            controller,
+        )
+        .into();
+    }
+    OperationError::from_state(state, controller).into()
+}
+
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -1360,10 +1388,26 @@ impl Context {
                     if self.controller.is_cancelled() {
                         self.op_sel.selected.clear();
                         self.op_sel.ignored.clear();
-                        return self.rollback_on_cancel(
+                        let incomplete_msg = err
+                            .downcast_ref::<OperationError>()
+                            .filter(|oe| oe.is_incomplete())
+                            .map(ToString::to_string);
+                        let res = self.rollback_on_cancel(
                             &mut rollback_log,
                             Some(super::ControllerState::Cancelled),
                         );
+                        if let Some(msg) = incomplete_msg {
+                            return match res {
+                                Err(rb_err) if rb_err.is_incomplete() => {
+                                    Err(OperationError::incomplete(
+                                        format!("{rb_err}; {msg}"),
+                                        &self.controller,
+                                    ))
+                                }
+                                _ => Err(OperationError::incomplete(msg, &self.controller)),
+                            };
+                        }
+                        return res;
                     }
                     return Err(self.rollback_on_err(
                         &mut rollback_log,
@@ -2098,9 +2142,14 @@ impl Op {
                     self.from,
                     self.to
                 );
-                _ = futures::future::join(from_file.close(), to_file.close()).await;
-                _ = compio::fs::remove_file(&write_path).await;
-                return Err(OperationError::from_state(state, &ctx.controller).into());
+                return Err(cleanup_staged_on_cancel(
+                    from_file,
+                    to_file,
+                    &write_path,
+                    state,
+                    &ctx.controller,
+                )
+                .await);
             }
         } else {
             // Prevent spamming the progress callbacks.
@@ -2229,9 +2278,14 @@ impl Op {
                             self.from,
                             self.to
                         );
-                        _ = futures::future::join(from_file.close(), to_file.close()).await;
-                        _ = compio::fs::remove_file(&write_path).await;
-                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                        return Err(cleanup_staged_on_cancel(
+                            from_file,
+                            to_file,
+                            &write_path,
+                            state,
+                            &ctx.controller,
+                        )
+                        .await);
                     }
                 }
 
@@ -2254,9 +2308,14 @@ impl Op {
                             self.from,
                             self.to
                         );
-                        _ = futures::future::join(from_file.close(), to_file.close()).await;
-                        _ = compio::fs::remove_file(&write_path).await;
-                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                        return Err(cleanup_staged_on_cancel(
+                            from_file,
+                            to_file,
+                            &write_path,
+                            state,
+                            &ctx.controller,
+                        )
+                        .await);
                     }
 
                     let cur_range = (next_kick_start, pos - next_kick_start);
@@ -2304,11 +2363,14 @@ impl Op {
                                     self.from,
                                     self.to
                                 );
-                                _ = futures::future::join(from_file.close(), to_file.close()).await;
-                                _ = compio::fs::remove_file(&write_path).await;
-                                return Err(
-                                    OperationError::from_state(state, &ctx.controller).into()
-                                );
+                                return Err(cleanup_staged_on_cancel(
+                                    from_file,
+                                    to_file,
+                                    &write_path,
+                                    state,
+                                    &ctx.controller,
+                                )
+                                .await);
                             }
                             continue;
                         }
@@ -2330,9 +2392,14 @@ impl Op {
                                 self.from,
                                 self.to
                             );
-                            _ = futures::future::join(from_file.close(), to_file.close()).await;
-                            _ = compio::fs::remove_file(&write_path).await;
-                            return Err(OperationError::from_state(state, &ctx.controller).into());
+                            return Err(cleanup_staged_on_cancel(
+                                from_file,
+                                to_file,
+                                &write_path,
+                                state,
+                                &ctx.controller,
+                            )
+                            .await);
                         }
                     }
 
@@ -2400,11 +2467,14 @@ impl Op {
                                     self.from,
                                     self.to
                                 );
-                                _ = futures::future::join(from_file.close(), to_file.close()).await;
-                                _ = compio::fs::remove_file(&write_path).await;
-                                return Err(
-                                    OperationError::from_state(state, &ctx.controller).into()
-                                );
+                                return Err(cleanup_staged_on_cancel(
+                                    from_file,
+                                    to_file,
+                                    &write_path,
+                                    state,
+                                    &ctx.controller,
+                                )
+                                .await);
                             }
                         }
                     } else {
@@ -2456,9 +2526,14 @@ impl Op {
                                 self.from,
                                 self.to
                             );
-                            _ = futures::future::join(from_file.close(), to_file.close()).await;
-                            _ = compio::fs::remove_file(&write_path).await;
-                            return Err(OperationError::from_state(state, &ctx.controller).into());
+                            return Err(cleanup_staged_on_cancel(
+                                from_file,
+                                to_file,
+                                &write_path,
+                                state,
+                                &ctx.controller,
+                            )
+                            .await);
                         }
                     }
                 }
@@ -2495,9 +2570,14 @@ impl Op {
                             self.from,
                             self.to
                         );
-                        _ = futures::future::join(from_file.close(), to_file.close()).await;
-                        _ = compio::fs::remove_file(&write_path).await;
-                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                        return Err(cleanup_staged_on_cancel(
+                            from_file,
+                            to_file,
+                            &write_path,
+                            state,
+                            &ctx.controller,
+                        )
+                        .await);
                     }
                 }
 
@@ -2524,9 +2604,14 @@ impl Op {
                             self.from,
                             self.to
                         );
-                        _ = futures::future::join(from_file.close(), to_file.close()).await;
-                        _ = compio::fs::remove_file(&write_path).await;
-                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                        return Err(cleanup_staged_on_cancel(
+                            from_file,
+                            to_file,
+                            &write_path,
+                            state,
+                            &ctx.controller,
+                        )
+                        .await);
                     }
                 }
             }
