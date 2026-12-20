@@ -646,25 +646,11 @@ pub async fn context_menu(service: &str, path: &str, x: i32, y: i32) {
 /// Opens Mouseless's settings window on the running instance via its deep
 /// link (as Mouseless.qml does), falling back to `gtk-launch`.
 pub async fn open_mouseless() {
-    let ok = tokio::process::Command::new("gio")
-        .args(["open", "mouseless://settings"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+    let ok = crate::detached::run("gio", &["open", "mouseless://settings"], b"")
         .await
-        .is_ok_and(|s| s.success());
+        .is_ok_and(|f| f.status.success());
     if !ok {
-        let r = tokio::process::Command::new("gtk-launch")
-            .arg(MOUSELESS_ID)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
-        if let Err(err) = r {
-            log::warn!("tray open mouseless: {err}");
-        }
+        crate::detached::launch("gtk-launch", [MOUSELESS_ID]);
     }
 }
 

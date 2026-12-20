@@ -713,7 +713,11 @@ pub async fn launch(app: &App) {
         None => app.key.clone(),
     };
     if !command.trim().is_empty() {
-        hypr::dispatch(&format!("hl.dsp.exec_cmd({})", lua_str(&command))).await;
+        if hypr::is_lume_comp() {
+            crate::detached::launch("sh", ["-c", command.as_str()]);
+        } else {
+            hypr::dispatch(&format!("hl.dsp.exec_cmd({})", lua_str(&command))).await;
+        }
     }
 }
 

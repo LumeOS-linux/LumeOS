@@ -731,25 +731,7 @@ impl Resources {
                             self.config.monitor_app
                         );
                     } else {
-                        // Reaped in a task: a child never waited on stays a
-                        // zombie of the bar for as long as the bar lives.
-                        let terminal = self.config.terminal.clone();
-                        let app = self.config.monitor_app.clone();
-                        tasks.push(cosmic::task::future(async move {
-                            match tokio::process::Command::new(&terminal)
-                                .args(["-e", &app])
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn()
-                            {
-                                Ok(mut child) => {
-                                    let _ = child.wait().await;
-                                }
-                                Err(err) => log::warn!("lume-resources: failed to spawn {app}: {err}"),
-                            }
-                            Msg::Noop
-                        }));
+                        lume_shell_core::detached::launch(&self.config.terminal, ["-e", &self.config.monitor_app]);
                     }
                     self.close_requested = true;
                 }

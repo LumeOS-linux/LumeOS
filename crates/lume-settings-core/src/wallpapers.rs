@@ -491,11 +491,18 @@ fn apply_swaybg(image: &str, mode: FitMode, output: Option<&str>) -> Result<(), 
     };
 
     let args = build_swaybg_args(image, mode, output);
-    let mut cmd = Command::new(&bin);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let use_scope = std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| PathBuf::from(d).join("systemd/private").exists())
+        && std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("systemd-run").is_file()));
+    let mut cmd = if use_scope {
+        let mut c = Command::new("systemd-run");
+        c.args(["--user", "--scope", "--slice=app.slice", "--collect", "--quiet", "--description=swaybg", "--"]).arg(&bin).args(&args);
+        c
+    } else {
+        let mut c = Command::new(&bin);
+        c.args(&args);
+        c
+    };
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: `setsid()` is async-signal-safe and detaches `swaybg` into its own session
     // so it survives if `lume-settings` exits.
     unsafe {

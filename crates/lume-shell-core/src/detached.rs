@@ -158,6 +158,9 @@ where
     let program = program.to_string();
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
     let spawned = std::thread::Builder::new().name("lume-launch".into()).spawn(move || {
+        if slice == APP_SLICE && lume_wm::lume_comp::try_exec_command(&program, &args).handled() {
+            return;
+        }
         let done = if has_user_manager() {
             let slice_arg = format!("--slice={slice}");
             let desc_arg = unit_description_arg(&program);

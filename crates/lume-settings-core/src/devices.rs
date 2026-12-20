@@ -1080,6 +1080,7 @@ fn spawn_reaped(program: &str, args: &[&str]) -> Result<u32, String> {
 }
 
 fn spawn_xdg_open(target: &str) -> Result<(), String> {
+    if lume_wm::lume_comp::try_exec_command("xdg-open", [target]).handled() { return Ok(()); }
     spawn_reaped("xdg-open", &[target]).map(|_| ())
 }
 

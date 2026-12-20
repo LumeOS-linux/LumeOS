@@ -3071,13 +3071,12 @@ impl SortLabelExt for LaunchpadSortMode {
 }
 
 fn spawn(args: &[&str]) {
-    let _ = std::process::Command::new("setsid")
-        .arg("-f")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let Some((program, rest)) = args.split_first() else { return };
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    lume_wm::lume_comp::spawn_exec_command(program, rest, move || {
+        let _ = std::process::Command::new("setsid").arg("-f").args(&owned)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    });
 }
 
 fn copy_clipboard(text: &str) {
