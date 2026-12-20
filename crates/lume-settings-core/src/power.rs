@@ -150,6 +150,8 @@ pub fn set_lid_action(action: &str) {
 
 pub const IDLE_OPEN: &str = "# >>> lume:idle >>>";
 pub const IDLE_CLOSE: &str = "# <<< lume:idle <<<";
+const LEGACY_IDLE_OPEN: &str = "# >>> gr08:idle >>>";
+const LEGACY_IDLE_CLOSE: &str = "# <<< gr08:idle <<<";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Idle {
@@ -191,7 +193,7 @@ pub fn idle_block(idle: Idle, has_battery: bool, idle_suspend_script: &str) -> S
         l += &listener(idle.lock, "loginctl lock-session   # runs the general block's lock_cmd", None);
     }
     if idle.dpms > 0 {
-        l += &listener(idle.dpms, "hyprctl dispatch dpms off", Some("hyprctl dispatch dpms on"));
+        l += &listener(idle.dpms, "lume-dpms off", Some("lume-dpms on"));
     }
     if !has_battery {
         if idle.suspend_ac > 0 {
@@ -221,38 +223,82 @@ const CONF_HEADER: &str = "# hypridle config — managed by lumeos.
 general {
     lock_cmd = hyprlock          # lock command
     before_sleep_cmd = hyprlock  # locks before suspending
-    after_sleep_cmd = hyprctl dispatch dpms on
+    after_sleep_cmd = lume-dpms on
 }
 
 ";
 
-/// `conf` with its managed block replaced by `block` (appended when there
-/// are no markers; a new file gets the header). Lines outside are kept.
-/// Returns `InvalidData` if an opening marker has no matching closing marker,
-/// refusing to truncate the rest of `hypridle.conf`.
+/// Upgrades the legacy default `after_sleep_cmd = hyprctl dispatch dpms on`
+/// line outside the managed block to `lume-dpms on` so existing configs work
+/// in both LumeOS (`lume-comp`) and Hyprland, while leaving custom commands
+/// and comments untouched.
+fn migrate_after_sleep_line(line: &str) -> std::borrow::Cow<'_, str> {
+    let (code, comment) = match line.find('#') {
+        Some(idx) => (&line[..idx], &line[idx..]),
+        None => (line, ""),
+    };
+    let trimmed = code.trim();
+    let Some((key, val)) = trimmed.split_once('=') else {
+        return std::borrow::Cow::Borrowed(line);
+    };
+    if key.trim() == "after_sleep_cmd" && val.trim() == "hyprctl dispatch dpms on" {
+        let indent_len = line.len() - line.trim_start().len();
+        let indent = &line[..indent_len];
+        let trailing_ws_len = code.len() - code.trim_end().len();
+        let sep = &code[code.len() - trailing_ws_len..];
+        return std::borrow::Cow::Owned(format!(
+            "{indent}after_sleep_cmd = lume-dpms on{sep}{comment}"
+        ));
+    }
+    std::borrow::Cow::Borrowed(line)
+}
+
+/// `conf` with its managed block replaced by `block` (recognizing both current
+/// `lume:idle` and legacy `gr08:idle` markers so upgrades replace in place;
+/// appended when there are no markers; a new file gets the header). Lines
+/// outside are kept (except upgrading the legacy default
+/// `after_sleep_cmd = hyprctl dispatch dpms on`). Returns `InvalidData` if an
+/// opening marker has no matching closing marker, refusing to truncate the
+/// rest of `hypridle.conf`.
 pub fn replace_block(conf: Option<&str>, block: &str) -> std::io::Result<String> {
     let Some(conf) = conf else { return Ok(format!("{CONF_HEADER}{block}\n")) };
     let lines: Vec<&str> = conf.lines().collect();
-    let Some(open_idx) = lines.iter().position(|&l| l == IDLE_OPEN) else {
-        let sep = if conf.ends_with('\n') { "" } else { "\n" };
-        return Ok(format!("{conf}{sep}\n{block}\n"));
+    let marker = lines.iter().enumerate().find_map(|(idx, &l)| {
+        if l == IDLE_OPEN {
+            Some((idx, IDLE_OPEN, IDLE_CLOSE))
+        } else if l == LEGACY_IDLE_OPEN {
+            Some((idx, LEGACY_IDLE_OPEN, LEGACY_IDLE_CLOSE))
+        } else {
+            None
+        }
+    });
+    let Some((open_idx, open_marker, close_marker)) = marker else {
+        let mut out = String::with_capacity(conf.len() + block.len() + 4);
+        for line in &lines {
+            out += &migrate_after_sleep_line(line);
+            out.push('\n');
+        }
+        out.push('\n');
+        out += block;
+        out.push('\n');
+        return Ok(out);
     };
-    let Some(close_rel) = lines[open_idx + 1..].iter().position(|&l| l == IDLE_CLOSE) else {
+    let Some(close_rel) = lines[open_idx + 1..].iter().position(|&l| l == close_marker) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("unclosed {IDLE_OPEN} marker without matching {IDLE_CLOSE}"),
+            format!("unclosed {open_marker} marker without matching {close_marker}"),
         ));
     };
     let close_idx = open_idx + 1 + close_rel;
     let mut out = String::with_capacity(conf.len() + block.len());
     for line in &lines[..open_idx] {
-        out += line;
+        out += &migrate_after_sleep_line(line);
         out.push('\n');
     }
     out += block;
     out.push('\n');
     for line in &lines[close_idx + 1..] {
-        out += line;
+        out += &migrate_after_sleep_line(line);
         out.push('\n');
     }
     Ok(out)
@@ -307,13 +353,39 @@ mod tests {
         let i = Idle { lock: 5, dpms: 6, suspend_battery: 15, suspend_ac: 0 };
         let b = idle_block(i, true, "/s/idle-suspend.sh");
         assert!(b.contains("timeout = 300\n"));
-        assert!(b.contains("on-resume = hyprctl dispatch dpms on"));
+        assert!(b.contains("timeout = 360\n"));
+        assert!(b.contains("on-timeout = lume-dpms off"));
+        assert!(b.contains("on-resume = lume-dpms on"));
+        assert!(!b.contains("hyprctl"));
         assert!(b.contains("on-timeout = /s/idle-suspend.sh battery"));
         assert!(!b.contains(" ac\n"));
         let same = idle_block(Idle { suspend_ac: 15, ..i }, true, "/s");
         assert_eq!(same.matches("systemctl suspend").count(), 1);
         let desk = idle_block(Idle { suspend_ac: 0, ..i }, false, "/s");
         assert!(!desk.contains("suspend"));
+    }
+
+    #[test]
+    fn after_sleep_uses_lume_dpms_and_migrates_legacy_default_only() {
+        let block = idle_block(
+            Idle { lock: 5, dpms: 6, suspend_battery: 15, suspend_ac: 0 },
+            true,
+            "/s/idle-suspend.sh",
+        );
+        let fresh = replace_block(None, &block).unwrap();
+        assert!(fresh.contains("after_sleep_cmd = lume-dpms on"));
+        assert!(!fresh.contains("hyprctl"));
+
+        let legacy = "general {\n    lock_cmd = mylock\n    after_sleep_cmd = hyprctl dispatch dpms on  # wake\n}\n# >>> lume:idle >>>\nold\n# <<< lume:idle <<<\n";
+        let upgraded = replace_block(Some(legacy), &block).unwrap();
+        assert!(upgraded.contains("    lock_cmd = mylock\n"));
+        assert!(upgraded.contains("    after_sleep_cmd = lume-dpms on  # wake\n"));
+        assert!(!upgraded.contains("hyprctl"));
+
+        let custom = "general {\n    # after_sleep_cmd = hyprctl dispatch dpms on\n    after_sleep_cmd = custom-wake\n}\n# >>> lume:idle >>>\nold\n# <<< lume:idle <<<\n";
+        let kept = replace_block(Some(custom), &block).unwrap();
+        assert!(kept.contains("    # after_sleep_cmd = hyprctl dispatch dpms on\n"));
+        assert!(kept.contains("    after_sleep_cmd = custom-wake\n"));
     }
 
     #[test]
@@ -324,6 +396,73 @@ mod tests {
         let appended = replace_block(Some("x"), "B").unwrap();
         assert_eq!(appended, "x\n\nB\n");
         assert!(replace_block(None, "B").unwrap().starts_with("# hypridle config"));
+    }
+
+    #[test]
+    fn replaces_legacy_gr08_idle_block_in_place() {
+        let legacy_conf = "\
+# hypridle config — managed by gr08-shell.
+# Idle timeouts live in ~/.config/marzeq-shell/settings.json and are
+# mirrored here by scripts/hypridle-sync.sh.
+# Everything between the markers \"# >>> gr08:idle >>>\" and \"# <<< gr08:idle <<<\"
+# is regenerated; the rest is preserved (edit freely).
+
+general {
+    # lock.sh renders hyprlock widgets per monitor scale and locks;
+    # pidof avoids opening a second hyprlock if already locked.
+    lock_cmd = pidof hyprlock || ~/.config/hypr/scripts/lock.sh
+    before_sleep_cmd = loginctl lock-session  # lock before suspend
+    after_sleep_cmd = hyprctl dispatch dpms on
+}
+
+# >>> gr08:idle >>>
+listener {
+    timeout = 300
+    on-timeout = loginctl lock-session   # runs the general block's lock_cmd
+}
+listener {
+    timeout = 360
+    on-timeout = hyprctl dispatch dpms off
+    on-resume = hyprctl dispatch dpms on
+}
+listener {
+    timeout = 1500
+    on-timeout = systemctl suspend
+}
+# <<< gr08:idle <<<
+";
+        let block = idle_block(
+            Idle { lock: 5, dpms: 6, suspend_battery: 25, suspend_ac: 25 },
+            true,
+            "/s/idle-suspend.sh",
+        );
+        let out = replace_block(Some(legacy_conf), &block).unwrap();
+
+        assert_eq!(out.lines().filter(|&l| l == IDLE_OPEN).count(), 1);
+        assert_eq!(out.lines().filter(|&l| l == IDLE_CLOSE).count(), 1);
+        assert_eq!(out.lines().filter(|&l| l == LEGACY_IDLE_OPEN).count(), 0);
+        assert_eq!(out.lines().filter(|&l| l == LEGACY_IDLE_CLOSE).count(), 0);
+        assert_eq!(out.matches("listener {").count(), 3);
+        assert_eq!(out.matches("loginctl lock-session").count(), 2);
+        assert_eq!(out.matches("systemctl suspend").count(), 1);
+        assert!(out.contains("timeout = 300\n"));
+        assert!(out.contains("timeout = 360\n"));
+        assert!(out.contains("timeout = 1500\n"));
+        assert!(out.contains("    lock_cmd = pidof hyprlock || ~/.config/hypr/scripts/lock.sh\n"));
+        assert!(out.contains("    before_sleep_cmd = loginctl lock-session  # lock before suspend\n"));
+        assert!(out.contains("    after_sleep_cmd = lume-dpms on\n"));
+        assert!(out.contains("    on-timeout = lume-dpms off\n"));
+        assert!(out.contains("    on-resume = lume-dpms on\n"));
+        assert!(!out.contains("hyprctl"));
+        assert!(out.contains("\"# >>> gr08:idle >>>\""));
+
+        // Running a second time is idempotent and keeps a single managed block.
+        assert_eq!(replace_block(Some(&out), &block).unwrap(), out);
+
+        // Unclosed legacy block fails safely instead of truncating trailing lines.
+        let unclosed = "general {\n}\n# >>> gr08:idle >>>\nold\n# user custom listener\n";
+        let err = replace_block(Some(unclosed), &block).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

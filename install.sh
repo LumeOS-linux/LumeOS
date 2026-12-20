@@ -50,6 +50,7 @@ BINARIES=(
 
 HELPER_SCRIPTS=(
   lume-doctor
+  lume-dpms
   pick-path.py
   setup-icons.sh
   normalize-theme-icons.py
@@ -60,6 +61,7 @@ HELPER_SCRIPTS=(
 
 PATH_BIN_SCRIPTS=(
   lume-doctor
+  lume-dpms
   toggle-theme
   lume-accent-sync
 )
