@@ -332,9 +332,28 @@ fn is_upower_absent(err: &zbus::Error) -> bool {
     }
 }
 
+async fn new_upower_proxy(conn: &zbus::Connection) -> zbus::Result<zbus::Proxy<'_>> {
+    zbus::Proxy::new(conn, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower").await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerEvent {
+    Closed,
+    Lost,
+    Acquired,
+}
+
+fn classify_owner_update<T>(update: Option<Option<T>>) -> OwnerEvent {
+    match update {
+        None => OwnerEvent::Closed,
+        Some(None) => OwnerEvent::Lost,
+        Some(Some(_)) => OwnerEvent::Acquired,
+    }
+}
+
 async fn follow_lid(tx: &mpsc::UnboundedSender<Input>) -> zbus::Result<()> {
     let conn = zbus::Connection::system().await?;
-    let proxy = zbus::Proxy::new(&conn, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower").await?;
+    let mut proxy = new_upower_proxy(&conn).await?;
     let mut owners = proxy.receive_owner_changed().await?;
     let closed = loop {
         match proxy.get_property::<bool>("LidIsPresent").await {
@@ -352,12 +371,20 @@ async fn follow_lid(tx: &mpsc::UnboundedSender<Input>) -> zbus::Result<()> {
             Err(e) => return Err(e),
         }
         // UPower is absent or non-activatable: park on NameOwnerChanged
-        // instead of burning a 60 s retry loop forever.
-        tokio::select! {
-            () = tx.closed() => return Ok(()),
-            owner = owners.next() => {
-                if owner.is_none() {
-                    return Ok(());
+        // instead of burning a 60 s retry loop forever. Recreate the proxy
+        // once a new owner arrives because zbus caches the initial GetAll error.
+        loop {
+            tokio::select! {
+                () = tx.closed() => return Ok(()),
+                owner = owners.next() => {
+                    match classify_owner_update(owner) {
+                        OwnerEvent::Closed => return Ok(()),
+                        OwnerEvent::Lost => continue,
+                        OwnerEvent::Acquired => {
+                            proxy = new_upower_proxy(&conn).await?;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -376,12 +403,20 @@ async fn follow_lid(tx: &mpsc::UnboundedSender<Input>) -> zbus::Result<()> {
                 }
             }
             owner = owners.next() => {
-                // UPower restarted: whatever the lid did meanwhile went unheard.
-                if owner.is_none() { return Ok(()) }
-                if let Ok(closed) = proxy.get_property::<bool>("LidIsClosed").await
-                    && tx.send(Input::Lid(closed)).is_err()
-                {
-                    return Ok(());
+                // UPower restarted: recreate the proxy/stream so zbus refreshes
+                // its property cache and re-reads whatever changed while down.
+                match classify_owner_update(owner) {
+                    OwnerEvent::Closed => return Ok(()),
+                    OwnerEvent::Lost => continue,
+                    OwnerEvent::Acquired => {
+                        proxy = new_upower_proxy(&conn).await?;
+                        changes = proxy.receive_property_changed::<bool>("LidIsClosed").await;
+                        if let Ok(closed) = proxy.get_property::<bool>("LidIsClosed").await
+                            && tx.send(Input::Lid(closed)).is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
@@ -571,5 +606,8 @@ mod tests {
         assert!(is_upower_absent(&service_unknown));
         assert!(is_upower_absent(&no_owner));
         assert!(!is_upower_absent(&io_err));
+        assert_eq!(classify_owner_update::<&str>(None), OwnerEvent::Closed);
+        assert_eq!(classify_owner_update::<&str>(Some(None)), OwnerEvent::Lost);
+        assert_eq!(classify_owner_update(Some(Some(":1.42"))), OwnerEvent::Acquired);
     }
 }
