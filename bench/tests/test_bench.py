@@ -15,6 +15,7 @@ BENCH_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BENCH_DIR))
 sys.path.insert(0, str(BENCH_DIR / "vm"))
 
+from lib.leak import compute_vram_budget_bytes, evaluate_leak  # noqa: E402
 from lib.stats import compare_runs, format_compare_table  # noqa: E402
 from vm_harness import parse_frame_log  # noqa: E402
 
@@ -375,6 +376,137 @@ class FreezeRecorderTests(unittest.TestCase):
             finally:
                 conflict.terminate()
                 conflict.wait(timeout=3)
+
+
+class LeakGateTests(unittest.TestCase):
+    def test_vram_budget_matches_plano_formula(self):
+        # Gabriel's screens: 1920x1200 + 3840x2160 -> 4 * (9.216M + 33.1776M) + 40 MiB ~= 201.7 MiB
+        outs = [
+            {"name": "Virtual-2", "width": 1920, "height": 1200},
+            {"name": "Virtual-1", "width": 3840, "height": 2160},
+        ]
+        budget = compute_vram_budget_bytes(outs)
+        expected = 4 * (1920 * 1200 * 4 + 3840 * 2160 * 4) + 40 * 1024 * 1024
+        self.assertEqual(budget, expected)
+
+    def test_virtio_texture_leak_fails_comp_junto3_and_passes_comp_vaza1(self):
+        outs = [{"name": "Virtual-1", "width": 3840, "height": 2160}]
+        bad_raw = {
+            "drm_vram_available": False,
+            "virtio_textures_available": True,
+            "before": {"comp_rss_mb": 120.0, "bar_rss_mb": 80.0, "live_textures_delta": 0},
+            "at_50_resizes": {"comp_rss_mb": 125.0, "bar_rss_mb": 80.0, "live_textures_delta": 102},
+            "at_100_resizes": {"comp_rss_mb": 130.0, "bar_rss_mb": 80.0, "live_textures_delta": 201},
+            "blocks": [
+                {"live_textures_delta": 67},
+                {"live_textures_delta": 134},
+                {"live_textures_delta": 201},
+            ],
+            "after_idle_2s": {"comp_rss_mb": 128.0, "bar_rss_mb": 81.0, "live_textures_delta": 201},
+        }
+        ev_bad = evaluate_leak(bad_raw, outs)
+        self.assertFalse(ev_bad["passed"])
+        self.assertEqual(ev_bad["verdict"], "fail")
+        self.assertEqual(ev_bad["gpu_memory_method"], "virtio_gpu_live_textures")
+
+        good_raw = {
+            "drm_vram_available": False,
+            "virtio_textures_available": True,
+            "before": {"comp_rss_mb": 120.0, "bar_rss_mb": 80.0, "live_textures_delta": 0},
+            "at_50_resizes": {"comp_rss_mb": 123.0, "bar_rss_mb": 81.0, "live_textures_delta": 14},
+            "at_100_resizes": {"comp_rss_mb": 124.0, "bar_rss_mb": 81.0, "live_textures_delta": 14},
+            "blocks": [
+                {"live_textures_delta": 14},
+                {"live_textures_delta": 15},
+                {"live_textures_delta": 14},
+            ],
+            "after_idle_2s": {"comp_rss_mb": 123.0, "bar_rss_mb": 81.0, "live_textures_delta": 12},
+        }
+        ev_good = evaluate_leak(good_raw, outs)
+        self.assertTrue(ev_good["passed"], ev_good["reasons"])
+        self.assertEqual(ev_good["verdict"], "pass")
+
+    def test_drm_vram_budget_exceeded_fails(self):
+        outs = [{"name": "Virtual-1", "width": 1280, "height": 800}]  # budget ~ 55.6 MiB
+        mib = 1024 * 1024
+        over_raw = {
+            "drm_vram_available": True,
+            "virtio_textures_available": False,
+            "before": {"comp_rss_mb": 100.0, "bar_rss_mb": 60.0, "comp_only_vram_bytes": 40 * mib},
+            "at_50_resizes": {"comp_rss_mb": 102.0, "bar_rss_mb": 60.0, "comp_only_vram_bytes": 60 * mib},
+            "at_100_resizes": {"comp_rss_mb": 104.0, "bar_rss_mb": 60.0, "comp_only_vram_bytes": 90 * mib},
+            "blocks": [
+                {"comp_only_vram_bytes": 50 * mib},
+                {"comp_only_vram_bytes": 70 * mib},
+                {"comp_only_vram_bytes": 90 * mib},
+            ],
+            "after_idle_2s": {"comp_rss_mb": 102.0, "bar_rss_mb": 60.0, "comp_only_vram_bytes": 80 * mib},
+        }
+        ev = evaluate_leak(over_raw, outs)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["gpu_memory_method"], "drm_fdinfo_vram")
+
+
+class VmGuardTests(unittest.TestCase):
+    def test_guard_restores_dirty_state_and_refuses_low_tmp_space(self):
+        guard = str(BENCH_DIR / "vm-guard.sh")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            h = td_p / "home"
+            tmp_dir = td_p / "tmp"
+            (h / ".local/bin").mkdir(parents=True)
+            (h / ".config/lumeos").mkdir(parents=True)
+            (h / ".local/state/cosmic-comp").mkdir(parents=True)
+            tmp_dir.mkdir()
+
+            elf_bytes = b"\x7fELF" + b"\x00" * 60
+            comp = h / ".local/bin/lume-comp"
+            comp_orig = h / ".local/bin/lume-comp.antes"
+            comp.write_bytes(elf_bytes)
+            comp_orig.write_bytes(elf_bytes)
+            os.chmod(comp, 0o755)
+            os.chmod(comp_orig, 0o755)
+
+            motion = h / ".config/lumeos/motion.json"
+            outputs = h / ".local/state/cosmic-comp/outputs.ron"
+            m0 = '{"enabled":true,"global_speed":1.0}\n'
+            o0 = '(\n  mode: ((3840, 2160), Some(60000)),\n  scale: 1.5,\n)\n'
+            motion.write_text(m0)
+            outputs.write_text(o0)
+
+            env = dict(
+                os.environ,
+                HOME=str(h),
+                LUME_VM_GUARD_LOCAL="1",
+                LUME_GUARD_TMP_DIR=str(tmp_dir),
+                LUME_GUARD_SKIP_SESSION="1",
+                LUME_VM_MIN_TMP_MB="1",
+            )
+
+            # 1. Clean pre check seeds references and passes quietly.
+            r1 = subprocess.run([guard, "pre", "clean-script.sh"], capture_output=True, text=True, env=env)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertTrue((h / ".local/share/lume-bancada/ref/motion.json").is_file())
+
+            # 2. Simulate dirty script: wrapper in lume-comp, 0-byte motion.json, leftover /tmp/t-tiling/motion.antes.
+            comp.write_text("#!/bin/sh\nexec /tmp/bad\n")
+            motion.write_text("")
+            (tmp_dir / "t-tiling").mkdir()
+            leftover = tmp_dir / "t-tiling/motion.antes"
+            leftover.write_text("{}")
+
+            r2 = subprocess.run([guard, "post", "dirty-script.sh"], capture_output=True, text=True, env=env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("dirty-script.sh", r2.stderr)
+            self.assertEqual(comp.read_bytes(), elf_bytes)
+            self.assertEqual(motion.read_text(), m0)
+            self.assertFalse(leftover.exists())
+
+            # 3. Simulate low /tmp free space (require absurdly huge MB) -> pre must refuse with exit 8.
+            env_low = dict(env, LUME_VM_MIN_TMP_MB="999999999")
+            r3 = subprocess.run([guard, "pre", "blocked.sh"], capture_output=True, text=True, env=env_low)
+            self.assertEqual(r3.returncode, 8)
+            self.assertIn("REFUSING", r3.stderr)
 
 
 if __name__ == "__main__":

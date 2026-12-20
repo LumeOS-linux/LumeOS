@@ -9,7 +9,9 @@ import json
 import os
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 BENCH_DIR = Path(__file__).resolve().parent.parent
@@ -179,53 +181,105 @@ class VmClient:
                 )
 
 
+def collect_host_vm_meta(vm_name: str = DEFAULT_VM_NAME) -> dict:
+    """Record local timestamp and VM CPU count/affinity on the host."""
+    local_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    vcpus = 0
+    affinities: list[str] = []
+    try:
+        proc = subprocess.run(
+            ["virsh", "-c", "qemu:///system", "vcpuinfo", vm_name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.startswith("VCPU:"):
+                    vcpus += 1
+                elif line.startswith("CPU Affinity:"):
+                    aff = line.split(":", 1)[1].strip()
+                    if aff not in affinities:
+                        affinities.append(aff)
+    except Exception:
+        pass
+    return {
+        "host_local_time": local_iso,
+        "host_vm_vcpus": vcpus or None,
+        "host_cpu_affinity": ",".join(affinities) if affinities else "unknown",
+    }
+
+
+def run_vm_guard(phase: str, label: str) -> None:
+    """Invoke bench/vm-guard.sh (pre/post health check) while holding the VM lock."""
+    if os.environ.get("LUME_VM_SKIP_GUARD") == "1":
+        return
+    guard = BENCH_DIR / "vm-guard.sh"
+    if not guard.is_file():
+        return
+    proc = subprocess.run([str(guard), phase, label], capture_output=False)
+    if phase == "pre" and proc.returncode != 0:
+        raise RuntimeError(f"vm-guard pre check refused to run '{label}' (rc={proc.returncode})")
+
+
 def run_benchmark_once(
     bar_bin: Path,
     comp_bin: Path,
     launcher_bin: Path | None = None,
     scenes: list[str] | None = None,
+    label: str = "bench/run",
 ) -> dict:
-    """Acquire VM lock, upload binaries if needed, execute vm_harness.py, return parsed JSON."""
+    """Acquire VM lock, run pre/post vm-guard, upload binaries, run vm_harness.py, return JSON."""
+    host_meta = collect_host_vm_meta()
     with vm_lock():
-        vm = VmClient()
-        vm.sync_vm_helpers()
-        remote_bar = vm.upload_binary_cached(bar_bin, "bar")
-        remote_comp = vm.upload_binary_cached(comp_bin, "comp")
-        cmd_parts = [
-            "python3",
-            f"'{REMOTE_WORK_DIR}/vm_harness.py'",
-            "--work-dir",
-            f"'{REMOTE_WORK_DIR}'",
-            "--bar",
-            f"'{remote_bar}'",
-            "--comp",
-            f"'{remote_comp}'",
-        ]
-        if launcher_bin is not None:
-            remote_lch = vm.upload_binary_cached(launcher_bin, "launcher")
-            cmd_parts.extend(["--launcher", f"'{remote_lch}'"])
-        if scenes:
-            cmd_parts.extend(["--scenes", f"'{','.join(scenes)}'"])
+        t_vm0 = time.monotonic()
+        run_vm_guard("pre", label)
+        try:
+            vm = VmClient()
+            vm.sync_vm_helpers()
+            remote_bar = vm.upload_binary_cached(bar_bin, "bar")
+            remote_comp = vm.upload_binary_cached(comp_bin, "comp")
+            cmd_parts = [
+                "python3",
+                f"'{REMOTE_WORK_DIR}/vm_harness.py'",
+                "--work-dir",
+                f"'{REMOTE_WORK_DIR}'",
+                "--bar",
+                f"'{remote_bar}'",
+                "--comp",
+                f"'{remote_comp}'",
+            ]
+            if launcher_bin is not None:
+                remote_lch = vm.upload_binary_cached(launcher_bin, "launcher")
+                cmd_parts.extend(["--launcher", f"'{remote_lch}'"])
+            if scenes:
+                cmd_parts.extend(["--scenes", f"'{','.join(scenes)}'"])
 
-        proc = vm.ssh(" ".join(cmd_parts), check=False, capture=True)
-        stdout = proc.stdout.decode("utf-8", errors="replace")
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            raise RuntimeError(f"vm_harness failed (rc={proc.returncode}):\nSTDOUT:\n{stdout[-1500:]}\nSTDERR:\n{stderr[-1500:]}")
+            proc = vm.ssh(" ".join(cmd_parts), check=False, capture=True)
+            stdout = proc.stdout.decode("utf-8", errors="replace")
+            stderr = proc.stderr.decode("utf-8", errors="replace")
+            if proc.returncode != 0:
+                raise RuntimeError(f"vm_harness failed (rc={proc.returncode}):\nSTDOUT:\n{stdout[-1500:]}\nSTDERR:\n{stderr[-1500:]}")
 
-        start_marker = "__BENCH_JSON_START__"
-        end_marker = "__BENCH_JSON_END__"
-        i0 = stdout.find(start_marker)
-        i1 = stdout.find(end_marker)
-        if i0 < 0 or i1 < 0 or i1 <= i0:
-            raise RuntimeError(f"missing JSON markers in vm_harness output:\n{stdout[-1500:]}\nSTDERR:\n{stderr[-1500:]}")
-        data = json.loads(stdout[i0 + len(start_marker) : i1].strip())
-        data["binaries"] = {
-            "bar": str(bar_bin.resolve()),
-            "comp": str(comp_bin.resolve()),
-            "launcher": str(launcher_bin.resolve()) if launcher_bin else None,
-        }
-        return data
+            start_marker = "__BENCH_JSON_START__"
+            end_marker = "__BENCH_JSON_END__"
+            i0 = stdout.find(start_marker)
+            i1 = stdout.find(end_marker)
+            if i0 < 0 or i1 < 0 or i1 <= i0:
+                raise RuntimeError(f"missing JSON markers in vm_harness output:\n{stdout[-1500:]}\nSTDERR:\n{stderr[-1500:]}")
+            data = json.loads(stdout[i0 + len(start_marker) : i1].strip())
+            data["local_time"] = host_meta["host_local_time"]
+            vm_meta = data.setdefault("vm_meta", {})
+            vm_meta.update(host_meta)
+            data["vm_elapsed_s"] = round(time.monotonic() - t_vm0, 1)
+            data["binaries"] = {
+                "bar": str(bar_bin.resolve()),
+                "comp": str(comp_bin.resolve()),
+                "launcher": str(launcher_bin.resolve()) if launcher_bin else None,
+            }
+            return data
+        finally:
+            run_vm_guard("post", label)
 
 
 def resolve_version_spec(spec: str) -> tuple[Path, Path, Path | None]:
@@ -267,11 +321,23 @@ def format_run_table(data: dict) -> str:
     outs = ", ".join(
         f"{o['name']} {o['width']}x{o['height']}@{o['scale']}" for o in data.get("outputs", [])
     )
-    lines.append(f"Outputs: {outs} | Panics: {data.get('panics', {})}")
+    vm_meta = data.get("vm_meta", {})
+    lines.append(
+        f"Time: {data.get('local_time', data.get('timestamp', '?'))} | "
+        f"VM CPUs: {vm_meta.get('vm_cpus', '?')} (host: {vm_meta.get('host_cpu_affinity', '?')}) | "
+        f"Outputs: {outs} | Panics: {data.get('panics', {})}"
+    )
     hdr = f"{'SCENE':16} {'FRAMES':>6} {'LATE':>5} {'WORST':>7} {'CPU/F':>7} {'JITTER95':>8} {'LAT_MS':>7} {'FILL_PX':>9}"
     lines.append(hdr)
     lines.append("-" * len(hdr))
     for name, sc in data.get("scenes", {}).items():
+        if name == "leak":
+            lr = sc.get("leak_raw", {})
+            after = lr.get("after_idle_2s", {})
+            tex = after.get("live_textures_delta")
+            rss = after.get("comp_rss_mb", 0.0)
+            lines.append(f"{'leak':16}  (live_textures_after={tex}, comp_rss_after={rss:.1f} MiB)")
+            continue
         lat = f"{sc['input_to_first_frame_ms']:.1f}" if sc.get("input_to_first_frame_ms") is not None else "-"
         cpu_tot = sc.get("cpu_ms_per_frame", {}).get("total", 0.0)
         jit = sc.get("jitter", {}).get("p95_px", 0.0)
