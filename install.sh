@@ -89,6 +89,9 @@ SYSTEMD_UNITS=(
   lume-cosmic-theme.path
 )
 
+# Units enabled unconditionally; Hyprland mode also enables lume-bar.service
+# and lume-launcherd.service after resolve_compositor (in lume-comp mode,
+# lume-session-comp launches them directly inside lume-ui.slice).
 ENABLE_UNITS=(
   lume-accent-sync.path
   lume-cosmic-theme.path
@@ -1017,6 +1020,9 @@ enable_systemd_services() {
 
 detect_distro
 resolve_compositor
+if [[ "$COMPOSITOR" == "hyprland" ]]; then
+  ENABLE_UNITS=(lume-bar.service lume-launcherd.service "${ENABLE_UNITS[@]}")
+fi
 check_dependencies
 choose_install_mode
 
