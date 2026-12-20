@@ -633,7 +633,6 @@ impl NotificationCenter {
                 hover_veil: true,
                 color_copied,
                 stack_hint,
-                framed: true,
             },
             Msgs {
                 activate: Msg::Activate(id),

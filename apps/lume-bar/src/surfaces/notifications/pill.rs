@@ -103,9 +103,6 @@ pub struct Opts {
     /// Optional animated `"+N notificações"` stack hint `(total_count, factor 0..=1)`.
     /// When `None`, falls back to `(count, 1.0)` whenever `count > 1`.
     pub stack_hint: Option<(usize, f32)>,
-    /// In the opaque frame of the shell's cards (the Notification Center's),
-    /// instead of the translucent hairline (a toast's).
-    pub framed: bool,
 }
 
 /// The card's messages.
@@ -397,7 +394,6 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
 
     let bg = o.bg;
     let veil = (o.hovered && o.hover_veil).then_some(t.hover);
-    let edge = look.card.edge;
     let shadow_color = Color {
         a: if o.hovered {
             look.card.shadow.a.min(0.34)
@@ -413,26 +409,14 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     };
 
     let panel = veil.map_or(bg, |v| over(bg, v));
-    let card: Element<'a, M> = if o.framed {
-        lume_ui::frame::framed(
-            container(card_body).width(Length::Fill),
-            panel,
-            RADIUS,
-            FrameColors::new(look.dark, panel),
-            shadow,
-        )
-        .into()
-    } else {
-        container(card_body)
-            .width(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(panel)),
-                border: Border { radius: RADIUS.into(), width: 1.0, color: edge },
-                shadow,
-                ..Default::default()
-            })))
-            .into()
-    };
+    let card: Element<'a, M> = lume_ui::frame::framed(
+        container(card_body).width(Length::Fill),
+        panel,
+        RADIUS,
+        FrameColors::new(look.dark, panel),
+        shadow,
+    )
+    .into();
 
     let press_msg = if slot_count {
         m.slot.unwrap_or(m.activate)
@@ -499,9 +483,9 @@ fn footer_band<'a, M: 'static>(btns: Vec<Element<'a, M>>, card_bg: Color, look: 
         widget::column::with_children(vec![
             sep.into(),
             container(row)
-                .padding(Padding { top: 5.0, right: 8.0, bottom: 6.0, left: 8.0 })
+                .padding(Padding { top: 5.0, right: 7.0, bottom: 5.0, left: 7.0 })
                 .width(Length::Fill)
-                .height(FOOTER_H - 1.0)
+                .height(FOOTER_H - 2.0)
                 .align_y(Alignment::Center)
                 .into(),
         ])
@@ -521,7 +505,10 @@ fn footer_band<'a, M: 'static>(btns: Vec<Element<'a, M>>, card_bg: Color, look: 
         },
         ..Default::default()
     })));
-    band.into()
+    // One pixel in from the card's sides and foot, as the panel is: its
+    // tint stops inside the card's frame, its corners those of the panel.
+    // The buttons stay where they were.
+    container(band).padding(Padding { top: 0.0, right: 1.0, bottom: 1.0, left: 1.0 }).width(Length::Fill).into()
 }
 
 fn expand_chevron_btn<M: Clone + 'static>(expanded: bool, look: &Look, msg: M) -> Element<'static, M> {
@@ -709,21 +696,23 @@ pub fn with_deck<'a, M: 'a>(
     if count <= 1 || f < 0.04 {
         return card;
     }
-    let edge1 = Color { a: (look.card.edge.a * 0.85).max(0.08), ..look.card.edge };
+    // The blades are cards too: in the opaque frame, their rim from their own glass.
+    let blade = |color: Color, radius: f32| -> Element<'a, M> {
+        lume_ui::frame::framed(
+            container(widget::Space::new().width(Length::Fill).height(card_inner_h)).width(Length::Fill),
+            color,
+            radius,
+            FrameColors::new(look.dark, color),
+            Shadow::default(),
+        )
+        .into()
+    };
     let color1 = Color { a: (t.peek.a * 0.90).clamp(0.45, 0.96), ..t.peek };
     let mut layers: Vec<Element<'a, M>> = Vec::with_capacity(3);
     if count >= 3 {
-        let edge2 = Color { a: (look.card.edge.a * 0.65).max(0.06), ..look.card.edge };
         let color2 = Color { a: (t.peek.a * 0.72).clamp(0.32, 0.85), ..t.peek };
-        let blade2 = container(widget::Space::new().width(Length::Fill).height(card_inner_h))
-            .width(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(color2)),
-                border: Border { radius: (RADIUS - 2.0).into(), width: 1.0, color: edge2 },
-                ..Default::default()
-            })));
         layers.push(
-            container(blade2)
+            container(blade(color2, RADIUS - 2.0))
                 .padding(Padding {
                     top: CLOSE_OVERHANG + PEEK_H2 * f,
                     left: CLOSE_OVERHANG + PEEK_INSET2,
@@ -734,15 +723,8 @@ pub fn with_deck<'a, M: 'a>(
                 .into(),
         );
     }
-    let blade1 = container(widget::Space::new().width(Length::Fill).height(card_inner_h))
-        .width(Length::Fill)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(color1)),
-            border: Border { radius: (RADIUS - 1.0).into(), width: 1.0, color: edge1 },
-            ..Default::default()
-        })));
     layers.push(
-        container(blade1)
+        container(blade(color1, RADIUS - 1.0))
             .padding(Padding {
                 top: CLOSE_OVERHANG + PEEK_H * f,
                 left: CLOSE_OVERHANG + PEEK_INSET,

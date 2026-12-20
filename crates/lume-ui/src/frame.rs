@@ -61,7 +61,7 @@ pub struct FrameGeometry {
 /// `v` logical pixels at `scale` to the nearest physical pixel, as the quad
 /// shader snaps an edge (`round(v + 0.001)`, a half to the even one).
 pub fn on_grid(v: f32, scale: f32) -> f32 {
-    let scale = 1.0 / physical_px(scale);
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     (v * scale + 0.001).round_ties_even() / scale
 }
 
@@ -110,11 +110,14 @@ impl FrameGeometry {
 }
 
 /// Draws `f` in the window's logical pixels, undoing `transformation` (the
-/// one in force, see [`renderer::Renderer::transformation`]).
+/// one in force, see [`renderer::Renderer::transformation`]). Drawn at no
+/// size (or none that is a number), there is nothing to undo nor to see:
+/// `f` is not drawn.
 pub fn in_window<R: renderer::Renderer>(renderer: &mut R, transformation: Transformation, f: impl FnOnce(&mut R)) {
+    let zoom = transformation.scale_factor();
     if transformation == Transformation::IDENTITY {
         f(renderer);
-    } else {
+    } else if zoom.is_finite() && zoom > 0.0 {
         renderer.with_transformation(transformation.inverse(), f);
     }
 }
@@ -280,7 +283,10 @@ impl<Message, Theme, R: renderer::Renderer> Widget<Message, Theme, R> for Framed
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let shown = bounds.width > 0.0 && bounds.height > 0.0 && bounds.intersects(viewport);
+        if !(bounds.width > 0.0 && bounds.height > 0.0 && bounds.intersects(viewport)) {
+            self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            return;
+        }
         // Drawn larger or smaller than laid out (the switcher's pop-in), or
         // moved: the frame is put on the grid where the card is drawn.
         let transformation = renderer.transformation();
@@ -296,13 +302,9 @@ impl<Message, Theme, R: renderer::Renderer> Widget<Message, Theme, R> for Framed
             blur_radius: self.shadow.blur_radius * zoom,
             ..self.shadow
         };
-        if shown {
-            in_window(renderer, transformation, |renderer| draw_panel(renderer, &g, self.background, shadow));
-        }
+        in_window(renderer, transformation, |renderer| draw_panel(renderer, &g, self.background, shadow));
         self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
-        if shown {
-            in_window(renderer, transformation, |renderer| draw_lines(renderer, &g, self.colors));
-        }
+        in_window(renderer, transformation, |renderer| draw_lines(renderer, &g, self.colors));
     }
 
     fn overlay<'b>(
@@ -601,6 +603,24 @@ mod tests {
         }
         out.extend([1.0 / 3.0, 2.0 / 3.0, 3.7, 0.666, 0.6667, 101.37]);
         out
+    }
+
+    #[test]
+    fn a_card_drawn_at_no_size_draws_no_frame() {
+        // A degenerate transformation has no inverse: nothing of the frame
+        // is drawn (no NaN, no assertion), what the card holds still is.
+        let bg = Color::from_rgba(0.086, 0.094, 0.118, 0.85);
+        let colors = FrameColors::new(true, bg);
+        for t in [Transformation::scale(0.0), Transformation::scale(f32::NAN)] {
+            let r = draw_moved(Size::new(200.0, 100.0), 1.5, 1.0, t, bg, colors, Shadow::default());
+            assert!(r.quads().iter().all(|(_, b)| *b == Background::Color(FILL)), "{:?}", r.drawn);
+        }
+        // A scale that is no number puts nothing off the grid.
+        for scale in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(on_grid(3.4, scale), 3.0);
+        }
+        // 1.75 is not rounded through its inverse.
+        assert_eq!(on_grid(4.0, 1.75), 4.0);
     }
 
     #[test]
