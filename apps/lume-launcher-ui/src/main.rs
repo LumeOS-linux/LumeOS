@@ -255,13 +255,12 @@ struct Launcher {
     surface_focused: bool,
     animations_enabled: bool,
     needs_default_refresh: bool,
-    scroll: f32,
-    scroll_target: f32,
+    list_expanded: bool,
     scale: f32,
     monitor_metrics: (f64, f32),
     last_top_margin: i32,
-    last_tick: Option<Instant>,
     open_anim: Rc<OpenAnim>,
+    scroll_anim: Rc<ScrollAnim>,
     plate_anim: Rc<PlateAnim>,
 }
 
@@ -330,6 +329,149 @@ impl OpenAnim {
             return (0.0, 1.0, false);
         }
         (y, op, true)
+    }
+}
+
+/// GPU-direct smooth scroll state. Advances purely inside
+/// `PositionedList::update` (`WheelScrolled` + `RedrawRequested`) and `draw`
+/// without firing `Message::Frame`, without subscribing to `window::frames()`,
+/// and without rebuilding the iced widget tree on every scroll step.
+struct ScrollAnim {
+    cur: std::cell::Cell<f32>,
+    target: std::cell::Cell<f32>,
+    last_tick: std::cell::Cell<Option<Instant>>,
+    settled: std::cell::Cell<bool>,
+    enabled: std::cell::Cell<bool>,
+}
+
+impl ScrollAnim {
+    fn new(enabled: bool) -> Rc<Self> {
+        Rc::new(Self {
+            cur: std::cell::Cell::new(0.0),
+            target: std::cell::Cell::new(0.0),
+            last_tick: std::cell::Cell::new(None),
+            settled: std::cell::Cell::new(true),
+            enabled: std::cell::Cell::new(enabled),
+        })
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        self.enabled.set(enabled);
+        if !enabled {
+            self.cur.set(self.target.get());
+            self.last_tick.set(None);
+            self.settled.set(true);
+        }
+    }
+
+    fn snap_to(&self, y: f32) {
+        self.cur.set(y);
+        self.target.set(y);
+        self.last_tick.set(None);
+        self.settled.set(true);
+    }
+
+    fn set_target(&self, y: f32) {
+        self.target.set(y);
+        if !self.enabled.get() || (self.cur.get() - y).abs() <= ANIM_EPS {
+            self.cur.set(y);
+            self.last_tick.set(None);
+            self.settled.set(true);
+        } else {
+            if self.settled.get() {
+                self.last_tick.set(None);
+            }
+            self.settled.set(false);
+        }
+    }
+
+    fn clamp(&self, max_scroll: f32) {
+        let cur = self.cur.get().clamp(0.0, max_scroll);
+        let target = self.target.get().clamp(0.0, max_scroll);
+        self.cur.set(cur);
+        self.target.set(target);
+        if (cur - target).abs() <= ANIM_EPS {
+            self.cur.set(target);
+            self.last_tick.set(None);
+            self.settled.set(true);
+        }
+    }
+
+    /// Applies a wheel/trackpad delta; returns `true` if a redraw is needed.
+    fn scroll_by(&self, dy: f32, max_scroll: f32) -> bool {
+        let cur = self.cur.get();
+        let target = self.target.get();
+        let next = (target - dy).clamp(0.0, max_scroll);
+        if (next - target).abs() < 0.01 && self.settled.get() {
+            return false;
+        }
+        if !self.enabled.get() {
+            self.cur.set(next);
+            self.target.set(next);
+            self.last_tick.set(None);
+            self.settled.set(true);
+            (next - cur).abs() > 0.001
+        } else {
+            self.target.set(next);
+            if (cur - next).abs() <= ANIM_EPS {
+                self.cur.set(next);
+                self.last_tick.set(None);
+                self.settled.set(true);
+                (next - cur).abs() > 0.001
+            } else {
+                if self.settled.get() {
+                    self.last_tick.set(None);
+                }
+                self.settled.set(false);
+                true
+            }
+        }
+    }
+
+    fn cur(&self) -> f32 {
+        self.cur.get()
+    }
+
+    fn target(&self) -> f32 {
+        self.target.get()
+    }
+
+    fn snapped(&self, scale: f32) -> f32 {
+        let s = scale.max(0.5);
+        (self.cur.get() * s).round() / s
+    }
+
+    fn is_settled(&self) -> bool {
+        self.settled.get()
+    }
+
+    /// Advances one frame; returns `true` if another redraw is needed.
+    fn step(&self, now: Instant) -> bool {
+        if self.settled.get() {
+            return false;
+        }
+        let target = self.target.get();
+        if !self.enabled.get() {
+            self.snap_to(target);
+            return false;
+        }
+        let dt = self
+            .last_tick
+            .get()
+            .map(|t| now.saturating_duration_since(t).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .min(0.05);
+        self.last_tick.set(Some(now));
+        let next = ease_toward(self.cur.get(), target, dt, SCROLL_TAU);
+        self.cur.set(next);
+        if (next - target).abs() <= ANIM_EPS {
+            self.cur.set(target);
+            self.last_tick.set(None);
+            self.settled.set(true);
+            false
+        } else {
+            true
+        }
     }
 }
 
@@ -426,7 +568,7 @@ impl PlateAnim {
 
 struct SelectionPlate {
     anim: Rc<PlateAnim>,
-    scroll: f32,
+    scroll: Rc<ScrollAnim>,
     scale: f32,
     width: f32,
     height: f32,
@@ -486,7 +628,8 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Selec
     ) {
         use cosmic::iced::core::renderer::Renderer as _;
         let s = self.scale.max(0.5);
-        let plate_screen_y = ((self.anim.cur_y() - self.scroll) * s).round() / s;
+        let scroll = self.scroll.snapped(s);
+        let plate_screen_y = ((self.anim.cur_y() - scroll) * s).round() / s;
         if plate_screen_y + self.height < 0.0 || plate_screen_y > self.clip_h {
             return;
         }
@@ -509,43 +652,168 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Selec
     }
 }
 
-/// Single-layer positioned container for the clipped result list.
-///
-/// Unlike `iced::widget::Stack` (which pushes `renderer.with_layer` for EVERY
-/// child, preventing `iced_wgpu` from batching rows and causing 14+ separate
-/// `glyphon` text passes, image passes, and quad passes per frame), this widget
-/// pushes **ONE** clipped layer for the entire list so all visible rows, icons,
-/// section headers, and the selection plate batch into a single GPU pass.
-struct PositionedList<'a, M> {
-    width: f32,
-    height: f32,
-    positions: Vec<(f32, f32)>,
-    children: Vec<Element<'a, M>>,
+const OVERSCAN_ROWS: usize = 10;
+const OVERSCAN_PX: f32 = ROW_H * OVERSCAN_ROWS as f32;
+const REFILL_MARGIN_ROWS: usize = 6;
+const REFILL_MARGIN_PX: f32 = ROW_H * REFILL_MARGIN_ROWS as f32;
+const ICON_LOOKAHEAD_PX: f32 = ROW_H * 6.0;
+
+fn icon_window_contains(y: f32, cur: f32, target: f32) -> bool {
+    let in_span = |pos: f32| y + ROW_H >= pos - ROW_H * 2.0 && y <= pos + BODY_H + ICON_LOOKAHEAD_PX;
+    in_span(cur) || in_span(target)
 }
 
-impl<'a, M> PositionedList<'a, M> {
-    fn new(width: f32, height: f32, capacity: usize) -> Self {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemKey {
+    SelectionPlate,
+    Calc,
+    Section(u8),
+    Row(usize),
+}
+
+struct ListItem<'a> {
+    key: ItemKey,
+    x: f32,
+    y: f32,
+    h: f32,
+    fixed: bool,
+    element: Element<'a, Message>,
+}
+
+struct ListState {
+    keys: Vec<ItemKey>,
+    nodes: Vec<cosmic::iced::core::layout::Node>,
+    refill_sent: bool,
+    decode_sent: bool,
+}
+
+/// Single-layer positioned container for the clipped result list with built-in
+/// smooth wheel scrolling and top/bottom fade veils.
+///
+/// Scrolling mutates `ScrollAnim` inside `update` (`WheelScrolled` +
+/// `RedrawRequested`) and applies the offset via `Layout::with_offset` in `draw`
+/// and hit-testing, so scrolling never triggers `Message::Frame` or `view()`.
+/// Children are diffed by stable `ItemKey` across rare overscan refills so
+/// surviving rows keep their shaped text paragraphs.
+struct PositionedList<'a> {
+    width: f32,
+    height: f32,
+    clip_h: f32,
+    scale: f32,
+    max_scroll: f32,
+    content_bottom: f32,
+    fade_plate: Color,
+    window_top: f32,
+    window_bot: f32,
+    more_above: bool,
+    more_below: bool,
+    scroll_anim: Rc<ScrollAnim>,
+    open_anim: Rc<OpenAnim>,
+    undecoded_rows: Vec<f32>,
+    items: Vec<ListItem<'a>>,
+}
+
+impl<'a> PositionedList<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        width: f32,
+        height: f32,
+        clip_h: f32,
+        scale: f32,
+        max_scroll: f32,
+        content_bottom: f32,
+        fade_plate: Color,
+        window_top: f32,
+        window_bot: f32,
+        more_above: bool,
+        more_below: bool,
+        scroll_anim: Rc<ScrollAnim>,
+        open_anim: Rc<OpenAnim>,
+        capacity: usize,
+    ) -> Self {
         Self {
             width,
             height,
-            positions: Vec::with_capacity(capacity),
-            children: Vec::with_capacity(capacity),
+            clip_h,
+            scale,
+            max_scroll,
+            content_bottom,
+            fade_plate,
+            window_top,
+            window_bot,
+            more_above,
+            more_below,
+            scroll_anim,
+            open_anim,
+            undecoded_rows: Vec::new(),
+            items: Vec::with_capacity(capacity),
         }
     }
 
-    fn push(&mut self, x: f32, y: f32, child: impl Into<Element<'a, M>>) {
-        self.positions.push((x, y));
-        self.children.push(child.into());
+    fn push_fixed(&mut self, key: ItemKey, x: f32, y: f32, h: f32, child: impl Into<Element<'a, Message>>) {
+        self.items.push(ListItem { key, x, y, h, fixed: true, element: child.into() });
+    }
+
+    fn push_scrolled(&mut self, key: ItemKey, x: f32, y: f32, h: f32, child: impl Into<Element<'a, Message>>) {
+        self.items.push(ListItem { key, x, y, h, fixed: false, element: child.into() });
+    }
+
+    fn needs_window_refill(&self, scroll: f32) -> bool {
+        (self.more_above && scroll < self.window_top + REFILL_MARGIN_PX)
+            || (self.more_below && scroll + self.clip_h > self.window_bot - REFILL_MARGIN_PX)
+    }
+
+    fn has_undecoded_in_range(&self, cur: f32, target: f32) -> bool {
+        !self.undecoded_rows.is_empty()
+            && self.undecoded_rows.iter().any(|&y| icon_window_contains(y, cur, target))
+    }
+
+    fn check_triggers(&self, st: &mut ListState, shell: &mut cosmic::iced::core::Shell<'_, Message>) {
+        let cur = self.scroll_anim.cur();
+        let target = self.scroll_anim.target();
+        if !st.refill_sent && self.needs_window_refill(cur) {
+            st.refill_sent = true;
+            shell.publish(Message::ViewportMoved);
+        } else if !st.decode_sent && self.has_undecoded_in_range(cur, target) {
+            st.decode_sent = true;
+            shell.publish(Message::DecodeIcons);
+        }
     }
 }
 
-impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for PositionedList<'_, M> {
+impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for PositionedList<'_> {
+    fn tag(&self) -> cosmic::iced::core::widget::tree::Tag {
+        cosmic::iced::core::widget::tree::Tag::of::<ListState>()
+    }
+
+    fn state(&self) -> cosmic::iced::core::widget::tree::State {
+        cosmic::iced::core::widget::tree::State::new(ListState {
+            keys: self.items.iter().map(|it| it.key).collect(),
+            nodes: Vec::new(),
+            refill_sent: false,
+            decode_sent: false,
+        })
+    }
+
     fn children(&self) -> Vec<cosmic::iced::core::widget::Tree> {
-        self.children.iter().map(cosmic::iced::core::widget::Tree::new).collect()
+        self.items.iter().map(|it| cosmic::iced::core::widget::Tree::new(&it.element)).collect()
     }
 
     fn diff(&mut self, tree: &mut cosmic::iced::core::widget::Tree) {
-        tree.diff_children(&mut self.children);
+        let st = tree.state.downcast_mut::<ListState>();
+        let before = std::mem::replace(&mut st.keys, self.items.iter().map(|it| it.key).collect());
+        st.refill_sent = false;
+        st.decode_sent = false;
+        let mut old: Vec<(ItemKey, cosmic::iced::core::widget::Tree)> =
+            before.into_iter().zip(tree.children.drain(..)).collect();
+        for item in &mut self.items {
+            let mut child = match old.iter().position(|(k, _)| *k == item.key) {
+                Some(at) => old.swap_remove(at).1,
+                None => cosmic::iced::core::widget::Tree::new(&item.element),
+            };
+            child.diff(&mut item.element);
+            tree.children.push(child);
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -563,17 +831,15 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Posit
             Length::Fixed(self.height),
             Size::new(self.width, self.height),
         );
-        let child_limits = Limits::new(Size::ZERO, size);
+        let child_limits = Limits::new(Size::ZERO, Size::new(size.width, self.clip_h));
         let nodes = self
-            .children
+            .items
             .iter_mut()
             .zip(&mut tree.children)
-            .zip(&self.positions)
-            .map(|((child, state), &(x, y))| {
-                child.as_widget_mut().layout(state, renderer, &child_limits).move_to(Point::new(x, y))
-            })
+            .map(|(item, state)| item.element.as_widget_mut().layout(state, renderer, &child_limits))
             .collect();
-        cosmic::iced::core::layout::Node::with_children(size, nodes)
+        tree.state.downcast_mut::<ListState>().nodes = nodes;
+        cosmic::iced::core::layout::Node::new(size)
     }
 
     fn operate(
@@ -583,11 +849,15 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Posit
         renderer: &cosmic::Renderer,
         operation: &mut dyn cosmic::iced::core::widget::Operation,
     ) {
+        let scroll = self.scroll_anim.snapped(self.scale);
+        let origin = layout.bounds().position() - Point::ORIGIN;
+        let nodes = &tree.state.downcast_ref::<ListState>().nodes;
         operation.traverse(&mut |operation| {
-            for ((child, state), child_layout) in
-                self.children.iter_mut().zip(&mut tree.children).zip(layout.children())
-            {
-                child.as_widget_mut().operate(state, child_layout, renderer, operation);
+            for ((item, state), node) in self.items.iter_mut().zip(&mut tree.children).zip(nodes) {
+                let screen_y = if item.fixed { item.y } else { item.y - scroll };
+                let child_layout =
+                    cosmic::iced::core::Layout::with_offset(origin + Vector::new(item.x, screen_y), node);
+                item.element.as_widget_mut().operate(state, child_layout, renderer, operation);
             }
         });
     }
@@ -600,29 +870,98 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Posit
         cursor: mouse::Cursor,
         renderer: &cosmic::Renderer,
         clipboard: &mut dyn cosmic::iced::core::Clipboard,
-        shell: &mut cosmic::iced::core::Shell<'_, M>,
+        shell: &mut cosmic::iced::core::Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let Some(clipped) = layout.bounds().intersection(viewport) else {
+        let bounds = layout.bounds();
+        let origin = bounds.position() - Point::ORIGIN;
+        let rows_rect = Rectangle { height: self.clip_h, ..bounds };
+
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            self.scroll_anim.step(*now);
+            let rows_clip = rows_rect.intersection(viewport).unwrap_or(rows_rect);
+            {
+                let nodes = &tree.state.downcast_ref::<ListState>().nodes;
+                for ((item, state), node) in self.items.iter_mut().zip(&mut tree.children).zip(nodes) {
+                    if !item.fixed {
+                        continue;
+                    }
+                    let child_layout =
+                        cosmic::iced::core::Layout::with_offset(origin + Vector::new(item.x, item.y), node);
+                    item.element.as_widget_mut().update(
+                        state,
+                        event,
+                        child_layout,
+                        mouse::Cursor::Unavailable,
+                        renderer,
+                        clipboard,
+                        shell,
+                        &rows_clip,
+                    );
+                }
+            }
+            let st = tree.state.downcast_mut::<ListState>();
+            self.check_triggers(st, shell);
+            if !self.scroll_anim.is_settled() {
+                shell.request_redraw();
+            }
+            return;
+        }
+
+        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event {
+            if !shell.is_event_captured() && cursor.is_over(bounds) {
+                if delta.is_release() {
+                    return;
+                }
+                let dy = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => y * ROW_H * 1.4,
+                    mouse::ScrollDelta::Pixels { y, .. } => y * 1.0,
+                };
+                self.open_anim.settle();
+                if self.scroll_anim.scroll_by(dy, self.max_scroll) {
+                    let st = tree.state.downcast_mut::<ListState>();
+                    self.check_triggers(st, shell);
+                    shell.request_redraw();
+                }
+                shell.capture_event();
+            }
+            return;
+        }
+
+        let Some(rows_clip) = rows_rect.intersection(viewport) else {
             return;
         };
-        let active_cursor = if cursor.is_over(clipped) { cursor } else { mouse::Cursor::Unavailable };
-        for ((child, state), child_layout) in self
-            .children
+        let scroll = self.scroll_anim.snapped(self.scale);
+        let active_cursor = if cursor.is_over(rows_clip) { cursor } else { mouse::Cursor::Unavailable };
+        let is_cursor_motion = matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+        );
+        let nodes = &tree.state.downcast_ref::<ListState>().nodes;
+        for ((item, state), node) in self
+            .items
             .iter_mut()
             .rev()
             .zip(tree.children.iter_mut().rev())
-            .zip(layout.children().rev())
+            .zip(nodes.iter().rev())
         {
-            child.as_widget_mut().update(
+            let screen_y = if item.fixed { item.y } else { item.y - scroll };
+            let visible = item.fixed || (screen_y + item.h > 0.0 && screen_y < self.clip_h);
+            if !visible && !is_cursor_motion {
+                continue;
+            }
+            let item_cursor = if visible { active_cursor } else { mouse::Cursor::Unavailable };
+            let child_layout =
+                cosmic::iced::core::Layout::with_offset(origin + Vector::new(item.x, screen_y), node);
+            item.element.as_widget_mut().update(
                 state,
                 event,
                 child_layout,
-                active_cursor,
+                item_cursor,
                 renderer,
                 clipboard,
                 shell,
-                &clipped,
+                &rows_clip,
             );
             if shell.is_event_captured() {
                 return;
@@ -638,24 +977,36 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Posit
         viewport: &Rectangle,
         renderer: &cosmic::Renderer,
     ) -> mouse::Interaction {
-        let Some(clipped) = layout.bounds().intersection(viewport) else {
+        let bounds = layout.bounds();
+        let rows_rect = Rectangle { height: self.clip_h, ..bounds };
+        let Some(rows_clip) = rows_rect.intersection(viewport) else {
             return mouse::Interaction::None;
         };
-        if !cursor.is_over(clipped) {
+        if !cursor.is_over(rows_clip) {
             return mouse::Interaction::None;
         }
-        self.children
+        let scroll = self.scroll_anim.snapped(self.scale);
+        let origin = bounds.position() - Point::ORIGIN;
+        let nodes = &tree.state.downcast_ref::<ListState>().nodes;
+        self.items
             .iter()
             .rev()
             .zip(tree.children.iter().rev())
-            .zip(layout.children().rev())
-            .map(|((child, state), child_layout)| {
-                child.as_widget().mouse_interaction(state, child_layout, cursor, &clipped, renderer)
+            .zip(nodes.iter().rev())
+            .filter_map(|((item, state), node)| {
+                let screen_y = if item.fixed { item.y } else { item.y - scroll };
+                if !item.fixed && (screen_y + item.h <= 0.0 || screen_y >= self.clip_h) {
+                    return None;
+                }
+                let child_layout =
+                    cosmic::iced::core::Layout::with_offset(origin + Vector::new(item.x, screen_y), node);
+                Some(item.element.as_widget().mouse_interaction(state, child_layout, cursor, &rows_clip, renderer))
             })
             .find(|&interaction| interaction != mouse::Interaction::None)
             .unwrap_or_default()
     }
 
+    #[allow(clippy::needless_update)]
     fn draw(
         &self,
         tree: &cosmic::iced::core::widget::Tree,
@@ -667,16 +1018,86 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Posit
         viewport: &Rectangle,
     ) {
         use cosmic::iced::core::renderer::Renderer as _;
-        let Some(clipped) = layout.bounds().intersection(viewport) else {
-            return;
-        };
-        renderer.with_layer(clipped, |renderer| {
-            for ((child, state), child_layout) in
-                self.children.iter().zip(&tree.children).zip(layout.children())
-            {
-                child.as_widget().draw(state, renderer, theme, style, child_layout, cursor, &clipped);
-            }
-        });
+        let bounds = layout.bounds();
+        let origin = bounds.position() - Point::ORIGIN;
+        let scroll = self.scroll_anim.snapped(self.scale);
+        let nodes = &tree.state.downcast_ref::<ListState>().nodes;
+
+        let rows_rect = Rectangle { height: self.clip_h, ..bounds };
+        if let Some(rows_clip) = rows_rect.intersection(viewport) {
+            renderer.with_layer(rows_clip, |renderer| {
+                for ((item, state), node) in self.items.iter().zip(&tree.children).zip(nodes) {
+                    let screen_y = if item.fixed { item.y } else { item.y - scroll };
+                    if !item.fixed && (screen_y + item.h < 0.0 || screen_y > self.clip_h) {
+                        continue;
+                    }
+                    let child_layout =
+                        cosmic::iced::core::Layout::with_offset(origin + Vector::new(item.x, screen_y), node);
+                    item.element.as_widget().draw(state, renderer, theme, style, child_layout, cursor, &rows_clip);
+                }
+            });
+        }
+
+        // Soft top & bottom fade veils matching Raycast Tahoe:
+        // - Top veil activates smoothly as the list scrolls so rows dissolve cleanly
+        //   under the search header without dimming the first section title at rest.
+        // - Bottom veil only renders when rows actually reach into the bottom pill zone,
+        //   skipping the gradient shader completely on short search results.
+        // Drawn in a single layer above the rows layer so both gradients sit over
+        // text and icons while still sitting beneath the floating bottom pills.
+        let top_veil_strength = ((scroll - 4.0) / 14.0).clamp(0.0, 1.0);
+        let needs_bottom_veil = self.content_bottom - scroll > self.height - FADE_H;
+        if (top_veil_strength > 0.01 || needs_bottom_veil)
+            && let Some(body_clip) = bounds.intersection(viewport)
+        {
+            let fade_plate = self.fade_plate;
+            let inner_r = RADIUS_OUTER - 1.0;
+            renderer.with_layer(body_clip, |renderer| {
+                if top_veil_strength > 0.01 {
+                    let top_a = fade_plate.a * 0.88 * top_veil_strength;
+                    let grad = cosmic::iced::gradient::Linear::new(Radians(std::f32::consts::PI))
+                        .add_stop(0.0, Color { a: top_a, ..fade_plate })
+                        .add_stop(0.35, Color { a: top_a * 0.42, ..fade_plate })
+                        .add_stop(0.72, Color { a: top_a * 0.10, ..fade_plate })
+                        .add_stop(1.0, Color { a: 0.0, ..fade_plate });
+                    renderer.fill_quad(
+                        cosmic::iced::core::renderer::Quad {
+                            bounds: Rectangle {
+                                x: bounds.x + 1.0,
+                                y: bounds.y,
+                                width: (bounds.width - 2.0).max(0.0),
+                                height: 12.0,
+                            },
+                            ..cosmic::iced::core::renderer::Quad::default()
+                        },
+                        Background::Gradient(Gradient::Linear(grad)),
+                    );
+                }
+                if needs_bottom_veil {
+                    let grad = cosmic::iced::gradient::Linear::new(Radians(std::f32::consts::PI))
+                        .add_stop(0.0, Color { a: 0.0, ..fade_plate })
+                        .add_stop(0.55, Color { a: fade_plate.a * 0.78, ..fade_plate })
+                        .add_stop(0.84, fade_plate)
+                        .add_stop(1.0, fade_plate);
+                    renderer.fill_quad(
+                        cosmic::iced::core::renderer::Quad {
+                            bounds: Rectangle {
+                                x: bounds.x + 1.0,
+                                y: bounds.y + self.height - 1.0 - FADE_H,
+                                width: (bounds.width - 2.0).max(0.0),
+                                height: FADE_H,
+                            },
+                            border: Border {
+                                radius: [0.0, 0.0, inner_r, inner_r].into(),
+                                ..Default::default()
+                            },
+                            ..cosmic::iced::core::renderer::Quad::default()
+                        },
+                        Background::Gradient(Gradient::Linear(grad)),
+                    );
+                }
+            });
+        }
     }
 
     fn overlay<'b>(
@@ -686,13 +1107,19 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Posit
         renderer: &cosmic::Renderer,
         viewport: &Rectangle,
         translation: Vector,
-    ) -> Option<cosmic::iced::core::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
-        self.children
+    ) -> Option<cosmic::iced::core::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
+        let scroll = self.scroll_anim.snapped(self.scale);
+        let origin = layout.bounds().position() - Point::ORIGIN;
+        let nodes = &tree.state.downcast_ref::<ListState>().nodes;
+        self.items
             .iter_mut()
             .zip(&mut tree.children)
-            .zip(layout.children())
-            .find_map(|((child, state), child_layout)| {
-                child.as_widget_mut().overlay(state, child_layout, renderer, viewport, translation)
+            .zip(nodes)
+            .find_map(|((item, state), node)| {
+                let screen_y = if item.fixed { item.y } else { item.y - scroll };
+                let child_layout =
+                    cosmic::iced::core::Layout::with_offset(origin + Vector::new(item.x, screen_y), node);
+                item.element.as_widget_mut().overlay(state, child_layout, renderer, viewport, translation)
             })
     }
 }
@@ -944,7 +1371,8 @@ enum Message {
     Hover(usize),
     Unhover(usize),
     Activate(usize),
-    Scroll(f32),
+    ViewportMoved,
+    DecodeIcons,
     ThemeChanged,
     WarmDone,
     SurfaceFocused(window::Id),
@@ -998,13 +1426,12 @@ impl Application for Launcher {
                 surface_focused: false,
                 animations_enabled,
                 needs_default_refresh: false,
-                scroll: 0.0,
-                scroll_target: 0.0,
+                list_expanded: false,
                 scale: 1.0,
                 monitor_metrics: (1080.0, 1.0),
                 last_top_margin: compute_top_margin(1080.0),
-                last_tick: None,
                 open_anim: OpenAnim::new(animations_enabled),
+                scroll_anim: ScrollAnim::new(animations_enabled),
                 plate_anim: PlateAnim::new(SECTION_H, animations_enabled),
             },
             fetch_monitor_metrics_task(),
@@ -1013,10 +1440,11 @@ impl Application for Launcher {
 
     fn subscription(&self) -> Subscription<Message> {
         let is_open = self.window.is_some();
-        // Selection plate slides GPU-directly inside SelectionPlate::update;
-        // the frame ticks are only needed while smooth scrolling or waiting for
-        // the very first frame focus latch. Zero ticks at rest or while hidden.
-        let needs_frames = is_open && (self.scrolling() || !self.focused);
+        // Both selection plate and list scroll advance GPU-directly inside
+        // PositionedList::update (RedrawRequested) + draw, so frame ticks are
+        // only needed while waiting for the very first frame focus latch. Zero
+        // ticks at rest, while scrolling, or while hidden.
+        let needs_frames = self.needs_frame_ticks();
         Subscription::batch([
             if needs_frames {
                 lume_ui::anim::frames().map(|_| Message::Frame)
@@ -1399,7 +1827,6 @@ impl Application for Launcher {
                 }
             }
             Message::Frame => {
-                self.tick();
                 let focus_task = self.frame();
                 let icon_task = self.decode_missing_icons();
                 Task::batch([focus_task, icon_task])
@@ -1420,27 +1847,15 @@ impl Application for Launcher {
                 self.selected = i;
                 self.activate(i)
             }
-            Message::Scroll(dy) => {
-                self.open_anim.settle();
-                let next = (self.scroll_target - dy).clamp(0.0, self.max_scroll());
-                if (next - self.scroll_target).abs() < 0.01 && !self.scrolling() {
-                    return Task::none();
-                }
-                if !self.animations_enabled {
-                    self.scroll = next;
-                    self.scroll_target = next;
-                    self.last_tick = None;
-                } else {
-                    if !self.scrolling() {
-                        self.last_tick = None;
-                    }
-                    self.scroll_target = next;
-                }
+            Message::ViewportMoved => {
+                self.list_expanded = true;
                 self.decode_missing_icons()
             }
+            Message::DecodeIcons => self.decode_missing_icons(),
             Message::ThemeChanged => {
                 self.look = Look::read();
                 self.animations_enabled = lume_ui::anim::shell_animations();
+                self.scroll_anim.set_enabled(self.animations_enabled);
                 self.plate_anim.set_enabled(self.animations_enabled);
                 if let Some(scale) = lume_ui::saved_text_scale() {
                     lume_ui::text::set_scale(scale);
@@ -1600,25 +2015,49 @@ impl Application for Launcher {
 
         let list_area: Element<'_, Message> = if !rows.is_empty() || calc_val.is_some() {
             let s = self.scale.max(0.5);
-            let snap = |v: f32| (v * s).round() / s;
-            let scroll = snap(self.scroll);
             // Clip list 10 px above the bottom edge so no row ever reaches the
             // outer 27 px corner arc (at y = 10 px from bottom, arc x = 6.0 px < ROW_INSET 8 px).
             let list_clip_h = BODY_H - 10.0;
+            let max_scroll = self.max_scroll();
+            let content_bottom = if !rows.is_empty() {
+                calc_h + self.row_y(rows.len() - 1) + ROW_H
+            } else {
+                2.0 + ROW_H
+            };
+            let (win_top, win_bot, more_above, more_below) =
+                self.list_window_bounds(list_clip_h, max_scroll, content_bottom);
+            let capacity = if self.list_expanded { OVERSCAN_ROWS * 2 + 16 } else { REFILL_MARGIN_ROWS + 16 };
 
-            let mut list_items = PositionedList::new(CARD_W, list_clip_h, 16);
+            let mut list_items = PositionedList::new(
+                CARD_W,
+                BODY_H,
+                list_clip_h,
+                s,
+                max_scroll,
+                content_bottom,
+                look.plate,
+                win_top,
+                win_bot,
+                more_above,
+                more_below,
+                Rc::clone(&self.scroll_anim),
+                Rc::clone(&self.open_anim),
+                capacity,
+            );
 
             // GPU-direct sliding elevated selection card (Tahoe Depth: crisp floating
             // white/elevated plate + soft contact shadow). Rendered FIRST in the same
             // single layer as the rows so it sits behind all icons/text with zero
             // extra layers and zero widget-tree rebuilds while gliding.
             if !rows.is_empty() && calc_val.is_none() {
-                list_items.push(
+                list_items.push_fixed(
+                    ItemKey::SelectionPlate,
                     ROW_INSET,
                     0.0,
+                    list_clip_h,
                     Element::new(SelectionPlate {
                         anim: Rc::clone(&self.plate_anim),
-                        scroll,
+                        scroll: Rc::clone(&self.scroll_anim),
                         scale: s,
                         width: CARD_W - 2.0 * ROW_INSET,
                         height: ROW_H,
@@ -1631,7 +2070,10 @@ impl Application for Launcher {
             }
 
             // Optional inline calculator row right under header
-            if let Some(val) = calc_val {
+            if let Some(val) = calc_val
+                && 2.0 + ROW_H >= win_top
+                && 2.0 <= win_bot
+            {
                 let accent = look.accent;
                 let sel = look.selection;
                 let val_copy = val.to_string();
@@ -1668,127 +2110,50 @@ impl Application for Launcher {
                 .interaction(mouse::Interaction::Pointer)
                 .on_press(Message::CopyCalc(val_copy));
 
-                list_items.push(ROW_INSET, 2.0 - scroll, calc_row);
+                list_items.push_scrolled(ItemKey::Calc, ROW_INSET, 2.0, ROW_H, calc_row);
             }
 
-            // Section header 1
-            let mut max_visible_bottom: f32 = if calc_val.is_some() { 2.0 + ROW_H - scroll } else { 0.0 };
+            // Section headers + overscan window of rows (O(1) bounded window;
+            // draw() culls to the live viewport so scrolling never rebuilds view()).
             if !rows.is_empty() {
-                let sec1_y = calc_h - scroll;
-                if sec1_y > -SECTION_H && sec1_y < list_clip_h {
-                    list_items.push(0.0, sec1_y, section_header(self.first_section_title(), look));
+                if calc_h + SECTION_H >= win_top && calc_h <= win_bot {
+                    list_items.push_scrolled(
+                        ItemKey::Section(0),
+                        0.0,
+                        calc_h,
+                        SECTION_H,
+                        section_header(self.first_section_title(), look),
+                    );
                 }
 
                 // Section header 2 ("Sugestões") when showing empty-query Apps
                 if split_favs {
-                    let sec2_y = calc_h + SECTION_H + FAVORITES_SPLIT as f32 * ROW_H + SECTION_GAP - scroll;
-                    if sec2_y > -SECTION_H && sec2_y < list_clip_h {
-                        list_items.push(0.0, sec2_y, section_header("Sugestões", look));
+                    let sec2_y = calc_h + SECTION_H + FAVORITES_SPLIT as f32 * ROW_H + SECTION_GAP;
+                    if sec2_y + SECTION_H >= win_top && sec2_y <= win_bot {
+                        list_items.push_scrolled(
+                            ItemKey::Section(1),
+                            0.0,
+                            sec2_y,
+                            SECTION_H,
+                            section_header("Sugestões", look),
+                        );
                     }
                 }
 
-                // Visible rows only (viewport-culled, all batched in ONE GPU layer)
-                for (i, r) in rows.iter().enumerate() {
-                    let y = calc_h + self.row_y(i) - scroll;
-                    if y + ROW_H < 0.0 {
-                        continue;
-                    }
-                    if y > list_clip_h {
+                let start_row = self.first_row_at_or_after(calc_h, win_top);
+                for (i, r) in rows.iter().enumerate().skip(start_row) {
+                    let y = calc_h + self.row_y(i);
+                    if y > win_bot {
                         break;
                     }
-                    max_visible_bottom = max_visible_bottom.max(y + ROW_H);
-                    list_items.push(ROW_INSET, y, self.row_view(i, r, look));
+                    if self.row_needs_icon_decode(i, r) {
+                        list_items.undecoded_rows.push(y);
+                    }
+                    list_items.push_scrolled(ItemKey::Row(i), ROW_INSET, y, ROW_H, self.row_view(i, r, look));
                 }
             }
 
-            let raw_list: Element<'_, Message> = Element::new(list_items);
-
-            // Soft top & bottom fade veils matching Raycast Tahoe:
-            // - Top veil activates smoothly as the list scrolls so rows dissolve cleanly
-            //   under the search header without dimming the first section title at rest.
-            // - Bottom veil only renders when rows actually reach into the bottom pill zone,
-            //   skipping the gradient.wgsl fragment shader completely on short search results.
-            let fade_plate = look.plate;
-            let inner_r = RADIUS_OUTER - 1.0;
-            let top_veil_strength = ((scroll - 4.0) / 14.0).clamp(0.0, 1.0);
-            let needs_bottom_veil = max_visible_bottom > BODY_H - FADE_H;
-
-            let faded: Element<'_, Message> = if top_veil_strength <= 0.01 && !needs_bottom_veil {
-                container(raw_list)
-                    .width(Length::Fill)
-                    .height(BODY_H)
-                    .align_y(Alignment::Start)
-                    .into()
-            } else {
-                let mut fade_layers: Vec<Element<'_, Message>> = Vec::with_capacity(3);
-                fade_layers.push(
-                    container(raw_list)
-                        .width(Length::Fill)
-                        .height(BODY_H)
-                        .align_y(Alignment::Start)
-                        .into(),
-                );
-                if top_veil_strength > 0.01 {
-                    let top_veil = container(widget::Space::new())
-                        .width(Length::Fill)
-                        .height(12.0)
-                        .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                            let top_a = fade_plate.a * 0.88 * top_veil_strength;
-                            let grad = cosmic::iced::gradient::Linear::new(Radians(std::f32::consts::PI))
-                                .add_stop(0.0, Color { a: top_a, ..fade_plate })
-                                .add_stop(0.35, Color { a: top_a * 0.42, ..fade_plate })
-                                .add_stop(0.72, Color { a: top_a * 0.10, ..fade_plate })
-                                .add_stop(1.0, Color { a: 0.0, ..fade_plate });
-                            container::Style {
-                                background: Some(Background::Gradient(Gradient::Linear(grad))),
-                                ..Default::default()
-                            }
-                        })));
-                    fade_layers.push(
-                        container(top_veil)
-                            .width(Length::Fill)
-                            .height(BODY_H)
-                            .padding(Padding { top: 0.0, right: 1.0, bottom: 0.0, left: 1.0 })
-                            .align_y(Alignment::Start)
-                            .into(),
-                    );
-                }
-                if needs_bottom_veil {
-                    let bottom_veil = container(widget::Space::new())
-                        .width(Length::Fill)
-                        .height(FADE_H)
-                        .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                            let grad = cosmic::iced::gradient::Linear::new(Radians(std::f32::consts::PI))
-                                .add_stop(0.0, Color { a: 0.0, ..fade_plate })
-                                .add_stop(0.55, Color { a: fade_plate.a * 0.78, ..fade_plate })
-                                .add_stop(0.84, fade_plate)
-                                .add_stop(1.0, fade_plate);
-                            container::Style {
-                                background: Some(Background::Gradient(Gradient::Linear(grad))),
-                                border: Border { radius: [0.0, 0.0, inner_r, inner_r].into(), ..Default::default() },
-                                ..Default::default()
-                            }
-                        })));
-                    fade_layers.push(
-                        container(bottom_veil)
-                            .width(Length::Fill)
-                            .height(BODY_H)
-                            .padding(Padding { top: 0.0, right: 1.0, bottom: 1.0, left: 1.0 })
-                            .align_y(Alignment::End)
-                            .into(),
-                    );
-                }
-                stack(fade_layers).width(Length::Fill).height(BODY_H).into()
-            };
-
-            mouse_area(faded)
-                .on_scroll(|d| {
-                    Message::Scroll(match d {
-                        mouse::ScrollDelta::Lines { y, .. } => y * ROW_H * 1.4,
-                        mouse::ScrollDelta::Pixels { y, .. } => y * 1.0,
-                    })
-                })
-                .into()
+            Element::new(list_items)
         } else {
             container(lume_ui::text::body(self.mode.empty()).class(cosmic::style::Text::Color(look.sub)))
                 .width(Length::Fill)
@@ -2019,9 +2384,46 @@ impl Launcher {
         }
     }
 
+    fn list_window_bounds(&self, list_clip_h: f32, max_scroll: f32, content_bottom: f32) -> (f32, f32, bool, bool) {
+        let anchor = self.scroll_anim.cur().clamp(0.0, max_scroll);
+        let (win_top, win_bot) = if self.list_expanded {
+            ((anchor - OVERSCAN_PX).max(0.0), anchor + list_clip_h + OVERSCAN_PX)
+        } else {
+            // On the first frame before scrolling, materialize only the visible
+            // rows plus the bottom refill margin so opening stays fast; the
+            // first scroll expands to the full overscan before draw().
+            ((anchor - REFILL_MARGIN_PX).max(0.0), anchor + list_clip_h + REFILL_MARGIN_PX)
+        };
+        (win_top, win_bot, win_top > 0.0, win_bot < content_bottom)
+    }
+
+    fn first_row_at_or_after(&self, calc_h: f32, y_min: f32) -> usize {
+        let n = self.rows.rows.len();
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if calc_h + self.row_y(mid) + ROW_H < y_min {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn row_needs_icon_decode(&self, i: usize, r: &Row) -> bool {
+        if self.row_bespoke_icons.get(i).and_then(|o| o.as_ref()).is_some() {
+            return false;
+        }
+        r.icon_file.as_ref().is_some_and(|f| {
+            !self.icons.contains_key(f) && !self.icons_failed.contains(f) && !self.icons_pending.contains(f)
+        })
+    }
+
     fn set_query(&mut self, next: String) {
         self.query = next;
         self.calc_val = eval_math(&self.query);
+        self.scroll_anim.clamp(self.max_scroll());
     }
 
     fn content_height(&self) -> f32 {
@@ -2212,35 +2614,36 @@ impl Launcher {
     /// Decodes only missing raster icons within the visible viewport plus a
     /// small lookahead buffer, skipping rows already served by bespoke SVGs.
     fn decode_missing_icons(&mut self) -> Task<Message> {
-        const ICON_LOOKAHEAD_PX: f32 = ROW_H * 6.0;
         const MAX_ICON_BATCH: usize = 16;
 
         let calc_h = if self.calc_val.is_some() { ROW_H + 6.0 } else { 0.0 };
-        let view_top = self.scroll.min(self.scroll_target) - ROW_H * 2.0;
-        let view_bot = self.scroll.max(self.scroll_target) + BODY_H + ICON_LOOKAHEAD_PX;
+        let cur = self.scroll_anim.cur();
+        let target = self.scroll_anim.target();
+        let spans: &[f32] = if (target - cur).abs() > ANIM_EPS { &[cur, target] } else { &[cur] };
 
         let mut wanted: Vec<String> = Vec::new();
-        for (i, r) in self.rows.rows.iter().enumerate() {
-            let y = calc_h + self.row_y(i);
-            if y + ROW_H < view_top {
-                continue;
-            }
-            if y > view_bot {
+        for &pos in spans {
+            if wanted.len() >= MAX_ICON_BATCH {
                 break;
             }
-            // Bespoke LumeOS SVG icons never render `self.icons`, so don't waste
-            // CPU decoding & squircle-masking unused fallback PNGs for them.
-            if self.row_bespoke_icons.get(i).and_then(|o| o.as_ref()).is_some() {
-                continue;
-            }
-            if let Some(f) = r.icon_file.as_ref()
-                && !self.icons.contains_key(f)
-                && !self.icons_failed.contains(f)
-                && self.icons_pending.insert(f.clone())
-            {
-                wanted.push(f.clone());
-                if wanted.len() >= MAX_ICON_BATCH {
+            let span_top = pos - ROW_H * 2.0;
+            let span_bot = pos + BODY_H + ICON_LOOKAHEAD_PX;
+            let start = self.first_row_at_or_after(calc_h, span_top);
+            let len = self.rows.rows.len();
+            for i in start..len {
+                let y = calc_h + self.row_y(i);
+                if y > span_bot || wanted.len() >= MAX_ICON_BATCH {
                     break;
+                }
+                if self.row_bespoke_icons.get(i).and_then(|o| o.as_ref()).is_some() {
+                    continue;
+                }
+                if let Some(f) = self.rows.rows[i].icon_file.as_ref()
+                    && !self.icons.contains_key(f)
+                    && !self.icons_failed.contains(f)
+                    && self.icons_pending.insert(f.clone())
+                {
+                    wanted.push(f.clone());
                 }
             }
         }
@@ -2260,12 +2663,13 @@ impl Launcher {
         self.surface_focused = false;
         self.popover = Popover::None;
         self.hovered = None;
-        self.last_tick = None;
+        self.list_expanded = false;
         self.open_requested_at = Some(Instant::now());
         // The compositor brings the surface in, its glass included; elsewhere
         // the card does it itself, frame by frame.
         let by_compositor = motion::is_supported();
         self.open_anim = OpenAnim::new(self.animations_enabled && !by_compositor);
+        self.scroll_anim.set_enabled(self.animations_enabled);
         self.plate_anim.set_enabled(self.animations_enabled);
         self.plate_anim.snap_to(self.target_plate_y());
 
@@ -2363,7 +2767,6 @@ impl Launcher {
         let Some(id) = self.window.take() else { return Task::none() };
         self.focused = false;
         self.surface_focused = false;
-        self.last_tick = None;
         let should_refresh = std::mem::take(&mut self.needs_default_refresh)
             || !self.query.is_empty()
             || self.mode != Mode::Apps;
@@ -2382,10 +2785,9 @@ impl Launcher {
     // --- list & actions ------------------------------------------------------
 
     fn reset_scroll(&mut self) {
-        self.scroll = 0.0;
-        self.scroll_target = 0.0;
+        self.list_expanded = false;
+        self.scroll_anim.snap_to(0.0);
         self.plate_anim.snap_to(self.target_plate_y());
-        self.last_tick = None;
     }
 
     fn target_plate_y(&self) -> f32 {
@@ -2393,23 +2795,8 @@ impl Launcher {
         calc_h + self.row_y(self.selected)
     }
 
-    fn scrolling(&self) -> bool {
-        (self.scroll - self.scroll_target).abs() > ANIM_EPS
-    }
-
-    fn tick(&mut self) {
-        if !self.animations_enabled {
-            self.scroll = self.scroll_target;
-            self.last_tick = None;
-            return;
-        }
-        let now = Instant::now();
-        let dt = self.last_tick.map(|t| (now - t).as_secs_f32()).unwrap_or(1.0 / 60.0).min(0.05);
-        self.last_tick = Some(now);
-        self.scroll = ease_toward(self.scroll, self.scroll_target, dt, SCROLL_TAU);
-        if !self.scrolling() {
-            self.last_tick = None;
-        }
+    fn needs_frame_ticks(&self) -> bool {
+        self.window.is_some() && !self.focused
     }
 
     fn activate(&mut self, index: usize) -> Task<Message> {
@@ -2493,7 +2880,8 @@ impl Launcher {
         if s == self.selected && self.hovered != Some(s) {
             return Task::none();
         }
-        let prev_scroll_target = self.scroll_target;
+        let prev_scroll_target = self.scroll_anim.target();
+        let mut next_scroll_target = prev_scroll_target;
         self.selected = s;
         if self.hovered == Some(s) {
             self.hovered = None;
@@ -2502,23 +2890,22 @@ impl Launcher {
         let top = calc_h + self.row_y(s);
         let bottom = top + ROW_H;
         // Keep selected row clear of top section header and bottom floating pills
-        if top < self.scroll_target + SECTION_H {
-            self.scroll_target = (top - SECTION_H).max(0.0);
-        } else if bottom > self.scroll_target + BODY_H - BOTTOM_PAD {
-            self.scroll_target = (bottom - (BODY_H - BOTTOM_PAD)).clamp(0.0, self.max_scroll());
+        if top < next_scroll_target + SECTION_H {
+            next_scroll_target = (top - SECTION_H).max(0.0);
+        } else if bottom > next_scroll_target + BODY_H - BOTTOM_PAD {
+            next_scroll_target = (bottom - (BODY_H - BOTTOM_PAD)).clamp(0.0, self.max_scroll());
         }
         let target_y = self.target_plate_y();
+        if next_scroll_target > 0.0 {
+            self.list_expanded = true;
+        }
+        self.scroll_anim.set_target(next_scroll_target);
         if !self.animations_enabled {
-            self.scroll = self.scroll_target;
             self.plate_anim.snap_to(target_y);
-            self.last_tick = None;
         } else {
-            if (self.scroll_target - prev_scroll_target).abs() > ANIM_EPS && !self.scrolling() {
-                self.last_tick = None;
-            }
             self.plate_anim.set_target(target_y);
         }
-        if (self.scroll_target - prev_scroll_target).abs() > ANIM_EPS {
+        if (next_scroll_target - prev_scroll_target).abs() > ANIM_EPS {
             self.decode_missing_icons()
         } else {
             Task::none()
@@ -3236,5 +3623,635 @@ mod tests {
         let _ = app.update(Message::IconsChanged);
         assert!(rx.try_recv().is_err());
         assert!(app.needs_default_refresh);
+    }
+
+    fn headless_renderer() -> cosmic::Renderer {
+        use cosmic::iced::core::renderer::Headless;
+        let fut = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        cosmic::iced::futures::executor::block_on(fut).expect("tiny-skia headless renderer")
+    }
+
+    fn populated_launcher(n_rows: usize, warm_icons: bool) -> (Launcher, window::Id) {
+        let (mut app, _) = Launcher::init(Core::default(), false);
+        let id = window::Id::unique();
+        app.window = Some(id);
+        app.focused = true;
+        app.surface_focused = true;
+        app.animations_enabled = true;
+        app.scale = 1.5;
+        app.open_anim = OpenAnim::new(false);
+        app.scroll_anim.set_enabled(true);
+        app.plate_anim.set_enabled(true);
+
+        let dummy = image::Handle::from_rgba(1, 1, vec![255; 4]);
+        let mut rows = Vec::with_capacity(n_rows);
+        for i in 0..n_rows {
+            let path = format!("/tmp/test-app-{i}.png");
+            rows.push(app_row(&format!("app.{i:04}"), &path));
+            if warm_icons {
+                app.icons.insert(path, dummy.clone());
+            }
+        }
+        let req_id = app.next_id;
+        app.next_id += 1;
+        let _ = app.update(Message::Results(Arc::new(Response {
+            id: req_id,
+            rows,
+            ms: 0.1,
+            ..Response::default()
+        })));
+        (app, id)
+    }
+
+    fn list_cursor(rel_x: f32, rel_y: f32) -> mouse::Cursor {
+        mouse::Cursor::Available(Point::new(BLEED_X + rel_x, BLEED_TOP + HEADER_H + rel_y))
+    }
+
+    #[test]
+    fn scroll_anim_eases_with_exact_curve_and_settles_without_frames() {
+        let anim = ScrollAnim::new(true);
+        assert!(anim.is_settled());
+        assert_eq!(anim.cur(), 0.0);
+
+        // Scrolling up at top is a no-op with zero redraws.
+        assert!(!anim.scroll_by(ROW_H * 1.4, 500.0));
+        assert!(anim.is_settled());
+        assert_eq!(anim.target(), 0.0);
+
+        // Downward wheel step matches exact ROW_H * 1.4 delta and SCROLL_TAU curve.
+        let dy = -ROW_H * 1.4;
+        assert!(anim.scroll_by(dy, 500.0));
+        assert!(!anim.is_settled());
+        assert!((anim.target() - 53.2).abs() < 1e-4);
+
+        let mut now = Instant::now();
+        let mut expected = 0.0_f32;
+        let mut steps = 0usize;
+        loop {
+            let dt = if steps == 0 { 1.0 / 60.0 } else { 0.016 };
+            expected = ease_toward(expected, anim.target(), dt, SCROLL_TAU);
+            let more = anim.step(now);
+            assert!((anim.cur() - expected).abs() < 1e-4, "step {steps}: {} != {expected}", anim.cur());
+            steps += 1;
+            if !more || steps >= 60 {
+                break;
+            }
+            now += Duration::from_millis(16);
+        }
+        assert!(anim.is_settled());
+        assert_eq!(anim.cur(), anim.target());
+        assert!(steps <= 15, "scroll anim took {steps} frames");
+
+        // Clamping at max_scroll and settling at bottom avoids redundant redraws.
+        assert!(anim.scroll_by(-2000.0, 500.0));
+        assert_eq!(anim.target(), 500.0);
+        anim.set_enabled(false);
+        assert!(anim.is_settled());
+        assert_eq!(anim.cur(), 500.0);
+        assert!(!anim.scroll_by(-50.0, 500.0));
+    }
+
+    #[test]
+    fn wheel_scroll_glides_and_settles_without_messages_or_view_rebuilds() {
+        use cosmic::iced::core::{clipboard, renderer::Style, window::RedrawRequest};
+        use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
+
+        let (mut app, id) = populated_launcher(150, true);
+        // Once the overscan window is expanded, scrolling within the slack
+        // (OVERSCAN_ROWS - REFILL_MARGIN_ROWS = 4 rows = 152 px) must run with
+        // zero Messages and zero view_window() rebuilds.
+        app.list_expanded = true;
+        let mut renderer = headless_renderer();
+        let size = Size::new(WIDTH as f32, HEIGHT as f32);
+        let theme = cosmic::theme::active();
+        let style = Style { icon_color: app.look.fg, text_color: app.look.fg, scale_factor: app.scale as f64 };
+        let cursor = list_cursor(200.0, 150.0);
+
+        // Build the UI tree ONCE and keep it alive for the entire wheel + glide
+        // sequence — proving view_window() is never called again.
+        let mut ui = UserInterface::build(app.view_window(id), size, Cache::default(), &mut renderer);
+        let mut messages = Vec::new();
+        let mut last_redraw = RedrawRequest::Wait;
+
+        for _ in 0..2 {
+            let ev = Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            });
+            let (state, _) = ui.update(&[ev], cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+            assert!(messages.is_empty(), "wheel scroll must not publish any Message: {messages:?}");
+            assert!(!app.needs_frame_ticks(), "scroll must not subscribe to Message::Frame");
+            last_redraw = match state {
+                State::Updated { redraw_request, .. } => redraw_request,
+                State::Outdated => RedrawRequest::NextFrame,
+            };
+            assert_eq!(last_redraw, RedrawRequest::NextFrame);
+        }
+
+        let expected_target = 2.0 * ROW_H * 1.4;
+        assert!((app.scroll_anim.target() - expected_target).abs() < 1e-3);
+
+        let mut now = Instant::now();
+        let mut prev_cur = app.scroll_anim.cur();
+        let mut frames = 0usize;
+        while last_redraw != RedrawRequest::Wait && frames < 40 {
+            let ev = Event::Window(window::Event::RedrawRequested(now));
+            let (state, _) = ui.update(&[ev], cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+            assert!(messages.is_empty(), "glide frame {frames} published unexpected messages: {messages:?}");
+            assert!(!app.needs_frame_ticks());
+            ui.draw(&mut renderer, &theme, &style, cursor);
+            let cur = app.scroll_anim.cur();
+            assert!(cur >= prev_cur, "scroll must advance monotonically ({cur} < {prev_cur})");
+            prev_cur = cur;
+            last_redraw = match state {
+                State::Updated { redraw_request, .. } => redraw_request,
+                State::Outdated => RedrawRequest::NextFrame,
+            };
+            now += Duration::from_millis(16);
+            frames += 1;
+        }
+
+        assert_eq!(last_redraw, RedrawRequest::Wait, "list must go quiet once settled");
+        assert!(app.scroll_anim.is_settled());
+        assert!((app.scroll_anim.cur() - expected_target).abs() < 1e-3);
+        assert!(frames <= 25, "glide took {frames} frames");
+    }
+
+    #[test]
+    fn long_wheel_scroll_refills_window_rarely_and_clicks_scrolled_row() {
+        use cosmic::iced::core::{clipboard, renderer::Style, window::RedrawRequest};
+        use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
+
+        let (mut app, id) = populated_launcher(150, true);
+        let mut renderer = headless_renderer();
+        let size = Size::new(WIDTH as f32, HEIGHT as f32);
+        let theme = cosmic::theme::active();
+        let style = Style { icon_color: app.look.fg, text_color: app.look.fg, scale_factor: app.scale as f64 };
+        let scroll_cursor = list_cursor(200.0, 150.0);
+
+        let mut cache = Cache::default();
+        let mut now = Instant::now();
+        let mut view_rebuilds = 0usize;
+        let mut total_frames = 0usize;
+
+        // Drive 45 wheel notches across ~150 frames (~2,400 px), rebuilding view()
+        // ONLY when PositionedList publishes a message (matching iced_winit).
+        let mut notches_left = 45usize;
+        let mut redraw = RedrawRequest::NextFrame;
+        loop {
+            view_rebuilds += 1;
+            let mut ui = UserInterface::build(app.view_window(id), size, std::mem::take(&mut cache), &mut renderer);
+            let mut messages = Vec::new();
+            let mut need_rebuild = false;
+
+            while !need_rebuild && (notches_left > 0 || redraw != RedrawRequest::Wait) && total_frames < 220 {
+                if notches_left > 0 && total_frames % 3 == 0 {
+                    notches_left -= 1;
+                    let ev = Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+                    });
+                    let _ = ui.update(&[ev], scroll_cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+                    if !messages.is_empty() {
+                        need_rebuild = true;
+                        break;
+                    }
+                }
+                let ev = Event::Window(window::Event::RedrawRequested(now));
+                let (state, _) = ui.update(&[ev], scroll_cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+                if !messages.is_empty() {
+                    need_rebuild = true;
+                    break;
+                }
+                ui.draw(&mut renderer, &theme, &style, scroll_cursor);
+                redraw = match state {
+                    State::Updated { redraw_request, .. } => redraw_request,
+                    State::Outdated => RedrawRequest::NextFrame,
+                };
+                now += Duration::from_millis(16);
+                total_frames += 1;
+            }
+
+            cache = ui.into_cache();
+            if !need_rebuild {
+                break;
+            }
+            for m in messages {
+                assert!(matches!(m, Message::ViewportMoved), "unexpected message during warm scroll: {m:?}");
+                let _ = app.update(m);
+            }
+        }
+
+        assert!(app.scroll_anim.is_settled());
+        assert!(app.scroll_anim.cur() > 2000.0, "expected deep scroll, got {}", app.scroll_anim.cur());
+        // With OVERSCAN_ROWS=10 / REFILL_MARGIN=6 (4-row slack = 152 px), ~2,400 px
+        // triggers ~16 refills across ~150 frames (~9x fewer rebuilds than per-frame).
+        assert!(
+            view_rebuilds <= 20 && view_rebuilds * 6 < total_frames,
+            "expected rare refills (<=20 and < frames/6), got {view_rebuilds} across {total_frames} frames"
+        );
+
+        // Hit-test a visible row after deep scrolling without any extra view rebuild.
+        let snapped = app.scroll_anim.snapped(app.scale);
+        let target_row = (0..app.rows.rows.len())
+            .find(|&i| {
+                let screen_y = app.row_y(i) - snapped;
+                screen_y > 80.0 && screen_y < 240.0
+            })
+            .expect("visible row in viewport");
+        let click_y = app.row_y(target_row) - snapped + ROW_H * 0.5;
+        let click_cursor = list_cursor(200.0, click_y);
+
+        let mut ui = UserInterface::build(app.view_window(id), size, cache, &mut renderer);
+        let mut click_msgs = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: click_cursor.position().unwrap() }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            click_cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut click_msgs,
+        );
+        assert!(
+            click_msgs.iter().any(|m| matches!(m, Message::Activate(idx) if *idx == target_row)),
+            "clicking scrolled row {target_row} should emit Activate({target_row}), got {click_msgs:?}"
+        );
+    }
+
+    #[test]
+    fn strong_multi_notch_wheel_burst_never_shows_empty_row() {
+        use cosmic::iced::core::{clipboard, renderer::Style, window::RedrawRequest};
+        use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
+
+        let (mut app, id) = populated_launcher(150, true);
+        let list_clip_h = BODY_H - 10.0;
+        let max_scroll = app.max_scroll();
+        let content_bottom = app.row_y(app.rows.rows.len() - 1) + ROW_H;
+
+        // First frame must start compact (visible + bottom margin only, not full overscan).
+        assert!(!app.list_expanded);
+        let (init_top, init_bot, _, _) = app.list_window_bounds(list_clip_h, max_scroll, content_bottom);
+        assert_eq!(init_top, 0.0);
+        assert_eq!(init_bot, list_clip_h + REFILL_MARGIN_PX);
+        let init_rows = app.rows.rows.iter().enumerate().take_while(|&(i, _)| app.row_y(i) <= init_bot).count();
+        assert!(init_rows <= 16, "first frame must stay compact (<=16 rows), got {init_rows}");
+
+        let mut renderer = headless_renderer();
+        let size = Size::new(WIDTH as f32, HEIGHT as f32);
+        let theme = cosmic::theme::active();
+        let style = Style { icon_color: app.look.fg, text_color: app.look.fg, scale_factor: app.scale as f64 };
+        let cursor = list_cursor(200.0, 150.0);
+        let mut cache = Cache::default();
+        let mut now = Instant::now();
+
+        let assert_viewport_covered = |app: &Launcher, win_top: f32, win_bot: f32, tag: &str| {
+            let snapped = app.scroll_anim.snapped(app.scale);
+            for i in 0..app.rows.rows.len() {
+                let y = app.row_y(i);
+                let screen_y = y - snapped;
+                if screen_y + ROW_H > 0.0 && screen_y < list_clip_h {
+                    assert!(
+                        y + ROW_H >= win_top && y <= win_bot,
+                        "{tag}: visible row {i} (y={y}) outside materialized window [{win_top}, {win_bot}] at scroll={snapped}"
+                    );
+                }
+            }
+        };
+
+        // Simulate iced_winit's exact RedrawRequested loop (process ViewportMoved
+        // and rebuild view_window before draw) across strong multi-notch bursts.
+        let run_burst = |app: &mut Launcher,
+                         cache: &mut Cache,
+                         now: &mut Instant,
+                         renderer: &mut cosmic::Renderer,
+                         notches: usize,
+                         dir: f32,
+                         tag: &str| {
+            let mut ui = UserInterface::build(app.view_window(id), size, std::mem::take(cache), renderer);
+            let mut burst_msgs = Vec::new();
+            for _ in 0..notches {
+                let ev = Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0.0, y: dir },
+                });
+                let _ = ui.update(&[ev], cursor, renderer, &mut clipboard::Null, &mut burst_msgs);
+            }
+            *cache = ui.into_cache();
+            for m in burst_msgs {
+                assert!(matches!(m, Message::ViewportMoved));
+                let _ = app.update(m);
+            }
+            let (mut win_top, mut win_bot, _, _) = app.list_window_bounds(list_clip_h, max_scroll, content_bottom);
+
+            let mut redraw = RedrawRequest::NextFrame;
+            let mut frames = 0usize;
+            while redraw != RedrawRequest::Wait && frames < 60 {
+                // Mirror iced_winit's RedrawRequested inner loop: keep handling
+                // ViewportMoved at the same `now` until stable, THEN draw.
+                let mut ui = UserInterface::build(app.view_window(id), size, std::mem::take(cache), renderer);
+                loop {
+                    let mut msgs = Vec::new();
+                    let (state, _) = ui.update(
+                        &[Event::Window(window::Event::RedrawRequested(*now))],
+                        cursor,
+                        renderer,
+                        &mut clipboard::Null,
+                        &mut msgs,
+                    );
+                    if msgs.is_empty() {
+                        assert_viewport_covered(app, win_top, win_bot, tag);
+                        ui.draw(renderer, &theme, &style, cursor);
+                        redraw = match state {
+                            State::Updated { redraw_request, .. } => redraw_request,
+                            State::Outdated => RedrawRequest::NextFrame,
+                        };
+                        *cache = ui.into_cache();
+                        break;
+                    }
+                    *cache = ui.into_cache();
+                    for m in msgs {
+                        assert!(matches!(m, Message::ViewportMoved), "{tag}: unexpected message {m:?}");
+                        let _ = app.update(m);
+                    }
+                    let (wt, wb, _, _) = app.list_window_bounds(list_clip_h, max_scroll, content_bottom);
+                    win_top = wt;
+                    win_bot = wb;
+                    ui = UserInterface::build(app.view_window(id), size, std::mem::take(cache), renderer);
+                }
+                *now += Duration::from_millis(16);
+                frames += 1;
+            }
+            assert_eq!(redraw, RedrawRequest::Wait, "{tag}: must settle");
+            assert!(app.scroll_anim.is_settled());
+        };
+
+        // 1) 12 notches in one frame straight from the compact 1st frame (> 6-row margin & > 10-row overscan).
+        run_burst(&mut app, &mut cache, &mut now, &mut renderer, 12, -1.0, "first_frame_12_down");
+        assert!(app.list_expanded);
+
+        // 2) 20 more notches down in a single frame (> 1,060 px burst).
+        run_burst(&mut app, &mut cache, &mut now, &mut renderer, 20, -1.0, "mid_20_down");
+
+        // 3) 20 notches back up in a single frame.
+        run_burst(&mut app, &mut cache, &mut now, &mut renderer, 20, 1.0, "mid_20_up");
+
+        // 4) Non-animated instant jump of 15 notches in one frame from rest.
+        app.animations_enabled = false;
+        app.scroll_anim.set_enabled(false);
+        app.reset_scroll();
+        assert!(!app.list_expanded);
+        run_burst(&mut app, &mut cache, &mut now, &mut renderer, 15, -1.0, "instant_15_down");
+        assert!(app.scroll_anim.cur() > 700.0);
+    }
+
+    #[test]
+    fn touchpad_pixels_scroll_and_release_follow_r6_contract() {
+        use cosmic::iced::core::{clipboard, renderer::Style, window::RedrawRequest};
+        use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
+
+        let (mut app, id) = populated_launcher(100, true);
+        app.list_expanded = true;
+        let mut renderer = headless_renderer();
+        let size = Size::new(WIDTH as f32, HEIGHT as f32);
+        let theme = cosmic::theme::active();
+        let style = Style { icon_color: app.look.fg, text_color: app.look.fg, scale_factor: app.scale as f64 };
+        let cursor = list_cursor(200.0, 150.0);
+
+        let mut ui = UserInterface::build(app.view_window(id), size, Cache::default(), &mut renderer);
+
+        // Release at rest (ScrollDelta::Pixels { 0, 0 }) must be a silent no-op.
+        let release = mouse::ScrollDelta::Pixels { x: 0.0, y: 0.0 };
+        assert!(release.is_release());
+        let mut msgs = Vec::new();
+        let (state, _) = ui.update(
+            &[Event::Mouse(mouse::Event::WheelScrolled { delta: release })],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty());
+        assert_eq!(app.scroll_anim.target(), 0.0);
+        let redraw = match state {
+            State::Updated { redraw_request, .. } => redraw_request,
+            State::Outdated => RedrawRequest::NextFrame,
+        };
+        assert_eq!(redraw, RedrawRequest::Wait, "release at rest must not wake the renderer");
+
+        // Logical pixel deltas move 1:1 without messages, and finger lift mid-glide
+        // lets the glide finish cleanly to target.
+        for _ in 0..4 {
+            let ev = Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -18.0 },
+            });
+            let _ = ui.update(&[ev], cursor, &mut renderer, &mut clipboard::Null, &mut msgs);
+            assert!(msgs.is_empty());
+        }
+        assert!((app.scroll_anim.target() - 72.0).abs() < 1e-3);
+
+        let mut now = Instant::now();
+        let _ = ui.update(
+            &[
+                Event::Window(window::Event::RedrawRequested(now)),
+                Event::Mouse(mouse::Event::WheelScrolled { delta: release }),
+            ],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut msgs,
+        );
+        assert!(msgs.is_empty());
+        assert!(!app.scroll_anim.is_settled());
+
+        let mut redraw = RedrawRequest::NextFrame;
+        let mut frames = 0usize;
+        while redraw != RedrawRequest::Wait && frames < 40 {
+            now += Duration::from_millis(16);
+            let (state, _) = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(now))],
+                cursor,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut msgs,
+            );
+            assert!(msgs.is_empty());
+            ui.draw(&mut renderer, &theme, &style, cursor);
+            redraw = match state {
+                State::Updated { redraw_request, .. } => redraw_request,
+                State::Outdated => RedrawRequest::NextFrame,
+            };
+            frames += 1;
+        }
+        assert_eq!(redraw, RedrawRequest::Wait);
+        assert!(app.scroll_anim.is_settled());
+        assert!((app.scroll_anim.cur() - 72.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn keyboard_selection_scrolls_into_view_with_exact_curve_and_no_frame_subscription() {
+        use cosmic::iced::core::{clipboard, renderer::Style, window::RedrawRequest};
+        use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
+
+        let (mut app, id) = populated_launcher(60, true);
+        let mut renderer = headless_renderer();
+        let size = Size::new(WIDTH as f32, HEIGHT as f32);
+        let theme = cosmic::theme::active();
+        let style = Style { icon_color: app.look.fg, text_color: app.look.fg, scale_factor: app.scale as f64 };
+
+        for _ in 0..15 {
+            let _ = app.update(Message::Key(
+                keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+                keyboard::Modifiers::empty(),
+                event::Status::Ignored,
+            ));
+            assert!(!app.needs_frame_ticks(), "keyboard navigation must not enable Message::Frame");
+        }
+        assert_eq!(app.selected, 15);
+        let expected_scroll = (app.row_y(15) + ROW_H - (BODY_H - BOTTOM_PAD)).clamp(0.0, app.max_scroll());
+        assert!((app.scroll_anim.target() - expected_scroll).abs() < 1e-3);
+        assert!(!app.scroll_anim.is_settled());
+
+        // Glide both scroll and selection plate inside PositionedList with exact
+        // SCROLL_TAU curve and zero Message::Frame (rebuilding only on ViewportMoved).
+        let mut cache = Cache::default();
+        let mut now = Instant::now();
+        let mut expected_cur = 0.0_f32;
+        let mut redraw = RedrawRequest::NextFrame;
+        let mut frames = 0usize;
+        while redraw != RedrawRequest::Wait && frames < 40 {
+            let dt = if frames == 0 { 1.0 / 60.0 } else { 0.016 };
+            expected_cur = ease_toward(expected_cur, expected_scroll, dt, SCROLL_TAU);
+            let mut ui = UserInterface::build(app.view_window(id), size, std::mem::take(&mut cache), &mut renderer);
+            loop {
+                let mut msgs = Vec::new();
+                let (state, _) = ui.update(
+                    &[Event::Window(window::Event::RedrawRequested(now))],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut msgs,
+                );
+                if msgs.is_empty() {
+                    assert!(
+                        (app.scroll_anim.cur() - expected_cur).abs() < 1e-3,
+                        "frame {frames}: scroll curve diverged ({} != {expected_cur})",
+                        app.scroll_anim.cur()
+                    );
+                    ui.draw(&mut renderer, &theme, &style, mouse::Cursor::Unavailable);
+                    redraw = match state {
+                        State::Updated { redraw_request, .. } => redraw_request,
+                        State::Outdated => RedrawRequest::NextFrame,
+                    };
+                    cache = ui.into_cache();
+                    break;
+                }
+                cache = ui.into_cache();
+                for m in msgs {
+                    assert!(matches!(m, Message::ViewportMoved), "unexpected message during kb glide: {m:?}");
+                    let _ = app.update(m);
+                }
+                ui = UserInterface::build(app.view_window(id), size, std::mem::take(&mut cache), &mut renderer);
+            }
+            now += Duration::from_millis(16);
+            frames += 1;
+        }
+        assert_eq!(redraw, RedrawRequest::Wait);
+        assert!(app.scroll_anim.is_settled());
+        assert!(app.plate_anim.is_settled());
+        assert!((app.scroll_anim.cur() - expected_scroll).abs() < 1e-3);
+        assert!((app.plate_anim.cur_y() - app.row_y(15)).abs() < 1e-3);
+
+        // PageUp brings earlier row back into view with SECTION_H clearance.
+        let _ = app.update(Message::Key(
+            keyboard::Key::Named(keyboard::key::Named::PageUp),
+            keyboard::Modifiers::empty(),
+            event::Status::Ignored,
+        ));
+        let _ = app.update(Message::Key(
+            keyboard::Key::Named(keyboard::key::Named::PageUp),
+            keyboard::Modifiers::empty(),
+            event::Status::Ignored,
+        ));
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.scroll_anim.target(), 0.0);
+        assert!(!app.needs_frame_ticks());
+
+        let mut redraw = RedrawRequest::NextFrame;
+        let mut back_frames = 0usize;
+        while redraw != RedrawRequest::Wait && back_frames < 40 {
+            let mut ui = UserInterface::build(app.view_window(id), size, std::mem::take(&mut cache), &mut renderer);
+            loop {
+                let mut msgs = Vec::new();
+                let (state, _) = ui.update(
+                    &[Event::Window(window::Event::RedrawRequested(now))],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut msgs,
+                );
+                if msgs.is_empty() {
+                    redraw = match state {
+                        State::Updated { redraw_request, .. } => redraw_request,
+                        State::Outdated => RedrawRequest::NextFrame,
+                    };
+                    cache = ui.into_cache();
+                    break;
+                }
+                cache = ui.into_cache();
+                for m in msgs {
+                    assert!(matches!(m, Message::ViewportMoved), "unexpected message during PageUp glide: {m:?}");
+                    let _ = app.update(m);
+                }
+                ui = UserInterface::build(app.view_window(id), size, std::mem::take(&mut cache), &mut renderer);
+            }
+            now += Duration::from_millis(16);
+            back_frames += 1;
+        }
+        assert_eq!(redraw, RedrawRequest::Wait);
+        assert!(app.scroll_anim.is_settled());
+        assert_eq!(app.scroll_anim.cur(), 0.0);
+    }
+
+    #[test]
+    fn overscan_window_bounds_rows_o1_for_large_lists_and_triggers_cold_icon_decode() {
+        use cosmic::iced::core::clipboard;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let (mut small, _) = populated_launcher(50, true);
+        let (mut huge, _) = populated_launcher(2000, true);
+        small.list_expanded = true;
+        huge.list_expanded = true;
+        assert_eq!(small.first_row_at_or_after(0.0, 0.0), 0);
+        assert_eq!(huge.first_row_at_or_after(0.0, 0.0), 0);
+
+        let list_clip_h = BODY_H - 10.0;
+        let count_in_window = |app: &Launcher, anchor: f32| {
+            let wt = (anchor - OVERSCAN_PX).max(0.0);
+            let wb = anchor + list_clip_h + OVERSCAN_PX;
+            let start = app.first_row_at_or_after(0.0, wt);
+            app.rows.rows.iter().enumerate().skip(start).take_while(|&(i, _)| app.row_y(i) <= wb).count()
+        };
+        let n_small = count_in_window(&small, 0.0);
+        let n_huge_top = count_in_window(&huge, 0.0);
+        let n_huge_mid = count_in_window(&huge, 35_000.0);
+        assert_eq!(n_small, n_huge_top, "top window must not grow with list size");
+        assert!(n_huge_mid <= OVERSCAN_ROWS * 2 + 14, "mid window must stay O(1), got {n_huge_mid}");
+
+        // Cold icons further down trigger Message::DecodeIcons once when scrolled into lookahead.
+        let (mut app, id) = populated_launcher(80, false);
+        app.list_expanded = true;
+        let mut renderer = headless_renderer();
+        let size = Size::new(WIDTH as f32, HEIGHT as f32);
+        let cursor = list_cursor(200.0, 150.0);
+        let mut ui = UserInterface::build(app.view_window(id), size, Cache::default(), &mut renderer);
+        let mut msgs = Vec::new();
+        let ev = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -4.0 },
+        });
+        let _ = ui.update(&[ev], cursor, &mut renderer, &mut clipboard::Null, &mut msgs);
+        assert!(
+            msgs.iter().any(|m| matches!(m, Message::DecodeIcons)),
+            "scrolling towards undecoded rows must emit DecodeIcons, got {msgs:?}"
+        );
     }
 }
