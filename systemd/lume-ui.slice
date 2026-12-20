@@ -5,7 +5,7 @@ Documentation=man:systemd.slice(5)
 [Slice]
 # Keep the desktop shell UI (bar, launcher, launcherd, launchpad, settings,
 # monitor) out of swap and protect its mapped binaries/fonts/icons from page
-# cache reclaim under pressure (requires lume.slice and user@UID.service to
-# grant >= 768M). No MemoryMax cap: user apps in app.slice still swap normally.
+# cache reclaim under pressure (effective without root via lume.slice and
+# memory_recursiveprot; no MemoryMax cap so user apps still swap normally).
 MemorySwapMax=0
 MemoryLow=768M
