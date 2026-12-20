@@ -48,8 +48,10 @@ use cctk::{
 use raw_window_handle::HasDisplayHandle;
 use state::{FrameStatus, SctkWindow, send_event};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     fmt::Debug,
+    rc::Rc,
 };
 use log::error;
 use wayland_backend::client::Backend;
@@ -78,6 +80,18 @@ pub enum Error {
     NoWaylandDisplay,
 }
 
+/// lume: the display of the windows, for as long as this is held.
+///
+/// The thread of the surfaces works on the connection of winit, which closed it
+/// as soon as its loop ended, whatever that thread was doing: it destroyed what
+/// it had on a display that was already freed. Whoever ends last closes it now.
+struct KeepOpen(#[allow(dead_code)] OwnedDisplayHandle);
+
+// SAFETY: `SctkEventLoop::new` makes it of a Wayland display only. That of winit
+// holds nothing but a `wayland_client::Connection`, which is `Send` and `Sync`,
+// and the thread does nothing with it but drop it.
+unsafe impl Send for KeepOpen {}
+
 impl SctkEventLoop {
     pub(crate) fn new(
         winit_event_sender: mpsc::UnboundedSender<Control>,
@@ -102,10 +116,17 @@ impl SctkEventLoop {
             Backend::from_foreign_display(wayland_dh.display.as_ptr().cast())
         };
         let connection = Connection::from_backend(backend);
+        let keep_open = KeepOpen(display);
 
         let (action_tx, action_rx) = calloop::channel::channel();
         let res: std::thread::JoinHandle<Result<(), Error>> =
             std::thread::spawn(move || {
+                // The first of all, so that it is the last to be dropped: the
+                // rest is destroyed on the display.
+                let _keep_open = keep_open;
+                let connection = connection;
+                let is_over = Rc::new(Cell::new(false));
+
                 let _display = connection.display();
                 let (globals, event_queue) =
                     registry_queue_init(&connection).map_err(Error::Global)?;
@@ -117,8 +138,9 @@ impl SctkEventLoop {
                 let registry_state = RegistryState::new(&globals);
                 crate::platform_specific::wayland::motion::bind(&globals, &qh);
 
+                let no_more_actions = is_over.clone();
                 _ = loop_handle
-                .insert_source(action_rx, |event, _, state| {
+                .insert_source(action_rx, move |event, _, state| {
                     match event {
                         calloop::channel::Event::Msg(e) => match e {
                             crate::platform_specific::Action::Action(a) => {
@@ -326,6 +348,7 @@ impl SctkEventLoop {
                         },
                         calloop::channel::Event::Closed => {
                             log::info!("Calloop channel closed.");
+                            no_more_actions.set(true);
                         }
                     }
                 })
@@ -509,6 +532,11 @@ impl SctkEventLoop {
 
                 log::info!("SCTK setup complete.");
                 loop {
+                    // lume: the program is ending, with no window left.
+                    if is_over.get() {
+                        return Ok(());
+                    }
+
                     match state
                         .state
                         .events_sender
