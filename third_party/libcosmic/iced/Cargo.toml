@@ -305,6 +305,7 @@ winapi = "0.3"
 
 window_clipboard = { git = "https://github.com/pop-os/window_clipboard.git", tag = "sctk-0.20" }
 dnd = { git = "https://github.com/pop-os/window_clipboard.git", tag = "sctk-0.20" }
+smithay-clipboard = { git = "https://github.com/pop-os/smithay-clipboard", tag = "sctk-0.20" }
 mime = { git = "https://github.com/pop-os/window_clipboard.git", tag = "sctk-0.20" }
 winit = { git = "https://github.com/pop-os/winit.git", rev = "9567503" }
 winit-core = { git = "https://github.com/pop-os/winit.git", rev = "9567503" }

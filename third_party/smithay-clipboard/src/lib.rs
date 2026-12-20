@@ -17,6 +17,7 @@ use sctk::reexports::client::Connection;
 #[cfg(feature = "dnd")]
 pub mod dnd;
 pub mod mime;
+pub mod reader;
 mod state;
 pub mod text;
 mod worker;

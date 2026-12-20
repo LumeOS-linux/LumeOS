@@ -2,15 +2,20 @@ use std::borrow::Cow;
 use std::io::{Error, ErrorKind, Result};
 use std::marker::PhantomData;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use sctk::reexports::calloop::channel::Channel;
+use sctk::reexports::calloop::ping::make_ping;
 use sctk::reexports::calloop::{channel, EventLoop};
 use sctk::reexports::calloop_wayland_source::WaylandSource;
+use sctk::reexports::client::backend::WaylandError;
 use sctk::reexports::client::globals::registry_queue_init;
-use sctk::reexports::client::Connection;
+use sctk::reexports::client::{Connection, EventQueue};
 
 use crate::dnd::DndRequest;
 use crate::mime::{AsMimeTypes, MimeType};
+use crate::reader::{Handed, WakeUp};
 use crate::state::{State, Target};
 
 /// Spawn a clipboard worker, which dispatches its own `EventQueue` and handles
@@ -102,10 +107,48 @@ fn worker_impl<T: 'static + Clone>(
         })
         .unwrap();
 
+    if let Some(handed) = Handed::new(&connection) {
+        run_handed(handed, &connection, event_queue, &mut event_loop, &mut state);
+        return;
+    }
+
     WaylandSource::new(connection, event_queue).insert(loop_handle).unwrap();
 
     loop {
         if event_loop.dispatch(None, &mut state).is_err() || state.exit {
+            break;
+        }
+    }
+}
+
+/// lume: the loop of a clipboard that does not wait on the connection.
+fn run_handed<T: 'static + Clone>(
+    _handed: Handed,
+    connection: &Connection,
+    mut event_queue: EventQueue<State<T>>,
+    event_loop: &mut EventLoop<'static, State<T>>,
+    state: &mut State<T>,
+) {
+    let (ping, pinged) = make_ping().unwrap();
+    event_loop.handle().insert_source(pinged, |_, _, _| {}).unwrap();
+    let waker = Waker::from(Arc::new(WakeUp(ping)));
+
+    loop {
+        // All there is, and the waker is for the next one to come.
+        if let Poll::Ready(Err(_)) =
+            event_queue.poll_dispatch_pending(&mut Context::from_waker(&waker), state)
+        {
+            break;
+        }
+
+        match connection.flush() {
+            // What is left goes with the next flush, whoever does it.
+            Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {},
+            Err(_) => break,
+            Ok(()) => {},
+        }
+
+        if event_loop.dispatch(None, state).is_err() || state.exit {
             break;
         }
     }

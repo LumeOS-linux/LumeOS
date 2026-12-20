@@ -46,6 +46,7 @@ use cctk::{
     },
 };
 use raw_window_handle::HasDisplayHandle;
+use smithay_clipboard::reader::Reader;
 use state::{FrameStatus, SctkWindow, send_event};
 use std::{
     cell::Cell,
@@ -70,6 +71,58 @@ pub struct SctkEventLoop {
     pub(crate) event_loop: EventLoop<'static, SctkState>,
     pub(crate) _features: Features,
     pub(crate) state: SctkState,
+}
+
+/// lume: hands the clipboards what comes in for them, so that they do not wake
+/// up for all the rest.
+struct ClipboardReader(Reader);
+
+impl calloop::EventSource for ClipboardReader {
+    type Event = ();
+    type Metadata = ();
+    type Ret = ();
+    type Error = calloop::Error;
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn before_sleep(
+        &mut self,
+    ) -> calloop::Result<Option<(calloop::Readiness, calloop::Token)>> {
+        self.0.hand_over();
+
+        Ok(None)
+    }
+
+    // There is nothing of its own to wait for.
+
+    fn process_events<F: FnMut((), &mut ())>(
+        &mut self,
+        _: calloop::Readiness,
+        _: calloop::Token,
+        _: F,
+    ) -> calloop::Result<calloop::PostAction> {
+        Ok(calloop::PostAction::Continue)
+    }
+
+    fn register(
+        &mut self,
+        _: &mut calloop::Poll,
+        _: &mut calloop::TokenFactory,
+    ) -> calloop::Result<()> {
+        Ok(())
+    }
+
+    fn reregister(
+        &mut self,
+        _: &mut calloop::Poll,
+        _: &mut calloop::TokenFactory,
+    ) -> calloop::Result<()> {
+        Ok(())
+    }
+
+    fn unregister(&mut self, _: &mut calloop::Poll) -> calloop::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -117,6 +170,9 @@ impl SctkEventLoop {
         };
         let connection = Connection::from_backend(backend);
         let keep_open = KeepOpen(display);
+
+        // lume: before any clipboard is made.
+        let clipboards = ClipboardReader(Reader::new());
 
         let (action_tx, action_rx) = calloop::channel::channel();
         let res: std::thread::JoinHandle<Result<(), Error>> =
@@ -364,6 +420,12 @@ impl SctkEventLoop {
                 let _wayland_source_dispatcher = event_loop
                     .handle()
                     .register_dispatcher(wayland_dispatcher.clone())
+                    .unwrap();
+
+                // After the source above: it gets ready to read first.
+                _ = event_loop
+                    .handle()
+                    .insert_source(clipboards, |_, _, _| {})
                     .unwrap();
 
                 let (viewporter_state, fractional_scaling_manager) =
