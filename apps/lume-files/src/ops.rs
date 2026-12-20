@@ -89,6 +89,33 @@ pub struct ReplacePrompt {
     pub tx: mpsc::Sender<ReplaceResult>,
 }
 
+/// Result returned by [`Ops::update`] whenever a background operation finishes
+/// (successfully, cancelled, or with an error).
+pub struct CompletedOp {
+    pub affected: Affected,
+    pub selection: OperationSelection,
+    /// `true` when the operation failed with a real error (not user cancel).
+    pub errored: bool,
+}
+
+/// Returns `true` for long-running or destructive file operations that must
+/// prompt before closing the window (copy, move, compress, extract, delete,
+/// trash purge, empty trash, restore).
+pub fn is_close_blocking_op(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::Copy { .. }
+            | Operation::Move { .. }
+            | Operation::Compress { .. }
+            | Operation::Extract { .. }
+            | Operation::Delete { .. }
+            | Operation::PermanentlyDelete { .. }
+            | Operation::DeleteTrash { .. }
+            | Operation::EmptyTrash
+            | Operation::Restore { .. }
+    )
+}
+
 /// Modal dialogs owned by the operations subsystem.
 #[derive(Debug)]
 pub enum Dialog {
@@ -106,6 +133,9 @@ pub enum Dialog {
     EmptyTrash,
     Replace(ReplacePrompt),
     Properties(Box<crate::properties::Properties>),
+    /// Confirmation when the user tries to close the window/last tab/app while
+    /// a file operation is still running.
+    CloseWhileBusy,
     /// A network place asks who connects (gvfs's ask-password): the answer
     /// goes back on `tx`; dropping it unanswered cancels the connection.
     NetworkAuth {
@@ -164,6 +194,8 @@ pub struct Ops {
     pop: Option<(u64, anim::Pop)>,
     /// The dialog just dismissed, drawn while it fades out.
     leaving: Option<(Dialog, anim::Pop)>,
+    /// True while the user asked to close the window once active operations end.
+    closing_when_done: bool,
 }
 
 /// The footer's entrance and exit: its height as a share of its own.
@@ -216,6 +248,7 @@ impl Ops {
             popped: 0,
             pop: None,
             leaving: None,
+            closing_when_done: false,
         }
     }
 
@@ -246,6 +279,69 @@ impl Ops {
 
     pub fn has_dialog(&self) -> bool {
         !self.dialogs.is_empty()
+    }
+
+    pub fn close_blocking_count(&self) -> usize {
+        self.pending
+            .values()
+            .filter(|op| is_close_blocking_op(&op.operation))
+            .count()
+    }
+
+    pub fn has_close_blocking_operations(&self) -> bool {
+        self.close_blocking_count() > 0
+    }
+
+    pub fn front_is_close_while_busy(&self) -> bool {
+        matches!(self.dialogs.front(), Some(Dialog::CloseWhileBusy))
+    }
+
+    pub fn set_closing_when_done(&mut self, closing: bool) {
+        self.closing_when_done = closing;
+    }
+
+    /// Raises the close-confirmation dialog at the front without duplicating it.
+    pub fn open_close_while_busy(&mut self) {
+        if self.front_is_close_while_busy() {
+            return;
+        }
+        self.dialogs.retain(|d| !matches!(d, Dialog::CloseWhileBusy));
+        self.dialogs.push_front(Dialog::CloseWhileBusy);
+        self.popped += 1;
+    }
+
+    /// Dismisses the close-confirmation dialog if present (fading out smoothly
+    /// when it was at the front).
+    pub fn dismiss_close_while_busy(&mut self) {
+        if self.front_is_close_while_busy() {
+            if let Some(dialog) = self.pop_front() {
+                self.retire(dialog);
+            }
+        } else {
+            self.dialogs.retain(|d| !matches!(d, Dialog::CloseWhileBusy));
+        }
+    }
+
+    /// Signals cancellation to every running operation and cancels any queued
+    /// Replace conflict prompts so workers can unwind cleanly before exit.
+    pub fn cancel_all_operations(&mut self) -> Task<Message> {
+        for op in self.pending.values() {
+            op.controller.cancel();
+        }
+        self.dismiss_close_while_busy();
+        let mut tasks = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.dialogs.len());
+        while let Some(dialog) = self.dialogs.pop_front() {
+            match dialog {
+                Dialog::Replace(prompt) => {
+                    self.popped += 1;
+                    tasks.push(send_replace_result(prompt.tx, ReplaceResult::Cancel));
+                }
+                other => kept.push_back(other),
+            }
+        }
+        self.dialogs = kept;
+        Task::batch(tasks)
     }
 
     #[allow(dead_code)]
@@ -610,8 +706,9 @@ impl Ops {
     }
 
     /// Processes an operation event, returning a follow-up task and, when an
-    /// operation ends, the folders to rescan and items to select.
-    pub fn update(&mut self, event: Event) -> (Task<Message>, Option<(Affected, OperationSelection)>) {
+    /// operation ends, the folders to rescan, items to select, and whether it
+    /// failed with a real error.
+    pub fn update(&mut self, event: Event) -> (Task<Message>, Option<CompletedOp>) {
         match event {
             Event::Progress(id, progress) => {
                 if let Some(op) = self.pending.get_mut(&id) {
@@ -623,19 +720,30 @@ impl Ops {
                     let ghost = op.operation.show_progress_notification().then(|| op.operation.completed_text());
                     self.sync_reveal(ghost);
                     let affected = affected_by(&op.operation, &selection);
-                    return (Task::none(), Some((affected, selection)));
+                    return (
+                        Task::none(),
+                        Some(CompletedOp { affected, selection, errored: false }),
+                    );
                 }
             }
             Event::Error(id, err) => {
                 if let Some(op) = self.pending.remove(&id) {
                     self.sync_reveal(None);
                     let affected = affected_by(&op.operation, &OperationSelection::default());
-                    let task = if op.controller.is_cancelled() {
-                        Task::none()
-                    } else {
+                    let errored = !op.controller.is_cancelled();
+                    let task = if errored {
                         self.show_error(err)
+                    } else {
+                        Task::none()
                     };
-                    return (task, Some((affected, OperationSelection::default())));
+                    return (
+                        task,
+                        Some(CompletedOp {
+                            affected,
+                            selection: OperationSelection::default(),
+                            errored,
+                        }),
+                    );
                 }
             }
             Event::Cancel(id) => {
@@ -721,7 +829,7 @@ impl Ops {
                         return (self.start(Operation::EmptyTrash), None);
                     }
                     Dialog::NetworkAuth { .. } => return (self.answer_network_auth(false), None),
-                    Dialog::Replace(_) | Dialog::Properties(_) => {}
+                    Dialog::Replace(_) | Dialog::Properties(_) | Dialog::CloseWhileBusy => {}
                 }
             }
         }
@@ -730,7 +838,8 @@ impl Ops {
 
     fn visible_rows(&self) -> (usize, usize) {
         let progress = self.pending.values().filter(|op| op.operation.show_progress_notification()).count();
-        (progress, self.errors.len())
+        let notice = usize::from(self.closing_when_done && self.has_close_blocking_operations());
+        (progress, self.errors.len() + notice)
     }
 
     fn natural_h(&self) -> f32 {
@@ -834,6 +943,21 @@ impl Ops {
                 .spacing(8)
                 .align_y(Alignment::Center);
             rows.push(row.into());
+        }
+        if self.closing_when_done && self.has_close_blocking_operations() {
+            let notice = widget::row::with_capacity(2)
+                .push(
+                    lume_ui::text::subheadline("Closing when finished…")
+                        .class(cosmic::style::Text::Custom(lume_ui::dim))
+                        .width(Length::Fill),
+                )
+                .push(
+                    widget::button::text("Keep Open")
+                        .on_press(Message::ClosePromptDismiss),
+                )
+                .spacing(8)
+                .align_y(Alignment::Center);
+            rows.push(notice.into());
         }
         if rows.is_empty() {
             // Leaving: the finished operation's line, full.
@@ -1027,6 +1151,81 @@ impl Ops {
                 (500.0, col.push(actions).into())
             }
             Dialog::Properties(props) => (crate::properties::DIALOG_WIDTH, props.view()),
+            Dialog::CloseWhileBusy => {
+                let summaries: Vec<String> = self
+                    .pending
+                    .values()
+                    .filter(|op| is_close_blocking_op(&op.operation))
+                    .map(|op| op.operation.pending_text(op.progress, op.controller.state()))
+                    .collect();
+                let count = summaries.len();
+                let title = if count <= 1 {
+                    "File Operation in Progress"
+                } else {
+                    "File Operations in Progress"
+                };
+                let body = if count <= 1 {
+                    "Closing now will cancel the running operation. Wait for it to finish before closing, or cancel and close now?"
+                } else {
+                    "Closing now will cancel the running operations. Wait for them to finish before closing, or cancel and close now?"
+                };
+                let mut col = widget::column::with_capacity(5)
+                    .push(lume_ui::text::headline(title))
+                    .push(
+                        lume_ui::text::body(body)
+                            .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                    )
+                    .spacing(space.space_s);
+                if !summaries.is_empty() {
+                    let extra = summaries.len().saturating_sub(3);
+                    let mut list = widget::column::with_capacity(4).spacing(4);
+                    for line in summaries.into_iter().take(3) {
+                        list = list.push(lume_ui::text::subheadline(line));
+                    }
+                    if extra > 0 {
+                        list = list.push(
+                            lume_ui::text::subheadline(format!("+{extra} more"))
+                                .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                        );
+                    }
+                    col = col.push(
+                        widget::container(list)
+                            .padding([8, 10])
+                            .width(Length::Fill)
+                            .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+                                let c = t.cosmic();
+                                cosmic::iced::widget::container::Style {
+                                    background: Some(Background::Color(
+                                        c.primary(t.transparent).base.into(),
+                                    )),
+                                    border: Border {
+                                        radius: lume_ui::tokens::RADIUS_GROUP.into(),
+                                        width: 1.0,
+                                        color: c.bg_divider().into(),
+                                    },
+                                    ..Default::default()
+                                }
+                            }))),
+                    );
+                }
+                let actions = widget::row::with_capacity(4)
+                    .push(
+                        widget::button::standard("Cancel")
+                            .on_press(Message::ClosePromptDismiss),
+                    )
+                    .push(widget::space::horizontal())
+                    .push(
+                        widget::button::destructive("Cancel & Close")
+                            .on_press(Message::CloseCancelAndExit),
+                    )
+                    .push(
+                        widget::button::suggested("Close When Finished")
+                            .on_press(Message::CloseWaitForFinish),
+                    )
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center);
+                (500.0, col.push(actions).into())
+            }
         };
         dialog_card(content, width)
     }
@@ -1417,5 +1616,85 @@ mod finder_names {
         let taken = |p: &Path| p == Path::new("/d/Archive.zip");
         assert_eq!(archive_path(dir, &many, taken), Some(PathBuf::from("/d/Archive 2.zip")));
         assert_eq!(archive_path(dir, &[], |_| false), None);
+    }
+
+    #[test]
+    fn close_blocking_op_classification_matches_transfer_and_delete_ops() {
+        let p = PathBuf::from("/tmp/a");
+        let d = PathBuf::from("/tmp/b");
+        assert!(is_close_blocking_op(&Operation::Copy { paths: vec![p.clone()], to: d.clone() }));
+        assert!(is_close_blocking_op(&Operation::Move {
+            paths: vec![p.clone()],
+            to: d.clone(),
+            cross_device_copy: true,
+        }));
+        assert!(is_close_blocking_op(&Operation::Compress {
+            paths: vec![p.clone()],
+            to: d.clone(),
+            archive_type: cosmic_files::app::ArchiveType::Zip,
+            password: None,
+        }));
+        assert!(is_close_blocking_op(&Operation::Extract {
+            paths: Box::new([p.clone()]),
+            to: d.clone(),
+            password: None,
+        }));
+        assert!(is_close_blocking_op(&Operation::Delete { paths: vec![p.clone()] }));
+        assert!(is_close_blocking_op(&Operation::PermanentlyDelete { paths: Box::new([p.clone()]) }));
+        assert!(is_close_blocking_op(&Operation::DeleteTrash { items: Vec::new() }));
+        assert!(is_close_blocking_op(&Operation::EmptyTrash));
+        assert!(is_close_blocking_op(&Operation::Restore { items: Vec::new() }));
+
+        assert!(!is_close_blocking_op(&Operation::NewFolder { path: p.clone() }));
+        assert!(!is_close_blocking_op(&Operation::NewFile { path: p.clone() }));
+        assert!(!is_close_blocking_op(&Operation::Rename { from: p.clone(), to: d }));
+        assert!(!is_close_blocking_op(&Operation::SetPermissions { path: p.clone(), mode: 0o644 }));
+        assert!(!is_close_blocking_op(&Operation::RemoveFromRecents { paths: Box::new([p]) }));
+    }
+
+    #[test]
+    fn close_while_busy_dialog_deduplicates_and_cancel_all_cancels_pending_controllers() {
+        let mut ops = Ops::new();
+        assert!(!ops.has_close_blocking_operations());
+
+        let ctrl_copy = Controller::default();
+        let ctrl_mkdir = Controller::default();
+        ops.pending.insert(
+            1,
+            PendingOp {
+                operation: Operation::Copy {
+                    paths: vec![PathBuf::from("/tmp/src")],
+                    to: PathBuf::from("/tmp/dst"),
+                },
+                controller: ctrl_copy.clone(),
+                progress: 0.4,
+            },
+        );
+        ops.pending.insert(
+            2,
+            PendingOp {
+                operation: Operation::NewFolder { path: PathBuf::from("/tmp/new") },
+                controller: ctrl_mkdir.clone(),
+                progress: 0.0,
+            },
+        );
+        assert_eq!(ops.close_blocking_count(), 1);
+        assert!(ops.has_close_blocking_operations());
+
+        ops.open_close_while_busy();
+        ops.open_close_while_busy();
+        assert!(ops.front_is_close_while_busy());
+        assert_eq!(ops.dialogs.len(), 1);
+
+        let _ = ops.cancel_all_operations();
+        assert!(ctrl_copy.is_cancelled());
+        assert!(ctrl_mkdir.is_cancelled());
+        assert!(!ops.front_is_close_while_busy());
+
+        // Completing a cancelled op must report `errored: false`.
+        let (_, done) = ops.update(Event::Error(1, "Cancelled".into()));
+        let done = done.expect("completion info");
+        assert!(!done.errored);
+        assert!(!ops.has_close_blocking_operations());
     }
 }

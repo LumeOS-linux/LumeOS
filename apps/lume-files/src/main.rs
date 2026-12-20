@@ -167,7 +167,9 @@ fn main() -> cosmic::iced::Result {
             }
             cosmic_files::localize::localize();
             let settings = lume_ui::settings(
-                Settings::default().size_limits(Limits::NONE.min_width(520.0).min_height(320.0)),
+                Settings::default()
+                    .size_limits(Limits::NONE.min_width(520.0).min_height(320.0))
+                    .exit_on_close(false),
             );
             let nautilus = nautilus.recv_bounded();
             let (w, h) = nautilus.initial_size;
@@ -504,7 +506,14 @@ pub enum Message {
     WindowSize(window::Id, f32, f32),
     WindowScale(window::Id, f32),
     WindowFocus(window::Id, bool),
+    CloseRequested(window::Id),
+    WindowClosed(window::Id),
     PopupClosed(window::Id),
+    Quit,
+    ClosePromptDismiss,
+    CloseWaitForFinish,
+    CloseCancelAndExit,
+    CloseForceTimeout,
     SetView(View),
     ViewMenuToggle,
     SortBy(SortBy, bool),
@@ -654,6 +663,59 @@ pub enum Message {
     Chooser(chooser::Event),
 }
 
+/// State of a deferred window close requested while file operations are active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CloseMode {
+    #[default]
+    None,
+    /// User chose "Close When Finished": exit automatically once all active
+    /// operations succeed (cleared if an operation fails with a real error so
+    /// the error banner remains visible).
+    WaitForFinish,
+    /// User chose "Cancel & Close": cancel all active operations and exit as
+    /// soon as they finish cleaning up (bounded by a short safety timeout).
+    CancellingToClose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    KeepOpen,
+    CloseNow,
+}
+
+/// Evaluates whether finishing an operation should now close the window.
+fn on_op_finished_close_action(
+    mode: &mut CloseMode,
+    has_remaining_ops: bool,
+    errored: bool,
+) -> CloseAction {
+    match *mode {
+        CloseMode::None => CloseAction::KeepOpen,
+        CloseMode::WaitForFinish => {
+            if errored {
+                *mode = CloseMode::None;
+                CloseAction::KeepOpen
+            } else if !has_remaining_ops {
+                *mode = CloseMode::None;
+                CloseAction::CloseNow
+            } else {
+                CloseAction::KeepOpen
+            }
+        }
+        CloseMode::CancellingToClose => {
+            if !has_remaining_ops {
+                *mode = CloseMode::None;
+                CloseAction::CloseNow
+            } else {
+                CloseAction::KeepOpen
+            }
+        }
+    }
+}
+
+/// Safety ceiling for "Cancel & Close" if an operation is wedged on remote I/O.
+const CANCEL_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+
 pub struct App {
     core: Core,
     layout: Layout,
@@ -736,6 +798,8 @@ pub struct App {
     chooser: Option<chooser::ChooserState>,
     /// Selection snapshot taken when a rubber-band (marquee) drag begins.
     marquee_base: Option<std::collections::BTreeSet<usize>>,
+    /// Deferred close state when closing while file operations are running.
+    close_mode: CloseMode,
 }
 
 impl App {
@@ -1156,7 +1220,25 @@ impl App {
             Message::WindowFocus(id, focused) => {
                 if self.core.main_window_id() == Some(id) {
                     self.lights.update(lume_ui::lights::Event::Focus(focused));
+                    if focused && self.chooser.is_none() {
+                        dbus::claim_active_window();
+                    }
                 }
+            }
+            Message::CloseRequested(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    return self.request_close();
+                }
+                return self.handle_popup_closed(id);
+            }
+            Message::WindowClosed(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    if let Some(ch) = &mut self.chooser {
+                        ch.finish_cancel();
+                    }
+                    return iced::exit();
+                }
+                return self.handle_popup_closed(id);
             }
             Message::PopupClosed(id) => {
                 if self.core.main_window_id() == Some(id) {
@@ -1165,23 +1247,44 @@ impl App {
                     }
                     return Task::none();
                 }
-                if self.submenu_popup.is_some_and(|(_, sid)| sid == id) {
-                    self.submenu_popup = None;
-                    if let Some(m) = &mut self.menu {
-                        m.sub = None;
-                        m.sub_hover = None;
-                    }
-                } else if self.menu_popup == Some(id) {
-                    self.menu_popup = None;
-                    let sub_close = self
-                        .submenu_popup
-                        .take()
-                        .map(|(_, sid)| cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(sid))
-                        .unwrap_or_else(Task::none);
-                    self.menu = None;
-                    self.bookmark_menu = None;
-                    self.folder_menu_gen += 1;
-                    return sub_close;
+                return self.handle_popup_closed(id);
+            }
+            Message::Quit => return self.request_close(),
+            Message::ClosePromptDismiss => {
+                self.close_mode = CloseMode::None;
+                self.ops.set_closing_when_done(false);
+                self.ops.dismiss_close_while_busy();
+            }
+            Message::CloseWaitForFinish => {
+                self.ops.dismiss_close_while_busy();
+                if !self.ops.has_close_blocking_operations() {
+                    self.close_mode = CloseMode::None;
+                    self.ops.set_closing_when_done(false);
+                    return self.close_window();
+                }
+                self.close_mode = CloseMode::WaitForFinish;
+                self.ops.set_closing_when_done(true);
+            }
+            Message::CloseCancelAndExit => {
+                self.ops.dismiss_close_while_busy();
+                self.ops.set_closing_when_done(false);
+                let cancel_task = self.ops.cancel_all_operations();
+                if !self.ops.has_close_blocking_operations() {
+                    self.close_mode = CloseMode::None;
+                    return Task::batch([cancel_task, self.close_window()]);
+                }
+                self.close_mode = CloseMode::CancellingToClose;
+                let timeout = cosmic::task::future(async {
+                    tokio::time::sleep(CANCEL_CLOSE_TIMEOUT).await;
+                    Message::CloseForceTimeout
+                });
+                return Task::batch([cancel_task, timeout]);
+            }
+            Message::CloseForceTimeout => {
+                if self.close_mode == CloseMode::CancellingToClose {
+                    self.close_mode = CloseMode::None;
+                    self.ops.set_closing_when_done(false);
+                    return self.close_window();
                 }
             }
             Message::Reframe => return unframe_later(),
@@ -1488,10 +1591,7 @@ impl App {
             }
             Message::TabClose(i) => {
                 if self.tabs.len() == 1 {
-                    return match self.core.main_window_id() {
-                        Some(id) => window::close(id),
-                        None => iced::exit(),
-                    };
+                    return self.request_close();
                 }
                 if i < self.tabs.len() {
                     remove_tab(&mut self.tabs, i);
@@ -2202,8 +2302,22 @@ impl App {
                 if op_failed {
                     self.pending_rename = None;
                 }
-                if let Some((affected, selection)) = done {
-                    return Task::batch([task, self.rescan_affected(&affected, &selection.selected)]);
+                if let Some(done) = done {
+                    let has_remaining = self.ops.has_close_blocking_operations();
+                    if !has_remaining {
+                        self.ops.dismiss_close_while_busy();
+                    }
+                    let action = on_op_finished_close_action(
+                        &mut self.close_mode,
+                        has_remaining,
+                        done.errored,
+                    );
+                    self.ops.set_closing_when_done(self.close_mode == CloseMode::WaitForFinish);
+                    let rescan = self.rescan_affected(&done.affected, &done.selection.selected);
+                    return match action {
+                        CloseAction::CloseNow => Task::batch([task, rescan, self.close_window()]),
+                        CloseAction::KeepOpen => Task::batch([task, rescan]),
+                    };
                 }
                 return task;
             }
@@ -2214,15 +2328,15 @@ impl App {
                     && !self.tabs[0].can_forward();
                 let mut tasks = Vec::new();
                 let startup_id = match event {
-                    dbus::Event::Open(paths) => {
-                        if paths.is_empty() {
+                    dbus::Event::Open { targets, activation_token } => {
+                        if targets.is_empty() {
                             tasks.push(self.new_tab(Location::Path(cosmic_files::home_dir()), Vec::new()));
                         } else {
-                            for target in paths {
+                            for target in targets {
                                 tasks.push(self.open_target(target));
                             }
                         }
-                        None
+                        Some(activation_token)
                     }
                     dbus::Event::ShowFolders { paths, startup_id } => {
                         for path in paths {
@@ -2298,15 +2412,7 @@ impl App {
             },
             Message::Drag => return self.core.drag(None),
             Message::Lights(event) => match self.lights.update(event) {
-                Some(lume_ui::lights::Light::Close) => {
-                    if let Some(ch) = &mut self.chooser {
-                        ch.finish_cancel();
-                    }
-                    return match self.core.main_window_id() {
-                        Some(id) => window::close(id),
-                        None => iced::exit(),
-                    };
-                }
+                Some(lume_ui::lights::Light::Close) => return self.request_close(),
                 Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
@@ -2601,9 +2707,48 @@ impl App {
 
     fn close_window(&self) -> Task<Message> {
         match self.core.main_window_id() {
-            Some(id) => window::close(id),
+            Some(id) => window::close(id).chain(iced::exit()),
             None => iced::exit(),
         }
+    }
+
+    /// Handles a user-initiated close request (window close button, WM close,
+    /// closing the last tab, Ctrl+W, Ctrl+Q): closes immediately when idle,
+    /// or asks before closing while file operations are running.
+    fn request_close(&mut self) -> Task<Message> {
+        if let Some(ch) = &mut self.chooser {
+            ch.finish_cancel();
+            return self.close_window();
+        }
+        if !self.ops.has_close_blocking_operations() {
+            self.close_mode = CloseMode::None;
+            self.ops.set_closing_when_done(false);
+            return self.close_window();
+        }
+        self.ops.open_close_while_busy();
+        Task::none()
+    }
+
+    fn handle_popup_closed(&mut self, id: window::Id) -> Task<Message> {
+        if self.submenu_popup.is_some_and(|(_, sid)| sid == id) {
+            self.submenu_popup = None;
+            if let Some(m) = &mut self.menu {
+                m.sub = None;
+                m.sub_hover = None;
+            }
+        } else if self.menu_popup == Some(id) {
+            self.menu_popup = None;
+            let sub_close = self
+                .submenu_popup
+                .take()
+                .map(|(_, sid)| cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(sid))
+                .unwrap_or_else(Task::none);
+            self.menu = None;
+            self.bookmark_menu = None;
+            self.folder_menu_gen += 1;
+            return sub_close;
+        }
+        Task::none()
     }
 
     fn chooser_can_confirm(&self) -> bool {
@@ -3492,6 +3637,18 @@ impl App {
             }
             return Task::none();
         }
+        if mods.control()
+            && !mods.alt()
+            && !mods.logo()
+            && matches!(key.as_ref(), Key::Character(k) if k.eq_ignore_ascii_case("q"))
+            && !self.ops.front_is_close_while_busy()
+        {
+            return if self.chooser.is_some() {
+                self.update(Message::Chooser(chooser::Event::Cancel))
+            } else {
+                self.update(Message::Quit)
+            };
+        }
         if self.ops.has_dialog() || self.tab().rename.is_some() || self.bookmark_rename.is_some() {
             return Task::none();
         }
@@ -4066,6 +4223,7 @@ impl Application for App {
             starred: starred::Starred::new(),
             chooser,
             marquee_base: None,
+            close_mode: CloseMode::None,
         };
         app.refresh_places();
         let mut tasks = vec![app.starred.load()];
@@ -4130,6 +4288,9 @@ impl Application for App {
         }
         if self.columns_dialog.is_some() {
             return self.update(Message::ColumnsDialog(false));
+        }
+        if self.ops.front_is_close_while_busy() {
+            return self.update(Message::ClosePromptDismiss);
         }
         if self.ops.has_dialog() {
             return self.ops.cancel_dialog();
@@ -4381,7 +4542,8 @@ impl Application for App {
             }
             Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
             Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(window)),
-            Event::Window(window::Event::Closed | window::Event::CloseRequested) => Some(Message::PopupClosed(window)),
+            Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(window)),
+            Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window)),
             Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
                 event::wayland::PopupEvent::Done,
                 _,
@@ -4604,5 +4766,31 @@ mod args_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_mode_transitions_handle_idle_wait_error_and_cancel() {
+        let mut mode = CloseMode::None;
+        assert_eq!(on_op_finished_close_action(&mut mode, false, false), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+
+        // WaitForFinish: stays open while other ops run, closes when last succeeds.
+        mode = CloseMode::WaitForFinish;
+        assert_eq!(on_op_finished_close_action(&mut mode, true, false), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::WaitForFinish);
+        assert_eq!(on_op_finished_close_action(&mut mode, false, false), CloseAction::CloseNow);
+        assert_eq!(mode, CloseMode::None);
+
+        // WaitForFinish: aborts deferred close on real error so user sees the error banner.
+        mode = CloseMode::WaitForFinish;
+        assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+
+        // CancellingToClose: closes as soon as all cancelled ops finish, even if one reported an error.
+        mode = CloseMode::CancellingToClose;
+        assert_eq!(on_op_finished_close_action(&mut mode, true, true), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::CancellingToClose);
+        assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::CloseNow);
+        assert_eq!(mode, CloseMode::None);
     }
 }

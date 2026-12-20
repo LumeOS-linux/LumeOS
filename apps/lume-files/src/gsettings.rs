@@ -254,55 +254,66 @@ fn format_strv(items: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-enum WriteJob {
-    GSettings {
-        schema: &'static str,
-        key: &'static str,
-        value: String,
-    },
-    GioSet {
-        dir: std::path::PathBuf,
-        opts: &'static [&'static str],
-        rest: Vec<String>,
-    },
+struct GSettingsWrite {
+    schema: &'static str,
+    key: &'static str,
+    value: String,
 }
 
-/// Serializes `gsettings set` / `gio set` writes inside this process in strict
-/// FIFO order on a lazily spawned worker thread (zero threads at startup, zero
-/// wakeups when idle) so rapid clicks never race out of order.
-fn enqueue_write(job: WriteJob) {
-    static WRITER: OnceLock<mpsc::Sender<WriteJob>> = OnceLock::new();
+struct GioWrite {
+    dir: std::path::PathBuf,
+    opts: &'static [&'static str],
+    rest: Vec<String>,
+}
+
+/// Serializes `gsettings set` writes inside this process in strict FIFO order
+/// on its own lazily spawned worker thread (zero threads at startup, zero
+/// wakeups when idle), isolated from `gio set` so a stalled GVfs/network folder
+/// metadata write never delays global GSettings updates.
+fn enqueue_gsettings(job: GSettingsWrite) {
+    static WRITER: OnceLock<mpsc::Sender<GSettingsWrite>> = OnceLock::new();
     let tx = WRITER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<WriteJob>();
+        let (tx, rx) = mpsc::channel::<GSettingsWrite>();
         let _ = std::thread::Builder::new()
             .name("lume-files-gsettings-write".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        WriteJob::GSettings { schema, key, value } => {
-                            let status = Command::new("gsettings")
-                                .args(["set", schema, key, &value])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
-                            if !status.is_ok_and(|s| s.success()) {
-                                log::warn!("gsettings set {schema} {key} {value} failed");
-                            }
-                        }
-                        WriteJob::GioSet { dir, opts, rest } => {
-                            let ok = Command::new("gio")
-                                .arg("set")
-                                .args(opts)
-                                .arg(&dir)
-                                .args(&rest)
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status()
-                                .is_ok_and(|s| s.success());
-                            if !ok {
-                                log::warn!("gio set {} {rest:?} failed", dir.display());
-                            }
-                        }
+                while let Ok(GSettingsWrite { schema, key, value }) = rx.recv() {
+                    let status = Command::new("gsettings")
+                        .args(["set", schema, key, &value])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    if !status.is_ok_and(|s| s.success()) {
+                        log::warn!("gsettings set {schema} {key} {value} failed");
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send(job);
+}
+
+/// Serializes `gio set` per-folder metadata writes on a separate lazily
+/// spawned worker thread so a hung remote mount never blocks `gsettings set`.
+fn enqueue_gio(job: GioWrite) {
+    static WRITER: OnceLock<mpsc::Sender<GioWrite>> = OnceLock::new();
+    let tx = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<GioWrite>();
+        let _ = std::thread::Builder::new()
+            .name("lume-files-gio-write".into())
+            .spawn(move || {
+                while let Ok(GioWrite { dir, opts, rest }) = rx.recv() {
+                    let ok = Command::new("gio")
+                        .arg("set")
+                        .args(opts)
+                        .arg(&dir)
+                        .args(&rest)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !ok {
+                        log::warn!("gio set {} {rest:?} failed", dir.display());
                     }
                 }
             });
@@ -313,7 +324,7 @@ fn enqueue_write(job: WriteJob) {
 
 /// Writes one key in the background (dconf's writer does the rest).
 pub fn set(schema: &'static str, key: &'static str, value: String) {
-    enqueue_write(WriteJob::GSettings { schema, key, value });
+    enqueue_gsettings(GSettingsWrite { schema, key, value });
 }
 
 pub fn set_list_zoom(level: u8) {
@@ -377,7 +388,7 @@ fn parse_gio_strv(value: &str) -> Vec<String> {
 
 /// `gio set [opts] DIR ATTRIBUTE [VALUE…]` in the background.
 fn gio_set(dir: std::path::PathBuf, opts: &'static [&'static str], rest: Vec<String>) {
-    enqueue_write(WriteJob::GioSet { dir, opts, rest });
+    enqueue_gio(GioWrite { dir, opts, rest });
 }
 
 /// Saves a folder's sort, as Nautilus does whenever it changes.
@@ -810,5 +821,104 @@ mod tests {
         reap_leftovers(&[pid]);
         assert!(still_running, "tied child died prematurely when its spawning thread ended");
         assert!(died_on_drop, "tied child survived drop");
+    }
+
+    const WRITE_HELPER_DIR: &str = "LUME_FILES_WRITE_QUEUE_TEST_DIR";
+
+    /// Child-process helper exercising the real `set_folder_sort` (`gio` queue)
+    /// and `set_list_zoom` (`gsettings` queue) against fake binaries in `PATH`.
+    #[test]
+    fn write_queue_test_helper() {
+        let Ok(dir) = std::env::var(WRITE_HELPER_DIR) else {
+            return;
+        };
+        set_folder_sort(std::path::PathBuf::from(&dir), "size", true);
+        set_list_zoom(2);
+        // Keep the process alive until parent closes stdin.
+        let mut buf = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut buf);
+    }
+
+    #[test]
+    fn stalled_gio_queue_does_not_block_gsettings_writes() {
+        let dir = std::env::temp_dir().join(format!("lume-files-write-queues-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gio_started = dir.join("gio.started");
+        let gio_release = dir.join("gio.release");
+        let gsettings_log = dir.join("gsettings.log");
+
+        let fake_gio = dir.join("gio");
+        std::fs::write(
+            &fake_gio,
+            format!(
+                "#!/bin/sh\n\
+                 echo $$ > '{}'\n\
+                 i=0\n\
+                 while [ ! -f '{}' ] && [ $i -lt 100 ]; do\n\
+                   sleep 0.05\n\
+                   i=$((i + 1))\n\
+                 done\n",
+                gio_started.display(),
+                gio_release.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gio, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_gsettings = dir.join("gsettings");
+        std::fs::write(
+            &fake_gsettings,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n",
+                gsettings_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gsettings, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = format!("{}:/usr/bin:/bin", dir.display());
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(&exe)
+            .args(["--exact", "gsettings::tests::write_queue_test_helper"])
+            .env(WRITE_HELPER_DIR, &dir)
+            .env("PATH", &path_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(3), || gio_started.exists()),
+            "fake gio never started"
+        );
+        let gio_pid = pid_in(&gio_started).unwrap();
+
+        let start = Instant::now();
+        let gsettings_landed = wait_until(Duration::from_secs(2), || {
+            std::fs::read_to_string(&gsettings_log)
+                .unwrap_or_default()
+                .contains("set org.gnome.nautilus.list-view default-zoom-level 'large'")
+        });
+        let elapsed = start.elapsed();
+        let gio_still_blocked = pid_alive(gio_pid);
+
+        let _ = std::fs::write(&gio_release, "go\n");
+        drop(child.stdin.take());
+        let _ = child.wait();
+        reap_leftovers(&[gio_pid]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            gsettings_landed,
+            "gsettings write was blocked behind stalled gio write"
+        );
+        assert!(
+            gio_still_blocked,
+            "expected fake gio to still be blocked while gsettings finished (elapsed={elapsed:?})"
+        );
     }
 }
