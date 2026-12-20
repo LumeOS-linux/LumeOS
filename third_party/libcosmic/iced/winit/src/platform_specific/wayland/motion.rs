@@ -100,6 +100,9 @@ struct Object {
     serial: u32,
     /// The window of `surface` is closed, though it may still be there.
     closed: bool,
+    /// The last committed pose sent the surface to opacity 0 (where the
+    /// compositor omits its elements and may throttle frame callbacks).
+    gone: bool,
 }
 
 impl Object {
@@ -117,6 +120,7 @@ impl Object {
             waiting,
             serial: 0,
             closed: false,
+            gone: false,
         })
     }
 
@@ -145,6 +149,10 @@ impl Object {
             self.surface.commit();
         }
         self.look(&motion.to);
+
+        if let Some(opacity) = motion.to.opacity {
+            self.gone = opacity <= 0.0;
+        }
 
         self.serial = self.serial.wrapping_add(1);
 
@@ -191,6 +199,13 @@ impl Motions {
         arrived: oneshot::Sender<()>,
     ) -> bool {
         self.queued.push(motion, arrived)
+    }
+
+    /// The surface's last committed motion left it at opacity 0.
+    pub(crate) fn was_gone(&self) -> bool {
+        self.object
+            .as_ref()
+            .is_some_and(|object| !object.closed && object.gone)
     }
 
     /// The window is not there. Returns `true` if what is still to be sent is
@@ -448,6 +463,7 @@ mod tests {
                 waiting,
                 serial: 0,
                 closed: false,
+                gone: false,
             }),
             queued: Queue::default(),
         };
@@ -567,5 +583,22 @@ mod tests {
         assert_eq!(gone.try_recv(), Ok(None), "the exit is still waited for");
         assert!(queue.take_with_frame(OPEN).is_none());
         assert_eq!(queue.take_now().len(), 1);
+    }
+
+    #[test]
+    fn parking_at_zero_opacity_marks_the_surface_gone_until_shown_again() {
+        let (mut motions, surface, _wire) = shown();
+        assert!(!motions.was_gone());
+
+        let (tx, _rx) = oneshot::channel();
+        assert!(motions.push(Motion::to(GONE), tx));
+        motions.commit_now(&surface);
+        assert!(motions.was_gone());
+
+        let (tx, _rx) = oneshot::channel();
+        assert!(!motions.push(Motion::to(SHOWN).with_frame(), tx));
+        assert!(motions.was_gone(), "still gone until the waking frame commits");
+        motions.before_frame(&surface, OPEN);
+        assert!(!motions.was_gone());
     }
 }

@@ -349,6 +349,7 @@ pub enum Message {
     PaneToggleMaximized,
     MenuToggle,
     MenuClose,
+    MenuPrewarm,
     MenuNav(menu::MenuNav),
     MenuFrame,
     MenuPopupClosed(iced::window::Id),
@@ -370,6 +371,7 @@ pub enum Message {
     /// Window-level unfocus event from the subscription (still fires while
     /// `TerminalBox` is disabled under the open `⋯` menu).
     SurfaceUnfocused(iced::window::Id),
+    WindowOpened(iced::window::Id, iced::Size),
     WindowResized(iced::window::Id, iced::Size),
     Drag,
     Lights(lume_ui::lights::Event),
@@ -428,6 +430,8 @@ pub struct App {
     menu_anim: Option<lume_ui::Anim>,
     menu_popup: Option<iced::window::Id>,
     menu_popup_multi_pane: bool,
+    menu_popup_ready: bool,
+    menu_popup_maximized: bool,
     menu_focus: Option<usize>,
     config_handler: Option<cosmic_config::Config>,
     /// The preferences dialog, when open, and its page.
@@ -941,7 +945,16 @@ impl App {
             .into()
         };
 
-        let more_btn = header_icon_btn(lume::icons::more(), self.menu_active(), chrome, Message::MenuToggle);
+        let prewarm = (self.menu_popup.is_none()
+            && cosmic::iced::platform_specific::shell::commands::motion::is_supported())
+        .then_some(Message::MenuPrewarm);
+        let more_btn = header_icon_btn_with_enter(
+            lume::icons::more(),
+            self.menu_active(),
+            chrome,
+            Message::MenuToggle,
+            prewarm,
+        );
         let win_menu = lume_ui::lights::window_menu_button(chrome.is_dark, Message::WindowMenu);
         let right = widget::container(
             widget::row::with_children(vec![more_btn, win_menu])
@@ -1569,6 +1582,8 @@ impl Application for App {
             menu_anim: None,
             menu_popup: None,
             menu_popup_multi_pane: false,
+            menu_popup_ready: false,
+            menu_popup_maximized: false,
             menu_focus: None,
             config_handler: flags.config_handler,
             prefs: None,
@@ -1805,9 +1820,8 @@ fn subscription_event_message(event: Event, status: event::Status, window: iced:
         }
         Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
         Event::Window(iced::window::Event::Unfocused) => Some(Message::SurfaceUnfocused(window)),
-        Event::Window(iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size)) => {
-            Some(Message::WindowResized(window, size))
-        }
+        Event::Window(iced::window::Event::Opened { size, .. }) => Some(Message::WindowOpened(window, size)),
+        Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(window, size)),
         _ => None,
     }
 }
@@ -1968,15 +1982,20 @@ impl App {
             Message::MenuClose => {
                 return self.menu_set(false);
             }
+            Message::MenuPrewarm => return self.menu_prewarm(),
             Message::MenuNav(nav) => return self.menu_nav(nav),
             Message::MenuFrame => return self.menu_frame(),
             Message::MenuPopupClosed(id) => {
                 if self.menu_popup == Some(id) {
+                    let was_open = self.menu;
                     self.menu_popup = None;
+                    self.menu_popup_ready = false;
                     self.menu = false;
                     self.menu_focus = None;
                     self.menu_anim = None;
-                    return self.focus_terminal();
+                    if was_open {
+                        return self.focus_terminal();
+                    }
                 }
                 cosmic::iced::runtime::window::changed(None);
             }
@@ -2100,6 +2119,13 @@ impl App {
                 let blur_task = self.sync_blur_region();
                 let menu_task = self.menu_set(false);
                 return Task::batch([blur_task, menu_task]);
+            }
+            Message::WindowOpened(id, size) => {
+                if self.core.main_window_id().is_some_and(|main_id| main_id != id) {
+                    return self.menu_popup_opened(id);
+                }
+                self.win_size = size;
+                return self.sync_blur_region();
             }
             Message::WindowResized(id, size) => {
                 if self.core.main_window_id().is_some_and(|main_id| main_id != id) {
@@ -2258,11 +2284,22 @@ pub(crate) fn layered<'a>(base: Element<'a, Message>, top: Option<Element<'a, Me
     iced::widget::Stack::with_children(layers).width(Length::Fill).height(Length::Fill).into()
 }
 
+#[cfg(test)]
 fn header_icon_btn<'a>(
     handle: widget::icon::Handle,
     active: bool,
     chrome: TermChrome,
     on_press: Message,
+) -> Element<'a, Message> {
+    header_icon_btn_with_enter(handle, active, chrome, on_press, None)
+}
+
+fn header_icon_btn_with_enter<'a>(
+    handle: widget::icon::Handle,
+    active: bool,
+    chrome: TermChrome,
+    on_press: Message,
+    on_enter: Option<Message>,
 ) -> Element<'a, Message> {
     let style = move |bg: Option<Color>, fg: Color| {
         let mut s = widget::button::Style::new();
@@ -2303,11 +2340,11 @@ fn header_icon_btn<'a>(
     // press over the button, so the button never sees it and has nothing to
     // publish on the release. Keys and accessibility actions go on to it.
     // Without an interaction of its own, hover and cursor stay the button's.
-    iced::widget::Stack::with_children(vec![
-        button.into(),
-        widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).on_press(on_press).into(),
-    ])
-    .into()
+    let mut area = widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).on_press(on_press);
+    if let Some(enter_msg) = on_enter {
+        area = area.on_enter(enter_msg);
+    }
+    iced::widget::Stack::with_children(vec![button.into(), area.into()]).into()
 }
 
 fn pane_mini_btn<'a>(
@@ -2783,7 +2820,7 @@ mod tests {
         let resized = Event::Window(iced::window::Event::Resized(sz));
         assert!(matches!(
             subscription_event_message(opened, event::Status::Ignored, popup_id),
-            Some(Message::WindowResized(id, s)) if id == popup_id && s == sz
+            Some(Message::WindowOpened(id, s)) if id == popup_id && s == sz
         ));
         assert!(matches!(
             subscription_event_message(resized, event::Status::Ignored, popup_id),

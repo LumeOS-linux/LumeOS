@@ -1,5 +1,5 @@
 //! Interact with the popups of your application.
-use crate::core::window::Id as SurfaceId;
+use crate::core::{Rectangle, window::Id as SurfaceId};
 use iced_runtime::{
     self, Action, Task,
     platform_specific::{
@@ -43,6 +43,18 @@ pub fn reposition<Message>(
     task::effect(Action::PlatformSpecific(
         platform_specific::Action::Wayland(wayland::Action::Popup(
             wayland::popup::Action::Reposition { id, positioner },
+        )),
+    ))
+}
+
+/// <https://wayland.app/protocols/wayland#wl_surface:request:set_input_region>
+pub fn set_input_zone<Message>(
+    id: SurfaceId,
+    zone: Option<Vec<Rectangle>>,
+) -> Task<Message> {
+    task::effect(Action::PlatformSpecific(
+        platform_specific::Action::Wayland(wayland::Action::Popup(
+            wayland::popup::Action::InputZone { id, zone },
         )),
     ))
 }

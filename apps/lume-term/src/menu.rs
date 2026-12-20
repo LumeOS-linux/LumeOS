@@ -554,6 +554,11 @@ fn menu_motion_params(p: f32, opening: bool, pane_count: usize) -> (f32, f32, Ve
     }
 }
 
+/// Minimum non-zero opacity sent on opening frames via `lume_surface_motion_v1`
+/// so the compositor never treats an opening popup as `SurfacePose::Gone` and
+/// `iced_winit` knows a parked popup is waking up.
+const MIN_OPEN_SURFACE_OPACITY: f32 = 1.0 / 255.0;
+
 /// Builds the `lume_surface_motion_v1` pose equivalent to `widget::motion`
 /// around the menu card's center inside the popup surface.
 fn menu_surface_look(anim: Option<lume_ui::Anim>, pane_count: usize, place: PopupPlacement) -> SurfaceLook {
@@ -562,27 +567,46 @@ fn menu_surface_look(anim: Option<lume_ui::Anim>, pane_count: usize, place: Popu
         None => (1.0, true),
     };
     let (opacity, scale, offset) = menu_motion_params(p, opening, pane_count);
+    let opacity = if opening { opacity.max(MIN_OPEN_SURFACE_OPACITY) } else { opacity };
     let origin = Point::new(place.pad_l + MENU_W * 0.5, place.pad_t + card_height(pane_count) * 0.5);
     SurfaceLook::new().opacity(opacity).scale(scale, origin).offset(offset)
 }
 
+/// Invisible resting pose for a parked `xdg_popup` surface (`opacity = 0`),
+/// where `lume-comp` omits all render elements until the next open.
+fn menu_parked_look(pane_count: usize, place: PopupPlacement) -> SurfaceLook {
+    let origin = Point::new(place.pad_l + MENU_W * 0.5, place.pad_t + card_height(pane_count) * 0.5);
+    SurfaceLook::new().opacity(0.0).scale(0.985, origin).offset(Vector::ZERO)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuCloseEnd {
+    Park(window::Id),
+    Destroy(window::Id),
+}
+
 /// Advances the menu's animation by one popup frame, marking only the popup
 /// (or nothing, once the close finishes) as changed so the main window stays
-/// asleep. Returns the popup `Id` to destroy when a close dissolve finishes.
+/// asleep. Returns whether to park or destroy the popup when a close dissolve
+/// finishes.
 fn step_menu_frame(
     menu: &mut bool,
     menu_anim: &mut Option<lume_ui::Anim>,
     menu_popup: &mut Option<window::Id>,
-) -> Option<window::Id> {
+    can_park: bool,
+) -> Option<MenuCloseEnd> {
     if let Some(anim) = *menu_anim
         && !anim.running()
     {
         *menu_anim = None;
         if !anim.opening() {
             *menu = false;
-            let closed = menu_popup.take();
             cosmic::iced::runtime::window::changed(None);
-            return closed;
+            return if can_park {
+                (*menu_popup).map(MenuCloseEnd::Park)
+            } else {
+                menu_popup.take().map(MenuCloseEnd::Destroy)
+            };
         }
     }
     cosmic::iced::runtime::window::changed(*menu_popup);
@@ -599,20 +623,62 @@ impl App {
         self.menu && !self.menu_closing()
     }
 
-    pub(crate) fn open_menu_popup(&self, popup_id: window::Id) -> Task<Message> {
+    fn spawn_menu_popup(&self, popup_id: window::Id, parked: bool) -> Task<Message> {
         let Some(parent) = self.core.main_window_id() else {
             return Task::none();
         };
         let pane_count = self.pane_model.panes.panes.len();
         let maximized = self.core.window.is_maximized;
-        let settings = popup_settings(parent, popup_id, self.win_size, pane_count, maximized);
+        let mut settings = popup_settings(parent, popup_id, self.win_size, pane_count, maximized);
+        if parked {
+            settings.input_zone = Some(Vec::new());
+        }
         let open = cosmic::iced::platform_specific::shell::commands::popup::get_popup(settings);
         if motion::is_supported() {
             let place = popup_placement(self.win_size, maximized);
-            let look = menu_surface_look(self.menu_anim, pane_count, place);
+            let look = if parked {
+                menu_parked_look(pane_count, place)
+            } else {
+                menu_surface_look(self.menu_anim, pane_count, place)
+            };
             return Task::batch([open, motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard()]);
         }
         open
+    }
+
+    pub(crate) fn menu_prewarm(&mut self) -> Task<Message> {
+        cosmic::iced::runtime::window::changed(None);
+        if !motion::is_supported() || self.menu_popup.is_some() || self.core.main_window_id().is_none() {
+            return Task::none();
+        }
+        let id = window::Id::unique();
+        self.menu_popup = Some(id);
+        self.menu_popup_multi_pane = self.pane_model.panes.panes.len() > 1;
+        self.menu_popup_ready = false;
+        self.menu_popup_maximized = self.core.window.is_maximized;
+        self.spawn_menu_popup(id, true)
+    }
+
+    pub(crate) fn menu_popup_opened(&mut self, id: window::Id) -> Task<Message> {
+        if self.menu_popup == Some(id) {
+            self.menu_popup_ready = true;
+            if self.menu_active() && self.menu_anim.is_some_and(|a| a.opening()) {
+                // Start the open curve when the freshly created popup is ready
+                // to present its first frame so surface creation never eats
+                // the fade-in.
+                self.menu_anim = Some(lume_ui::Anim::open(OPEN_MS));
+                cosmic::iced::runtime::window::changed(Some(id));
+                if motion::is_supported() {
+                    let pane_count = self.pane_model.panes.panes.len();
+                    let place = popup_placement(self.win_size, self.core.window.is_maximized);
+                    let look = menu_surface_look(self.menu_anim, pane_count, place);
+                    return motion::surface_motion(id, Motion::to(look).with_frame()).discard();
+                }
+                return Task::none();
+            }
+        }
+        cosmic::iced::runtime::window::changed(None);
+        Task::none()
     }
 
     pub(crate) fn reposition_menu_popup(&self, popup_id: window::Id) -> Task<Message> {
@@ -621,15 +687,27 @@ impl App {
     }
 
     pub(crate) fn sync_menu_popup_layout(&mut self) -> Task<Message> {
-        let multi_pane = self.pane_model.panes.panes.len() > 1;
-        if let Some(old_id) = self.menu_popup
-            && self.menu_popup_multi_pane != multi_pane
-        {
-            self.menu_popup_multi_pane = multi_pane;
-            let close_old = cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(old_id);
-            let new_id = window::Id::unique();
-            self.menu_popup = Some(new_id);
-            return Task::batch([close_old, self.open_menu_popup(new_id)]);
+        let pane_count = self.pane_model.panes.panes.len();
+        let multi_pane = pane_count > 1;
+        if let Some(old_id) = self.menu_popup {
+            if self.menu_popup_multi_pane != multi_pane {
+                self.menu_popup_multi_pane = multi_pane;
+                self.menu_popup_ready = false;
+                self.menu_popup_maximized = self.core.window.is_maximized;
+                let close_old = cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(old_id);
+                let new_id = window::Id::unique();
+                self.menu_popup = Some(new_id);
+                let parked = !self.menu;
+                return Task::batch([close_old, self.spawn_menu_popup(new_id, parked)]);
+            }
+            if self.menu_active() && self.menu_popup_maximized != self.core.window.is_maximized {
+                self.menu_popup_maximized = self.core.window.is_maximized;
+                let card_zone = popup_card_zone(self.win_size, pane_count, self.menu_popup_maximized);
+                return cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
+                    old_id,
+                    Some(vec![card_zone]),
+                );
+            }
         }
         Task::none()
     }
@@ -705,13 +783,27 @@ impl App {
     }
 
     pub(crate) fn menu_frame(&mut self) -> Task<Message> {
-        if let Some(closed_id) = step_menu_frame(&mut self.menu, &mut self.menu_anim, &mut self.menu_popup) {
-            let destroy = cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(closed_id);
-            return Task::batch([destroy, self.focus_terminal()]);
+        let can_park = motion::is_supported();
+        if let Some(end) = step_menu_frame(&mut self.menu, &mut self.menu_anim, &mut self.menu_popup, can_park) {
+            return match end {
+                MenuCloseEnd::Destroy(closed_id) => {
+                    self.menu_popup_ready = false;
+                    let destroy = cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(closed_id);
+                    Task::batch([destroy, self.focus_terminal()])
+                }
+                MenuCloseEnd::Park(popup_id) => {
+                    let place = popup_placement(self.win_size, self.core.window.is_maximized);
+                    let look = menu_parked_look(self.pane_model.panes.panes.len(), place);
+                    let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
+                        popup_id,
+                        Some(Vec::new()),
+                    );
+                    let park = motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard();
+                    Task::batch([zone, park, self.focus_terminal()])
+                }
+            };
         }
-        if motion::is_supported()
-            && let Some(popup_id) = self.menu_popup
-        {
+        if can_park && let Some(popup_id) = self.menu_popup {
             let place = popup_placement(self.win_size, self.core.window.is_maximized);
             let look = menu_surface_look(self.menu_anim, self.pane_model.panes.panes.len(), place);
             return motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard();
@@ -721,28 +813,55 @@ impl App {
 
     pub(crate) fn menu_set(&mut self, open: bool) -> Task<Message> {
         if open && !self.menu_active() {
-            let multi_pane = self.pane_model.panes.panes.len() > 1;
+            let pane_count = self.pane_model.panes.panes.len();
+            let multi_pane = pane_count > 1;
+            let maximized = self.core.window.is_maximized;
             self.menu = true;
             self.menu_focus = None;
             self.menu_anim = Some(lume_ui::Anim::open(OPEN_MS));
+            self.menu_popup_maximized = maximized;
             if let Some(existing) = self.menu_popup {
                 if self.menu_popup_multi_pane == multi_pane {
-                    return Task::none();
+                    let card_zone = popup_card_zone(self.win_size, pane_count, maximized);
+                    let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
+                        existing,
+                        Some(vec![card_zone]),
+                    );
+                    if motion::is_supported() {
+                        let place = popup_placement(self.win_size, maximized);
+                        let look = menu_surface_look(self.menu_anim, pane_count, place);
+                        let show = motion::surface_motion(existing, Motion::to(look).with_frame()).discard();
+                        return Task::batch([zone, show]);
+                    }
+                    return zone;
                 }
                 let close_old = cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(existing);
                 let id = window::Id::unique();
                 self.menu_popup = Some(id);
                 self.menu_popup_multi_pane = multi_pane;
-                return Task::batch([close_old, self.open_menu_popup(id)]);
+                self.menu_popup_ready = false;
+                return Task::batch([close_old, self.spawn_menu_popup(id, false)]);
             }
             let id = window::Id::unique();
             self.menu_popup = Some(id);
             self.menu_popup_multi_pane = multi_pane;
-            return self.open_menu_popup(id);
+            self.menu_popup_ready = false;
+            return self.spawn_menu_popup(id, false);
         } else if !open && self.menu_active() {
             self.menu_focus = None;
-            if self.menu_popup.is_some() {
+            if let Some(popup_id) = self.menu_popup {
                 self.menu_anim = Some(lume_ui::Anim::close(CLOSE_MS));
+                let clear_zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
+                    popup_id,
+                    Some(Vec::new()),
+                );
+                if motion::is_supported() {
+                    let place = popup_placement(self.win_size, self.core.window.is_maximized);
+                    let look = menu_surface_look(self.menu_anim, self.pane_model.panes.panes.len(), place);
+                    let step = motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard();
+                    return Task::batch([clear_zone, step]);
+                }
+                return clear_zone;
             } else {
                 self.menu = false;
                 self.menu_anim = None;
@@ -756,6 +875,20 @@ impl App {
         self.menu = false;
         self.menu_focus = None;
         self.menu_anim = None;
+        if motion::is_supported() {
+            if let Some(popup_id) = self.menu_popup {
+                let place = popup_placement(self.win_size, self.core.window.is_maximized);
+                let look = menu_parked_look(self.pane_model.panes.panes.len(), place);
+                let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
+                    popup_id,
+                    Some(Vec::new()),
+                );
+                let hide = motion::surface_motion(popup_id, Motion::to(look)).discard();
+                return Task::batch([zone, hide]);
+            }
+            return Task::none();
+        }
+        self.menu_popup_ready = false;
         self.menu_popup
             .take()
             .map(cosmic::iced::platform_specific::shell::commands::popup::destroy_popup)
@@ -1329,30 +1462,39 @@ mod tests {
         let mut anim = Some(lume_ui::Anim::open(OPEN_MS));
         let mut popup = Some(popup_id);
         let _ = cosmic::iced::runtime::window::take_changed();
-        let closed = step_menu_frame(&mut menu, &mut anim, &mut popup);
+        let closed = step_menu_frame(&mut menu, &mut anim, &mut popup, false);
         assert_eq!(closed, None);
         assert!(menu && popup == Some(popup_id));
         assert_eq!(cosmic::iced::runtime::window::take_changed(), Some(vec![popup_id]));
 
         // Opening finished: final crisp frame on the popup only.
         anim = Some(lume_ui::Anim::open(0));
-        let closed = step_menu_frame(&mut menu, &mut anim, &mut popup);
+        let closed = step_menu_frame(&mut menu, &mut anim, &mut popup, false);
         assert_eq!(closed, None);
         assert!(menu && anim.is_none() && popup == Some(popup_id));
         assert_eq!(cosmic::iced::runtime::window::take_changed(), Some(vec![popup_id]));
 
         // While closing: only the popup changes.
         anim = Some(lume_ui::Anim::close(CLOSE_MS));
-        let closed = step_menu_frame(&mut menu, &mut anim, &mut popup);
+        let closed = step_menu_frame(&mut menu, &mut anim, &mut popup, false);
         assert_eq!(closed, None);
         assert!(menu && anim.is_some() && popup == Some(popup_id));
         assert_eq!(cosmic::iced::runtime::window::take_changed(), Some(vec![popup_id]));
 
-        // Closing finished: destroys the popup and marks zero windows changed.
+        // Closing finished without surface motion: destroys the popup and marks zero windows changed.
         anim = Some(lume_ui::Anim::close(0));
-        let closed = step_menu_frame(&mut menu, &mut anim, &mut popup);
-        assert_eq!(closed, Some(popup_id));
+        let closed = step_menu_frame(&mut menu, &mut anim, &mut popup, false);
+        assert_eq!(closed, Some(MenuCloseEnd::Destroy(popup_id)));
         assert!(!menu && anim.is_none() && popup.is_none());
+        assert_eq!(cosmic::iced::runtime::window::take_changed(), Some(Vec::new()));
+
+        // Closing finished with surface motion: parks the popup in place so the next open is instant.
+        menu = true;
+        popup = Some(popup_id);
+        anim = Some(lume_ui::Anim::close(0));
+        let parked = step_menu_frame(&mut menu, &mut anim, &mut popup, true);
+        assert_eq!(parked, Some(MenuCloseEnd::Park(popup_id)));
+        assert!(!menu && anim.is_none() && popup == Some(popup_id));
         assert_eq!(cosmic::iced::runtime::window::take_changed(), Some(Vec::new()));
     }
 
@@ -1384,6 +1526,13 @@ mod tests {
         assert!((cop - 0.5).abs() < 1e-6);
         assert!((cs - (0.985 + 0.0075)).abs() < 1e-6);
         assert_eq!(coff, Vector::ZERO);
+
+        // Parked pose is completely hidden (opacity 0), while an opening pose
+        // stays strictly > 0 so the compositor maps and paces it immediately.
+        let parked = menu_parked_look(1, place);
+        assert_eq!(parked.opacity, Some(0.0));
+        let opening_start = menu_surface_look(Some(lume_ui::Anim::open(OPEN_MS)), 1, place);
+        assert!(opening_start.opacity.is_some_and(|o| o > 0.0));
     }
 
     #[test]
