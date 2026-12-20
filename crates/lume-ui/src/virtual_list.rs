@@ -142,9 +142,8 @@ pub fn compute_range(
 
 /// Computes a stable ring-pool capacity large enough for `needed` rows.
 ///
-/// The pool capacity never changes while scrolling at a fixed viewport height
-/// (only growing when a larger viewport requires more slots, or shrinking when
-/// severely oversized), keeping `row % pool_len` invariant.
+/// The pool capacity only grows when a taller viewport requires more slots and
+/// never shrinks, keeping `row % pool_len` invariant while scrolling.
 pub fn compute_pool_len(current: usize, needed: usize, slack: usize) -> usize {
     if needed == 0 {
         return current.max(1);
@@ -204,6 +203,7 @@ pub struct State {
     pool_len: usize,
     slack: usize,
     initial_rows: usize,
+    generation: u64,
     metrics: Rc<Cell<Metrics>>,
 }
 
@@ -225,6 +225,7 @@ impl State {
             pool_len: initial_end + slack + 2,
             slack,
             initial_rows,
+            generation: 0,
             metrics: Rc::new(Cell::new(Metrics::default())),
         }
     }
@@ -245,11 +246,13 @@ impl State {
     }
 
     /// Resets the window back to the top (call when changing query/category
-    /// alongside `scrollable::snap_to(..., START)`).
+    /// alongside `scrollable::snap_to(..., START)`). Also bumps the generation
+    /// so widget state in reused slots does not leak across list replacements.
     pub fn reset(&mut self) {
         let initial_end = self.initial_rows + 1 + self.slack;
         self.range = Range { start: 0, end: initial_end };
         self.pool_len = self.pool_len.max(initial_end + self.slack + 2);
+        self.generation = self.generation.wrapping_add(1);
         let mut m = self.metrics.get();
         m.offset = 0.0;
         self.metrics.set(m);
@@ -352,6 +355,7 @@ pub struct VirtualList<'a, M> {
     slack: usize,
     range: Range,
     pool_len: usize,
+    generation: u64,
     metrics: Rc<Cell<Metrics>>,
     on_change: Box<dyn Fn(Update) -> M + 'a>,
     slots: Vec<Slot<'a, M>>,
@@ -390,6 +394,7 @@ impl<'a, M: 'a> VirtualList<'a, M> {
             slack: state.slack(),
             range,
             pool_len,
+            generation: state.generation,
             metrics: Rc::clone(&state.metrics),
             on_change: Box::new(on_change),
             slots,
@@ -465,6 +470,7 @@ impl<'a, M: 'a> VirtualList<'a, M> {
 #[derive(Debug, Default)]
 struct WidgetState {
     last_reported: Option<Update>,
+    generation: u64,
     pool: RingPool,
 }
 
@@ -474,7 +480,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
     }
 
     fn state(&self) -> tree::State {
-        let mut ws = WidgetState::default();
+        let mut ws = WidgetState { last_reported: None, generation: self.generation, pool: RingPool::default() };
         ws.pool.sync(self.range, self.slots.len());
         tree::State::new(ws)
     }
@@ -489,9 +495,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
 
     fn diff(&mut self, tree: &mut Tree) {
         let ws = tree.state.downcast_mut::<WidgetState>();
-        if ws.last_reported.is_some_and(|u| u.range != self.range || u.pool_len != self.pool_len) {
+        let reset = ws.generation != self.generation;
+        if reset || ws.last_reported.is_some_and(|u| u.range != self.range || u.pool_len != self.pool_len) {
             ws.last_reported = None;
         }
+        ws.generation = self.generation;
+        // Snapshot each slot's previous row before syncing: when a slot moves
+        // to a different row (e.g. row 3 -> row 23 on scroll or jump) or the
+        // list was reset, rebuild its Tree fresh so state never leaks.
+        let prev_slots = if reset { Vec::new() } else { ws.pool.slots().to_vec() };
         ws.pool.sync(self.range, self.slots.len());
 
         let wanted = self.slots.len();
@@ -499,10 +511,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
             tree.children.truncate(wanted);
         }
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(child) = tree.children.get_mut(i) {
-                child.diff(slot.element.as_widget_mut());
-            } else {
-                tree.children.push(Tree::new(&slot.element));
+            let prev_row = prev_slots.get(i).copied().flatten();
+            match tree.children.get_mut(i) {
+                Some(child) if !reset && prev_row == slot.row => child.diff(slot.element.as_widget_mut()),
+                Some(child) => *child = Tree::new(&slot.element),
+                None => tree.children.push(Tree::new(&slot.element)),
             }
         }
     }
@@ -535,11 +548,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation,
     ) {
+        let vo = layout.virtual_offset();
         for ((slot, child_tree), child_layout) in
             self.slots.iter_mut().zip(tree.children.iter_mut()).zip(layout.children())
         {
             if slot.row.is_some() {
-                slot.element.as_widget_mut().operate(child_tree, child_layout, renderer, operation);
+                slot.element
+                    .as_widget_mut()
+                    .operate(child_tree, child_layout.with_virtual_offset(vo), renderer, operation);
             }
         }
     }
@@ -556,6 +572,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
+        let vo = layout.virtual_offset();
         let visible_y = (viewport.y - bounds.y).max(0.0);
         let visible_h = viewport.height.max(0.0);
         self.metrics.set(Metrics {
@@ -577,7 +594,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
                 slot.element.as_widget_mut().update(
                     child_tree,
                     event,
-                    child_layout,
+                    child_layout.with_virtual_offset(vo),
                     cursor,
                     renderer,
                     clipboard,
@@ -596,12 +613,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
         viewport: &Rectangle,
         renderer: &cosmic::Renderer,
     ) -> mouse::Interaction {
+        let vo = layout.virtual_offset();
         for ((slot, child_tree), child_layout) in self.slots.iter().zip(tree.children.iter()).zip(layout.children()) {
             if slot.row.is_none() {
                 continue;
             }
-            let interaction =
-                slot.element.as_widget().mouse_interaction(child_tree, child_layout, cursor, viewport, renderer);
+            let interaction = slot.element.as_widget().mouse_interaction(
+                child_tree,
+                child_layout.with_virtual_offset(vo),
+                cursor,
+                viewport,
+                renderer,
+            );
             if interaction != mouse::Interaction::None {
                 return interaction;
             }
@@ -619,6 +642,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let vo = layout.virtual_offset();
         for ((slot, child_tree), child_layout) in self.slots.iter().zip(tree.children.iter()).zip(layout.children()) {
             if slot.row.is_none() {
                 continue;
@@ -626,7 +650,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
             if !child_layout.bounds().intersects(viewport) {
                 continue;
             }
-            slot.element.as_widget().draw(child_tree, renderer, theme, style, child_layout, cursor, viewport);
+            slot.element.as_widget().draw(
+                child_tree,
+                renderer,
+                theme,
+                style,
+                child_layout.with_virtual_offset(vo),
+                cursor,
+                viewport,
+            );
         }
     }
 
@@ -638,13 +670,20 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        let vo = layout.virtual_offset();
         for ((slot, child_tree), child_layout) in
             self.slots.iter_mut().zip(tree.children.iter_mut()).zip(layout.children())
         {
             if slot.row.is_none() {
                 continue;
             }
-            if let Some(ov) = slot.element.as_widget_mut().overlay(child_tree, child_layout, renderer, viewport, translation) {
+            if let Some(ov) = slot.element.as_widget_mut().overlay(
+                child_tree,
+                child_layout.with_virtual_offset(vo),
+                renderer,
+                viewport,
+                translation,
+            ) {
                 return Some(ov);
             }
         }
@@ -658,9 +697,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
         renderer: &cosmic::Renderer,
         dnd_rectangles: &mut DndDestinationRectangles,
     ) {
+        let vo = layout.virtual_offset();
         for ((slot, child_tree), child_layout) in self.slots.iter().zip(tree.children.iter()).zip(layout.children()) {
             if slot.row.is_some() {
-                slot.element.as_widget().drag_destinations(child_tree, child_layout, renderer, dnd_rectangles);
+                slot.element.as_widget().drag_destinations(
+                    child_tree,
+                    child_layout.with_virtual_offset(vo),
+                    renderer,
+                    dnd_rectangles,
+                );
             }
         }
     }
@@ -878,5 +923,92 @@ mod tests {
         let next = vl.pending_update(None, 12.0 + 12.0 * 40.0, 240.0).expect("new row entered");
         assert_eq!(next.range, Range { start: 11, end: 20 });
         assert_eq!(next.pool_len, 11);
+    }
+
+    #[derive(Debug, Default)]
+    struct RowState {
+        touched: bool,
+    }
+
+    struct StatefulRow;
+
+    impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for StatefulRow {
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<RowState>()
+        }
+
+        fn state(&self) -> tree::State {
+            tree::State::new(RowState::default())
+        }
+
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fixed(40.0))
+        }
+
+        fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut cosmic::Renderer,
+            _theme: &cosmic::Theme,
+            _style: &renderer::Style,
+            _layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+    }
+
+    #[test]
+    fn slot_reassigned_to_new_row_resets_state_while_unchanged_rows_keep_state() {
+        let mut state = State::new(8).with_slack(2);
+        let pool_len = 20;
+        state.apply(Update { range: Range { start: 0, end: 11 }, pool_len });
+        let el1: Element<'_, Update> = virtual_list(&state, 100, 40.0, |u| u, |_| Element::new(StatefulRow)).into();
+        let mut tree = Tree::new(&el1);
+
+        // Mutate state in row 3 (slot 3) and row 5 (slot 5).
+        tree.children[slot_of(3, pool_len)].state.downcast_mut::<RowState>().touched = true;
+        tree.children[slot_of(5, pool_len)].state.downcast_mut::<RowState>().touched = true;
+
+        // Scroll 1 row (1..12): rows 3 and 5 stay in their slots and MUST keep state;
+        // newly entered row 11 gets fresh state.
+        state.apply(Update { range: Range { start: 1, end: 12 }, pool_len });
+        let mut vl2: VirtualList<'_, Update> = virtual_list(&state, 100, 40.0, |u| u, |_| Element::new(StatefulRow));
+        vl2.diff(&mut tree);
+        assert!(tree.children[slot_of(3, pool_len)].state.downcast_ref::<RowState>().touched);
+        assert!(tree.children[slot_of(5, pool_len)].state.downcast_ref::<RowState>().touched);
+        assert!(!tree.children[slot_of(11, pool_len)].state.downcast_ref::<RowState>().touched);
+
+        // Jump to 20..31: row 23 lands on slot 3 (`23 % 20 == 3`, same slot as old row 3!).
+        // State MUST be reset via Tree::new so row 23 never inherits row 3's state.
+        state.apply(Update { range: Range { start: 20, end: 31 }, pool_len });
+        let mut vl3: VirtualList<'_, Update> = virtual_list(&state, 100, 40.0, |u| u, |_| Element::new(StatefulRow));
+        vl3.diff(&mut tree);
+        assert!(
+            !tree.children[slot_of(23, pool_len)].state.downcast_ref::<RowState>().touched,
+            "row 23 reusing slot 3 must not inherit row 3's state"
+        );
+        assert!(
+            !tree.children[slot_of(25, pool_len)].state.downcast_ref::<RowState>().touched,
+            "row 25 reusing slot 5 must not inherit row 5's state"
+        );
+
+        // `State::reset()` (filter/category change back to top) also clears slot state
+        // even when row 0 lands in slot 0 again.
+        state.reset();
+        let mut vl4: VirtualList<'_, Update> = virtual_list(&state, 100, 40.0, |u| u, |_| Element::new(StatefulRow));
+        vl4.diff(&mut tree);
+        tree.children[slot_of(0, state.pool_len())].state.downcast_mut::<RowState>().touched = true;
+        state.reset();
+        let mut vl5: VirtualList<'_, Update> = virtual_list(&state, 100, 40.0, |u| u, |_| Element::new(StatefulRow));
+        vl5.diff(&mut tree);
+        assert!(
+            !tree.children[slot_of(0, state.pool_len())].state.downcast_ref::<RowState>().touched,
+            "reset() must clear slot state across list replacements"
+        );
     }
 }
