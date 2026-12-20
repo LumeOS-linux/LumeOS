@@ -54,6 +54,10 @@ const UNCLAIMED_TTL: Duration = Duration::from_secs(20);
 const SESSION_MAX: Duration = Duration::from_secs(10 * 60);
 /// The first line of a connection must come this soon.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Connections served at once (the app needs two: control and one fetch).
+const MAX_CONNECTIONS: usize = 8;
+/// A reader that takes nothing for this long is dropped.
+const WRITE_STALL: Duration = Duration::from_secs(30);
 const MAX_LINE: usize = 4096;
 
 /// A file larger than this (or a folder holding more) is not carried.
@@ -198,8 +202,10 @@ pub fn safe_name(name: &str) -> String {
 }
 
 /// `name`, or `name (1).ext`, `name (2).ext`… whichever is not taken.
+/// `taken` holds lowercase names: shared storage ignores case.
 pub fn unique_name(taken: &HashSet<String>, name: &str) -> String {
-    if !taken.contains(name) {
+    let free = |c: &str| !taken.contains(&c.to_lowercase());
+    if free(name) {
         return name.to_string();
     }
     let (stem, ext) = match name.rfind('.') {
@@ -208,8 +214,20 @@ pub fn unique_name(taken: &HashSet<String>, name: &str) -> String {
     };
     (1..)
         .map(|n| format!("{stem} ({n}){ext}"))
-        .find(|c| !taken.contains(c))
+        .find(|c| free(c))
         .expect("unbounded")
+}
+
+/// The names in Download, lowercase, from `ls -1a`; an `ls` that failed
+/// means nothing is known, and nothing may be written.
+pub fn taken_names(ls_ok: bool, out: &[u8]) -> Result<HashSet<String>, String> {
+    if !ls_ok {
+        return Err(format!("cannot list {DOWNLOADS}"));
+    }
+    Ok(String::from_utf8_lossy(out)
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_lowercase())
+        .collect())
 }
 
 pub fn mime_of(name: &str) -> &'static str {
@@ -266,10 +284,7 @@ pub async fn save_to_downloads(serial: &str, files: &[FileMeta]) -> Result<Vec<S
         .output()
         .await
         .map_err(|e| e.to_string())?;
-    let mut taken: HashSet<String> = String::from_utf8_lossy(&ls.stdout)
-        .lines()
-        .map(|l| l.trim_end_matches('\r').to_string())
-        .collect();
+    let mut taken = taken_names(ls.status.success(), &ls.stdout)?;
     let mut saved = Vec::new();
     for f in files {
         let name = unique_name(&taken, &f.name);
@@ -292,7 +307,7 @@ pub async fn save_to_downloads(serial: &str, files: &[FileMeta]) -> Result<Vec<S
             .arg(sh_quote(&format!("file://{dest}")))
             .output()
             .await;
-        taken.insert(name.clone());
+        taken.insert(name.to_lowercase());
         saved.push(name);
     }
     let text = match saved.as_slice() {
@@ -437,9 +452,14 @@ impl Bridge {
             reverse: Arc::default(),
         };
         let b = bridge.clone();
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                // Anything beyond a few at once is not the app: closed at once.
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
                     continue;
                 };
                 let (b, events) = (b.clone(), events.clone());
@@ -447,6 +467,7 @@ impl Bridge {
                     if let Err(why) = b.serve(stream, events).await {
                         warn!(why, "drag bridge connection");
                     }
+                    drop(slot);
                 });
             }
         });
@@ -485,10 +506,32 @@ impl Bridge {
         Ok((token, tx))
     }
 
-    /// Ends `token` now: no new read, and reads in progress stop.
+    /// Ends `token` now: no new read, and reads in progress stop. A device
+    /// with no token left loses its `adb reverse`.
     pub fn revoke(&self, token: &str) {
-        if let Some(sess) = self.sessions.lock().unwrap().remove(token) {
+        let serial = {
+            let mut s = self.sessions.lock().unwrap();
+            let Some(sess) = s.remove(token) else {
+                return;
+            };
             sess.gone.store(true, Ordering::Relaxed);
+            let idle = !s.values().any(|v| v.serial == sess.serial);
+            idle.then_some(sess.serial)
+        };
+        if let Some(serial) = serial {
+            self.remove_reverse(&serial);
+        }
+    }
+
+    fn remove_reverse(&self, serial: &str) {
+        if let Some(port) = self.reverse.lock().unwrap().remove(serial) {
+            let serial = serial.to_string();
+            tokio::spawn(async move {
+                let _ = Command::new(adb())
+                    .args(["-s", &serial, "reverse", "--remove", &format!("tcp:{port}")])
+                    .output()
+                    .await;
+            });
         }
     }
 
@@ -500,15 +543,7 @@ impl Bridge {
             }
             keep
         });
-        if let Some(port) = self.reverse.lock().unwrap().remove(serial) {
-            let serial = serial.to_string();
-            tokio::spawn(async move {
-                let _ = Command::new(adb())
-                    .args(["-s", &serial, "reverse", "--remove", &format!("tcp:{port}")])
-                    .output()
-                    .await;
-            });
-        }
+        self.remove_reverse(serial);
     }
 
     /// `adb reverse` for `serial` (the same device port as before when it is
@@ -623,7 +658,10 @@ impl Bridge {
                     if n == 0 {
                         break;
                     }
-                    w.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+                    tokio::time::timeout(WRITE_STALL, w.write_all(&buf[..n]))
+                        .await
+                        .map_err(|_| "reader stalled")?
+                        .map_err(|e| e.to_string())?;
                 }
                 w.shutdown().await.map_err(|e| e.to_string())?;
                 Ok(())
@@ -862,6 +900,38 @@ mod tests {
         assert_eq!(unique_name(&taken, "notes"), "notes (1)");
         assert_eq!(unique_name(&taken, "b.tar.gz"), "b.tar (1).gz");
         assert_eq!(unique_name(&taken, ".x"), ".x");
+        // Shared storage ignores case.
+        let taken = taken_names(true, b"Foto.jpg\r\nfoto (1).JPG\n").unwrap();
+        assert_eq!(unique_name(&taken, "foto.jpg"), "foto (2).jpg");
+        assert_eq!(unique_name(&taken, "FOTO.JPG"), "FOTO (2).JPG");
+        // A listing that failed writes nothing.
+        assert!(taken_names(false, b"").is_err());
+    }
+
+    /// A flood of connections gets nothing; the app still gets in once one
+    /// of them goes.
+    #[tokio::test]
+    async fn the_bridge_takes_a_few_connections_at_once() {
+        let (etx, _erx) = mpsc::channel(8);
+        let b = Bridge::start(etx).await.unwrap();
+        let (token, _cmds) = b.open("SER", Vec::new()).unwrap();
+        let port = b.port;
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let hello = format!("{{\"t\":\"hello\",\"token\":\"{token}\"}}\n");
+        let try_hello = || async {
+            let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (r, mut w) = s.into_split();
+            let _ = w.write_all(hello.as_bytes()).await;
+            tokio::time::timeout(Duration::from_secs(2), read_line(&mut BufReader::new(r))).await.unwrap()
+        };
+        assert!(try_hello().await.is_err(), "over the limit: closed");
+        held.pop();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(try_hello().await.unwrap().contains("\"files\""));
     }
 
     #[test]

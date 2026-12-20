@@ -167,7 +167,9 @@ follow the pointer past the edge, as on macOS:
    closes once the copies are complete (or on a cancel, a failure, its 8 s
    deadline); the daemon revokes it too when the drag is reset, cancelled or
    saved in Download. An unclaimed token expires in 20 s, any token in 10 min,
-   and a revoked one stops the reads in progress.
+   and a revoked one stops the reads in progress. The bridge serves 8
+   connections at once (more are closed), drops a reader that takes nothing
+   for 30 s, and a device with no token left loses its `adb reverse`.
    The copies (`cacheDir/universal/<id>`) go when the drag ends: at once if it
    was cancelled, failed, expired or saved in Download (fetching stops, half
    copies are deleted), two minutes after a drop an app took.
@@ -181,8 +183,8 @@ follow the pointer past the edge, as on macOS:
 3. **No app took them**, or Lume Connect is not there, or the drag has a
    folder or more than 1 GiB, or the button came up before the app was ready: they are saved in
    Download (the app through MediaStore; the daemon with `adb push`, never
-   over an existing name, then a media scan and a notification from the
-   shell).
+   over an existing name, in any case, and not at all if Download cannot be
+   listed, then a media scan and a notification from the shell).
 4. **Going back to the desktop** with the button held, Ctrl+Alt+Esc, a lock:
    once the button went down on the app (it may be dragging before it says
    so), the daemon has it end its drag (`cancelDragAndDrop`, answered within
