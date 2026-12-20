@@ -119,6 +119,9 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        #[cfg(wayland_platform)]
+        iced_runtime::window::autosizes();
+
         let mut my_limits = self.limits;
         let min = limits.min();
         let max = limits.max();

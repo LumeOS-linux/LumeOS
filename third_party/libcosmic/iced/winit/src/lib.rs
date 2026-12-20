@@ -888,6 +888,7 @@ async fn run_instance<P>(
                         $id,
                         $window.raw.clone(),
                         $window.prev_dnd_destination_rectangles_count,
+                        &mut $window.autosizes,
                         &mut clipboard,
                     ),
                 );
@@ -1024,6 +1025,7 @@ async fn run_instance<P>(
                         id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
+                        &mut window.autosizes,
                         &mut clipboard,
                     ),
                 );
@@ -1553,11 +1555,19 @@ async fn run_instance<P>(
                         }
                     });
                     #[cfg(wayland_platform)]
-                    window_events.push(core::Event::PlatformSpecific(
-                        core::event::PlatformSpecific::Wayland(
-                            core::event::wayland::Event::RequestResize,
-                        ),
-                    ));
+                    if window.autosizes {
+                        window_events.push(core::Event::PlatformSpecific(
+                            core::event::PlatformSpecific::Wayland(
+                                core::event::wayland::Event::RequestResize,
+                            ),
+                        ));
+                    }
+                    // What happened is another window's affair.
+                    if window_events.is_empty()
+                        && !cfg!(feature = "unconditional-rendering")
+                    {
+                        continue;
+                    }
 
                     let message_count = messages.len();
                     let (ui_state, statuses) = user_interfaces
@@ -1578,7 +1588,6 @@ async fn run_instance<P>(
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
-                        window.autosizes = true;
                         let requested_physical_size: PhysicalSize<u32> =
                             winit::dpi::PhysicalSize::from_logical(
                                 requested_size.cast::<u32>(),
@@ -2175,6 +2184,7 @@ fn build_user_interface<'a, P: Program>(
     id: window::Id,
     raw: Arc<dyn winit::window::Window>,
     prev_dnd_destination_rectangles_count: usize,
+    autosizes: &mut bool,
     clipboard: &mut Clipboard,
 ) -> UserInterface<'a, P::Message, P::Theme, P::Renderer>
 where
@@ -2185,7 +2195,9 @@ where
     view_span.finish();
 
     let layout_span = debug::layout(id);
+    let _ = runtime::window::take_autosizes();
     let user_interface = UserInterface::build(view, size, cache, renderer);
+    *autosizes = runtime::window::take_autosizes();
     layout_span.finish();
 
     let dnd_rectangles = user_interface
@@ -2800,6 +2812,7 @@ where
                         id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
+                        &mut window.autosizes,
                         clipboard,
                     ),
                 );
@@ -2913,6 +2926,7 @@ where
                     id,
                     window.raw.clone(),
                     window.prev_dnd_destination_rectangles_count,
+                    &mut window.autosizes,
                     clipboard,
                 ),
             ))

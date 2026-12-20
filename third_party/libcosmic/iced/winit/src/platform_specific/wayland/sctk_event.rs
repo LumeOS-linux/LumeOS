@@ -857,6 +857,7 @@ impl SctkEvent {
                         surface_id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
+                        &mut window.autosizes,
                         clipboard,
                     );
 
@@ -875,7 +876,6 @@ impl SctkEvent {
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
-                        window.autosizes = true;
                         let requested_physical_size =
                             winit::dpi::PhysicalSize::new(
                                 (requested_size.width as f64
@@ -1067,6 +1067,7 @@ impl SctkEvent {
                             surface_id,
                             window.raw.clone(),
                             window.prev_dnd_destination_rectangles_count,
+                            &mut window.autosizes,
                             clipboard,
                         );
 
@@ -1088,7 +1089,6 @@ impl SctkEvent {
                             .unwrap()
                             .take()
                         {
-                            window.autosizes = true;
                             let requested_physical_size =
                                 winit::dpi::PhysicalSize::new(
                                     (requested_size.width as f64
@@ -1325,6 +1325,7 @@ impl SctkEvent {
                     surface_id,
                     window.raw.clone(),
                     window.prev_dnd_destination_rectangles_count,
+                    &mut window.autosizes,
                     clipboard,
                 );
 
@@ -1343,7 +1344,6 @@ impl SctkEvent {
                 if let Some(requested_size) =
                     clipboard.requested_logical_size.lock().unwrap().take()
                 {
-                    window.autosizes = true;
                     let requested_physical_size = winit::dpi::PhysicalSize::new(
                         (requested_size.width as f64
                             * window.state.scale_factor())
@@ -1661,6 +1661,7 @@ impl SctkEvent {
                         surface_id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
+                        &mut window.autosizes,
                         clipboard,
                     );
 
@@ -1679,7 +1680,6 @@ impl SctkEvent {
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
-                        window.autosizes = true;
                         let requested_physical_size =
                             winit::dpi::PhysicalSize::new(
                                 (requested_size.width as f64

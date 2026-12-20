@@ -239,6 +239,22 @@ pub fn all_changed() {
     CHANGED.set(Changed::All);
 }
 
+thread_local! {
+    static AUTOSIZES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// lume: what is being laid out asks for the size it needs. Its window is
+/// asked for it (`RequestResize`) each time something happens; no other is.
+pub fn autosizes() {
+    AUTOSIZES.set(true);
+}
+
+/// Whether something said so since this was last asked.
+pub fn take_autosizes() -> bool {
+    AUTOSIZES.take()
+}
+
 /// The windows the last message has [`changed`], `None` for all of them.
 pub fn take_changed() -> Option<Vec<Id>> {
     match CHANGED.replace(Changed::Unsaid) {
