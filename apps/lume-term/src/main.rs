@@ -1662,25 +1662,17 @@ impl Application for App {
             })))
             .into();
 
-        layered(root, self.menu.then(|| self.menu_view(chrome)))
+        // Frames only while something animates, each asked for within the
+        // frame before (`paced`), not told after it was drawn.
+        lume_ui::pace::paced(layered(root, self.menu.then(|| self.menu_view(chrome))), self.animating(now), |_| {
+            Message::Frame
+        })
     }
 
     fn subscription(&self) -> Subscription<Message> {
         struct TermEvents;
         struct ConfigWatch;
-        // Frames only while something animates.
-        let pill_motion = self.lume.chrome_mode == ChromeMode::Tabs
-            && self.pane_model.panes.panes.len() == 1
-            && self.tab_motion.running(std::time::Instant::now());
-        let animating = self.prefs_anim.is_some()
-            || self.find_anim.is_some()
-            || self.menu_anim.is_some()
-            || pill_motion;
-        if trace::on() {
-            trace::mark(format_args!("subscription animating {animating}"));
-        }
         Subscription::batch([
-            if animating { iced::window::frames().map(|_| Message::Frame) } else { Subscription::none() },
             lume_ui::theme::subscription().map(Message::Look),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
             event::listen_with(|event, status, _window| subscription_event_message(event, status)),
@@ -2108,6 +2100,15 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// Whether something in the window moves at `now`: the menu, the find
+    /// bar, the settings sheet or, with one pane, the tab pills.
+    fn animating(&self, now: std::time::Instant) -> bool {
+        let pill_motion = self.lume.chrome_mode == ChromeMode::Tabs
+            && self.pane_model.panes.panes.len() == 1
+            && self.tab_motion.running(now);
+        self.prefs_anim.is_some() || self.find_anim.is_some() || self.menu_anim.is_some() || pill_motion
     }
 
     /// Tells the tab motion which tab is active now (only animates in Pill Tabs mode).
