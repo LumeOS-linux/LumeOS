@@ -232,6 +232,8 @@ struct Launcher {
     core: Core,
     window: Option<window::Id>,
     warm: Option<window::Id>,
+    warm_started_at: Option<Instant>,
+    warm_ready: bool,
     open_requested_at: Option<Instant>,
     open_at_boot: bool,
     backend: Option<BackendTx>,
@@ -264,6 +266,7 @@ struct Launcher {
     plate_anim: Rc<PlateAnim>,
 }
 
+const BAR_WARM_TIMEOUT: Duration = Duration::from_secs(2);
 const ANIM_EPS: f32 = 0.5;
 const SCROLL_TAU: f32 = 0.036;
 const PLATE_TAU: f32 = 0.022;
@@ -1374,6 +1377,8 @@ enum Message {
     ViewportMoved,
     DecodeIcons,
     ThemeChanged,
+    WarmReady,
+    WarmFrame(window::Id),
     WarmDone,
     SurfaceFocused(window::Id),
     SurfaceUnfocused(window::Id),
@@ -1403,6 +1408,8 @@ impl Application for Launcher {
                 core,
                 window: None,
                 warm: None,
+                warm_started_at: None,
+                warm_ready: open_at_boot,
                 open_requested_at: None,
                 open_at_boot,
                 backend: None,
@@ -1448,6 +1455,14 @@ impl Application for Launcher {
         Subscription::batch([
             if needs_frames {
                 lume_ui::anim::frames().map(|_| Message::Frame)
+            } else if self.warm.is_some() {
+                // Tear down the 1x1 GPU warm-up surface as soon as its first
+                // frame renders instead of keeping it alive for 600 ms.
+                // `listen_raw` receives `RedrawRequested` after the frame draws.
+                event::listen_raw(|event, _, id| match event {
+                    Event::Window(window::Event::RedrawRequested(_)) => Some(Message::WarmFrame(id)),
+                    _ => None,
+                })
             } else {
                 Subscription::none()
             },
@@ -1475,6 +1490,14 @@ impl Application for Launcher {
                     Event::PlatformSpecific(event::PlatformSpecific::Wayland(
                         event::wayland::Event::Layer(event::wayland::LayerEvent::Unfocused, _, layer_id),
                     )) => Some(Message::SurfaceUnfocused(layer_id)),
+                    _ => None,
+                })
+            } else if self.warm.is_some() {
+                // Tear down the 1x1 GPU warm-up surface as soon as its first
+                // frame renders instead of keeping it alive for 600 ms.
+                // `listen_raw` receives `RedrawRequested` after the frame draws.
+                event::listen_raw(|event, _, id| match event {
+                    Event::Window(window::Event::RedrawRequested(_)) => Some(Message::WarmFrame(id)),
                     _ => None,
                 })
             } else {
@@ -1516,6 +1539,7 @@ impl Application for Launcher {
                 }
                 "open" => self.show(),
                 "close" => self.hide(),
+                "warm" => self.begin_warm_up("ipc"),
                 "quit" => iced::exit(),
                 _ => Task::none(),
             },
@@ -1525,11 +1549,25 @@ impl Application for Launcher {
             }
             Message::BackendConnected => {
                 self.send_query();
-                self.refresh_files();
                 if std::mem::take(&mut self.open_at_boot) {
+                    self.warm_ready = true;
+                    self.refresh_files();
                     return self.show();
                 }
-                self.warm_up()
+                if self.window.is_some() {
+                    self.warm_ready = true;
+                    self.refresh_files();
+                    return Task::none();
+                }
+                if self.warm_ready {
+                    self.refresh_files();
+                    return Task::batch([self.decode_missing_icons(), self.warm_up()]);
+                }
+                // Wait for the bar's `warm` IPC after its first frame, with a 2 s ceiling.
+                cosmic::task::future(async {
+                    tokio::time::sleep(BAR_WARM_TIMEOUT).await;
+                    Message::WarmReady
+                })
             }
             Message::MonitorMetrics((screen_h, scale)) => {
                 self.monitor_metrics = (screen_h, scale);
@@ -1572,7 +1610,11 @@ impl Application for Launcher {
                 self.hovered = None;
                 self.reset_scroll();
                 self.prune_icons();
-                self.decode_missing_icons()
+                if self.warm_ready || self.window.is_some() {
+                    self.decode_missing_icons()
+                } else {
+                    Task::none()
+                }
             }
             Message::Icons(list) => {
                 for (path, handle) in list {
@@ -1863,15 +1905,15 @@ impl Application for Launcher {
                 }
                 Task::none()
             }
-            Message::WarmDone => match self.warm.take() {
-                Some(id) => {
-                    if let Some(t) = self.open_requested_at.take() {
-                        eprintln!("[lume-launcher-ui] warm-up surface up in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
-                    }
-                    destroy_layer_surface(id)
+            Message::WarmReady => self.begin_warm_up("timeout"),
+            Message::WarmFrame(id) => {
+                if self.warm == Some(id) {
+                    self.finish_warm_up()
+                } else {
+                    Task::none()
                 }
-                None => Task::none(),
-            },
+            }
+            Message::WarmDone => self.finish_warm_up(),
         }
     }
 
@@ -2665,6 +2707,13 @@ impl Launcher {
         self.hovered = None;
         self.list_expanded = false;
         self.open_requested_at = Some(Instant::now());
+        let mut deferred_icons = Task::none();
+        if !self.warm_ready {
+            self.warm_ready = true;
+            self.refresh_files();
+            deferred_icons = self.decode_missing_icons();
+        }
+        let teardown_warm = self.finish_warm_up();
         // The compositor brings the surface in, its glass included; elsewhere
         // the card does it itself, frame by frame.
         let by_compositor = motion::is_supported();
@@ -2714,17 +2763,31 @@ impl Launcher {
             Task::none()
         };
         Task::batch([
+            teardown_warm,
+            deferred_icons,
             entrance,
             card_task.chain(widget::text_input::focus(INPUT_ID.clone())),
             fetch_monitor_metrics_task(),
         ])
     }
 
+    fn begin_warm_up(&mut self, source: &'static str) -> Task<Message> {
+        if self.warm_ready || self.window.is_some() {
+            return Task::none();
+        }
+        self.warm_ready = true;
+        if self.stats {
+            eprintln!("[lume-launcher-ui] bar ready ({source}), starting warm-up");
+        }
+        self.refresh_files();
+        Task::batch([self.decode_missing_icons(), self.warm_up()])
+    }
+
     fn warm_up(&mut self) -> Task<Message> {
         if self.warm.is_some() || self.window.is_some() {
             return Task::none();
         }
-        self.open_requested_at = Some(Instant::now());
+        self.warm_started_at = Some(Instant::now());
         let id = window::Id::unique();
         self.warm = Some(id);
         get_layer_surface(SctkLayerSurfaceSettings {
@@ -2739,9 +2802,25 @@ impl Launcher {
             ..Default::default()
         })
         .chain(cosmic::task::future(async {
+            // Safety fallback if the first RedrawRequested never arrives.
             tokio::time::sleep(Duration::from_millis(600)).await;
             Message::WarmDone
         }))
+    }
+
+    fn finish_warm_up(&mut self) -> Task<Message> {
+        match self.warm.take() {
+            Some(id) => {
+                if let Some(t) = self.warm_started_at.take() {
+                    eprintln!(
+                        "[lume-launcher-ui] warm-up surface up in {:.1} ms",
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                destroy_layer_surface(id)
+            }
+            None => Task::none(),
+        }
     }
 
     fn hide(&mut self) -> Task<Message> {
@@ -4253,5 +4332,80 @@ mod tests {
             msgs.iter().any(|m| matches!(m, Message::DecodeIcons)),
             "scrolling towards undecoded rows must emit DecodeIcons, got {msgs:?}"
         );
+    }
+
+    #[test]
+    fn boot_defers_warm_up_until_bar_ipc_and_early_super_opens_immediately() {
+        // 1. Normal boot: BackendConnected defers warm_up, file prewarm, and icon decode
+        //    until `warm` arrives from lume-bar (or the 2 s ceiling fires).
+        let (mut app, _) = Launcher::init(Core::default(), false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let _ = app.update(Message::BackendReady(BackendTx(tx)));
+        let _ = app.update(Message::BackendConnected);
+
+        assert!(!app.warm_ready);
+        assert!(app.warm.is_none());
+        assert!(app.window.is_none());
+        let first_msg = rx.try_recv().expect("initial query must run at connect");
+        assert!(first_msg.contains("\"op\":\"query\""), "got {first_msg}");
+        assert!(rx.try_recv().is_err(), "prewarm must wait until bar signals warm");
+
+        // Results arriving before warm_ready must not schedule icon decoding yet.
+        let resp = Arc::new(Response {
+            id: 1,
+            ms: 1.0,
+            rows: vec![app_row("a.desktop", "/tmp/nonexistent-r9b-icon.png")],
+            ..Response::default()
+        });
+        let _ = app.update(Message::Results(resp));
+        assert!(app.icons_pending.is_empty());
+
+        // Receiving `warm` IPC from lume-bar triggers warm-up immediately and
+        // tracks warm_started_at separately from open_requested_at.
+        let _ = app.update(Message::Ipc("warm\n".into()));
+        assert!(app.warm_ready);
+        let warm_id = app.warm.expect("warm IPC must create 1x1 warm surface");
+        assert!(app.warm_started_at.is_some());
+        assert!(app.open_requested_at.is_none());
+        let prewarm_msg = rx.try_recv().expect("prewarm must run once bar signals warm");
+        assert!(prewarm_msg.contains("\"op\":\"prewarm\""), "got {prewarm_msg}");
+        assert!(!app.icons_pending.is_empty());
+
+        // First RedrawRequested on the warm surface tears it down immediately (not 600 ms).
+        let _ = app.update(Message::WarmFrame(warm_id));
+        assert!(app.warm.is_none());
+        assert!(app.warm_started_at.is_none());
+
+        // Late 2 s timeout after IPC warm is a no-op.
+        let _ = app.update(Message::WarmReady);
+        assert!(app.warm.is_none());
+
+        // 2. Fallback path: 2 s ceiling wakes warm-up if bar never signals.
+        let (mut app_to, _) = Launcher::init(Core::default(), false);
+        let (tx_to, mut rx_to) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let _ = app_to.update(Message::BackendReady(BackendTx(tx_to)));
+        let _ = app_to.update(Message::BackendConnected);
+        let _ = rx_to.try_recv();
+        let _ = app_to.update(Message::WarmReady);
+        assert!(app_to.warm_ready);
+        assert!(app_to.warm.is_some());
+        assert!(rx_to.try_recv().unwrap().contains("\"op\":\"prewarm\""));
+
+        // 3. Early Super before bar warm: opens immediately and late warm/timeout are no-ops.
+        let (mut early, _) = Launcher::init(Core::default(), false);
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let _ = early.update(Message::BackendReady(BackendTx(tx2)));
+        let _ = early.update(Message::BackendConnected);
+        let _ = rx2.try_recv(); // query
+        let _ = early.update(Message::Ipc("toggle".into()));
+        assert!(early.window.is_some(), "early Super must open immediately");
+        assert!(early.warm_ready);
+        assert!(early.warm.is_none());
+        assert!(early.open_requested_at.is_some());
+        assert!(rx2.try_recv().unwrap().contains("\"op\":\"prewarm\""));
+        let _ = early.update(Message::Ipc("warm".into()));
+        let _ = early.update(Message::WarmReady);
+        assert!(early.warm.is_none());
+        assert!(early.open_requested_at.is_some(), "warm/timeout must not clear open_requested_at");
     }
 }
