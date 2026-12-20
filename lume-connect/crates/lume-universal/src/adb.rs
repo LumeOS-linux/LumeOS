@@ -106,13 +106,17 @@ pub fn track_devices(tx: mpsc::UnboundedSender<Vec<UsbDevice>>) {
     });
 }
 
-/// Current logical size (rotation applied) from `dumpsys display`:
-/// `mOverrideDisplayInfo=DisplayInfo{..., real 2560 x 1600, ...}`.
+/// Current logical size (rotation applied) of the built-in screen from
+/// `dumpsys display`: `mOverrideDisplayInfo=DisplayInfo{..., displayId 0,
+/// ..., real 2560 x 1600, ...}`. Other displays (DeX, casting, virtual) are
+/// skipped; a line without any `displayId` is taken as the built-in one.
 pub fn parse_display_size(text: &str) -> Option<(u32, u32)> {
+    let builtin = |l: &&str| l.contains("displayId 0,") || !l.contains("displayId ");
     let line = text
         .lines()
+        .filter(builtin)
         .find(|l| l.contains("mOverrideDisplayInfo"))
-        .or_else(|| text.lines().find(|l| l.contains("DisplayInfo{")))?;
+        .or_else(|| text.lines().filter(builtin).find(|l| l.contains("DisplayInfo{")))?;
     let at = line.find(", real ")? + ", real ".len();
     let mut it = line[at..].split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
     let w = it.next()?.parse().ok()?;
@@ -131,6 +135,23 @@ pub async fn display_size(serial: &str) -> Option<(u32, u32)> {
     parse_display_size(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Android's pointer speed setting (`settings get system pointer_speed`,
+/// -7..=7); `None` when unset or unreadable.
+pub fn parse_pointer_speed(text: &str) -> Option<i32> {
+    text.trim().parse::<i32>().ok().filter(|v| (-7..=7).contains(v))
+}
+
+pub async fn pointer_speed(serial: &str) -> Option<i32> {
+    let out = Command::new(adb())
+        .args(["-s", serial, "shell", "settings", "get", "system", "pointer_speed"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    parse_pointer_speed(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// One `adb shell hid -` process: one HID device on the phone, alive until
 /// stdin closes (the tool then destroys it) or the cable goes.
 pub struct HidProc {
@@ -144,9 +165,20 @@ impl HidProc {
             .args(["-s", serial, "shell", "-T", "hid", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
+        // What `hid` or adb say when they fail goes to the log.
+        if let Some(err) = child.stderr.take() {
+            let serial = serial.to_string();
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let mut lines = tokio::io::BufReader::new(err).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    warn!(%serial, "adb shell hid: {line}");
+                }
+            });
+        }
         let mut stdin = child.stdin.take().expect("piped");
         stdin.write_all(register.as_bytes()).await?;
         stdin.flush().await?;
@@ -205,5 +237,16 @@ mod tests {
         let portrait = "mBaseDisplayInfo=DisplayInfo{\"x\", real 1600 x 2560, rotation 1}\n  mOverrideDisplayInfo=DisplayInfo{\"x\", displayId 0, real 1600 x 2560, rotation 1}";
         assert_eq!(parse_display_size(portrait), Some((1600, 2560)));
         assert_eq!(parse_display_size("nothing here"), None);
+        // A second display listed first (DeX, casting) is not the tablet's.
+        let two = "  mOverrideDisplayInfo=DisplayInfo{\"HDMI\", displayId 2, real 1920 x 1080, rotation 0}\n  mOverrideDisplayInfo=DisplayInfo{\"Built-in\", displayId 0, real 1600 x 2560, rotation 1}";
+        assert_eq!(parse_display_size(two), Some((1600, 2560)));
+    }
+
+    #[test]
+    fn pointer_speed_is_read_only_when_sane() {
+        assert_eq!(parse_pointer_speed("3\n"), Some(3));
+        assert_eq!(parse_pointer_speed("-7"), Some(-7));
+        assert_eq!(parse_pointer_speed("null\n"), None);
+        assert_eq!(parse_pointer_speed("12"), None);
     }
 }

@@ -29,9 +29,9 @@ enum Cmd {
         edge: String,
         #[arg(long, default_value_t = 24)]
         resist: u16,
-        /// Android pointer speed setting, -7..=7
-        #[arg(long, default_value_t = 0)]
-        pointer_speed: i32,
+        /// Android pointer speed setting, -7..=7 (default: read from the device)
+        #[arg(long, allow_hyphen_values = true)]
+        pointer_speed: Option<i32>,
         #[arg(long, default_value = "")]
         name: String,
     },

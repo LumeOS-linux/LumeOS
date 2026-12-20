@@ -28,7 +28,11 @@ pub const KEYBOARD_GRACE: Duration = Duration::from_secs(10);
 /// Lets Android open a new input device before the first report reaches it.
 const REGISTER_DELAY_MS: u32 = 150;
 const COMP_RETRY: Duration = Duration::from_secs(3);
-const HID_SETTLE: Duration = Duration::from_millis(400);
+/// `hid` runs on `app_process` (ART): it may take a while to fail. The edge
+/// is armed only after this, without holding up the other devices.
+const HID_SETTLE: Duration = Duration::from_millis(1500);
+/// A keyboard device that failed to start is not retried sooner than this.
+const KEYBOARD_RETRY: Duration = Duration::from_secs(2);
 /// Events from the compositor waiting for the main loop. When `adb` stalls
 /// the queue fills, the reader stops reading, the compositor's backlog grows
 /// and it drops us past its own limit: memory stays bounded on both sides.
@@ -92,6 +96,8 @@ enum Internal {
     Size {
         serial: String,
         size: Option<(u32, u32)>,
+        /// Android's pointer speed setting, when it was asked for.
+        speed: Option<i32>,
     },
     Comp(u64, FromComp),
     CompClosed(u64),
@@ -105,7 +111,18 @@ struct Dev {
     mouse: Option<HidProc>,
     keyboard: Option<HidProc>,
     keyboard_grace: Option<Instant>,
+    keyboard_retry: Option<Instant>,
+    /// Mouse process started, waiting [`HID_SETTLE`] to see it stays up.
+    starting: Option<Starting>,
+    /// Pointer speed read from the device (used unless the config sets one).
+    device_speed: Option<i32>,
     failed: bool,
+}
+
+struct Starting {
+    proc: HidProc,
+    ctl: Controller,
+    ready_at: Instant,
 }
 
 struct Daemon {
@@ -175,6 +192,9 @@ impl Daemon {
             if let Some(t) = d.keyboard_grace {
                 take(t);
             }
+            if let Some(s) = &d.starting {
+                take(s.ready_at);
+            }
         }
         best
     }
@@ -224,22 +244,32 @@ impl Daemon {
                     mouse: None,
                     keyboard: None,
                     keyboard_grace: None,
+                    keyboard_retry: None,
+                    starting: None,
+                    device_speed: None,
                     failed: false,
                 },
             );
-            self.query_size(&serial);
+            self.query_size(&serial, true);
         }
         if !self.devs.is_empty() {
             self.ensure_comp().await;
         }
     }
 
-    fn query_size(&self, serial: &str) {
+    /// Screen size (rotation applied) and, the first time, pointer speed.
+    /// Read-only `adb` commands, off the main loop.
+    fn query_size(&self, serial: &str, with_speed: bool) {
         let tx = self.tx.clone();
         let serial = serial.to_string();
         tokio::spawn(async move {
             let size = adb::display_size(&serial).await;
-            let _ = tx.send(Internal::Size { serial, size }).await;
+            let speed = if with_speed {
+                adb::pointer_speed(&serial).await
+            } else {
+                None
+            };
+            let _ = tx.send(Internal::Size { serial, size, speed }).await;
         });
     }
 
@@ -254,6 +284,9 @@ impl Daemon {
         }
         if let Some(m) = d.mouse.take() {
             m.close().await;
+        }
+        if let Some(s) = d.starting.take() {
+            s.proc.close().await;
         }
     }
 
@@ -350,7 +383,11 @@ impl Daemon {
 
     async fn internal(&mut self, ev: Internal) {
         match ev {
-            Internal::Size { serial, size } => self.size_known(&serial, size).await,
+            Internal::Size {
+                serial,
+                size,
+                speed,
+            } => self.size_known(&serial, size, speed).await,
             Internal::CompClosed(g) => {
                 if self.comp.as_ref().is_some_and(|(cg, _)| *cg == g) {
                     self.comp_closed().await;
@@ -364,27 +401,39 @@ impl Daemon {
         }
     }
 
-    async fn size_known(&mut self, serial: &str, size: Option<(u32, u32)>) {
+    async fn size_known(&mut self, serial: &str, size: Option<(u32, u32)>, speed: Option<i32>) {
+        let now = self.now();
         let Some(d) = self.devs.get_mut(serial) else {
             return;
         };
+        if speed.is_some() {
+            d.device_speed = speed;
+        }
         let Some((w, h)) = size else {
             warn!(%serial, "screen size unknown: device not linked");
             return;
         };
         if let Some(c) = d.ctl.as_mut() {
-            c.resize(w, h);
+            let outs = c.resize(w, h, now);
+            self.apply(serial, outs).await;
+            return;
+        }
+        if let Some(s) = d.starting.as_mut() {
+            s.ctl.resize(w, h, now);
+            return;
+        }
+        if d.failed {
             return;
         }
         let Some(edge) = d.cfg.edge() else {
             return;
         };
-        let mut ctl = Controller::new(LinkParams {
+        let ctl = Controller::new(LinkParams {
             edge,
             width: w,
             height: h,
             resist: d.cfg.resist.clamp(crate::config::MIN_RESIST, crate::config::MAX_RESIST) as f32,
-            accel: d.cfg.accel(),
+            accel: d.cfg.accel(d.device_speed),
         });
         let mut register = hid::register_line(
             1,
@@ -393,25 +442,41 @@ impl Daemon {
             hid::MOUSE_DESCRIPTOR,
         );
         register.push_str(&hid::delay_line(1, REGISTER_DELAY_MS));
-        let mut proc = match HidProc::spawn(serial, &register).await {
-            Ok(p) => p,
+        match HidProc::spawn(serial, &register).await {
+            // Armed from tick() once it has stayed up for HID_SETTLE.
+            Ok(proc) => {
+                d.starting = Some(Starting {
+                    proc,
+                    ctl,
+                    ready_at: Instant::now() + HID_SETTLE,
+                })
+            }
             Err(e) => {
                 warn!(%serial, error = %e, "cannot start the mouse");
                 d.failed = true;
-                return;
             }
+        }
+    }
+
+    /// The mouse process stayed up: park the pointer and arm the edge. One
+    /// whose `hid` died on the spot is never armed: the pointer would cross
+    /// into nothing and come straight back.
+    async fn mouse_settled(&mut self, serial: &str) {
+        let now = self.now();
+        let Some(d) = self.devs.get_mut(serial) else {
+            return;
         };
-        // Never arm an edge for a device whose `hid` died on the spot: the
-        // pointer would cross into nothing and come straight back.
-        tokio::time::sleep(HID_SETTLE).await;
+        let Some(Starting { mut proc, mut ctl, .. }) = d.starting.take() else {
+            return;
+        };
         if proc.exited() {
             warn!(%serial, "adb shell hid exited: /system/bin/hid missing or /dev/uhid refused; device not linked");
             d.failed = true;
             return;
         }
         d.mouse = Some(proc);
-        info!(%serial, w, h, "mouse ready");
-        let outs = ctl.connected(self.t0.elapsed());
+        info!(%serial, w = ctl.size().0, h = ctl.size().1, "mouse ready");
+        let outs = ctl.connected(now);
         d.ctl = Some(ctl);
         let arm = arm_of(d);
         self.apply(serial, outs).await;
@@ -446,7 +511,13 @@ impl Daemon {
             return;
         };
         let outs = match m {
-            FromComp::Enter { frac, .. } => ctl.enter(frac, now),
+            FromComp::Enter { frac, .. } => {
+                let outs = ctl.enter(frac, now);
+                // The device may have rotated since the last visit: if so the
+                // pointer is placed again when the answer comes.
+                self.query_size(&serial, false);
+                outs
+            }
             FromComp::Motion { ux, uy, .. } => ctl.motion(ux, uy, now),
             FromComp::Button { code, pressed } => ctl.button(code, pressed, now),
             FromComp::Axis {
@@ -459,7 +530,7 @@ impl Daemon {
             FromComp::Leave { .. } => {
                 let outs = ctl.leave(now);
                 // The device may have rotated meanwhile.
-                self.query_size(&serial);
+                self.query_size(&serial, false);
                 outs
             }
         };
@@ -476,6 +547,14 @@ impl Daemon {
         }
         let serials: Vec<String> = self.devs.keys().cloned().collect();
         for s in serials {
+            if self
+                .devs
+                .get(&s)
+                .and_then(|d| d.starting.as_ref())
+                .is_some_and(|st| Instant::now() >= st.ready_at)
+            {
+                self.mouse_settled(&s).await;
+            }
             let Some(d) = self.devs.get_mut(&s) else {
                 continue;
             };
@@ -513,12 +592,22 @@ impl Daemon {
                         if let Some(k) = d.keyboard.as_mut()
                             && k.send(&hid::report_line(1, &r.bytes())).await.is_err()
                         {
+                            warn!(serial = %d.serial, "keyboard process gone");
                             d.keyboard = None;
+                            if let Some(c) = d.ctl.as_mut() {
+                                c.keyboard_gone();
+                            }
                         }
                     }
                     Out::KeyboardUp => {
                         d.keyboard_grace = None;
-                        if d.keyboard.is_none() {
+                        let waiting = d.keyboard_retry.is_some_and(|t| Instant::now() < t);
+                        if d.keyboard.is_none() && waiting {
+                            // Asked again at the next key once the wait is over.
+                            if let Some(c) = d.ctl.as_mut() {
+                                c.keyboard_gone();
+                            }
+                        } else if d.keyboard.is_none() {
                             let mut register = hid::register_line(
                                 1,
                                 "Lume Universal Keyboard",
@@ -527,8 +616,17 @@ impl Daemon {
                             );
                             register.push_str(&hid::delay_line(1, REGISTER_DELAY_MS));
                             match HidProc::spawn(&d.serial, &register).await {
-                                Ok(p) => d.keyboard = Some(p),
-                                Err(e) => warn!(serial = %d.serial, error = %e, "cannot start the keyboard"),
+                                Ok(p) => {
+                                    d.keyboard = Some(p);
+                                    d.keyboard_retry = None;
+                                }
+                                Err(e) => {
+                                    warn!(serial = %d.serial, error = %e, "cannot start the keyboard");
+                                    d.keyboard_retry = Some(Instant::now() + KEYBOARD_RETRY);
+                                    if let Some(c) = d.ctl.as_mut() {
+                                        c.keyboard_gone();
+                                    }
+                                }
                             }
                         }
                     }
@@ -695,7 +793,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         send(&mut s, FromComp::Key { code: 30, pressed: true }).await;
         send(&mut s, FromComp::Key { code: 30, pressed: false }).await;
-        for _ in 0..12 {
+        for _ in 0..20 {
             send(
                 &mut s,
                 FromComp::Motion {
@@ -740,14 +838,21 @@ mod tests {
         let lines: Vec<&str> = mouse.lines().collect();
         assert!(lines[0].contains("\"command\":\"register\""), "{mouse}");
         assert!(lines[1].contains("\"command\":\"delay\""));
-        // Parked in the top-left corner, then placed 800 px down the left edge.
-        assert_eq!(lines[2], "{\"id\":1,\"command\":\"report\",\"report\":[0,1,128,1,128,0,0]}");
-        assert_eq!(lines[3], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,32,3,0,0]}");
-        // Then leftward motion (however the scheduler bunched it: 12 × −4 px,
-        // at most one report per 4 ms), and parked again on leave.
-        let moves: Vec<i16> = lines[4..lines.len() - 1].iter().map(|l| report_dx(l)).collect();
-        assert!(!moves.is_empty() && moves.iter().all(|&dx| dx < 0), "{moves:?}");
-        assert_eq!(moves.iter().map(|&dx| dx as i32).sum::<i32>(), -48, "{moves:?}");
+        // Parked in the top-left corner, parked again on entering, then
+        // placed 800 px down the left edge.
+        let park = "{\"id\":1,\"command\":\"report\",\"report\":[0,1,128,1,128,0,0]}";
+        assert_eq!(lines[2], park);
+        assert_eq!(lines[3], park);
+        assert_eq!(lines[4], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,32,3,0,0]}");
+        // Then leftward motion (however the scheduler bunched it: 20 × −4 px,
+        // at most one report per 4 ms) with one check against the edge in
+        // between, and parked again on leave.
+        let moves: Vec<i16> = lines[5..lines.len() - 1].iter().map(|l| report_dx(l)).collect();
+        let checks = moves.iter().filter(|&&dx| dx == -32767).count();
+        assert_eq!(checks, 1, "{moves:?}");
+        let pushed: Vec<i16> = moves.into_iter().filter(|&dx| dx != -32767).collect();
+        assert!(pushed.iter().all(|&dx| dx < 0), "{pushed:?}");
+        assert_eq!(pushed.iter().map(|&dx| dx as i32).sum::<i32>(), -80, "{pushed:?}");
         assert!(lines.last().unwrap().ends_with("[0,1,128,1,128,0,0]}"));
         let k: Vec<&str> = keyboard.lines().collect();
         assert!(k[0].contains("\"command\":\"register\""), "{keyboard}");

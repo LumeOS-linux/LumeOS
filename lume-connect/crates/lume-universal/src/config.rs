@@ -40,9 +40,9 @@ pub struct DeviceLink {
     /// Px of push past an edge before control crosses (both ways).
     #[serde(default = "default_resist")]
     pub resist: u16,
-    /// Android "pointer speed" setting, -7..=7 (0 is the default).
-    #[serde(default)]
-    pub pointer_speed: i32,
+    /// Android "pointer speed" setting, -7..=7. Unset: read from the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_speed: Option<i32>,
 }
 
 /// Below this a brush of the edge would take the pointer; above it, nobody
@@ -59,9 +59,11 @@ impl DeviceLink {
         Edge::parse(&self.edge)
     }
 
-    pub fn accel(&self) -> AccelParams {
+    /// The configured speed wins over the one read from the device.
+    pub fn accel(&self, device_speed: Option<i32>) -> AccelParams {
+        let speed = self.pointer_speed.or(device_speed).unwrap_or(0);
         AccelParams {
-            scale: (self.pointer_speed.clamp(-7, 7) as f32 / 4.0).exp2(),
+            scale: (speed.clamp(-7, 7) as f32 / 4.0).exp2(),
             ..AccelParams::default()
         }
     }
@@ -72,7 +74,11 @@ pub fn default_path() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        // No home: no configuration (never one planted in a shared directory).
+        .unwrap_or_default();
+    if base.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
     base.join("lume-connect/universal.json")
 }
 
@@ -127,8 +133,11 @@ mod tests {
         let links: Vec<_> = cfg.universal_links().map(|(i, d)| (i, d.serial.as_str())).collect();
         assert_eq!(links, vec![(1, "R52T"), (4, "P")]);
         assert_eq!(cfg.devices[0].resist, 24);
-        assert_eq!(cfg.devices[0].accel().scale, 1.0);
-        assert_eq!(cfg.devices[3].accel().scale, 2.0);
+        assert_eq!(cfg.devices[0].accel(None).scale, 1.0);
+        assert_eq!(cfg.devices[3].accel(None).scale, 2.0);
+        // Unset: what the device says; set: the configuration wins.
+        assert_eq!(cfg.devices[0].accel(Some(-4)).scale, 0.5);
+        assert_eq!(cfg.devices[3].accel(Some(-4)).scale, 2.0);
     }
 
     #[test]
@@ -143,7 +152,7 @@ mod tests {
                 output: "DP-1".into(),
                 edge: "right".into(),
                 resist: 30,
-                pointer_speed: 0,
+                pointer_speed: None,
             }],
         };
         cfg.save(&path).unwrap();
