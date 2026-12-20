@@ -136,7 +136,7 @@ static INPUT_ID: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(widg
 fn main() -> cosmic::iced::Result {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
-        "toggle" | "open" | "close" | "quit" => {
+        "toggle" | "open" | "close" | "hide" | "quit" => {
             backend::client_command(&arg);
             return Ok(());
         }
@@ -255,6 +255,7 @@ struct ActionEntry {
 struct Launcher {
     core: Core,
     window: Option<window::Id>,
+    window_drawn: bool,
     warm: Option<window::Id>,
     warm_started_at: Option<Instant>,
     warm_ready: bool,
@@ -1404,6 +1405,7 @@ enum Message {
     WarmReady,
     WarmFrame(window::Id),
     WarmDone,
+    WindowDrawn(window::Id),
     SurfaceFocused(window::Id),
     SurfaceUnfocused(window::Id),
     Dismiss,
@@ -1431,6 +1433,7 @@ impl Application for Launcher {
             Self {
                 core,
                 window: None,
+                window_drawn: false,
                 warm: None,
                 warm_started_at: None,
                 warm_ready: open_at_boot,
@@ -1493,6 +1496,17 @@ impl Application for Launcher {
             lume_ui::theme::subscription().map(|_| Message::ThemeChanged),
             Subscription::run(backend::ipc_server),
             Subscription::run(backend::worker),
+            if self.window.is_some() && !self.window_drawn {
+                // `listen_raw` delivers `RedrawRequested` right after the
+                // surface draws and presents its first frame (never before
+                // Wayland configure).
+                event::listen_raw(|event, _, id| match event {
+                    Event::Window(window::Event::RedrawRequested(_)) => Some(Message::WindowDrawn(id)),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
             if is_open {
                 event::listen_with(|event, status, id| match event {
                     Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
@@ -1555,14 +1569,14 @@ impl Application for Launcher {
         match message {
             Message::Ipc(cmd) => match cmd.trim() {
                 "toggle" => {
-                    if self.window.is_some() {
+                    if self.window.is_some() && self.window_drawn {
                         self.hide()
                     } else {
                         self.show()
                     }
                 }
                 "open" => self.show(),
-                "close" => self.hide(),
+                "close" | "hide" => self.hide(),
                 "warm" => self.begin_warm_up("ipc"),
                 "quit" => iced::exit(),
                 _ => Task::none(),
@@ -1938,6 +1952,12 @@ impl Application for Launcher {
                 }
             }
             Message::WarmDone => self.finish_warm_up(),
+            Message::WindowDrawn(id) => {
+                if self.window == Some(id) {
+                    self.window_drawn = true;
+                }
+                Task::none()
+            }
         }
     }
 
@@ -2722,9 +2742,11 @@ impl Launcher {
     // --- surfaces ------------------------------------------------------------
 
     fn show(&mut self) -> Task<Message> {
+        self.open_at_boot = false;
         if self.window.is_some() {
             return Task::none();
         }
+        self.window_drawn = false;
         self.focused = false;
         self.surface_focused = false;
         self.popover = Popover::None;
@@ -2848,6 +2870,7 @@ impl Launcher {
     }
 
     fn hide(&mut self) -> Task<Message> {
+        self.open_at_boot = false;
         if self.window.is_none() {
             return Task::none();
         }
@@ -2868,6 +2891,7 @@ impl Launcher {
 
     fn close_now(&mut self) -> Task<Message> {
         let Some(id) = self.window.take() else { return Task::none() };
+        self.window_drawn = false;
         self.focused = false;
         self.surface_focused = false;
         let should_refresh = std::mem::take(&mut self.needs_default_refresh)
@@ -4409,5 +4433,77 @@ mod tests {
         let _ = early.update(Message::WarmReady);
         assert!(early.warm.is_none());
         assert!(early.open_requested_at.is_some(), "warm/timeout must not clear open_requested_at");
+    }
+
+    #[test]
+    fn toggle_stays_open_until_first_draw_then_closes_and_explicit_hide_always_works() {
+        // 1. Cold start with `--open`: toggle before first draw keeps the window open,
+        //    wrong/stale WindowDrawn ids are ignored, and toggle after first draw closes it.
+        let (mut app, _) = Launcher::init(Core::default(), true);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let _ = app.update(Message::BackendReady(BackendTx(tx)));
+        let _ = app.update(Message::BackendConnected);
+        let id1 = app.window.expect("--open must create the window");
+        assert!(!app.window_drawn);
+
+        let _ = app.update(Message::Ipc("toggle\n".into()));
+        assert_eq!(app.window, Some(id1), "toggle before first draw must act as open");
+
+        let _ = app.update(Message::WindowDrawn(window::Id::unique()));
+        assert!(!app.window_drawn, "unrelated WindowDrawn id must be ignored");
+        let _ = app.update(Message::Ipc("toggle".into()));
+        assert_eq!(app.window, Some(id1));
+
+        let _ = app.update(Message::WindowDrawn(id1));
+        assert!(app.window_drawn);
+        let _ = app.update(Message::Ipc("toggle".into()));
+        assert!(app.window.is_none(), "toggle after first draw must close");
+        assert!(!app.window_drawn);
+
+        // 2. Cold start with `--open` where toggle arrives BEFORE BackendConnected.
+        let (mut early, _) = Launcher::init(Core::default(), true);
+        let _ = early.update(Message::Ipc("toggle".into()));
+        let id2 = early.window.expect("early toggle must open");
+        assert!(!early.open_at_boot);
+        let _ = early.update(Message::Ipc("toggle".into()));
+        assert_eq!(early.window, Some(id2), "2nd toggle before draw must keep window open");
+        let _ = early.update(Message::BackendConnected);
+        assert_eq!(early.window, Some(id2));
+        let _ = early.update(Message::WindowDrawn(id2));
+        let _ = early.update(Message::Ipc("toggle".into()));
+        assert!(early.window.is_none(), "toggle after draw must close");
+
+        // 3. Prewarmed/hidden resident: two quick toggles before first draw stay open,
+        //    even if a stale warm-surface redraw arrives.
+        let (mut warm, _) = Launcher::init(Core::default(), false);
+        let _ = warm.update(Message::BackendConnected);
+        let _ = warm.update(Message::Ipc("warm".into()));
+        let warm_id = warm.warm.expect("warm surface");
+        let _ = warm.update(Message::Ipc("toggle".into()));
+        let id3 = warm.window.expect("1st toggle must open hidden resident");
+        assert!(warm.warm.is_none());
+        let _ = warm.update(Message::WindowDrawn(warm_id));
+        assert!(!warm.window_drawn, "warm surface redraw must not mark main window drawn");
+        let _ = warm.update(Message::Ipc("toggle".into()));
+        assert_eq!(warm.window, Some(id3), "2nd quick toggle before first draw must keep open");
+        let _ = warm.update(Message::WindowDrawn(id3));
+        let _ = warm.update(Message::Ipc("toggle".into()));
+        assert!(warm.window.is_none(), "3rd toggle after draw must close");
+
+        // 4. Explicit close/hide works unconditionally (even before first draw or BackendConnected).
+        let (mut boot_hide, _) = Launcher::init(Core::default(), true);
+        let _ = boot_hide.update(Message::Ipc("hide".into()));
+        let _ = boot_hide.update(Message::BackendConnected);
+        assert!(boot_hide.window.is_none(), "explicit hide before BackendConnected must cancel --open");
+
+        let _ = warm.update(Message::Ipc("toggle".into()));
+        assert!(warm.window.is_some() && !warm.window_drawn);
+        let _ = warm.update(Message::Ipc("close".into()));
+        assert!(warm.window.is_none(), "explicit close must work before first draw");
+
+        let _ = warm.update(Message::Ipc("open".into()));
+        assert!(warm.window.is_some() && !warm.window_drawn);
+        let _ = warm.update(Message::Ipc("hide".into()));
+        assert!(warm.window.is_none(), "explicit hide must work before first draw");
     }
 }

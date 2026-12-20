@@ -106,7 +106,7 @@ static ICON_CLOSE: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|
 fn main() -> cosmic::iced::Result {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
-        "toggle" | "open" | "close" | "quit" | "reload" => {
+        "toggle" | "open" | "close" | "hide" | "quit" | "reload" => {
             backend::client_command(&arg);
             return Ok(());
         }
@@ -393,6 +393,7 @@ pub enum Message {
     ThemeChanged,
     IdleExitCheck(u64),
     WarmDone,
+    WindowDrawn(window::Id),
     Dismiss,
     /// The Launchpad has faded out.
     Hidden,
@@ -404,6 +405,7 @@ pub enum Message {
 struct Launchpad {
     core: Core,
     window: Option<window::Id>,
+    window_drawn: bool,
     warm: Option<window::Id>,
     open_at_boot: bool,
     backend: Option<BackendTx>,
@@ -486,6 +488,7 @@ impl Application for Launchpad {
         let app = Self {
             core,
             window: None,
+            window_drawn: false,
             warm: None,
             open_at_boot,
             backend: None,
@@ -546,6 +549,17 @@ impl Application for Launchpad {
             lume_ui::theme::subscription().map(|_| Message::ThemeChanged),
             Subscription::run(backend::ipc_server),
             Subscription::run(backend::worker),
+            if self.window.is_some() && !self.window_drawn {
+                // `listen_raw` delivers `RedrawRequested` right after the
+                // surface draws and presents its first frame (never before
+                // Wayland configure).
+                event::listen_raw(|event, _, id| match event {
+                    Event::Window(window::Event::RedrawRequested(_)) => Some(Message::WindowDrawn(id)),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
             event::listen_with(|event, status, id| match event {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     Some(Message::Key(key, modifiers, status))
@@ -749,14 +763,14 @@ impl Launchpad {
         match message {
             Message::Ipc(cmd) => match cmd.trim() {
                 "toggle" => {
-                    if self.window.is_some() && !self.entrance.is_closing() {
+                    if self.window.is_some() && !self.entrance.is_closing() && self.window_drawn {
                         self.begin_hide()
                     } else {
                         self.show()
                     }
                 }
                 "open" => self.show(),
-                "close" => self.begin_hide(),
+                "close" | "hide" => self.begin_hide(),
                 "reload" => self.reload_state(),
                 "quit" => iced::exit(),
                 _ => Task::none(),
@@ -1438,6 +1452,13 @@ impl Launchpad {
                 None => Task::none(),
             },
 
+            Message::WindowDrawn(id) => {
+                if self.window == Some(id) {
+                    self.window_drawn = true;
+                }
+                Task::none()
+            }
+
             Message::Dismiss => self.begin_hide(),
 
             Message::Hidden => {
@@ -1753,6 +1774,7 @@ impl Launchpad {
     }
 
     fn show(&mut self) -> Task<Message> {
+        self.open_at_boot = false;
         if self.window.is_some() && !self.entrance.is_closing() {
             return Task::none();
         }
@@ -1822,6 +1844,7 @@ impl Launchpad {
 
         let id = window::Id::unique();
         self.window = Some(id);
+        self.window_drawn = false;
         let big = Limits::NONE
             .min_width(1.0)
             .min_height(1.0)
@@ -1881,10 +1904,11 @@ impl Launchpad {
     /// Starts fading out. The pointer and the keyboard go back to the desktop
     /// at once, not when the last frame is gone.
     fn begin_hide(&mut self) -> Task<Message> {
+        self.open_at_boot = false;
         let Some(id) = self.window else {
             return Task::none();
         };
-        if !self.animations_enabled {
+        if !self.animations_enabled || !self.window_drawn {
             return self.finish_hide();
         }
         if self.entrance.is_closing() {
@@ -1917,6 +1941,7 @@ impl Launchpad {
         let Some(id) = self.window.take() else {
             return Task::none();
         };
+        self.window_drawn = false;
         self.query.clear();
         self.search_rows.clear();
         self.drag = None;
@@ -3140,5 +3165,83 @@ mod tests {
         assert_eq!(q_search["op"], "query");
         assert_eq!(q_search["mode"], "apps");
         assert_eq!(q_search["q"], "fire");
+    }
+
+    #[test]
+    fn toggle_stays_open_until_first_draw_then_closes_and_explicit_hide_always_works() {
+        // 1. Cold start with `--open`: toggle before first draw keeps the window open,
+        //    wrong/stale WindowDrawn ids are ignored, and toggle after first draw closes it.
+        let (mut app, _) = Launchpad::init(Core::default(), true);
+        let _ = app.on_message(Message::BackendConnected);
+        let id1 = app.window.expect("--open must create the window");
+        app.animations_enabled = false;
+        assert!(!app.window_drawn);
+
+        let _ = app.on_message(Message::Ipc("toggle\n".into()));
+        assert_eq!(app.window, Some(id1), "toggle before first draw must act as open");
+
+        let _ = app.on_message(Message::WindowDrawn(window::Id::unique()));
+        assert!(!app.window_drawn, "unrelated WindowDrawn id must be ignored");
+        let _ = app.on_message(Message::Ipc("toggle".into()));
+        assert_eq!(app.window, Some(id1));
+
+        let _ = app.on_message(Message::WindowDrawn(id1));
+        assert!(app.window_drawn);
+        let _ = app.on_message(Message::Ipc("toggle".into()));
+        assert!(app.window.is_none(), "toggle after first draw must close");
+        assert!(!app.window_drawn);
+
+        // 2. Cold start with `--open` where toggle arrives BEFORE BackendConnected
+        //    and animations are enabled: toggle after draw starts closing cleanly.
+        let (mut anim, _) = Launchpad::init(Core::default(), true);
+        let _ = anim.on_message(Message::Ipc("toggle".into()));
+        let id2 = anim.window.expect("early toggle must open");
+        anim.animations_enabled = true;
+        assert!(!anim.open_at_boot);
+        let _ = anim.on_message(Message::Ipc("toggle".into()));
+        assert_eq!(anim.window, Some(id2));
+        assert!(!anim.entrance.is_closing(), "2nd toggle before draw must not close");
+        let _ = anim.on_message(Message::BackendConnected);
+        assert_eq!(anim.window, Some(id2));
+        let _ = anim.on_message(Message::WindowDrawn(id2));
+        let _ = anim.on_message(Message::Ipc("toggle".into()));
+        assert!(anim.entrance.is_closing(), "toggle after draw must begin closing");
+        let _ = anim.on_message(Message::Hidden);
+        assert!(anim.window.is_none());
+        assert!(!anim.window_drawn);
+
+        // 3. Prewarmed/hidden resident: two quick toggles before first draw stay open,
+        //    even if a stale warm-surface redraw arrives.
+        let (mut warm, _) = Launchpad::init(Core::default(), false);
+        let _ = warm.on_message(Message::BackendConnected);
+        let warm_id = warm.warm.expect("hidden BackendConnected starts warm surface");
+        let _ = warm.on_message(Message::Ipc("toggle".into()));
+        let id3 = warm.window.expect("1st toggle must open hidden resident");
+        warm.animations_enabled = false;
+        let _ = warm.on_message(Message::WindowDrawn(warm_id));
+        assert!(!warm.window_drawn, "warm surface redraw must not mark main window drawn");
+        let _ = warm.on_message(Message::Ipc("toggle".into()));
+        assert_eq!(warm.window, Some(id3), "2nd quick toggle before first draw must keep open");
+        let _ = warm.on_message(Message::WindowDrawn(id3));
+        let _ = warm.on_message(Message::Ipc("toggle".into()));
+        assert!(warm.window.is_none(), "3rd toggle after draw must close");
+
+        // 4. Explicit close/hide works unconditionally (even before first draw or BackendConnected).
+        let (mut boot_hide, _) = Launchpad::init(Core::default(), true);
+        let _ = boot_hide.on_message(Message::Ipc("hide".into()));
+        let _ = boot_hide.on_message(Message::BackendConnected);
+        assert!(boot_hide.window.is_none(), "explicit hide before BackendConnected must cancel --open");
+
+        let _ = anim.on_message(Message::Ipc("toggle".into()));
+        anim.animations_enabled = true;
+        assert!(anim.window.is_some() && !anim.window_drawn);
+        let _ = anim.on_message(Message::Ipc("close".into()));
+        assert!(anim.window.is_none(), "explicit close before draw must close immediately");
+
+        let _ = anim.on_message(Message::Ipc("open".into()));
+        anim.animations_enabled = true;
+        assert!(anim.window.is_some() && !anim.window_drawn);
+        let _ = anim.on_message(Message::Ipc("hide".into()));
+        assert!(anim.window.is_none(), "explicit hide before draw must close immediately");
     }
 }

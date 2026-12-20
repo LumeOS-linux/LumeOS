@@ -6,7 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -142,17 +142,17 @@ pub fn client_command(cmd: &str) {
     }
 }
 
-static CONTROL_LISTENER: OnceLock<Mutex<Option<StdUnixListener>>> = OnceLock::new();
+static CONTROL_LISTENER: OnceLock<Mutex<Option<lume_shell_core::detached::BoundControlSocket>>> =
+    OnceLock::new();
 
-/// Binds the control socket up front in `main()` so a bind failure exits
-/// cleanly instead of holding the resident lock alive without a socket.
+/// Binds the control socket up front in `main()` (without listening yet) so a
+/// bind failure exits cleanly instead of holding the resident lock alive, while
+/// `connect()` still fails with `ECONNREFUSED` until `ipc_server` starts.
 pub fn bind_control_socket() -> std::io::Result<()> {
     let path = control_socket();
-    let _ = std::fs::remove_file(&path);
-    let listener = StdUnixListener::bind(&path)?;
-    listener.set_nonblocking(true)?;
+    let bound = lume_shell_core::detached::BoundControlSocket::bind(std::path::Path::new(&path))?;
     let cell = CONTROL_LISTENER.get_or_init(|| Mutex::new(None));
-    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
     Ok(())
 }
 
@@ -165,7 +165,7 @@ pub fn ipc_server() -> impl Stream<Item = Message> {
             .get()
             .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
         let listener = match prebound {
-            Some(std_l) => UnixListener::from_std(std_l),
+            Some(bound) => bound.listen().and_then(UnixListener::from_std),
             None => {
                 let _ = std::fs::remove_file(&path);
                 UnixListener::bind(&path)

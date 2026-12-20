@@ -200,6 +200,76 @@ fn ui_start_lock_path(name: &str) -> PathBuf {
 /// automatically if the daemon exits or crashes.
 pub struct UiInstanceLock(#[allow(dead_code)] Option<File>);
 
+/// A Unix control socket that has already passed `bind(2)` in `main()` (so bind
+/// errors exit 1 immediately) without calling `listen(2)` yet. Calling
+/// [`BoundControlSocket::listen`] inside `ipc_server` opens it for connections
+/// only once the async runtime is running — if startup hangs before the UI
+/// loop starts, `connect()` still gets `ECONNREFUSED` and `lume-ui-wait` logs
+/// its 3 s timeout instead of silently queueing taps.
+pub struct BoundControlSocket(std::os::unix::io::OwnedFd);
+
+impl BoundControlSocket {
+    /// Removes any stale file at `path` and binds a non-blocking, `CLOEXEC`
+    /// `AF_UNIX` stream socket without listening yet.
+    pub fn bind(path: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let _ = std::fs::remove_file(path);
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: zero-initialized sockaddr_un is valid for AF_UNIX.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid unix control socket path",
+            ));
+        }
+        for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        // SAFETY: socket(2) returns a fresh fd (SOCK_NONBLOCK | SOCK_CLOEXEC) or -1.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is valid and freshly created above.
+        let owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) };
+        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+            as libc::socklen_t;
+        // SAFETY: owned fd is valid and addr holds an initialized sockaddr_un of length addr_len.
+        if unsafe {
+            libc::bind(
+                owned.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(owned))
+    }
+
+    /// Transitions the pre-bound socket to listening and wraps it as a standard
+    /// non-blocking `UnixListener`.
+    pub fn listen(self) -> io::Result<std::os::unix::net::UnixListener> {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: self.0 is an open, bound AF_UNIX stream socket.
+        if unsafe { libc::listen(self.0.as_raw_fd(), 128) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(std::os::unix::net::UnixListener::from(self.0))
+    }
+}
+
 /// Acquires the resident lock for `name`, retrying briefly (~50 ms) if busy
 /// before concluding another live instance holds it.
 pub fn acquire_ui_instance_lock(name: &str) -> Option<UiInstanceLock> {
@@ -884,6 +954,37 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         prober.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bound_control_socket_refuses_connect_until_listen_and_fails_on_blocked_path() {
+        let dir = std::env::temp_dir().join(format!("lume-bound-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ctrl.sock");
+
+        let bound = BoundControlSocket::bind(&sock).expect("bind must succeed");
+        let err = std::os::unix::net::UnixStream::connect(&sock)
+            .expect_err("connect must fail before listen()");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        let listener = bound.listen().expect("listen must succeed");
+        let mut client = std::os::unix::net::UnixStream::connect(&sock)
+            .expect("connect must succeed once listening");
+        client.write_all(b"toggle\n").unwrap();
+        let (mut peer, _) = listener.accept().expect("accept client");
+        let mut got = [0u8; 7];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"toggle\n");
+        drop((peer, client, listener));
+
+        // Non-empty directory blocking the socket path must fail fast on bind().
+        let blocked = dir.join("blocked.sock");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), b"x").unwrap();
+        assert!(BoundControlSocket::bind(&blocked).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
