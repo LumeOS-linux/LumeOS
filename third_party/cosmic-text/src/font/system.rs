@@ -14,7 +14,7 @@ use skrifa::MetadataProvider;
 pub use fontdb;
 pub use harfrust;
 
-use super::fallback::{Fallback, Fallbacks, MonospaceFallbackInfo, PlatformFallback};
+use super::fallback::{Fallback, Fallbacks, PlatformFallback};
 
 // The fields are used in the derived Ord implementation for sorting fallback candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -247,9 +247,6 @@ pub struct FontSystem {
     /// Scratch buffer for shaping and laying out.
     pub(crate) shape_buffer: ShapeBuffer,
 
-    /// Buffer for use in `FontFallbackIter`.
-    pub(crate) monospace_fallbacks_buffer: BTreeSet<MonospaceFallbackInfo>,
-
     /// Cache for shaped runs
     #[cfg(feature = "shape-run-cache")]
     pub shape_run_cache: crate::ShapeRunCache,
@@ -333,7 +330,6 @@ impl FontSystem {
             pua_fallback_cache: HashMap::default(),
             weight_axes: WeightAxes::default(),
             font_codepoint_support_info_cache: HashMap::default(),
-            monospace_fallbacks_buffer: BTreeSet::default(),
             #[cfg(feature = "shape-run-cache")]
             shape_run_cache: crate::ShapeRunCache::default(),
             shape_buffer: ShapeBuffer::default(),
@@ -414,17 +410,25 @@ impl FontSystem {
             for &id in monospace_font_ids {
                 db.with_face_data(id, |font_data, face_index| {
                     let face = skrifa::FontRef::from_index(font_data, face_index)?;
-                    for script in face
-                        .gpos()?
-                        .script_list()?
-                        .script_records()
-                        .iter()
-                        .chain(face.gsub()?.script_list()?.script_records().iter())
-                    {
-                        per_script
-                            .entry(script.script_tag().into_bytes())
-                            .or_default()
-                            .insert(id);
+                    if let Ok(gpos) = face.gpos() {
+                        if let Ok(list) = gpos.script_list() {
+                            for script in list.script_records() {
+                                per_script
+                                    .entry(script.script_tag().into_bytes())
+                                    .or_default()
+                                    .insert(id);
+                            }
+                        }
+                    }
+                    if let Ok(gsub) = face.gsub() {
+                        if let Ok(list) = gsub.script_list() {
+                            for script in list.script_records() {
+                                per_script
+                                    .entry(script.script_tag().into_bytes())
+                                    .or_default()
+                                    .insert(id);
+                            }
+                        }
                     }
                     Ok::<_, ReadError>(())
                 });
