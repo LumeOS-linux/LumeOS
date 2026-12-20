@@ -141,6 +141,13 @@ die()  { err "$*"; exit 1; }
 
 has_cmd() { command -v "$1" >/dev/null 2>&1; }
 _owned_by_pacman() { has_cmd pacman && pacman -Qo "$1" >/dev/null 2>&1; }
+_file_sha256() {
+  if has_cmd sha256sum; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    cksum "$1" | awk '{print $1 "-" $2}'
+  fi
+}
 
 confirm() {
   local prompt="$1" default="${2:-n}" reply
@@ -317,11 +324,41 @@ uninstall_lumeos() {
     done
   fi
 
-  # Remove installed binaries
-  for bin in "${BINARIES[@]}" "${OPTIONAL_BINARIES[@]}" "${PATH_BIN_SCRIPTS[@]}"; do
+  # Load script hash manifest before removal so modified/symlinked PATH scripts are preserved
+  declare -A uninstall_hashes=()
+  if [[ -f "${LUME_SCRIPTS_DIR}/.lume-manifest" ]]; then
+    local _uh _uf
+    while read -r _uh _uf; do
+      [[ -n "$_uh" && -n "$_uf" ]] && uninstall_hashes["$_uf"]="$_uh"
+    done < "${LUME_SCRIPTS_DIR}/.lume-manifest"
+  fi
+
+  # Remove installed compiled binaries
+  for bin in "${BINARIES[@]}" "${OPTIONAL_BINARIES[@]}"; do
     if [[ -e "${BIN_DIR}/${bin}" || -L "${BIN_DIR}/${bin}" ]]; then
       rm -f "${BIN_DIR}/${bin}"
       ok "removed ${BIN_DIR}/${bin}"
+    fi
+  done
+
+  # Remove installer-managed CLI scripts from BIN_DIR (never remove symlinks or locally modified copies)
+  for s in "${PATH_BIN_SCRIPTS[@]}"; do
+    if [[ -e "${BIN_DIR}/${s}.new" || -L "${BIN_DIR}/${s}.new" ]]; then
+      rm -f "${BIN_DIR}/${s}.new"
+    fi
+    if [[ -L "${BIN_DIR}/${s}" ]]; then
+      info "preserved symlink ${BIN_DIR}/${s} (not managed by install.sh)"
+    elif [[ -e "${BIN_DIR}/${s}" ]]; then
+      local cur_hash
+      cur_hash="$(_file_sha256 "${BIN_DIR}/${s}")"
+      if [[ "$FORCE_SCRIPTS" -eq 1 ]] \
+         || [[ -n "${uninstall_hashes[bin/$s]:-}" && "${uninstall_hashes[bin/$s]}" == "$cur_hash" ]] \
+         || { [[ -z "${uninstall_hashes[bin/$s]:-}" && -f "${SCRIPT_DIR}/scripts/${s}" ]] && cmp -s "${BIN_DIR}/${s}" "${SCRIPT_DIR}/scripts/${s}"; }; then
+        rm -f "${BIN_DIR}/${s}"
+        ok "removed ${BIN_DIR}/${s}"
+      else
+        warn "preserved modified ${BIN_DIR}/${s} (pass --force-scripts to remove)"
+      fi
     fi
   done
 
@@ -946,14 +983,6 @@ install_desktop_dbus_portal() {
   fi
 }
 
-_file_sha256() {
-  if has_cmd sha256sum; then
-    sha256sum "$1" | awk '{print $1}'
-  else
-    cksum "$1" | awk '{print $1 "-" $2}'
-  fi
-}
-
 install_scripts() {
   step "Installing helper scripts to ${LUME_SCRIPTS_DIR}"
   mkdir -p "${LUME_SCRIPTS_DIR}" "${BIN_DIR}"
@@ -961,9 +990,9 @@ install_scripts() {
   local found_any=0
   local manifest="${LUME_SCRIPTS_DIR}/.lume-manifest"
   declare -A seen_scripts=()
+  declare -A script_srcs=()
   declare -A prev_hashes=()
   declare -A new_hashes=()
-  declare -A preserved_scripts=()
 
   if [[ -f "$manifest" ]]; then
     local _mh _mf
@@ -972,42 +1001,52 @@ install_scripts() {
     done < "$manifest"
   fi
 
-  _install_one_script() {
-    local src="$1" base dst src_hash dst_hash
-    [[ -f "$src" ]] || return 0
-    base="$(basename "$src")"
-    [[ -z "${seen_scripts[$base]:-}" ]] || return 0
-    seen_scripts["$base"]=1
-    dst="${LUME_SCRIPTS_DIR}/${base}"
+  _install_managed_file() {
+    local src="$1" dst="$2" key="$3" label="$4" src_hash dst_hash
     src_hash="$(_file_sha256 "$src")"
 
-    if [[ -e "$dst" ]]; then
+    if [[ -L "$dst" ]]; then
+      install -Dm755 "$src" "${dst}.new"
+      [[ -n "${prev_hashes[$key]:-}" ]] && new_hashes["$key"]="${prev_hashes[$key]}"
+      warn "preserved symlink ${dst} -> $(readlink "$dst" 2>/dev/null || printf '?') (new version saved as ${dst}.new)"
+    elif [[ -e "$dst" ]]; then
       dst_hash="$(_file_sha256 "$dst")"
       if [[ "$dst_hash" == "$src_hash" ]]; then
         chmod 755 "$dst" 2>/dev/null || true
-        new_hashes["$base"]="$src_hash"
-        ok "script: ${base} (up to date)"
+        rm -f "${dst}.new"
+        new_hashes["$key"]="$src_hash"
+        ok "${label} (up to date)"
       elif [[ "$FORCE_SCRIPTS" -eq 1 ]]; then
         install -Dm755 "$src" "$dst"
         rm -f "${dst}.new"
-        new_hashes["$base"]="$src_hash"
-        ok "script: ${base} (forced overwrite)"
-      elif [[ -n "${prev_hashes[$base]:-}" && "${prev_hashes[$base]}" == "$dst_hash" ]]; then
+        new_hashes["$key"]="$src_hash"
+        ok "${label} (forced overwrite)"
+      elif [[ -n "${prev_hashes[$key]:-}" && "${prev_hashes[$key]}" == "$dst_hash" ]]; then
         install -Dm755 "$src" "$dst"
         rm -f "${dst}.new"
-        new_hashes["$base"]="$src_hash"
-        ok "script: ${base} (updated)"
+        new_hashes["$key"]="$src_hash"
+        ok "${label} (updated)"
       else
         install -Dm755 "$src" "${dst}.new"
-        preserved_scripts["$base"]=1
-        [[ -n "${prev_hashes[$base]:-}" ]] && new_hashes["$base"]="${prev_hashes[$base]}"
+        [[ -n "${prev_hashes[$key]:-}" ]] && new_hashes["$key"]="${prev_hashes[$key]}"
         warn "preserved modified ${dst} (new version saved as ${dst}.new; pass --force-scripts to overwrite)"
       fi
     else
       install -Dm755 "$src" "$dst"
-      new_hashes["$base"]="$src_hash"
-      ok "script: ${base}"
+      rm -f "${dst}.new"
+      new_hashes["$key"]="$src_hash"
+      ok "${label}"
     fi
+  }
+
+  _install_one_script() {
+    local src="$1" base
+    [[ -f "$src" ]] || return 0
+    base="$(basename "$src")"
+    [[ -z "${seen_scripts[$base]:-}" ]] || return 0
+    seen_scripts["$base"]=1
+    script_srcs["$base"]="$src"
+    _install_managed_file "$src" "${LUME_SCRIPTS_DIR}/${base}" "$base" "script: ${base}"
     found_any=1
   }
 
@@ -1034,7 +1073,14 @@ install_scripts() {
   done
   shopt -u nullglob
 
-  # Persist hash manifest atomically so future upgrades preserve local edits
+  # Expose CLI helpers on PATH using the same hash-manifest + symlink protection
+  for s in "${PATH_BIN_SCRIPTS[@]}"; do
+    if [[ -n "${script_srcs[$s]:-}" && -f "${script_srcs[$s]}" ]]; then
+      _install_managed_file "${script_srcs[$s]}" "${BIN_DIR}/${s}" "bin/${s}" "bin script: ${s}"
+    fi
+  done
+
+  # Persist hash manifest atomically (covers both LUME_SCRIPTS_DIR and BIN_DIR scripts)
   if [[ "$found_any" -eq 1 ]]; then
     local manifest_tmp="${manifest}.tmp.$$"
     : > "$manifest_tmp"
@@ -1045,16 +1091,6 @@ install_scripts() {
     chmod 644 "$manifest_tmp"
     mv -f "$manifest_tmp" "$manifest"
   fi
-
-  # Expose CLI helpers on PATH (skip overwriting existing BIN_DIR copy if script was preserved)
-  for s in "${PATH_BIN_SCRIPTS[@]}"; do
-    if [[ -x "${LUME_SCRIPTS_DIR}/${s}" ]]; then
-      if [[ -n "${preserved_scripts[$s]:-}" && -e "${BIN_DIR}/${s}" ]]; then
-        continue
-      fi
-      install -Dm755 "${LUME_SCRIPTS_DIR}/${s}" "${BIN_DIR}/${s}"
-    fi
-  done
 
   # Privileged Software Update helper + Polkit policy (root system installs ONLY;
   # never installed into ~/.local/bin or user-writable locations).
