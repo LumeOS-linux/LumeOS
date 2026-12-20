@@ -2,6 +2,7 @@
 //! (ClipSync, file receive, notification mirroring, earbuds handoff), and
 //! Syncthing folder sync.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
@@ -218,7 +219,20 @@ fn buds_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     })
 }
 
+/// Ask Devices to open with the pairing dialog up (`lume-settings devices/pair`).
+static OPEN_PAIR: AtomicBool = AtomicBool::new(false);
+
+pub fn request_pair_modal() {
+    OPEN_PAIR.store(true, Ordering::Relaxed);
+}
+
 impl Page {
+    fn take_pair_request(&mut self) {
+        if OPEN_PAIR.swap(false, Ordering::Relaxed) {
+            self.open_modal(ModalKind::PairDevice);
+        }
+    }
+
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let prefs = CrossDevicePrefs::load(&ctx.store);
         buds::set_watching(true);
@@ -240,12 +254,15 @@ impl Page {
             folder_path: String::new(),
             folder_mode_idx: 0,
         };
+        let mut page = page;
+        page.take_pair_request();
         (page, read_snapshot_task(ctx.store.clone()))
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.prefs = CrossDevicePrefs::load(&ctx.store);
         buds::set_watching(true);
+        self.take_pair_request();
         read_snapshot_task(ctx.store.clone())
     }
 
