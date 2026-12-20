@@ -547,7 +547,7 @@ impl graphics::Compositor for Compositor {
 mod tests {
     #[test]
     fn large_allocations_cannot_pin_general_blocks() {
-        const FOUR_MIB: u64 = 4 * 1024 * 1024;
+        const EIGHT_MIB: u64 = 8 * 1024 * 1024;
 
         let hints = crate::device_memory_hints();
         match &hints {
@@ -555,14 +555,17 @@ mod tests {
                 suballocated_device_memory_block_size,
             } => {
                 assert!(
-                    suballocated_device_memory_block_size.end <= FOUR_MIB,
-                    "suballocated device block size must stay <= 4 MiB so large \
-                     captures and multi-layer atlases use dedicated blocks: {:?}",
+                    suballocated_device_memory_block_size.start >= EIGHT_MIB
+                        && suballocated_device_memory_block_size.end
+                            <= EIGHT_MIB,
+                    "suballocated device block size must stay at 8 MiB so \
+                     startup avoids extra splits while 48 MiB and 14.1 MiB \
+                     captures both get dedicated blocks: {:?}",
                     suballocated_device_memory_block_size
                 );
             }
             other => panic!(
-                "expected MemoryHints::Manual capped at 4 MiB, got {other:?}"
+                "expected MemoryHints::Manual capped at 8 MiB, got {other:?}"
             ),
         }
 
@@ -611,9 +614,9 @@ mod tests {
             return;
         };
 
-        let mk_tex = |w: u32, h: u32, layers: u32| {
+        let mk_tex = |label: &'static str, w: u32, h: u32, layers: u32| {
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("test"),
+                label: Some(label),
                 size: wgpu::Extent3d {
                     width: w,
                     height: h,
@@ -630,27 +633,31 @@ mod tests {
             })
         };
 
+        // Warm up general blocks like a running lume-bar.
         let _warm = (
-            mk_tex(1024, 1024, 1),
-            mk_tex(1024, 1024, 1),
-            mk_tex(1024, 1024, 1),
+            mk_tex("warm_1", 1024, 1024, 1),
+            mk_tex("warm_2", 1024, 1024, 1),
+            mk_tex("warm_3", 1024, 1024, 1),
         );
-        let base_reserved =
-            device.generate_allocator_report().unwrap().total_reserved_bytes;
+        let base_report = device.generate_allocator_report().unwrap();
 
-        let cap4k = mk_tex(2048, 2048, 3);
-        let cap2 = mk_tex(1920, 1920, 1);
-        let _tiny = mk_tex(64, 64, 1);
+        let cap4k = mk_tex("capture_4k_atlas", 2048, 2048, 3);
+        let cap2 = mk_tex("capture_fhd_atlas", 1920, 1920, 1);
+        let _tiny = mk_tex("trailing_small_icon", 64, 64, 1);
+        let during_report = device.generate_allocator_report().unwrap();
 
         drop((cap4k, cap2));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-        let after_reserved =
-            device.generate_allocator_report().unwrap().total_reserved_bytes;
+        let after_report = device.generate_allocator_report().unwrap();
         assert!(
-            after_reserved <= base_reserved + 4 * 1024 * 1024,
+            after_report.total_reserved_bytes
+                <= base_report.total_reserved_bytes + EIGHT_MIB,
             "reserved VRAM did not return after dropping capture textures: \
-             base={base_reserved} after={after_reserved}"
+             base={} during={} after={}",
+            base_report.total_reserved_bytes,
+            during_report.total_reserved_bytes,
+            after_report.total_reserved_bytes,
         );
     }
 }
