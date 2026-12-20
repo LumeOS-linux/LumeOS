@@ -132,7 +132,7 @@ def app_from_unit(unit):
         return ""
     s = m.group(1).split("@", 1)[0]
     s = re.sub(r"-(?:\d+|[0-9a-f]{8,})$", "", s)
-    for pre in ("Hyprland-", "hyprland-", "lume-comp-", "lume-", "niri-", "sway-", "gnome-", "flatpak-", "kde-", "wayland-"):
+    for pre in ("Hyprland-", "hyprland-", "lume-comp-", "niri-", "sway-", "gnome-", "flatpak-", "kde-", "wayland-"):
         if s.startswith(pre) and len(s) > len(pre):
             s = s[len(pre):]
             break
@@ -170,7 +170,29 @@ class Monitor:
         self.find_sensors()
 
     # ---------- discovery ----------
-    def _find_proc_by_comm(self, comm):
+    def _has_compositor_ancestor_procfs(self, pid):
+        """True when an ancestor of `pid` in /proc is already a Wayland compositor."""
+        seen = {pid}
+        cur = pid
+        for _ in range(64):
+            try:
+                stat = read(f"/proc/{cur}/stat", "rb")
+                ppid = int(stat[stat.rindex(b")") + 2:].split()[1])
+            except (OSError, ValueError, IndexError):
+                return False
+            if ppid <= 1 or ppid in seen:
+                return False
+            seen.add(ppid)
+            try:
+                comm = read(f"/proc/{ppid}/comm").strip()
+            except OSError:
+                return False
+            if comm in ("Hyprland", "lume-comp"):
+                return True
+            cur = ppid
+        return False
+
+    def _find_proc_by_comm(self, comm, skip_nested=False):
         """Earliest-started process owned by MYUID with the given /proc/<pid>/comm."""
         best = None
         try:
@@ -193,19 +215,16 @@ class Monitor:
                 start = int(f[19])
             except (OSError, ValueError, IndexError):
                 continue
+            if skip_nested and self._has_compositor_ancestor_procfs(pid):
+                continue
             if best is None or start < best[0]:
                 best = (start, pid)
         return best[1] if best is not None else -1
 
     def find_compositor(self):
-        # Mirrors lume-wm detection priority: explicit LUME_COMP_SOCK, then
-        # HYPRLAND_INSTANCE_SIGNATURE, then default $XDG_RUNTIME_DIR/lume-comp.sock.
+        # A live Hyprland session (lock + comm verified) always wins over a stale
+        # LUME_COMP_SOCK or a nested lume-comp running inside Hyprland.
         run = os.environ.get("XDG_RUNTIME_DIR", "")
-        lume_sock = os.environ.get("LUME_COMP_SOCK", "")
-        if lume_sock and os.path.exists(lume_sock):
-            pid = self._find_proc_by_comm("lume-comp")
-            if pid > 0:
-                return pid
         sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
         if sig and run:
             try:
@@ -214,8 +233,12 @@ class Monitor:
                     return pid
             except (OSError, ValueError, IndexError):
                 pass
-        if run and os.path.exists(f"{run}/lume-comp.sock"):
-            pid = self._find_proc_by_comm("lume-comp")
+            pid = self._find_proc_by_comm("Hyprland", skip_nested=True)
+            if pid > 0:
+                return pid
+        lume_sock = os.environ.get("LUME_COMP_SOCK", "")
+        if (lume_sock and os.path.exists(lume_sock)) or (run and os.path.exists(f"{run}/lume-comp.sock")):
+            pid = self._find_proc_by_comm("lume-comp", skip_nested=True)
             if pid > 0:
                 return pid
         return -1
@@ -546,9 +569,9 @@ class Monitor:
                 if cid is None or cid in seen_clients:
                     continue
                 seen_clients.add(cid)
-                if "drm-total-gtt" in kv:
-                    gtt = size_bytes(kv["drm-total-gtt"]) - size_bytes(kv.get("drm-shared-gtt", "0"))
-                    vram = size_bytes(kv["drm-total-vram"]) - size_bytes(kv.get("drm-shared-vram", "0"))
+                if "drm-total-gtt" in kv or "drm-total-vram" in kv:
+                    gtt = size_bytes(kv.get("drm-total-gtt", "0")) - size_bytes(kv.get("drm-shared-gtt", "0"))
+                    vram = size_bytes(kv.get("drm-total-vram", "0")) - size_bytes(kv.get("drm-shared-vram", "0"))
                 else:
                     gtt = size_bytes(kv.get("drm-memory-gtt", "0"))
                     vram = size_bytes(kv.get("drm-memory-vram", "0"))
@@ -571,6 +594,22 @@ class Monitor:
         self.prev_engines = engines_now
 
     # ---------- grouping ----------
+    @staticmethod
+    def _has_compositor_ancestor(p, procs):
+        seen = {p.pid}
+        cur = p
+        while cur is not None:
+            if cur.ppid <= 1 or cur.ppid in seen:
+                return False
+            par = procs.get(cur.ppid)
+            if par is None:
+                return False
+            if par.comm in ("Hyprland", "lume-comp"):
+                return True
+            seen.add(par.pid)
+            cur = par
+        return False
+
     def group_all(self, procs):
         if self.compositor > 0 and self.compositor not in procs:
             self.compositor = -1
@@ -578,20 +617,32 @@ class Monitor:
         if self.compositor > 0:
             launchers.add(self.compositor)
         lume_comps = []
+        hyprlands = []
         for p in procs.values():
             if (p.comm == "systemd" and p.uid == MYUID) or p.comm in ("start-hyprland", "lume-session-co"):
                 launchers.add(p.pid)
-            if p.comm == "lume-comp" and p.uid == MYUID:
+            if p.comm == "lume-comp" and p.uid == MYUID and not self._has_compositor_ancestor(p, procs):
                 lume_comps.append(p)
+            if p.comm == "Hyprland" and p.uid == MYUID and not self._has_compositor_ancestor(p, procs):
+                hyprlands.append(p)
             # a session compositor, also when the lock file was not found
             if p.comm == "Hyprland" and procs.get(p.ppid) is not None and procs[p.ppid].comm == "start-hyprland":
                 launchers.add(p.pid)
                 if self.compositor <= 0:
                     self.compositor = p.pid
-        if lume_comps and self.compositor <= 0:
-            primary = min(lume_comps, key=lambda q: q.start)
-            self.compositor = primary.pid
-            launchers.add(primary.pid)
+        if self.compositor <= 0:
+            if hyprlands and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+                primary = min(hyprlands, key=lambda q: q.start)
+                self.compositor = primary.pid
+                launchers.add(primary.pid)
+            elif lume_comps:
+                primary = min(lume_comps, key=lambda q: q.start)
+                self.compositor = primary.pid
+                launchers.add(primary.pid)
+            elif hyprlands:
+                primary = min(hyprlands, key=lambda q: q.start)
+                self.compositor = primary.pid
+                launchers.add(primary.pid)
         self.launchers = launchers
 
         def is_terminal_shell(q):
@@ -1158,7 +1209,10 @@ def main():
         elif a == "--once":
             # test aid: one sample (after the CPU baseline) and exit
             m = Monitor(dry)
-            m.sample(emit=False)
+            try:
+                m.sample(emit=False)
+            except Exception as e:
+                log("baseline sample failed:", repr(e))
             time.sleep(0.4)
             m.sample()
             return
@@ -1172,7 +1226,10 @@ def main():
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     m = Monitor(dry)
     m.only = only
-    m.sample(emit=False)                      # baseline for the CPU and GPU deltas
+    try:
+        m.sample(emit=False)                  # baseline for the CPU and GPU deltas
+    except Exception as e:
+        log("baseline sample failed:", repr(e))
     next_at = time.monotonic() + 0.4
     last_at = time.monotonic()
     sel = selectors.DefaultSelector()
