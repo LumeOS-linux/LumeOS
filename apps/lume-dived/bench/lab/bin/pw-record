@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Fake microphone: plays one recorded sentence at real-time pace, then quiet room noise. The raw one,
+before the echo canceller, has nothing to hear: the cases with a real room do not use this. A file that
+appears at `$UTTER_NEXT` is said as soon as it is there."""
+import array, os, random, sys, time
+
+STEP = 2400  # 100 ms of 24 kHz mono s16
+heard = "node.name=lume-dive-mic" in sys.argv
+
+
+def spoken(path):
+    pcm = array.array("h", open(path, "rb").read())
+    return [list(pcm[i : i + STEP]) + [0] * (STEP - len(pcm[i : i + STEP])) for i in range(0, len(pcm), STEP)]
+
+
+chunks = [[0] * STEP for _ in range(12)] + (spoken(os.environ["UTTER"]) if heard else [])
+later = os.environ.get("UTTER_NEXT")
+start, i = time.time(), 0
+while True:
+    if heard and later and i >= len(chunks) and os.path.exists(later):
+        chunks = chunks[:1] * i + spoken(later)
+        later = None
+    sound = chunks[i] if i < len(chunks) else chunks[0]
+    sys.stdout.buffer.write(array.array("h", (max(-32768, min(32767, s + random.randint(-12, 12))) for s in sound)).tobytes())
+    sys.stdout.buffer.flush()
+    i += 1
+    time.sleep(max(0, start + i * 0.1 - time.time()))

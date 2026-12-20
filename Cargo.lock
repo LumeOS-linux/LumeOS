@@ -5533,6 +5533,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lume-a11y"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "lume-wm",
+ "serde",
+ "tokio",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "lume-bar"
 version = "0.1.0"
 dependencies = [
@@ -5596,6 +5607,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-dive"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "libcosmic",
+ "log",
+ "lume-dive-core",
+ "lume-ui",
+ "lume-wm",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "lume-dive-core"
+version = "0.1.0"
+dependencies = [
+ "lume-wm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lume-dived"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "env_logger",
+ "futures-util",
+ "image",
+ "log",
+ "lume-dive-core",
+ "lume-wm",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "lume-edit"
 version = "0.1.0"
 dependencies = [
@@ -5638,6 +5693,20 @@ dependencies = [
  "tokio",
  "url",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "lume-hints"
+version = "0.1.0"
+dependencies = [
+ "libcosmic",
+ "lume-a11y",
+ "lume-shell-core",
+ "lume-ui",
+ "lume-wm",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

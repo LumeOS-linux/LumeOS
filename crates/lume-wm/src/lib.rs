@@ -7,9 +7,10 @@ pub mod protocol;
 
 use std::path::Path;
 
-pub use lume_comp::LumeCompBackend;
+pub use lume_comp::{DiveLeaseClient, DiveStreamEvent, LumeCompBackend};
 pub use protocol::{
-    TouchGesture, WmAction, WmEvent, WmOutput, WmOutputMode, WmOutputSpec, WmRequest, WmResponse, WmState,
+    DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, DiveMouseButton, TouchGesture,
+    WmAction, WmEvent, WmOutput, WmOutputMode, WmOutputSpec, WmRequest, WmResponse, WmState,
     WmWindow, WmWorkspace,
 };
 
@@ -146,7 +147,7 @@ mod tests {
             focused_window: Some("0xdeadbeef".into()),
         };
 
-        let resp = WmResponse { ok: true, state: Some(state.clone()), error: None };
+        let resp = WmResponse { ok: true, state: Some(state.clone()), lease_id: None, error: None };
         let resp_json = serde_json::to_string(&resp).unwrap();
         assert_eq!(serde_json::from_str::<WmResponse>(&resp_json).unwrap(), resp);
 

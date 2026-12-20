@@ -16,14 +16,28 @@ pub enum WmRequest {
     Snapshot,
     Subscribe,
     Action { action: WmAction },
+    DiveAcquire {
+        mode: DiveMode,
+        #[serde(default)]
+        holder: String,
+    },
+    DiveRelease {
+        lease_id: u64,
+    },
+    DiveInput {
+        lease_id: u64,
+        ops: Vec<DiveInputOp>,
+    },
 }
 
-/// Single-line response to `snapshot` or `action`.
+/// Single-line response to `snapshot`, `action`, or `dive_*`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WmResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<WmState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -34,6 +48,93 @@ pub struct WmResponse {
 pub enum WmEvent {
     State { state: WmState },
     TouchGesture { gesture: TouchGesture },
+    DiveLease {
+        #[serde(flatten)]
+        lease: DiveLeaseSnapshot,
+    },
+    DiveAborted {
+        lease_id: u64,
+        reason: DiveAbortReason,
+    },
+}
+
+/// Operating mode for a Lume Dive control lease.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiveMode {
+    #[default]
+    Guide,
+    Act,
+}
+
+/// Mouse button for synthetic pointer actions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiveMouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+const fn default_click_count() -> u8 {
+    1
+}
+
+/// Single synthetic input primitive executed inside an active `Act` lease.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DiveInputOp {
+    PointerMoveAbs { x: f64, y: f64 },
+    PointerButton {
+        #[serde(default)]
+        button: DiveMouseButton,
+        pressed: bool,
+    },
+    PointerClick {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+        #[serde(default)]
+        button: DiveMouseButton,
+        #[serde(default = "default_click_count")]
+        count: u8,
+    },
+    PointerScroll {
+        #[serde(default)]
+        dx: f64,
+        #[serde(default)]
+        dy: f64,
+    },
+    KeySym { keysym: String, pressed: bool },
+    KeyCombo { keys: Vec<String> },
+    TypeText { text: String },
+}
+
+/// Reason a Lume Dive control lease ended or was aborted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiveAbortReason {
+    PhysicalPointerMotion,
+    PhysicalPointerButton,
+    DoubleEscape,
+    ClientDisconnected,
+    ManualRelease,
+    Superseded,
+}
+
+/// Public snapshot of the active Lume Dive lease.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiveLeaseSnapshot {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DiveMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
 }
 
 /// Complete compositor state snapshot.

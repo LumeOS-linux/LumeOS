@@ -1,0 +1,16 @@
+<!doctype html><html><head><title>Long page</title><meta charset=utf-8><style>
+body{margin:0;font:15px sans-serif}header{position:sticky;top:0;background:#ffe600;padding:14px}
+p{box-sizing:border-box;height:80px;margin:0;padding:20px;border-bottom:1px solid #ddd}</style></head><body>
+<header><b>Loja Teste</b> <button>Menu</button></header><main></main><script>
+// 100 rows of 80 px, or as many as in `long.html#25`. The title tells how the page really moved: where it is, where it can go, the
+// biggest jump between two frames and how long it was moving.
+document.querySelector('main').innerHTML = Array.from({length: Number(location.hash.slice(1)) || 100}, (_, i) => `<p><a href="#">Produto ${i + 1}</a></p>`).join('');
+let y = 0, jump = 0, from = 0, till = 0;
+const look = now => {
+  const step = Math.abs(scrollY - y);
+  if (step) { if (now - till > 1500) { from = now; jump = 0; } till = now; jump = Math.max(jump, step); y = scrollY; }
+  requestAnimationFrame(look);
+};
+requestAnimationFrame(look);
+setInterval(() => document.title = `SCROLL y=${Math.floor(y)} of=${Math.floor(document.documentElement.scrollHeight - innerHeight)} jump=${Math.round(jump)} ms=${Math.round(till - from)} view=${innerHeight}`, 100);
+</script></body></html>

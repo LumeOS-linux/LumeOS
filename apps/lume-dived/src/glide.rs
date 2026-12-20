@@ -1,0 +1,384 @@
+//! Gradual scrolling.
+//!
+//! A wheel event is a jump: ten of them sent back to back (traced live: 10 steps in 17 ms) threw
+//! the page to its end at once, however small each one was. So Dive scrolls like a hand does: many
+//! small moves, one per frame, speeding up and slowing down. Distances are in pixels of the page.
+//!
+//! While it moves, the position of a few elements tells how far the page really went and when it
+//! can go no further. It stops when the user talks, presses Stop or takes the mouse.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use lume_wm::DiveInputOp;
+use serde_json::json;
+use tokio::sync::Mutex;
+
+use crate::actions::{refresh_scene, scene_for_lookup};
+use crate::daemon::{SharedState, dispatch_ops, return_lease, take_lease};
+use crate::scene::{Mark, travel};
+use crate::trace;
+
+const TICK: Duration = Duration::from_micros(16_667);
+/// Time to reach full speed.
+const RAMP_SECONDS: f64 = 0.25;
+/// Slowest useful speed, so that braking always arrives.
+const CREEP: f64 = 60.0;
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// Looks in a row without movement that mean the page cannot go further.
+const STILL_LOOKS: u32 = 3;
+/// Apps animate the last move for a little longer.
+const SETTLE: Duration = Duration::from_millis(220);
+const MAX_GLIDE: Duration = Duration::from_secs(120);
+/// Limit when the app does not tell where the page is, so nobody knows when it ends.
+const MAX_BLIND: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pace {
+    /// Reading pace: a screen every few seconds.
+    Slow,
+    #[default]
+    Normal,
+    Fast,
+}
+
+impl Pace {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            Some("slow") => Self::Slow,
+            Some("fast") => Self::Fast,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Pixels per second.
+    const fn cruise(self) -> f64 {
+        match self {
+            Self::Slow => 260.0,
+            Self::Normal => 1100.0,
+            Self::Fast => 4000.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reach {
+    /// Pixels: positive is down and right.
+    By { dx: f64, dy: f64 },
+    Start,
+    End,
+}
+
+/// Speed along the way: up, cruise, down.
+struct Motion {
+    cruise: f64,
+    speed: f64,
+    /// `None` runs until told to stop.
+    left: Option<f64>,
+}
+
+impl Motion {
+    const fn new(cruise: f64, distance: Option<f64>) -> Self {
+        Self { cruise, speed: 0.0, left: distance }
+    }
+
+    /// Pixels to move after `dt` seconds. `None` when it arrived.
+    fn step(&mut self, dt: f64) -> Option<f64> {
+        if self.left.is_some_and(|left| left < 0.5) {
+            return None;
+        }
+        let acceleration = self.cruise / RAMP_SECONDS;
+        self.speed = (self.speed + acceleration * dt).min(self.cruise);
+        let Some(left) = &mut self.left else { return Some(self.speed * dt) };
+        self.speed = self.speed.min((2.0 * acceleration * *left).sqrt()).max(CREEP);
+        let moved = (self.speed * dt).min(*left);
+        *left -= moved;
+        Some(moved)
+    }
+}
+
+/// Splits a distance into wheel units without losing the fractions. The compositor sends them in
+/// eighths.
+struct Wheel {
+    pixels_per_unit: f64,
+    owed: f64,
+}
+
+impl Wheel {
+    fn units(&mut self, pixels: f64) -> f64 {
+        self.owed += pixels / self.pixels_per_unit;
+        let now = (self.owed * 8.0).round() / 8.0;
+        self.owed -= now;
+        now
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Arrived,
+    /// The page cannot go further.
+    Edge,
+    /// The user talked or pressed Stop.
+    Halted,
+    /// The compositor took the control back: the user moved the mouse or pressed a key.
+    Takeover,
+    TooLong,
+}
+
+/// Scrolls at `point` and says in one line what really happened.
+pub async fn scroll(
+    shared: &Arc<Mutex<SharedState>>,
+    point: (f64, f64),
+    reach: Reach,
+    pace: Pace,
+) -> Result<String, String> {
+    let (halt, wm) = {
+        let st = shared.lock().await;
+        (Arc::clone(&st.halt), st.wm_state.clone())
+    };
+    let halted_before = halt.load(Ordering::Acquire);
+    let scene = scene_for_lookup(shared, &wm).await;
+    let marks = scene.marks_near(point);
+    let (direction, distance) = match reach {
+        Reach::By { dx, dy } => {
+            let length = dx.hypot(dy);
+            ((dx / length, dy / length), Some(length))
+        }
+        Reach::Start => ((0.0, -1.0), None),
+        Reach::End => ((0.0, 1.0), None),
+    };
+    let horizontal = direction.0.abs() > direction.1.abs();
+
+    let Ok(mut lease) = take_lease(shared).await else {
+        // Without the compositor there is only a real wheel, which has its own steps and pauses.
+        let by = distance.unwrap_or(960.0);
+        let ops = [
+            DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 },
+            DiveInputOp::PointerScroll { dx: direction.0 * by, dy: direction.1 * by },
+        ];
+        dispatch_ops(shared, &ops).await?;
+        return Ok("scrolled (how far is unknown)".into());
+    };
+    let started = Instant::now();
+    let view = View {
+        finished: AtomicBool::new(false),
+        at_edge: AtomicBool::new(false),
+        blind: AtomicBool::new(marks.is_empty()),
+    };
+
+    let drive = async {
+        let mut motion = Motion::new(pace.cruise(), distance);
+        let mut wheel = Wheel { pixels_per_unit: scene.pixels_per_wheel_unit(), owed: 0.0 };
+        let mut ticks = 0u32;
+        let mut sent = 0.0;
+        let mut clock = tokio::time::interval(TICK);
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last = Instant::now();
+        let aim = DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 };
+        let mut stop = match lease.send_input(vec![aim]).await {
+            Ok(()) => None,
+            Err(_) => Some(Stop::Takeover),
+        };
+        trace::emit(
+            "input.sent",
+            json!({
+                "backend": "lume-comp",
+                "ops": [{ "type": "glide", "reach": format!("{reach:?}"), "pace": format!("{pace:?}") }],
+                "error": stop.map(|_| "the compositor refused the input"),
+            }),
+        );
+        while stop.is_none() {
+            clock.tick().await;
+            // After a stall, go on from here: catching up would be a jump.
+            let dt = last.elapsed().as_secs_f64().min(0.05);
+            last = Instant::now();
+            stop = if halt.load(Ordering::Acquire) != halted_before {
+                Some(Stop::Halted)
+            } else if view.at_edge.load(Ordering::Acquire) {
+                Some(Stop::Edge)
+            } else if started.elapsed() > view.limit(distance) {
+                Some(Stop::TooLong)
+            } else if let Some(pixels) = motion.step(dt) {
+                let units = wheel.units(pixels);
+                let op = DiveInputOp::PointerScroll { dx: direction.0 * units, dy: direction.1 * units };
+                sent += pixels;
+                ticks += 1;
+                let ok = units == 0.0 || lease.send_input(vec![op]).await.is_ok();
+                (!ok).then_some(Stop::Takeover)
+            } else {
+                Some(Stop::Arrived)
+            };
+        }
+        view.finished.store(true, Ordering::Release);
+        (stop.unwrap_or(Stop::Arrived), ticks, sent)
+    };
+    let watch = follow(shared, marks, point, horizontal, &view);
+    let ((stop, ticks, sent), moved) = tokio::join!(drive, watch);
+    return_lease(shared, (stop != Stop::Takeover).then_some(lease)).await;
+
+    trace::emit(
+        "scroll.done",
+        json!({
+            "reach": format!("{reach:?}"),
+            "pace": format!("{pace:?}"),
+            "stop": format!("{stop:?}"),
+            "sent_px": sent.round(),
+            "moved_px": moved.map(f64::round),
+            "ticks": ticks,
+            "ms": started.elapsed().as_millis() as u64,
+        }),
+    );
+    let line = describe(stop, distance, moved, direction);
+    if matches!(stop, Stop::Halted | Stop::Takeover) { Err(line) } else { Ok(line) }
+}
+
+/// What the one that scrolls and the one that watches tell each other.
+struct View {
+    finished: AtomicBool,
+    at_edge: AtomicBool,
+    /// Nobody knows where the page is.
+    blind: AtomicBool,
+}
+
+impl View {
+    fn limit(&self, distance: Option<f64>) -> Duration {
+        if distance.is_none() && self.blind.load(Ordering::Acquire) { MAX_BLIND } else { MAX_GLIDE }
+    }
+}
+
+/// Follows the page with a few of its elements until the scroll is `finished`. Returns how far it
+/// went, or `None` when it could not be followed all the way.
+async fn follow(
+    shared: &Arc<Mutex<SharedState>>,
+    mut marks: Vec<Mark>,
+    point: (f64, f64),
+    horizontal: bool,
+    view: &View,
+) -> Option<f64> {
+    const SEARCHES: u32 = 5;
+    let client = { shared.lock().await.scene_client.clone() };
+    let mut last = client.positions(&marks).await;
+    let mut followed = !marks.is_empty();
+    let (mut moved, mut still, mut searches) = (0.0, 0, 0);
+    loop {
+        let wait_until = Instant::now() + LOOK_EVERY;
+        while Instant::now() < wait_until && !view.finished.load(Ordering::Acquire) {
+            tokio::time::sleep(TICK).await;
+        }
+        let over = view.finished.load(Ordering::Acquire);
+        if over {
+            tokio::time::sleep(SETTLE).await;
+        }
+        let now = client.positions(&marks).await;
+        if let Some(step) = travel(&last, &now, horizontal) {
+            moved += step;
+            still = if step < 1.0 { still + 1 } else { 0 };
+            last = now;
+            searches = 0;
+        } else {
+            // Long lists recycle their elements, and a browser that has just opened takes a
+            // moment to describe the page.
+            followed = false;
+            still = 0;
+            if !over && searches < SEARCHES {
+                searches += 1;
+                marks = refresh_scene(shared, "scroll").await.marks_near(point);
+                last = client.positions(&marks).await;
+                view.blind.store(marks.is_empty(), Ordering::Release);
+            }
+        }
+        let edge = still >= STILL_LOOKS;
+        if edge {
+            view.at_edge.store(true, Ordering::Release);
+        }
+        if over || edge {
+            return followed.then_some(moved);
+        }
+    }
+}
+
+/// What to tell the model. It only knows what is written here, so it must not be optimistic.
+fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, f64)) -> String {
+    let way = match (dx.abs() > dy.abs(), dx > 0.0, dy > 0.0) {
+        (true, true, _) => "right",
+        (true, false, _) => "left",
+        (_, _, true) => "down",
+        _ => "up",
+    };
+    let edge = if way == "up" || way == "left" { "start" } else { "end" };
+    let far = moved.map_or_else(|| "some way".to_string(), |px| format!("{px:.0} px"));
+    let short = asked.zip(moved).is_some_and(|(asked, moved)| moved < asked * 0.6);
+    match stop {
+        Stop::Halted => format!(
+            "scrolled {way} {far}, then stopped because the user started talking or pressed Stop. \
+             Go on only if they did not ask for something else"
+        ),
+        Stop::Takeover => format!(
+            "scrolled {way} {far}, then stopped because the user took the mouse or the keyboard. \
+             Do not scroll again unless they ask"
+        ),
+        _ if moved.is_some_and(|px| px < 1.0) => {
+            format!("nothing moved: it is already at the {edge}, or this spot does not scroll")
+        }
+        Stop::Edge => format!("scrolled {way} {far} and reached the {edge}"),
+        Stop::Arrived if short => format!("scrolled {way} {far} and reached the {edge}"),
+        Stop::Arrived => format!("scrolled {way} {far}"),
+        Stop::TooLong => format!("scrolled {way} {far}; there may be more"),
+    }
+}
+
+/// Number that changes when whatever is moving must stop.
+pub type Halt = Arc<AtomicU64>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(cruise: f64, distance: f64) -> Vec<f64> {
+        let mut motion = Motion::new(cruise, Some(distance));
+        std::iter::from_fn(|| motion.step(1.0 / 60.0)).take(100_000).collect()
+    }
+
+    #[test]
+    fn goes_exactly_as_far_as_asked_without_jumps() {
+        for (pace, distance) in [(Pace::Slow, 300.0), (Pace::Normal, 700.0), (Pace::Normal, 40.0), (Pace::Fast, 9000.0)] {
+            let steps = run(pace.cruise(), distance);
+            let total: f64 = steps.iter().sum();
+            assert!((total - distance).abs() < 0.6, "{pace:?} {distance}: {total}");
+            let biggest = steps.iter().copied().fold(0.0, f64::max);
+            assert!(biggest <= pace.cruise() / 60.0 + 0.01, "{pace:?} {distance}: {biggest}");
+        }
+    }
+
+    #[test]
+    fn starts_and_ends_gently() {
+        let steps = run(Pace::Normal.cruise(), 900.0);
+        let cruise = Pace::Normal.cruise() / 60.0;
+        assert!(steps[0] < cruise * 0.2 && steps[steps.len() - 1] < cruise * 0.5);
+        assert!((0.8..1.6).contains(&(steps.len() as f64 / 60.0)), "{} frames", steps.len());
+    }
+
+    #[test]
+    fn slow_is_a_reading_pace() {
+        let seconds = run(Pace::Slow.cruise(), 1300.0).len() as f64 / 60.0;
+        assert!((4.5..6.5).contains(&seconds), "{seconds} s for a screen");
+    }
+
+    #[test]
+    fn wheel_units_keep_the_fractions() {
+        let mut wheel = Wheel { pixels_per_unit: 8.8, owed: 0.0 };
+        let sent: f64 = (0..600).map(|_| wheel.units(4.33)).sum();
+        assert!((sent * 8.8 - 600.0 * 4.33).abs() < 1.2);
+    }
+
+    #[test]
+    fn never_claims_a_scroll_that_did_not_happen() {
+        let down = (0.0, 1.0);
+        assert!(describe(Stop::Arrived, Some(500.0), Some(0.0), down).contains("nothing moved"));
+        assert!(describe(Stop::Arrived, Some(500.0), Some(120.0), down).contains("reached the end"));
+        assert_eq!(describe(Stop::Arrived, Some(500.0), Some(480.0), down), "scrolled down 480 px");
+        assert!(describe(Stop::Halted, None, Some(900.0), down).contains("900 px"));
+        assert!(describe(Stop::Edge, None, Some(900.0), (0.0, -1.0)).contains("up 900 px and reached the start"));
+    }
+}
