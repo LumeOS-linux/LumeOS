@@ -149,11 +149,13 @@ fn main() -> cosmic::iced::Result {
             )
         }
         CliMode::Normal { layout, paths } => {
-            if dbus::start_or_forward(&paths) {
+            // Claim single-instance D-Bus ownership in parallel with reading
+            // Nautilus's settings in-process via GIO so neither waits on the other.
+            let single = dbus::spawn_start_or_forward(&paths);
+            let nautilus = gsettings::spawn_read();
+            if single.forwarded() {
                 return Ok(());
             }
-            // Nautilus's settings, read in-process via GIO while localization runs.
-            let nautilus = gsettings::spawn_read();
             cosmic_files::localize::localize();
             let settings = lume_ui::settings(
                 Settings::default().size_limits(Limits::NONE.min_width(520.0).min_height(320.0)),
