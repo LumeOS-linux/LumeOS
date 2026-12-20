@@ -125,7 +125,7 @@ To add personal overrides without creating merge conflicts on updates, place the
 | `Super + Esc` | Force-kill clicked window (`hyprctl kill`) |
 | `Super + M` | Minimize window (Genie animation into Dock when `lume-winanim` is loaded) |
 | `Super + T` or `Super + Alt + Space` | Toggle floating / tiled |
-| `Super + D` | Toggle maximize |
+| `Super + R` (lume-comp) · `Super + D` (this Hyprland preset) | Toggle maximize |
 | `Super + F` | Toggle fullscreen |
 | `Super + Y` | Pin floating window across all workspaces |
 | `Super + V` | Toggle split orientation |
