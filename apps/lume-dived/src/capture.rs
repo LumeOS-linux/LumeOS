@@ -90,6 +90,22 @@ impl ScreenCache {
     }
 }
 
+/// A window the user keeps private that would be in a picture of `region` (x, y, width, height):
+/// shown on an active workspace and overlapping it, floating above the target or beside it.
+pub fn private_in<'a>(wm: &'a WmState, config: &DiveConfig, region: (i32, i32, i32, i32)) -> Option<&'a WmWindow> {
+    let (x, y, w, h) = region;
+    let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|ws| ws.active).map(|ws| ws.id).collect();
+    wm.windows.iter().find(|win| {
+        is_window_blocked(&win.app_id, &win.title, config)
+            && !win.minimized
+            && (shown_ws.is_empty() || shown_ws.contains(&win.workspace_id))
+            && win.x < x + w
+            && x < win.x + win.width
+            && win.y < y + h
+            && y < win.y + win.height
+    })
+}
+
 /// Captures either a specific window (by `WmWindow::id`) or the focused output as compact JPEG.
 /// Refuses to capture blocklisted sensitive windows (password managers, lockscreens, polkit).
 pub async fn capture_screen(
@@ -98,6 +114,10 @@ pub async fn capture_screen(
     window_id: Option<&str>,
     max_dim_override: Option<u32>,
 ) -> Result<CapturedFrame, String> {
+    // Every picture for a model comes from here, so the user's switch is checked here.
+    if !config.share_pictures {
+        return Err("looking at the screen is turned off in the HUD (Picture)".into());
+    }
     let max_dim = max_dim_override
         .unwrap_or(config.max_capture_dim)
         .clamp(320, 2560);
@@ -153,6 +173,10 @@ pub async fn capture_screen(
         } else {
             (0, 0, 1920, 1080, "desktop".to_string(), CaptureTarget::Desktop)
         };
+
+    if let Some(w) = private_in(wm_state, config, (logical_x, logical_y, logical_width, logical_height)) {
+        return Err(format!("capture blocked: the private window '{}' is in the picture", w.app_id));
+    }
 
     // Fast path: ask `grim` to downscale and emit JPEG directly in native libjpeg-turbo,
     // skipping the slow 4K PNG decode + Rust CPU resize + re-encode!
@@ -296,4 +320,47 @@ fn encode_rgb_to_base64_jpeg(
         .encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
     Ok((BASE64.encode(buf.into_inner()), out_w, out_h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lume_wm::WmWorkspace;
+
+    fn win(id: &str, app: &str, ws: i32, rect: (i32, i32, i32, i32)) -> WmWindow {
+        WmWindow {
+            id: id.into(),
+            app_id: app.into(),
+            workspace_id: ws,
+            x: rect.0,
+            y: rect.1,
+            width: rect.2,
+            height: rect.3,
+            ..WmWindow::default()
+        }
+    }
+
+    #[test]
+    fn a_private_window_in_the_picture_is_found_wherever_it_floats() {
+        // B6: every capture, not only dive_look, checks what is in its region
+        let config = DiveConfig::default();
+        let wm = WmState {
+            workspaces: vec![
+                WmWorkspace { id: 1, active: true, ..WmWorkspace::default() },
+                WmWorkspace { id: 2, active: false, ..WmWorkspace::default() },
+            ],
+            windows: vec![
+                win("1", "firefox", 1, (0, 0, 1920, 1080)),
+                win("2", "org.keepassxc.KeePassXC", 1, (1500, 800, 400, 300)),
+                win("3", "1password", 2, (0, 0, 800, 600)),
+            ],
+            ..WmState::default()
+        };
+        assert_eq!(private_in(&wm, &config, (0, 0, 1920, 1080)).map(|w| w.id.as_str()), Some("2"));
+        assert!(private_in(&wm, &config, (0, 0, 1000, 700)).is_none(), "the other workspace is not shown");
+        let off = DiveConfig { share_pictures: false, ..DiveConfig::default() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let refused = rt.block_on(capture_screen(&WmState::default(), &off, None, None));
+        assert!(refused.unwrap_err().contains("turned off"));
+    }
 }

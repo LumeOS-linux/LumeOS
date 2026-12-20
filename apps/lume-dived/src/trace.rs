@@ -248,6 +248,44 @@ pub fn emit(ev: &str, fields: Value) {
     }
 }
 
+/// A copy of `v` without what would be typed: the `text` of every `type_text` step or op becomes
+/// its length. A password said to the voice, or sent by an MCP client, never reaches the trace.
+pub fn without_typing(v: &Value) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(items.iter().map(without_typing).collect()),
+        Value::Object(map) => {
+            let typing = matches!(map.get("type").and_then(Value::as_str), Some("type_text" | "type"));
+            Value::Object(
+                map.iter()
+                    .map(|(k, v)| {
+                        let v = if typing && k == "text" { hidden(v) } else { without_typing(v) };
+                        (k.clone(), v)
+                    })
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
+
+fn hidden(v: &Value) -> Value {
+    json!(format!("[redacted, {} chars]", v.as_str().map_or(0, |s| s.chars().count())))
+}
+
+/// An answer of the model with its typing hidden (see [`without_typing`]): the JSON in it is
+/// rewritten and the words around it kept. One that cannot be read but types is left out.
+pub fn answer_without_typing(text: &str) -> String {
+    let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) else { return text.to_string() };
+    if end <= start {
+        return text.to_string();
+    }
+    match serde_json::from_str::<Value>(&text[start..=end]) {
+        Ok(v) => format!("{}{}{}", &text[..start], without_typing(&v), &text[end + 1..]),
+        Err(_) if text.contains("type") => format!("[redacted, {} chars]", text.chars().count()),
+        Err(_) => text.to_string(),
+    }
+}
+
 /// Files a picture the voice model is about to see, so a wrong decision can be understood later.
 pub fn picture(frame: &CapturedFrame, trigger: &str, keep: bool) {
     let mut event = json!({
@@ -510,5 +548,20 @@ mod tests {
         assert!(turn.first_tool >= turn.speech_stopped);
         assert_eq!(turn.aims.len(), 1);
         assert_eq!(turn.errors, ["aim.failed: not found"]);
+    }
+
+    #[test]
+    fn typed_text_never_reaches_the_trace() {
+        // B7: tool.call, brain.answer and input.sent
+        let call = json!({ "ops": [{ "type": "type_text", "element": 7, "text": "hunter2" }, { "type": "click", "element": 3, "name": "Entrar" }] });
+        let shown = without_typing(&call).to_string();
+        assert!(!shown.contains("hunter2") && shown.contains("[redacted, 7 chars]") && shown.contains("Entrar"), "{shown}");
+        let op = json!([{ "type": "type_text", "text": "s3nha" }, { "type": "key_combo", "keys": ["Return"] }]);
+        assert!(!without_typing(&op).to_string().contains("s3nha"));
+        let answer = r#"Vou digitar. {"act":[{"type":"type","element":4,"text":"s3nha"}],"why":"login"}"#;
+        let shown = answer_without_typing(answer);
+        assert!(!shown.contains("s3nha") && shown.starts_with("Vou digitar.") && shown.contains("login"), "{shown}");
+        assert!(!answer_without_typing(r#"{"act":[{"type":"type","text":"s3nha"}"#).contains("s3nha"));
+        assert_eq!(answer_without_typing(r#"{"say":"Pronto."}"#), r#"{"say":"Pronto."}"#);
     }
 }

@@ -16,7 +16,8 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::actions::{refresh_scene, scene_for_lookup};
-use crate::daemon::{SharedState, dispatch_ops, return_lease, take_lease};
+use crate::daemon::{SharedState, dispatch_ops, input_target, return_lease, take_lease, task_gen};
+use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use crate::scene::{Mark, travel};
 use crate::trace;
 
@@ -137,7 +138,8 @@ pub async fn scroll(
         let st = shared.lock().await;
         (Arc::clone(&st.halt), st.wm_state.clone())
     };
-    let halted_before = halt.load(Ordering::Acquire);
+    // The generation of the task this scroll is part of: a stop before it started counts too.
+    let halted_before = task_gen(shared).await;
     let scene = scene_for_lookup(shared, &wm).await;
     let marks = scene.marks_near(point);
     let (direction, distance) = match reach {
@@ -150,15 +152,29 @@ pub async fn scroll(
     };
     let horizontal = direction.0.abs() > direction.1.abs();
 
-    let Ok(mut lease) = take_lease(shared).await else {
-        // Without the compositor there is only a real wheel, which has its own steps and pauses.
-        let by = distance.unwrap_or(960.0);
-        let ops = [
-            DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 },
-            DiveInputOp::PointerScroll { dx: direction.0 * by, dy: direction.1 * by },
-        ];
-        dispatch_ops(shared, &ops).await?;
-        return Ok("scrolled (how far is unknown)".into());
+    // The lease is this scroll's alone until it gives it back (`lease_gate`).
+    let gate = { Arc::clone(&shared.lock().await.lease_gate) };
+    let turn = gate.lock_owned().await;
+    let target = {
+        let st = shared.lock().await;
+        let aim = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
+        input_target(&st.wm_state, &st.config, &aim)?
+    };
+    let mut lease = match take_lease(shared).await {
+        Ok(lease) => lease,
+        Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => {
+            // Without the compositor there is only a real wheel, which has its own steps and pauses.
+            drop(turn);
+            let by = distance.unwrap_or(960.0);
+            let ops = [
+                DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 },
+                DiveInputOp::PointerScroll { dx: direction.0 * by, dy: direction.1 * by },
+            ];
+            dispatch_ops(shared, &ops).await?;
+            return Ok("scrolled (how far is unknown)".into());
+        }
+        // A refusal (the user stopped, the screen is locked) is final.
+        Err(err) => return Err(format!("lume-comp refused the scroll: {err}")),
     };
     let started = Instant::now();
     let view = View {
@@ -176,7 +192,7 @@ pub async fn scroll(
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last = Instant::now();
         let aim = DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 };
-        let mut stop = match lease.send_input(vec![aim]).await {
+        let mut stop = match lease.send_input_to(vec![aim], target.clone()).await {
             Ok(()) => None,
             Err(_) => Some(Stop::Takeover),
         };
@@ -204,7 +220,7 @@ pub async fn scroll(
                 let op = DiveInputOp::PointerScroll { dx: direction.0 * units, dy: direction.1 * units };
                 sent += pixels;
                 ticks += 1;
-                let ok = units == 0.0 || lease.send_input(vec![op]).await.is_ok();
+                let ok = units == 0.0 || lease.send_input_to(vec![op], target.clone()).await.is_ok();
                 (!ok).then_some(Stop::Takeover)
             } else {
                 Some(Stop::Arrived)
@@ -215,7 +231,9 @@ pub async fn scroll(
     };
     let watch = follow(shared, marks, point, horizontal, &view);
     let ((stop, ticks, sent), moved) = tokio::join!(drive, watch);
-    return_lease(shared, (stop != Stop::Takeover).then_some(lease)).await;
+    // Halted means the user spoke or stopped: the lease does not outlive that.
+    return_lease(shared, matches!(stop, Stop::Arrived | Stop::Edge | Stop::TooLong).then_some(lease)).await;
+    drop(turn);
 
     trace::emit(
         "scroll.done",

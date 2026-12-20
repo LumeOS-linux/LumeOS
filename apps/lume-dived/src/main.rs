@@ -13,6 +13,7 @@ mod glide;
 mod input_fallback;
 mod look;
 mod mcp_server;
+mod open;
 mod review;
 mod router;
 mod scene;

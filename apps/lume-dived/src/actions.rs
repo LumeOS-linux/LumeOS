@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{SharedState, dispatch_ops, native_input, remap_point, update_wm_state};
+use crate::daemon::{SharedState, as_task, dispatch_ops, native_input, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
@@ -200,8 +200,12 @@ fn join_scrolls(steps: Vec<Step>) -> Vec<Step> {
 /// Parses one step leniently (models send ids as strings) but explains every rejection,
 /// because the message goes back to the model so it can correct itself.
 pub fn parse_step(raw: &Value) -> Result<Step, String> {
+    // "NaN" and "inf" parse as numbers: no step may carry them to the compositor.
     let number = |key: &str| {
-        raw[key].as_f64().or_else(|| raw[key].as_str().and_then(|s| s.trim().parse().ok()))
+        raw[key]
+            .as_f64()
+            .or_else(|| raw[key].as_str().and_then(|s| s.trim().parse().ok()))
+            .filter(|n: &f64| n.is_finite())
     };
     let text =
         |key: &str| raw[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
@@ -415,6 +419,12 @@ fn covers_private(wm: &WmState, win: &WmWindow, config: &DiveConfig) -> bool {
     })
 }
 
+/// Whether a password manager is open in a tab or side bar of the window `scene` reads: no picture
+/// of it goes to a model.
+pub fn private_tab(scene: &Scene, config: &DiveConfig) -> bool {
+    scene.shows_tab(|name| is_window_blocked(name, name, config))
+}
+
 /// Drops a picture with a password manager open in a tab or side bar, and files the others.
 async fn keep_public(
     shared: &Arc<Mutex<SharedState>>,
@@ -424,7 +434,7 @@ async fn keep_public(
 ) -> Option<CapturedFrame> {
     let frame = picture?;
     let config = { shared.lock().await.config.clone() };
-    if scene.shows_tab(|name| is_window_blocked(name, name, &config)) {
+    if private_tab(scene, &config) {
         trace::emit("picture.failed", json!({ "error": "a private tab is open" }));
         return None;
     }
@@ -557,6 +567,9 @@ async fn aim_visually(
     };
     let started = Instant::now();
     let window_id = focused_window(wm).map(|w| w.id.clone());
+    if private_tab(scene, &config) {
+        return Err("a private tab is open, so Dive does not look".into());
+    }
     let frame = capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
     let capture_ms = started.elapsed().as_millis() as u64;
     let aim = aimer.locate(&config, &frame, description).await;
@@ -950,6 +963,24 @@ pub async fn run_steps(
     space: Option<&str>,
     actor: Actor,
 ) -> Report {
+    // Under the generation it starts with (or its turn's): a stop from now on refuses its input.
+    let report = as_task(shared, steps_now(shared, raw, reason, space, actor)).await;
+    let mut st = shared.lock().await;
+    if st.status.phase == DivePhase::Acting {
+        // A refused or finished batch leaves nothing acting.
+        st.status.phase = DivePhase::Idle;
+        st.broadcast_status();
+    }
+    report
+}
+
+async fn steps_now(
+    shared: &Arc<Mutex<SharedState>>,
+    raw: &[Value],
+    reason: Option<String>,
+    space: Option<&str>,
+    actor: Actor,
+) -> Report {
     let most = if actor == Actor::Agent { MAX_AGENT_STEPS } else { MAX_STEPS };
     if raw.is_empty() || raw.len() > most {
         return Report::fail(format!("ops must have 1 to {most} steps"));
@@ -967,7 +998,7 @@ pub async fn run_steps(
         trace::emit("guard.refused", json!({ "intent": [], "error": err }));
         return Report::fail(err);
     }
-    let halted_before = { shared.lock().await.halt.load(Ordering::Acquire) };
+    let halted_before = task_gen(shared).await;
     {
         let wm = fresh_wm(shared).await;
         let mut st = shared.lock().await;
@@ -1007,8 +1038,9 @@ pub async fn run_steps(
     let mut expect = Expect::Little;
     for (i, step) in steps.iter().enumerate() {
         // The user talked: what they say now decides the next step.
-        if i > 0 && shared.lock().await.halt.load(Ordering::Acquire) != halted_before {
-            report.error = Some("stopped before this step because the user spoke".into());
+        // The first step too: a stop can come while the screen is read.
+        if shared.lock().await.halt.load(Ordering::Acquire) != halted_before {
+            report.error = Some("stopped before this step: the user spoke or took the controls back".into());
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }
@@ -1172,7 +1204,8 @@ async fn run_step(
             };
             let Some(element) = field else {
                 let ops = if *submit { vec![typing, enter] } else { vec![typing] };
-                send(shared, &ops, false).await?;
+                // No field is known, so nothing says it is not a password.
+                send(shared, &ops, true).await?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
                 // Announced as done, this was a search in a list of categories.
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
@@ -1200,6 +1233,16 @@ mod tests {
         for raw in [json!({"type":"click","element":3042}), json!({"type":"click","element":"3042"})] {
             let Step::Click { at, count, .. } = parse_step(&raw).unwrap() else { panic!() };
             assert_eq!((at.element, count), (Some(3042), 1));
+        }
+    }
+
+    #[test]
+    fn no_step_carries_nan_or_infinity() {
+        for bad in ["NaN", "inf", "-inf", "infinity"] {
+            let click = parse_step(&json!({"type":"click","x":bad,"y":"10"}));
+            assert!(click.is_err(), "{bad}: {click:?}");
+            let scroll = parse_step(&json!({"type":"scroll","dy":bad}));
+            assert!(scroll.is_err(), "{bad}: {scroll:?}");
         }
     }
 

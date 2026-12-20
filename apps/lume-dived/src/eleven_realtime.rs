@@ -100,6 +100,9 @@ pub enum SessionInput {
     Screen(View),
     /// Answer utterance number `speech`. `view` is the screen if no pause was long enough to send it.
     Ask { speech: u64, view: Option<View> },
+    /// The user took the controls back (Esc twice, the mouse, a stop): like saying "para", the
+    /// answer under way stops and nothing follows the tools still running.
+    Abort,
 }
 
 /// Whose turn it is. The API refuses a second answer while one is being given, and an answer asked
@@ -524,15 +527,20 @@ async fn mint(key: &str, model: &str) -> Result<String, String> {
     }
 }
 
+/// Opens one connection. No error carries the API key or the minted secret, whatever echoes them.
 async fn open(key: String, model: String) -> Result<Ws, String> {
-    let secret = mint(&key, &model).await?;
+    let secret = mint(&key, &model).await.map_err(|e| scrub_secret(&e, &key))?;
+    connect(&model, &secret).await.map_err(|e| scrub_secret(&scrub_secret(&e, &secret), &key))
+}
+
+async fn connect(model: &str, secret: &str) -> Result<Ws, String> {
     let mut req = format!("{ENDPOINT}?model={model}").into_client_request().map_err(|e| e.to_string())?;
     let auth = HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| "bad secret".to_string())?;
     req.headers_mut().insert("Authorization", auth);
     let connect = tokio_tungstenite::connect_async(req);
     match tokio::time::timeout(Duration::from_secs(8), connect).await {
         Ok(Ok((ws, _))) => Ok(ws),
-        Ok(Err(err)) => Err(scrub_secret(&err.to_string(), &secret)),
+        Ok(Err(err)) => Err(err.to_string()),
         Err(_) => Err("connection timed out".into()),
     }
 }
@@ -840,6 +848,15 @@ pub async fn run_eleven_realtime_loop(
                 let (view, asked) = match input {
                     SessionInput::Screen(view) => (Some(view), None),
                     SessionInput::Ask { speech, view } => (view, Some(speech)),
+                    SessionInput::Abort => {
+                        hush = true;
+                        answer_by = None;
+                        if floor.answering && wire.is_open() {
+                            wire.send(vec![json!({ "type": "response.cancel" }).to_string()]).await;
+                        }
+                        let _ = play_tx.try_send(PlayCmd::Flush);
+                        continue;
+                    }
                 };
                 if let Some(View { list }) = view {
                     fresh |= floor.talking || answer_by.is_some();

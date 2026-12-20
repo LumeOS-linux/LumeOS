@@ -261,8 +261,9 @@ where
 }
 
 /// Converts global logical coordinates `(x, y)` into `EV_ABS` (`0..=65535`) relative to
-/// the focused output's logical rectangle (matching `lume-comp/src/input/mod.rs`).
-pub fn global_to_active_output_abs(x: f64, y: f64, wm_state: &WmState) -> (i32, i32) {
+/// the focused output's logical rectangle (matching `lume-comp/src/input/mod.rs`). uinput only
+/// reaches that output, so a point elsewhere is refused: clamped, it became a click on the edge.
+pub fn global_to_active_output_abs(x: f64, y: f64, wm_state: &WmState) -> Result<(i32, i32), String> {
     let (ox, oy, ow, oh) = wm_state
         .focused_output_ref()
         .map(|o| {
@@ -271,27 +272,39 @@ pub fn global_to_active_output_abs(x: f64, y: f64, wm_state: &WmState) -> (i32, 
         })
         .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
 
-    let nx = ((x - ox) / ow).clamp(0.0, 1.0);
-    let ny = ((y - oy) / oh).clamp(0.0, 1.0);
-    (
+    let (nx, ny) = ((x - ox) / ow, (y - oy) / oh);
+    if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+        return Err(format!(
+            "({x:.0},{y:.0}) is not on the focused monitor ({ox:.0},{oy:.0} {ow:.0}x{oh:.0}); without lume-comp only that one is reachable"
+        ));
+    }
+    Ok((
         (nx * f64::from(ABS_MAX)).round() as i32,
         (ny * f64::from(ABS_MAX)).round() as i32,
-    )
+    ))
 }
 
-async fn run_wtype(args: &[String]) -> Result<(), String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(4),
-        Command::new("wtype")
+/// Runs `wtype`. Typed text goes through its stdin (`-`), never its command line, where any
+/// process of the session could read it.
+async fn run_wtype(args: &[String], text: Option<&str>) -> Result<(), String> {
+    let run = async {
+        let mut child = Command::new("wtype")
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(if text.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output(),
-    )
-    .await
-    .map_err(|_| "wtype timed out".to_string())?
-    .map_err(|e| format!("failed to run wtype: {e}"))?;
+            .kill_on_drop(true)
+            .spawn()?;
+        if let (Some(text), Some(mut stdin)) = (text, child.stdin.take()) {
+            use tokio::io::AsyncWriteExt;
+            stdin.write_all(text.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    };
+    let out = tokio::time::timeout(Duration::from_secs(4), run)
+        .await
+        .map_err(|_| "wtype timed out".to_string())?
+        .map_err(|e| format!("failed to run wtype: {e}"))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -343,13 +356,25 @@ fn is_keyboard(op: &DiveInputOp) -> bool {
     )
 }
 
-/// Builds one `wtype` command line for a run of keyboard ops.
+/// How many ops from the start of `ops` one `wtype` run takes: keyboard ops, up to and including
+/// the first text (stdin carries one).
+fn keyboard_run(ops: &[DiveInputOp]) -> usize {
+    let keys = ops.iter().take_while(|op| is_keyboard(op)).count();
+    match ops[..keys].iter().position(|op| matches!(op, DiveInputOp::TypeText { .. })) {
+        Some(text) => text + 1,
+        None => keys,
+    }
+}
+
+/// Builds one `wtype` command line for a run of keyboard ops (see [`keyboard_run`]), with the
+/// text for its stdin.
 ///
 /// Every `wtype` process uploads its own keymap, and the compositor only switches to it on the
 /// first key, dropping any modifier sent before that: `Ctrl+A` arrived as a plain `a`
 /// (measured 0/4; with a leading bare Shift tap, 4/4 in both Firefox and Chrome).
-fn wtype_args(ops: &[DiveInputOp]) -> Vec<String> {
+fn wtype_args(ops: &[DiveInputOp]) -> (Vec<String>, Option<String>) {
     let mut args: Vec<String> = Vec::new();
+    let mut text_in: Option<String> = None;
     let mut has_modifiers = false;
     let mut push = |parts: &[&str]| args.extend(parts.iter().map(|p| (*p).to_string()));
     for op in ops {
@@ -368,15 +393,9 @@ fn wtype_args(ops: &[DiveInputOp]) -> Vec<String> {
                     push(&["-m", m]);
                 }
             }
-            DiveInputOp::TypeText { text } => {
-                // A leading dash would be read as an option.
-                let body = text.trim_start_matches('-');
-                for _ in 0..text.len() - body.len() {
-                    push(&["-k", "minus"]);
-                }
-                if !body.is_empty() {
-                    push(&[body]);
-                }
+            DiveInputOp::TypeText { text } if text_in.is_none() && !text.is_empty() => {
+                push(&["-"]);
+                text_in = Some(text.clone());
             }
             _ => {}
         }
@@ -384,7 +403,7 @@ fn wtype_args(ops: &[DiveInputOp]) -> Vec<String> {
     if has_modifiers {
         args.splice(0..0, ["-k".to_string(), "Shift_L".to_string()]);
     }
-    args
+    (args, text_in)
 }
 
 /// Executes a batch of [`DiveInputOp`] with pixel-perfect `/dev/uinput` `EV_ABS` pointer
@@ -392,11 +411,11 @@ fn wtype_args(ops: &[DiveInputOp]) -> Vec<String> {
 pub async fn execute_fallback_batch(ops: &[DiveInputOp], wm_state: &WmState) -> Result<(), String> {
     let mut rest = ops;
     while let Some(op) = rest.first() {
-        let keyboard = rest.iter().take_while(|op| is_keyboard(op)).count();
+        let keyboard = keyboard_run(rest);
         if keyboard > 0 {
-            let args = wtype_args(&rest[..keyboard]);
+            let (args, text) = wtype_args(&rest[..keyboard]);
             if !args.is_empty() {
-                run_wtype(&args).await?;
+                run_wtype(&args, text.as_deref()).await?;
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             rest = &rest[keyboard..];
@@ -405,7 +424,7 @@ pub async fn execute_fallback_batch(ops: &[DiveInputOp], wm_state: &WmState) -> 
         rest = &rest[1..];
         match op {
             DiveInputOp::PointerMoveAbs { x, y } => {
-                let (ax, ay) = global_to_active_output_abs(*x, *y, wm_state);
+                let (ax, ay) = global_to_active_output_abs(*x, *y, wm_state)?;
                 with_pointer(|p| p.move_abs_normalized(ax, ay))?;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -422,7 +441,7 @@ pub async fn execute_fallback_batch(ops: &[DiveInputOp], wm_state: &WmState) -> 
                 count,
             } => {
                 if let (Some(cx), Some(cy)) = (*x, *y) {
-                    let (ax, ay) = global_to_active_output_abs(cx, cy, wm_state);
+                    let (ax, ay) = global_to_active_output_abs(cx, cy, wm_state)?;
                     with_pointer(|p| p.move_abs_normalized(ax, ay))?;
                     tokio::time::sleep(Duration::from_millis(35)).await;
                 }
@@ -496,12 +515,24 @@ mod tests {
             keys: keys.iter().map(|k| (*k).to_string()).collect(),
         };
         let text = |t: &str| DiveInputOp::TypeText { text: t.into() };
-        assert_eq!(
-            wtype_args(&[combo(&["ctrl", "a"]), text("webcam"), combo(&["Return"])]),
-            ["-k", "Shift_L", "-M", "ctrl", "-k", "a", "-m", "ctrl", "webcam", "-k", "Return"]
-        );
-        assert_eq!(wtype_args(&[text("-5 graus")]), ["-k", "minus", "5 graus"]);
-        assert_eq!(wtype_args(&[text("ok")]), ["ok"]);
+        let ops = [combo(&["ctrl", "a"]), text("webcam"), combo(&["Return"])];
+        // the text ends a run: the Return goes in the next one
+        assert_eq!(keyboard_run(&ops), 2);
+        let (args, typed) = wtype_args(&ops[..2]);
+        assert_eq!(args, ["-k", "Shift_L", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-"]);
+        assert_eq!(typed.as_deref(), Some("webcam"));
+        assert_eq!(wtype_args(&ops[2..]), (vec!["-k".to_string(), "Return".to_string()], None));
+    }
+
+    #[test]
+    fn typed_text_never_goes_on_the_command_line() {
+        // B7: argv is readable by every process of the session
+        let text = |t: &str| DiveInputOp::TypeText { text: t.into() };
+        let (args, typed) = wtype_args(&[text("-s3nha secreta")]);
+        assert_eq!(args, ["-"]);
+        assert_eq!(typed.as_deref(), Some("-s3nha secreta"));
+        assert!(!args.iter().any(|a| a.contains("s3nha")));
+        assert_eq!(keyboard_run(&[text("a"), text("b")]), 1);
     }
 
     #[test]
@@ -522,8 +553,11 @@ mod tests {
             ..WmState::default()
         };
         // Exact center of HDMI-A-1 (1920 + 1280 = 3200, 720) -> ~(32768, 32768).
-        let (ax, ay) = global_to_active_output_abs(3200.0, 720.0, &wm);
+        let (ax, ay) = global_to_active_output_abs(3200.0, 720.0, &wm).unwrap();
         assert!((ax - 32_768).abs() <= 1, "ax={ax}");
         assert!((ay - 32_768).abs() <= 1, "ay={ay}");
+        // B3: a point on the other monitor is refused, not clamped onto this one's edge
+        assert!(global_to_active_output_abs(900.0, 500.0, &wm).is_err());
+        assert!(global_to_active_output_abs(3200.0, 1500.0, &wm).is_err());
     }
 }

@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use lume_dive_core::config::{DiveConfig, DiveEngine};
 use serde_json::{Value, json};
@@ -19,7 +20,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::daemon::{SharedState, finish_voice_reply, run_voice_tool};
+use crate::daemon::{SharedState, finish_voice_reply, in_task, run_voice_tool};
 use crate::eleven_realtime::{RealtimeToolResult, View, remembered, same_screen};
 use crate::trace;
 
@@ -222,6 +223,8 @@ struct Mind {
     memory: VecDeque<String>,
     /// The process is new: the next message carries the memory.
     fresh: bool,
+    /// `SharedState::stops` when the request started: a stop since then ends it.
+    stops: u64,
 }
 
 impl Mind {
@@ -264,12 +267,15 @@ impl Mind {
             self.session = Self::start(&self.config);
             self.fresh = true;
         }
-        let message = if std::mem::take(&mut self.fresh) { format!("{}{message}", self.intro()) } else { message };
-        let Some(session) = self.session.as_mut() else {
-            self.end("Não consegui falar com o Claude.").await;
-            return;
-        };
-        if let Err(err) = session.send(&message).await {
+        let mut sent = self.send_once(&message).await;
+        if let Err(err) = &sent {
+            // It may have died while nobody talked: a new one, with the memory, gets one more try.
+            trace::emit("voice.error", json!({ "error": format!("claude: {err}"), "retry": true }));
+            self.session = Self::start(&self.config);
+            self.fresh = true;
+            sent = self.send_once(&message).await;
+        }
+        if let Err(err) = sent {
             trace::emit("voice.error", json!({ "error": format!("claude: {err}") }));
             self.session = None;
             self.end("O Claude parou; tente de novo.").await;
@@ -277,6 +283,15 @@ impl Mind {
         }
         trace::emit("brain.asked", json!({ "model": self.model, "chars": message.len() }));
         self.asked = Some(Instant::now());
+    }
+
+    /// Sends `message` to the process there is, with the memory first when it is new.
+    async fn send_once(&mut self, message: &str) -> Result<(), String> {
+        let message = if self.fresh { format!("{}{message}", self.intro()) } else { message.to_string() };
+        let session = self.session.as_mut().ok_or("cannot start claude")?;
+        session.send(&message).await?;
+        self.fresh = false;
+        Ok(())
     }
 
     /// The screen, when it is not the one Claude saw last.
@@ -315,6 +330,7 @@ impl Mind {
         message.push(format!("[USUÁRIO] {text}{}", self.screen(view.map(|v| v.list))));
         let message = message.join("\n");
         (self.working, self.answers, self.fixes) = (true, 0, 0);
+        self.stops = self.shared.lock().await.stops;
         if self.asked.is_some() {
             self.discard = true;
             self.queued = Some(message);
@@ -339,6 +355,10 @@ impl Mind {
         self.listening = false;
         self.working = false;
         self.discard |= self.asked.is_some();
+        // The step under way stops where it is; its input was already refused by the generation.
+        if let Some((_, _, handle)) = self.tool.take() {
+            handle.abort();
+        }
         (self.queued, self.parked) = (None, None);
         self.remember("Usuário: (mandou parar)".into());
         finish_voice_reply(&self.shared, "Parei.".into()).await;
@@ -350,7 +370,7 @@ impl Mind {
         let text = event["result"].as_str().unwrap_or_default().to_string();
         trace::emit(
             "brain.answer",
-            json!({ "ms": ms, "model": self.model, "text": text.chars().take(600).collect::<String>(), "usage": event["usage"] }),
+            json!({ "ms": ms, "model": self.model, "text": trace::answer_without_typing(&text).chars().take(600).collect::<String>(), "usage": event["usage"] }),
         );
         if std::mem::take(&mut self.discard) || !self.working {
             if let Some(message) = self.queued.take() {
@@ -390,8 +410,19 @@ impl Mind {
             self.end("Parei: passos demais para um pedido só.").await;
             return;
         }
+        // A stop since the request started ends it; else the step runs under the generation of now,
+        // and a stop from now on refuses its input.
+        let epoch = {
+            let st = self.shared.lock().await;
+            (st.stops == self.stops).then(|| st.halt.load(Ordering::Acquire))
+        };
+        let Some(epoch) = epoch else {
+            self.working = false;
+            trace::emit("voice.dropped", json!({ "why": "stopped before the step", "tool": name }));
+            return;
+        };
         let (state, args) = (Arc::clone(&self.shared), arguments.clone());
-        let handle = tokio::spawn(async move { run_voice_tool(&state, name, &args).await });
+        let handle = tokio::spawn(async move { in_task(epoch, run_voice_tool(&state, name, &args)).await });
         self.tool = Some((name, arguments, handle));
     }
 
@@ -441,6 +472,7 @@ pub async fn run_brain(shared: Arc<Mutex<SharedState>>, config: DiveConfig, mut 
         fixes: 0,
         memory: VecDeque::new(),
         fresh: true,
+        stops: 0,
     };
     loop {
         tokio::select! {
