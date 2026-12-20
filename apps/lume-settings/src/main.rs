@@ -942,7 +942,6 @@ impl Application for App {
             lights: lume_ui::lights::State::default(),
         };
         app.set_status();
-        icons::warm_named();
         let start = if flags.hidden {
             // Every page built and read once, so the first open shows one
             // ready (each refreshes itself when shown).

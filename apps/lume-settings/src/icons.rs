@@ -118,39 +118,10 @@ mod tests {
     }
 }
 
-/// The themed icons the pages ask for by name, at the sizes they use.
-const NAMED: &[(&str, u16)] = &[
-    ("power-profile-power-saver-symbolic", 20),
-    ("power-profile-balanced-symbolic", 20),
-    ("power-profile-performance-symbolic", 20),
-    ("battery-good-charging-symbolic", 28),
-    ("battery-caution-symbolic", 28),
-    ("battery-good-symbolic", 28),
-    ("go-next-symbolic", 16),
-    ("go-next-symbolic", 14),
-    ("go-previous-symbolic", 14),
-    ("window-close-symbolic", 14),
-    ("network-vpn-symbolic", 18),
-    ("network-wired-symbolic", 18),
-    ("document-import-symbolic", 16),
-    ("pan-down-symbolic", 16),
-];
-
-/// Looks the named icons up once, off the UI thread, so the icon theme's
-/// index is read and the lookups cached before a page needs them (the
-/// first lookup cost Power 35 ms in its view, the slide's first frame).
 /// The dropdown lists' check: SettingsSelect's SymbolicIcon "check"
 /// (Framework7 checkmark_alt, 15 px box drawn at 0.9).
 pub fn set_dropdown_check() {
     if let Some(bytes) = glyph_bytes("checkmark_alt") {
         cosmic::widget::dropdown::menu::lume_set_check(cosmic::iced::advanced::svg::Handle::from_memory(bytes), (15.0f32 * 0.9).round());
     }
-}
-
-pub fn warm_named() {
-    let _ = std::thread::Builder::new().name("icon-warm".into()).spawn(|| {
-        for &(name, size) in NAMED {
-            let _ = cosmic::widget::icon::from_name(name).size(size).handle();
-        }
-    });
 }
