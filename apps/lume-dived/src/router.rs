@@ -412,7 +412,6 @@ fn match_app_launch_reflex(lower: &str, aliases: &[AppAlias]) -> Option<ReflexAc
         }
         "configuracoes" | "settings" => Some(("Settings", "settings", &["lume-settings"])),
         "calculadora" | "calc" => Some(("Calculator", "calculator", &["lume-calc"])),
-        "code" | "vscode" | "vs code" => Some(("VS Code", "code", &["code"])),
         _ => None,
     };
 
@@ -488,6 +487,20 @@ mod tests {
             RouteDecision::Reflex(ReflexAction::OpenOrFocusApp { ref command, .. })
                 if command == "asterly-pyxis"
         ));
+    }
+
+    #[test]
+    fn vs_code_is_no_builtin_reflex() {
+        // R3-D2: `code` is not in the dive_open allowlist, so no reflex offers it; a user alias may
+        for said in ["abre o vscode", "abre o code", "abre o vs code"] {
+            assert!(
+                !matches!(
+                    route_prompt(said, true, &[]),
+                    RouteDecision::Reflex(ReflexAction::OpenOrFocusApp { ref command, .. }) if command == "code"
+                ),
+                "{said}"
+            );
+        }
     }
 
     #[test]

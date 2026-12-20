@@ -1875,6 +1875,14 @@ pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) {
     let _ = native_input(shared).await;
 }
 
+/// [`arm_kill_switch`] in a task of its own, under the generation of now: a stop that comes before
+/// that task runs leaves nothing armed (R3-D2).
+pub(crate) async fn arm_kill_switch_soon(shared: &Arc<Mutex<SharedState>>) -> tokio::task::JoinHandle<()> {
+    let epoch = task_gen(shared).await;
+    let armed = Arc::clone(shared);
+    tokio::spawn(in_task(epoch, async move { arm_kill_switch(&armed).await }))
+}
+
 /// Takes the control lease out of the shared state, or asks the compositor for one. Refuses once
 /// the task was stopped (see [`TASK_GEN`]), before and after asking. Call it holding `lease_gate`.
 pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<DiveLeaseClient> {
@@ -2183,8 +2191,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                     LiveVoiceEvent::SpeechStopped(speech) => {
                         trace::emit("speech.stopped", json!({}));
                         // From here the model thinks: Esc twice must already stop it.
-                        let armed = Arc::clone(&shared_clone);
-                        tokio::spawn(async move { arm_kill_switch(&armed).await });
+                        arm_kill_switch_soon(&shared_clone).await;
                         let (ready, state) = (eyes.take(), Arc::clone(&shared_clone));
                         let input = input_tx.clone();
                         tokio::spawn(async move {
@@ -2643,6 +2650,22 @@ mod tests {
         shared.lock().await.config.enabled = true;
         shared.lock().await.status.mode = DiveMode::Guide;
         assert!(!shared.lock().await.acts_on_windows());
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_the_arming_task_runs_arms_nothing() {
+        // R3-D2: the generation is read when the voice hears the end of the sentence, not when the
+        // spawned task gets to run
+        let (sock, seen) = fake_comp("soon", "ok");
+        let shared = acting(&sock);
+        let late = arm_kill_switch_soon(&shared).await;
+        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        late.await.unwrap();
+        assert!(shared.lock().await.lease.is_none(), "no idle lease after the stop");
+        assert!(seen.lock().unwrap().is_empty(), "the compositor was not asked");
+        // without a stop it arms, as before
+        arm_kill_switch_soon(&shared).await.await.unwrap();
+        assert!(shared.lock().await.lease.is_some());
     }
 
     #[tokio::test]

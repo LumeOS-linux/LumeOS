@@ -339,8 +339,7 @@ impl Mind {
         // The count of when it was heard: a stop after that ends the request at its next step.
         self.stops = stops;
         // Esc twice must stop it while Claude thinks or looks, before any input (R2-B5a).
-        let armed = Arc::clone(&self.shared);
-        tokio::spawn(async move { crate::daemon::arm_kill_switch(&armed).await });
+        crate::daemon::arm_kill_switch_soon(&self.shared).await;
         if self.asked.is_some() {
             self.discard = true;
             self.queued = Some(message);
