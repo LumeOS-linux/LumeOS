@@ -139,12 +139,20 @@ struct StatusBanner {
     generation: u64,
 }
 
+pub type GroupKey = (String, usize);
+
 #[derive(Debug, Clone)]
 struct CachedGroup {
-    title: String,
+    key: GroupKey,
     entries: Vec<Entry>,
     /// True when every row is single-line (uniform `SHORTCUT_ROW_H` + 1 px divider).
     uniform: bool,
+}
+
+impl CachedGroup {
+    fn title(&self) -> &str {
+        &self.key.0
+    }
 }
 
 fn row_has_subtitle(entry: &Entry) -> bool {
@@ -162,8 +170,8 @@ pub struct Page {
     /// Filtered & grouped entries cached on data/filter mutations (zero cloning on scroll).
     filtered_groups: Vec<CachedGroup>,
     custom_count: usize,
-    /// Per-group virtual list state keyed by group title.
-    group_lists: HashMap<String, virtual_list::State>,
+    /// Per-group virtual list state keyed by `(group title, occurrence)`.
+    group_lists: HashMap<GroupKey, virtual_list::State>,
     /// Half-open index range of groups currently intersecting the viewport + overscan.
     active_groups: (usize, usize),
     /// Logical y-offset of the groups column inside `PAGE_SCROLL`.
@@ -193,7 +201,7 @@ pub enum Msg {
     Read(Vec<BindGroup>),
     Query(String),
     SelectCategory(Category),
-    GroupRange(String, virtual_list::Update),
+    GroupRange(GroupKey, virtual_list::Update),
     GroupsWindow(usize, usize, f32, f32),
     StartRecord(String),
     KeyCaptured(Key, Modifiers),
@@ -284,6 +292,7 @@ impl Page {
         self.custom_count = entries.iter().filter(|e| e.custom).count();
         let q = self.query.trim().to_lowercase();
         let mut grouped: Vec<CachedGroup> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
         for e in entries {
             if self.category != Category::All && e.category != self.category {
                 continue;
@@ -298,16 +307,19 @@ impl Page {
                 continue;
             }
             let single = !row_has_subtitle(&e);
-            if let Some(last) = grouped.last_mut().filter(|g| g.title == e.group_title) {
+            if let Some(last) = grouped.last_mut().filter(|g| g.title() == e.group_title) {
                 last.uniform &= single;
                 last.entries.push(e);
             } else {
                 let title = e.group_title.clone();
-                grouped.push(CachedGroup { title, entries: vec![e], uniform: single });
+                let occ = seen.entry(title.clone()).or_insert(0);
+                let key = (title, *occ);
+                *occ += 1;
+                grouped.push(CachedGroup { key, entries: vec![e], uniform: single });
             }
         }
         for g in &grouped {
-            self.group_lists.entry(g.title.clone()).or_insert_with(|| virtual_list::State::new(16));
+            self.group_lists.entry(g.key.clone()).or_insert_with(|| virtual_list::State::new(16));
         }
         self.filtered_groups = grouped;
     }
@@ -332,7 +344,7 @@ impl Page {
             if idx >= first && idx < end && g.uniform {
                 let list_y = y + header_h;
                 let local_y = (rel_y - list_y).max(0.0);
-                if let Some(st) = self.group_lists.get_mut(&g.title) {
+                if let Some(st) = self.group_lists.get_mut(&g.key) {
                     let range = virtual_list::compute_range(
                         g.entries.len(),
                         SHORTCUT_ROW_H,
@@ -397,7 +409,7 @@ impl Page {
             .map(|(_, g)| {
                 if g.uniform {
                     self.group_lists
-                        .get(&g.title)
+                        .get(&g.key)
                         .map_or(g.entries.len(), |st| st.range(g.entries.len()).len())
                 } else {
                     g.entries.len()
@@ -630,9 +642,9 @@ impl Page {
                 self.rebuild_filtered();
                 self.sync_scroll(&ctx.page_scroll, true);
             }
-            Msg::GroupRange(title, update) => {
+            Msg::GroupRange(key, update) => {
                 self.group_lists
-                    .entry(title)
+                    .entry(key)
                     .or_insert_with(|| virtual_list::State::new(16))
                     .apply(update);
             }
@@ -917,8 +929,8 @@ impl Page {
                 let visible = idx >= vis_first && idx < vis_end;
                 let card_body: Element<'a, Msg> = if g.uniform {
                     if visible {
-                        let title_key = g.title.clone();
-                        let state = self.group_lists.get(&g.title);
+                        let group_key = g.key.clone();
+                        let state = self.group_lists.get(&g.key);
                         let fallback_state;
                         let st = match state {
                             Some(s) => s,
@@ -933,7 +945,7 @@ impl Page {
                             st,
                             entries.len(),
                             SHORTCUT_ROW_H,
-                            move |u| Msg::GroupRange(title_key.clone(), u),
+                            move |u| Msg::GroupRange(group_key.clone(), u),
                             |i| {
                                 let entry = &entries[i];
                                 let is_recording = recording == Some(entry.id.as_str());
@@ -964,7 +976,7 @@ impl Page {
                 };
                 group_blocks.push(
                     widget::column::with_children(vec![
-                        group_title_owned(g.title.clone(), look),
+                        group_title_owned(g.title().to_string(), look),
                         card_pad(card_body, 14.0, look),
                     ])
                     .spacing(GROUP_TITLE_GAP)
