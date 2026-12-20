@@ -2554,11 +2554,11 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TileOverlay<'a, M> {
         if ring.is_none() && !has_badges {
             return;
         }
-        let Some(visible) = bounds.intersection(viewport) else {
+        if bounds.intersection(viewport).is_none() {
             return;
-        };
+        }
         let badge_layout = kids.next();
-        renderer.with_layer(visible, |renderer| {
+        renderer.with_layer(*viewport, |renderer| {
             if let Some((width, color)) = ring {
                 renderer.fill_quad(
                     renderer::Quad {

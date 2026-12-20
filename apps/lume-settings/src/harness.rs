@@ -794,6 +794,12 @@ fn populate_for_pixel_check(bench: &mut Bench, section: Section) {
         Section::Wallpapers => {
             populate_wallpapers(bench, 16);
         }
+        Section::Switcher => {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = bench.app.update(Message::Page(PageMsg::Switcher(
+                pages::switcher::Msg::AnimTick,
+            )));
+        }
         _ => {}
     }
 }
