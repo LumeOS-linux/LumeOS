@@ -492,6 +492,10 @@ impl Bar {
             tokio::time::sleep(surfaces::WARM_AFTER).await;
             Message::Surfaces(surfaces::Event::Warm)
         });
+        // Signal lume-launcher-ui to warm up now that the bar has painted its first frame.
+        let launcher_warm = run(async {
+            notify_launcher_warm_at(&launcher_socket_path()).await;
+        });
         // Prewarm Monitor, Launchpad and Settings only on machines with > 8 GiB RAM,
         // staggered well after the first frame so startup has no CPU/GPU contention.
         let high_ram = lume_shell_core::shell::roomy();
@@ -521,7 +525,7 @@ impl Bar {
         };
         // Only decode the wallpaper if Tahoe Transparent + Auto missed the disk cache in init().
         let sample_wall = if self.wallpaper_key.is_none() { self.sample_wallpaper() } else { Task::none() };
-        Task::batch([sync, warm, monitor, launchpad, settings, sample_wall])
+        Task::batch([sync, warm, launcher_warm, monitor, launchpad, settings, sample_wall])
     }
 
     /// Mounts or removes the extended `Layer::Bottom` wallpaper scrim (`SCRIM_H` px tall,
@@ -985,7 +989,9 @@ impl Application for Bar {
                 _ => None,
             }),
             if !self.first_frame_seen && self.surface.is_some() {
-                event::listen_with(|event, _, id| match event {
+                // `listen_with` filters out `RedrawRequested` in iced; `listen_raw`
+                // receives the broadcast right after the bar's first frame draws.
+                event::listen_raw(|event, _, id| match event {
                     Event::Window(window::Event::RedrawRequested(_)) => Some(Message::FirstFrame(id)),
                     _ => None,
                 })
@@ -1668,5 +1674,43 @@ mod tests {
         assert!(MONITOR_PREWARM_AFTER >= Duration::from_secs(2));
         assert!(LAUNCHPAD_PREWARM_AFTER > MONITOR_PREWARM_AFTER);
         assert!(SETTINGS_PREWARM_AFTER > LAUNCHPAD_PREWARM_AFTER);
+    }
+
+    #[test]
+    fn launcher_warm_signal_writes_warm_line_to_socket() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("lume-bar-warm-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let sock = dir.join("lume-launcher-ui.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+            let reader = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = String::new();
+                stream.read_to_string(&mut buf).await.unwrap();
+                buf
+            });
+
+            notify_launcher_warm_at(&sock).await;
+            let got = tokio::time::timeout(Duration::from_secs(1), reader).await.unwrap().unwrap();
+            assert_eq!(got, "warm\n");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+}
+
+fn launcher_socket_path() -> std::path::PathBuf {
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    std::path::PathBuf::from(dir).join("lume-launcher-ui.sock")
+}
+
+async fn notify_launcher_warm_at(path: &std::path::Path) {
+    use tokio::io::AsyncWriteExt;
+    if let Ok(mut stream) = tokio::net::UnixStream::connect(path).await {
+        let _ = stream.write_all(b"warm\n").await;
     }
 }
