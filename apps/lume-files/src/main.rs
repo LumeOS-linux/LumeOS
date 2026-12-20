@@ -399,9 +399,6 @@ pub enum Message {
     StarToggle(Vec<PathBuf>),
     StarToggleSelected,
     Starred(starred::Event),
-    Hover(usize),
-    HoverExit(usize),
-    HoverClear,
     Open,
     OpenInNewTab,
     ToggleHidden,
@@ -683,8 +680,6 @@ impl App {
                 self.menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
-                self.tab_mut().hovered = None;
-                self.tab_mut().motion.hover_clear();
                 self.bookmark_menu = Some(places::BookmarkMenu {
                     path,
                     label,
@@ -1046,8 +1041,6 @@ impl App {
                     self.menu = None;
                 } else {
                     self.tab_mut().rename = None;
-                    self.tab_mut().hovered = None;
-                    self.tab_mut().motion.hover_clear();
                     self.path_edit = None;
                     self.menu = Some(menu::ContextMenu::new(menu::Kind::View, Point::ORIGIN));
                 }
@@ -1324,7 +1317,6 @@ impl App {
             }
             Message::TabActivate(i) => {
                 if i < self.tabs.len() {
-                    self.tab_mut().hovered = None;
                     self.active = i;
                     self.menu = None;
                     self.bookmark_menu = None;
@@ -1733,8 +1725,6 @@ impl App {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
-                self.tab_mut().hovered = None;
-                self.tab_mut().motion.hover_clear();
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
@@ -1745,8 +1735,6 @@ impl App {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
-                self.tab_mut().hovered = None;
-                self.tab_mut().motion.hover_clear();
                 self.menu = Some(menu::ContextMenu::new(menu::Kind::Empty, point.unwrap_or_default()));
                 // Its New Document submenu lists the templates as they are now.
                 return cosmic::task::future(async move {
@@ -1773,8 +1761,6 @@ impl App {
             Message::FolderMenuReady(menu_gen, templates) => {
                 if menu_gen == self.folder_menu_gen {
                     self.templates = templates;
-                    self.tab_mut().hovered = None;
-                    self.tab_mut().motion.hover_clear();
                     self.menu = Some(menu::ContextMenu::new(menu::Kind::Folder, Point::ORIGIN));
                 }
             }
@@ -2091,29 +2077,6 @@ impl App {
                     tasks.push(self.rescan_starred_tabs());
                 }
                 return Task::batch(tasks);
-            }
-            Message::Hover(pos) => {
-                if self.popup_open() {
-                    let tab = self.tab_mut();
-                    tab.hovered = None;
-                    tab.motion.hover_clear();
-                    return Task::none();
-                }
-                let tab = self.tab_mut();
-                tab.hovered = Some(pos);
-                tab.motion.hover(pos, true);
-            }
-            Message::HoverExit(pos) => {
-                let tab = self.tab_mut();
-                if tab.hovered == Some(pos) {
-                    tab.hovered = None;
-                }
-                tab.motion.hover(pos, false);
-            }
-            Message::HoverClear => {
-                let tab = self.tab_mut();
-                tab.hovered = None;
-                tab.motion.hover_clear();
             }
             Message::Watch(event) => match event {
                 watch::Event::Ready(handle) => {
@@ -4186,7 +4149,6 @@ impl Application for App {
                 _,
                 id,
             ))) => Some(Message::PopupClosed(id)),
-            Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::HoverClear),
             Event::Window(window::Event::Resized(size)) => Some(Message::WindowSize(window, size.width, size.height)),
             Event::Window(window::Event::Focused) => Some(Message::WindowFocus(window, true)),
             Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),

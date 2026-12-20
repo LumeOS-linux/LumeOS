@@ -552,9 +552,7 @@ pub struct Tab {
     pub selected: BTreeSet<usize>,
     /// Position in `visible` the keyboard moves from.
     pub cursor: Option<usize>,
-    /// Position in `visible` currently under the pointer (list view).
-    pub hovered: Option<usize>,
-    /// The cascade, crossfade, hover and rename motions (`motion.rs`).
+    /// The cascade, crossfade and rename motions (`motion.rs`).
     pub motion: crate::motion::TabMotion,
     anchor: Option<usize>,
     back: Vec<HistoryEntry>,
@@ -640,7 +638,6 @@ impl Tab {
             visible: Vec::new(),
             selected: BTreeSet::new(),
             cursor: None,
-            hovered: None,
             motion: crate::motion::TabMotion::new(),
             anchor: None,
             back: Vec::new(),
@@ -1113,7 +1110,6 @@ impl Tab {
         self.has_thumb_items = false;
         self.selected.clear();
         self.cursor = None;
-        self.hovered = None;
         self.anchor = None;
         self.rename = None;
         self.expanded.clear();
@@ -1167,7 +1163,6 @@ impl Tab {
         self.has_thumb_items = false;
         self.selected.clear();
         self.cursor = None;
-        self.hovered = None;
         self.anchor = None;
         self.expanded.clear();
         self.expand_tweens.clear();
@@ -1246,7 +1241,6 @@ impl Tab {
             self.item_meta = vec![ItemMeta { depth: 0, parent: None }; self.items.len()];
             self.root_indices = (0..self.items.len()).collect();
             sort_indices(&mut self.root_indices, &self.items, self.sort, &self.location);
-            self.hovered = None;
             self.refilter();
         }
     }
@@ -1279,7 +1273,6 @@ impl Tab {
             return Vec::new();
         }
         self.loading = false;
-        self.hovered = None;
         self.motion.scanned();
         // A rescan of the same folder (a file changed, an operation ended)
         // keeps the thumbnails of the files that did not change (including

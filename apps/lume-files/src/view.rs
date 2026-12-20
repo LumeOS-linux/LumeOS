@@ -172,36 +172,30 @@ fn on_bg(theme: &cosmic::Theme) -> Color {
     theme.cosmic().on_bg_color().into()
 }
 
-/// A row's or cell's look: Nautilus's gray when selected (its views set the
-/// accent to #959595), else the hover tint
-/// at `hover` (animated by `motion::TabMotion::hover_alpha`, so the button's
-/// own instant hover change is not used).
-fn item_class(selected: bool, hover: f32, radius: f32) -> cosmic::style::Button {
-    let style = move |theme: &cosmic::Theme, hover: f32| {
+/// A row's or cell's button style: selection and hover fills are painted by
+/// `motion::ItemHighlight` so the button stays background-free at rest/hover
+/// (avoiding libcosmic's extra `with_layer` per item) and only adds the extra
+/// pressed tint when pressing an unselected item.
+fn item_class(selected: bool, radius: f32) -> cosmic::style::Button {
+    // Porter-Duff overlay alpha that combines with `HOVER_ALPHA` (0.05) to reach 0.09.
+    const PRESSED_OVERLAY_ALPHA: f32 = (0.09 - crate::motion::HOVER_ALPHA) / (1.0 - crate::motion::HOVER_ALPHA);
+    let style = move |theme: &cosmic::Theme, pressed: bool| {
         let mut s = widget::button::Style::new();
-        let bg = if selected {
-            // LumeOS soft accent selection highlight (matches docs/topbar-tahoe.html Finder).
-            let mut c: Color = theme.cosmic().accent_color().into();
-            c.a = if theme.cosmic().is_dark { 0.28 } else { 0.24 };
-            Some(c)
-        } else if hover > 0.0 {
+        if pressed && !selected {
             let mut c = on_bg(theme);
-            c.a = hover;
-            Some(c)
-        } else {
-            None
-        };
-        s.background = bg.map(Background::Color);
+            c.a = PRESSED_OVERLAY_ALPHA;
+            s.background = Some(Background::Color(c));
+        }
         s.border_radius = radius.into();
         s.text_color = Some(on_bg(theme));
         s.icon_color = Some(on_bg(theme));
         s
     };
     cosmic::style::Button::Custom {
-        active: Box::new(move |_, t| style(t, hover)),
-        disabled: Box::new(move |t| style(t, hover)),
-        hovered: Box::new(move |_, t| style(t, hover)),
-        pressed: Box::new(move |_, t| style(t, hover.max(0.09))),
+        active: Box::new(move |_, t| style(t, false)),
+        disabled: Box::new(move |t| style(t, false)),
+        hovered: Box::new(move |_, t| style(t, false)),
+        pressed: Box::new(move |_, t| style(t, true)),
     }
 }
 
@@ -581,7 +575,7 @@ fn list_header<'a>(sort: SortSpec, cols: Columns, place: Place) -> Element<'a, M
 
 /// The star column: an outline star on every row (Nautilus shows them all,
 /// dimmed), filled where starred.
-fn star_cell<'a>(item: &'a Item, starred: &Starred, _show_outline: bool, is_trash: bool) -> Element<'a, Message> {
+fn star_cell<'a>(item: &'a Item, starred: &Starred, is_trash: bool) -> Element<'a, Message> {
     let Some(path) = (!is_trash).then(|| item.path_opt()).flatten() else {
         return widget::Space::new().width(STAR_W).into();
     };
@@ -976,6 +970,7 @@ mod list_anim {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list<'a>(
     tab: &'a Tab,
     starred: &Starred,
@@ -983,6 +978,7 @@ fn list<'a>(
     scale: f32,
     cols: Columns,
     top_inset: f32,
+    locked: bool,
 ) -> Element<'a, Message> {
     let row_h = list_row_h(tab, layout);
     let tree = tab.use_tree();
@@ -1001,7 +997,6 @@ fn list<'a>(
         }
         let item = &tab.items[i];
         let selected = tab.selected.contains(&pos);
-        let hovered = tab.hovered == Some(pos);
         let renaming = tab.rename.as_ref().filter(|r| item.path_opt() == Some(&r.from));
         let name: Element<'a, Message> = if let Some(rename) = renaming {
             rename_input(rename)
@@ -1036,20 +1031,19 @@ fn list<'a>(
             .push(if tree { after_prefix(tree_prefix(tab, item, tab.item_depth(i), true), icon) } else { icon })
             .push(name);
         let row = push_column_cells(row, tab, item, i, cols, place, true)
-            .push(star_cell(item, starred, hovered || selected, is_trash))
+            .push(star_cell(item, starred, is_trash))
             .align_y(Alignment::Center);
         let button = widget::button::custom(row)
             .width(Length::Fill)
             .height(row_h - layout.row_gap)
             .padding([0.0, ROW_PAD_X])
-            .class(item_class(selected, tab.motion.hover_alpha(pos, clock), ROW_RADIUS))
+            .class(item_class(selected, ROW_RADIUS))
             .on_press_maybe(renaming.is_none().then_some(Message::Click(pos)));
+        let button = crate::motion::item_highlight(button, (tab.id, tab.scan_gen), selected, locked, ROW_RADIUS);
         // The gap between rows (Nautilus's border-spacing) is half above
         // and half below each row, inside its pitch.
         let button = widget::container(button).height(row_h).padding([layout.row_gap / 2.0, 0.0]);
         let mut entry: Element<'a, Message> = cosmic_files::mouse_area::MouseArea::new(button)
-            .on_enter(move || Message::Hover(pos))
-            .on_exit(move || Message::HoverExit(pos))
             .on_right_press(move |point| Message::ContextItem(pos, point))
             .on_right_press_window_position()
             .into();
@@ -1117,6 +1111,7 @@ fn list<'a>(
     widget::container(column).padding([LIST_PAD_TOP + top_inset, LIST_PAD_X, LIST_PAD_BOTTOM, LIST_PAD_X]).into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grid<'a>(
     tab: &'a Tab,
     starred: &Starred,
@@ -1124,6 +1119,7 @@ fn grid<'a>(
     content_w: f32,
     scale: f32,
     top_inset: f32,
+    locked: bool,
 ) -> Element<'a, Message> {
     let (columns, column_w) = grid_metrics(layout, content_w);
     let cell_w = layout.grid_cell_w();
@@ -1171,11 +1167,10 @@ fn grid<'a>(
             let button = widget::button::custom(cell)
                 .width(cell_w)
                 .padding([GRID_CELL_PAD - crate::icons::MARGIN, GRID_CELL_PAD, GRID_CELL_PAD, GRID_CELL_PAD])
-                .class(item_class(selected, tab.motion.hover_alpha(pos, clock), GRID_RADIUS))
+                .class(item_class(selected, GRID_RADIUS))
                 .on_press_maybe(renaming.is_none().then_some(Message::Click(pos)));
+            let button = crate::motion::item_highlight(button, (tab.id, tab.scan_gen), selected, locked, GRID_RADIUS);
             let cell = cosmic_files::mouse_area::MouseArea::new(button)
-                .on_enter(move || Message::Hover(pos))
-                .on_exit(move || Message::HoverExit(pos))
                 .on_right_press(move |point| Message::ContextItem(pos, point))
                 .on_right_press_window_position();
             row = row.push(widget::container(cell).width(column_w).height(cell_h).padding([0.0, 0.0, 0.0, beside]));
@@ -1341,8 +1336,8 @@ pub fn items<'a>(
     }
     let list_inset = top_inset + HEADER_ROW_H;
     let body = match tab.view {
-        View::List => list(tab, starred, layout, scale, cols, list_inset),
-        View::Grid => grid(tab, starred, layout, content_w, scale, top_inset),
+        View::List => list(tab, starred, layout, scale, cols, list_inset, locked),
+        View::Grid => grid(tab, starred, layout, content_w, scale, top_inset, locked),
     };
     // Intercept Ctrl+wheel inside the scrollable before it captures the wheel
     // event to scroll; also attach outside for empty space below short lists.

@@ -12,9 +12,10 @@
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
-use cosmic::iced::advanced::widget::{Tree, tree};
-use cosmic::iced::advanced::{Layout, Renderer as _, Widget, layout, mouse, renderer};
-use cosmic::iced::{Length, Rectangle, Size, Vector};
+use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
+use cosmic::iced::advanced::widget::{Operation, Tree, tree};
+use cosmic::iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, overlay, renderer};
+use cosmic::iced::{Background, Border, Color, Event, Length, Rectangle, Size, Vector, window};
 
 use crate::Message;
 use crate::anim::{self, Tween};
@@ -26,7 +27,7 @@ pub const CASCADE_ROWS: usize = 24;
 pub const CASCADE_STEP_MS: u64 = 14;
 /// How far a row rises into place while it fades in, px.
 const CASCADE_RISE: f32 = 8.0;
-/// The hover tint at its full, as `item_class` paints it.
+/// The hover tint at its full, as `ItemHighlight` paints it.
 pub const HOVER_ALPHA: f32 = 0.05;
 
 #[derive(Default)]
@@ -37,8 +38,6 @@ pub struct TabMotion {
     cascade: Option<Instant>,
     /// The view switched away from, its scroll offset, and when.
     switch: Option<(View, f32, Instant)>,
-    /// Rows fading their hover in (to 1) or out (to 0), by position.
-    hover: Vec<(usize, Tween)>,
 }
 
 impl TabMotion {
@@ -52,7 +51,6 @@ impl TabMotion {
         if std::mem::take(&mut self.cascade_next) && anim::enabled() {
             self.cascade = Some(Instant::now());
         }
-        self.hover.clear();
     }
 
     /// The folder is being left: nothing of the old one keeps moving.
@@ -60,7 +58,6 @@ impl TabMotion {
         self.cascade_next = true;
         self.cascade = None;
         self.switch = None;
-        self.hover.clear();
     }
 
     /// Grid and list swap: the old one fades out over the new one fading in.
@@ -68,37 +65,6 @@ impl TabMotion {
         if anim::enabled() && anim::VIEW_SWITCH != anim::ViewSwitch::Instant {
             self.switch = Some((from, scroll_y, Instant::now()));
         }
-    }
-
-    /// The pointer came on (`on`) or left the row at `pos`.
-    pub fn hover(&mut self, pos: usize, on: bool) {
-        let now = Instant::now();
-        let from = self.hover_value(pos, now);
-        self.hover.retain(|(p, _)| *p != pos);
-        let to = if on { 1.0 } else { 0.0 };
-        if from != to {
-            self.hover.push((pos, Tween::new(from, to, anim::QUICK, anim::ease::linear)));
-        } else if on {
-            // Already there (no motion): kept as a finished tween.
-            self.hover.push((pos, Tween::at(now - Duration::from_secs(1), 1.0, 1.0, 0, anim::ease::linear)));
-        }
-    }
-
-    /// The pointer left the window: every hover fades out.
-    pub fn hover_clear(&mut self) {
-        let lit: Vec<usize> = self.hover.iter().map(|(p, _)| *p).collect();
-        for pos in lit {
-            self.hover(pos, false);
-        }
-    }
-
-    fn hover_value(&self, pos: usize, now: Instant) -> f32 {
-        self.hover.iter().find(|(p, _)| *p == pos).map_or(0.0, |(_, t)| t.value(now))
-    }
-
-    /// The hover tint of the row at `pos`, as an alpha for `item_class`.
-    pub fn hover_alpha(&self, pos: usize, now: Instant) -> f32 {
-        self.hover_value(pos, now) * HOVER_ALPHA
     }
 
     /// Opacity and rise of the `k`-th row on screen while the folder's rows
@@ -132,9 +98,7 @@ impl TabMotion {
     }
 
     pub fn running(&self, now: Instant) -> bool {
-        self.cascade.is_some_and(|start| now < cascade_end(start))
-            || self.switch.is_some()
-            || self.hover.iter().any(|(_, t)| !t.done(now))
+        self.cascade.is_some_and(|start| now < cascade_end(start)) || self.switch.is_some()
     }
 
     pub fn prune(&mut self, now: Instant) {
@@ -144,8 +108,6 @@ impl TabMotion {
         if self.switch_at(now).is_none() {
             self.switch = None;
         }
-        // A row whose hover faded out is forgotten; a lit one stays.
-        self.hover.retain(|(_, t)| !(t.done(now) && t.target() == 0.0));
     }
 }
 
@@ -454,5 +416,387 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Plate<'_> {
 impl<'a> From<Plate<'a>> for Element<'a, Message> {
     fn from(plate: Plate<'a>) -> Self {
         Element::new(plate)
+    }
+}
+
+/// Per-item hover fade state kept in the widget tree so pointer motion over
+/// rows/cells animates locally with zero `App::update` / `App::view` rebuilds.
+#[derive(Debug, Default)]
+pub struct HighlightState {
+    scope: (u64, u64),
+    hovered: bool,
+    tween: Option<Tween>,
+}
+
+impl HighlightState {
+    pub fn sync_scope(&mut self, scope: (u64, u64)) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.hovered = false;
+            self.tween = None;
+        }
+    }
+
+    pub fn needs_step(&self, over: bool, selected: bool, locked: bool) -> bool {
+        let over = over && !locked;
+        if selected {
+            self.tween.is_some() || self.hovered != over
+        } else {
+            self.hovered != over || self.tween.is_some()
+        }
+    }
+
+    /// Advances hover state for `over` (pointer inside visible item bounds).
+    /// Returns `true` when another frame must be drawn.
+    pub fn step(&mut self, over: bool, selected: bool, locked: bool, now: Instant) -> bool {
+        let over = over && !locked;
+        if selected {
+            let changed = self.tween.take().is_some();
+            self.hovered = over;
+            return changed;
+        }
+        if over != self.hovered {
+            let current = self.hover_value(now);
+            self.hovered = over;
+            let target = if over { 1.0 } else { 0.0 };
+            self.tween = (anim::enabled() && (current - target).abs() > f32::EPSILON)
+                .then(|| Tween::at(now, current, target, anim::QUICK, anim::ease::linear));
+            return true;
+        }
+        if let Some(tween) = &self.tween {
+            if tween.done(now) {
+                self.tween = None;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn hover_value(&self, now: Instant) -> f32 {
+        match &self.tween {
+            Some(tween) => tween.value(now),
+            None if self.hovered => 1.0,
+            None => 0.0,
+        }
+    }
+
+    pub fn hover_alpha(&self, now: Instant) -> f32 {
+        self.hover_value(now) * HOVER_ALPHA
+    }
+
+    fn hover_alpha_now(&self) -> f32 {
+        match &self.tween {
+            Some(tween) => tween.value(Instant::now()) * HOVER_ALPHA,
+            None if self.hovered => HOVER_ALPHA,
+            None => 0.0,
+        }
+    }
+}
+
+/// Paints a list row's or grid cell's selection/hover highlight directly in the
+/// widget tree (`fill_quad`, no extra GPU layer and no `Message` on hover).
+pub struct ItemHighlight<'a> {
+    content: Element<'a, Message>,
+    scope: (u64, u64),
+    selected: bool,
+    locked: bool,
+    radius: f32,
+}
+
+pub fn item_highlight<'a>(
+    content: impl Into<Element<'a, Message>>,
+    scope: (u64, u64),
+    selected: bool,
+    locked: bool,
+    radius: f32,
+) -> Element<'a, Message> {
+    Element::new(ItemHighlight {
+        content: content.into(),
+        scope,
+        selected,
+        locked,
+        radius,
+    })
+}
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for ItemHighlight<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<HighlightState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(HighlightState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let child = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(child.size(), vec![child])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                child_layout.with_virtual_offset(layout.virtual_offset()),
+                renderer,
+                operation,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let Some(child_layout) = layout.children().next() else {
+            return;
+        };
+        let state = tree.state.downcast_mut::<HighlightState>();
+        state.sync_scope(self.scope);
+
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            child_layout.with_virtual_offset(layout.virtual_offset()),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+
+        let bounds = layout.bounds();
+        let cursor_over = || {
+            !self.locked
+                && cursor.is_over(bounds)
+                && bounds.intersection(viewport).is_some_and(|c| cursor.is_over(c))
+        };
+        let needs_redraw = match event {
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                let over = cursor_over();
+                state.needs_step(over, self.selected, self.locked)
+                    && state.step(over, self.selected, self.locked, *now)
+            }
+            Event::Mouse(
+                mouse::Event::CursorMoved { .. }
+                | mouse::Event::CursorEntered
+                | mouse::Event::WheelScrolled { .. },
+            ) => {
+                let over = cursor_over();
+                state.needs_step(over, self.selected, self.locked)
+                    && state.step(over, self.selected, self.locked, Instant::now())
+            }
+            Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Unfocused) => {
+                state.needs_step(false, self.selected, self.locked)
+                    && state.step(false, self.selected, self.locked, Instant::now())
+            }
+            _ => false,
+        };
+        if needs_redraw {
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        let Some(child_layout) = layout.children().next() else {
+            return mouse::Interaction::None;
+        };
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            child_layout.with_virtual_offset(layout.virtual_offset()),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if !viewport.intersects(&bounds) {
+            return;
+        }
+        let Some(child_layout) = layout.children().next() else {
+            return;
+        };
+        let state = tree.state.downcast_ref::<HighlightState>();
+        let bg = if self.selected {
+            let mut c: Color = theme.cosmic().accent_color().into();
+            c.a = if theme.cosmic().is_dark { 0.28 } else { 0.24 };
+            Some(c)
+        } else if state.scope == self.scope {
+            let alpha = state.hover_alpha_now();
+            (alpha > 0.0).then(|| {
+                let mut c: Color = theme.cosmic().on_bg_color().into();
+                c.a = alpha;
+                c
+            })
+        } else {
+            None
+        };
+        if let Some(color) = bg {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: Border { radius: self.radius.into(), ..Default::default() },
+                    snap: true,
+                    ..renderer::Quad::default()
+                },
+                Background::Color(color),
+            );
+        }
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            child_layout.with_virtual_offset(layout.virtual_offset()),
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
+        let child_layout = layout.children().next()?;
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout.with_virtual_offset(layout.virtual_offset()),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn drag_destinations(
+        &self,
+        state: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dnd_rectangles: &mut DndDestinationRectangles,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget().drag_destinations(
+                &state.children[0],
+                child_layout.with_virtual_offset(layout.virtual_offset()),
+                renderer,
+                dnd_rectangles,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlight_fades_in_settles_and_fades_out() {
+        let mut s = HighlightState::default();
+        s.sync_scope((1, 1));
+        let t0 = Instant::now();
+
+        assert_eq!(s.hover_alpha(t0), 0.0);
+        assert!(!s.needs_step(false, false, false));
+
+        // Pointer enters: requests redraw and starts linear fade from 0 to HOVER_ALPHA.
+        assert!(s.step(true, false, false, t0));
+        if anim::enabled() {
+            let mid = t0 + Duration::from_millis(anim::QUICK / 2);
+            let a_mid = s.hover_alpha(mid);
+            assert!(a_mid > 0.0 && a_mid < HOVER_ALPHA, "mid-fade alpha was {a_mid}");
+            assert!(s.step(true, false, false, mid));
+
+            let end = t0 + Duration::from_millis(anim::QUICK + 5);
+            assert!((s.hover_alpha(end) - HOVER_ALPHA).abs() < 1e-4);
+            // Final tick clears the finished tween and draws the settled frame.
+            assert!(s.step(true, false, false, end));
+            // Subsequent ticks while still hovered request zero redraws.
+            assert!(!s.needs_step(true, false, false));
+            assert!(!s.step(true, false, false, end + Duration::from_millis(16)));
+        }
+
+        // Pointer leaves: fades back down to 0 and stops requesting redraws once done.
+        let t1 = t0 + Duration::from_millis(anim::QUICK + 50);
+        assert!(s.step(false, false, false, t1));
+        let end_out = t1 + Duration::from_millis(anim::QUICK + 5);
+        assert_eq!(s.hover_alpha(end_out), 0.0);
+        if anim::enabled() {
+            assert!(s.step(false, false, false, end_out));
+        }
+        assert!(!s.needs_step(false, false, false));
+    }
+
+    #[test]
+    fn highlight_respects_selected_locked_and_scope_reset() {
+        let mut s = HighlightState::default();
+        s.sync_scope((1, 1));
+        let t0 = Instant::now();
+
+        assert!(s.step(true, false, false, t0));
+        // Locking (context menu / dialog) clears hover.
+        let t1 = t0 + Duration::from_millis(anim::QUICK + 5);
+        assert!(s.step(true, false, true, t1));
+        let t2 = t1 + Duration::from_millis(anim::QUICK + 5);
+        assert_eq!(s.hover_alpha(t2), 0.0);
+
+        // Selection suppresses hover tween redraws.
+        assert!(!s.step(true, true, false, t2));
+        assert!(!s.needs_step(true, true, false));
+
+        // Folder / tab change resets stale hover immediately.
+        s.sync_scope((1, 2));
+        assert_eq!(s.hover_alpha(t2), 0.0);
+        assert!(!s.needs_step(false, false, false));
     }
 }
