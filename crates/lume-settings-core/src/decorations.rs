@@ -54,6 +54,9 @@ pub const DARK_INACTIVE_RATIO: f64 = 0.55;
 /// decorations.lua's `color_inactive`, re-emitted in light mode.
 pub const LIGHT_INACTIVE_SHADOW: &str = "00000022";
 
+/// The shadow strength nobody has changed, see [`Current::shadow_focused`].
+pub const DEFAULT_SHADOW_STRENGTH: i64 = 50;
+
 /// The effective values (the compositor's, with the override echo on top).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Current {
@@ -66,6 +69,12 @@ pub struct Current {
     /// "rrggbbaa".
     pub shadow_color: String,
     pub shadow_enabled: bool,
+    /// How strong the shadow of the focused window is on `lume-comp`, 0..100:
+    /// [`DEFAULT_SHADOW_STRENGTH`] is the compositor's own, 100 twice as opaque.
+    /// Nothing to do with the alpha of `shadow_color`, which is Hyprland's.
+    pub shadow_focused: i64,
+    /// The same for the other windows.
+    pub shadow_unfocused: i64,
     /// Native LumeOS server-side window titlebar (macOS traffic-light SSD).
     pub ssd_enabled: bool,
 }
@@ -81,9 +90,16 @@ impl Default for Current {
             inactive_opacity: 0.95,
             shadow_color: "1a1a1aff".into(),
             shadow_enabled: true,
+            shadow_focused: DEFAULT_SHADOW_STRENGTH,
+            shadow_unfocused: DEFAULT_SHADOW_STRENGTH,
             ssd_enabled: true,
         }
     }
+}
+
+/// A stored shadow strength, within 0..100.
+fn shadow_strength(v: &Value) -> Option<i64> {
+    v.as_f64().filter(|v| v.is_finite()).map(|v| v.round().clamp(0.0, 100.0) as i64)
 }
 
 fn is_color(s: &str) -> bool {
@@ -106,6 +122,8 @@ impl Current {
                 }
             }
             "shadowEnabled" => self.shadow_enabled = v.as_bool().unwrap_or(self.shadow_enabled),
+            "shadowFocused" => self.shadow_focused = shadow_strength(v).unwrap_or(self.shadow_focused),
+            "shadowUnfocused" => self.shadow_unfocused = shadow_strength(v).unwrap_or(self.shadow_unfocused),
             "ssdEnabled" => self.ssd_enabled = v.as_bool().unwrap_or(self.ssd_enabled),
             _ => {}
         }
@@ -171,6 +189,9 @@ impl Current {
 
 /// The value a key is stored and applied as (ints rounded, floats to 3 places).
 pub fn normalize(key: &str, v: Value) -> Value {
+    if matches!(key, "shadowFocused" | "shadowUnfocused") {
+        return json!(shadow_strength(&v).unwrap_or(DEFAULT_SHADOW_STRENGTH));
+    }
     match spec(key).map(|s| s.kind) {
         Some(Kind::Int) => json!(v.as_f64().unwrap_or(0.0).round() as i64),
         Some(Kind::Float) => json!((v.as_f64().unwrap_or(1.0) * 1000.0).round() / 1000.0),
@@ -262,9 +283,18 @@ pub fn set_decorations_action(merged: &Map<String, Value>) -> Option<lume_wm::Wm
         .filter(|v| v.is_finite())
         .map(|v| v.round().clamp(0.0, 10.0) as u8);
     let shadow = merged.get("shadowEnabled").and_then(Value::as_bool);
+    let strength = |key: &str| merged.get(key).and_then(shadow_strength).map(|v| v as u8);
+    let shadow_focused = strength("shadowFocused");
+    let shadow_unfocused = strength("shadowUnfocused");
     let ssd_enabled = merged.get("ssdEnabled").and_then(Value::as_bool);
 
-    if rounding.is_none() && border_size.is_none() && shadow.is_none() && ssd_enabled.is_none() {
+    if rounding.is_none()
+        && border_size.is_none()
+        && shadow.is_none()
+        && shadow_focused.is_none()
+        && shadow_unfocused.is_none()
+        && ssd_enabled.is_none()
+    {
         return None;
     }
 
@@ -272,6 +302,8 @@ pub fn set_decorations_action(merged: &Map<String, Value>) -> Option<lume_wm::Wm
         rounding,
         border_size,
         shadow,
+        shadow_focused,
+        shadow_unfocused,
         ssd_enabled,
     })
 }
@@ -525,6 +557,8 @@ mod tests {
                 rounding: Some(16),
                 border_size: Some(1),
                 shadow: Some(false),
+                shadow_focused: None,
+                shadow_unfocused: None,
                 ssd_enabled: Some(false),
             })
         );
@@ -534,5 +568,41 @@ mod tests {
         assert_eq!(c.border_size, 1);
         assert!(!c.shadow_enabled);
         assert!(!c.ssd_enabled);
+        assert_eq!((c.shadow_focused, c.shadow_unfocused), (50, 50));
+    }
+
+    #[test]
+    fn shadow_strengths_are_keys_of_their_own() {
+        let strengths = |m: &Map<String, Value>| match set_decorations_action(m) {
+            Some(lume_wm::WmAction::SetDecorations { shadow_focused, shadow_unfocused, .. }) => {
+                Some((shadow_focused, shadow_unfocused))
+            }
+            _ => None,
+        };
+        // What Hyprland's intensity has left behind says nothing about them.
+        let mut m = Map::new();
+        m.insert("shadowColor".into(), json!("1a1a1a4d"));
+        assert_eq!(strengths(&m), None);
+        let c = Current::from_overrides(&m);
+        assert_eq!((c.shadow_focused, c.shadow_unfocused), (50, 50));
+
+        // One of them alone is enough for a message.
+        m.insert("shadowFocused".into(), normalize("shadowFocused", json!(75.0)));
+        assert_eq!(m["shadowFocused"], json!(75));
+        assert_eq!(strengths(&m), Some((Some(75), None)));
+        m.insert("shadowUnfocused".into(), json!(0));
+        assert_eq!(strengths(&m), Some((Some(75), Some(0))));
+        let c = Current::from_overrides(&m);
+        assert_eq!((c.shadow_focused, c.shadow_unfocused), (75, 0));
+
+        // Whatever is in the file, what is sent is within the range.
+        m.insert("shadowFocused".into(), json!(1000));
+        m.insert("shadowUnfocused".into(), json!("strong"));
+        assert_eq!(strengths(&m), Some((Some(100), None)));
+        assert_eq!(normalize("shadowUnfocused", json!(-5)), json!(0));
+
+        // Hyprland has no use for them.
+        let only = Map::from_iter([("shadowFocused".to_string(), json!(80))]);
+        assert_eq!(eval_request(&only, false, None), None);
     }
 }

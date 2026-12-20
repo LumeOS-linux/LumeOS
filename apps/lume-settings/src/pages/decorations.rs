@@ -549,6 +549,8 @@ impl Page {
                             rounding: Some(def.rounding as u8),
                             border_size: Some(def.border_size as u8),
                             shadow: Some(def.shadow_enabled),
+                            shadow_focused: Some(def.shadow_focused as u8),
+                            shadow_unfocused: Some(def.shadow_unfocused as u8),
                             ssd_enabled: Some(def.ssd_enabled),
                         })
                         .await;
@@ -613,6 +615,7 @@ impl Page {
             accent: look.accent,
             fg: look.fg,
             fg_subtle: look.fg_subtle,
+            shadows: preview_shadows(&self.current, look.dark),
         })
         .width(Length::Fill)
         .height(Length::Fixed(SANDBOX_H))
@@ -774,7 +777,22 @@ impl Page {
             Msg::ShadowEnabled,
             look,
         )];
-        if !is_lume {
+        if is_lume {
+            for (title, key, value) in [
+                ("Focused window", "shadowFocused", c.shadow_focused),
+                ("Unfocused windows", "shadowUnfocused", c.shadow_unfocused),
+            ] {
+                shadow_rows.push(row(
+                    title,
+                    None,
+                    stepper(value as f32, 0.0..=100.0, 5.0, move |x| Msg::Set(key, json!(x)), look)
+                        .suffix("%")
+                        .enabled(c.shadow_enabled)
+                        .view(),
+                    look,
+                ));
+            }
+        } else {
             shadow_rows.push(row(
                 "Intensity",
                 None,
@@ -945,6 +963,18 @@ struct SandboxCanvas {
     accent: Color,
     fg: Color,
     fg_subtle: Color,
+    /// How opaque the shadow of the focused window is, and the one of the other.
+    shadows: [f32; 2],
+}
+
+/// The opacity of the preview's shadows, focused and not, following the settings.
+fn preview_shadows(current: &Current, dark: bool) -> [f32; 2] {
+    if !current.shadow_enabled {
+        return [0.0; 2];
+    }
+    let [focused, unfocused] = if dark { [0.44, 0.26] } else { [0.16, 0.09] };
+    let strength = |pct: i64| pct as f32 / deco::DEFAULT_SHADOW_STRENGTH as f32;
+    [focused * strength(current.shadow_focused), unfocused * strength(current.shadow_unfocused)]
 }
 
 #[derive(Default)]
@@ -1205,25 +1235,21 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SandboxCanvas {
 impl SandboxCanvas {
     fn draw_window(&self, frame: &mut Frame<cosmic::Renderer>, win: SandboxWin, rect: Rectangle) {
         let is_focused = self.focused == win;
-        let is_raised = self.raised == win;
         let is_hovered = self.hovered == Some(win);
         let radius = 10.0;
 
-        // Soft layered elevation shadow.
-        let shadow_alpha = if is_raised {
-            if self.dark { 0.44 } else { 0.16 }
-        } else if self.dark {
-            0.26
-        } else {
-            0.09
-        };
-        let shadow_rect = Rectangle {
-            x: rect.x - 1.0,
-            y: rect.y + if is_raised { 5.0 } else { 3.0 },
-            width: rect.width + 2.0,
-            height: rect.height + 2.0,
-        };
-        frame.fill(&rrect(shadow_rect, radius + 1.0), Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha));
+        // Soft layered elevation shadow, the one of the focused window is deeper like on screen.
+        let [focused_shadow, unfocused_shadow] = self.shadows;
+        let shadow_alpha = if is_focused { focused_shadow } else { unfocused_shadow };
+        if shadow_alpha > 0.0 {
+            let shadow_rect = Rectangle {
+                x: rect.x - 1.0,
+                y: rect.y + if is_focused { 5.0 } else { 3.0 },
+                width: rect.width + 2.0,
+                height: rect.height + 2.0,
+            };
+            frame.fill(&rrect(shadow_rect, radius + 1.0), Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha));
+        }
 
         // Window background surface.
         let body_bg = if self.dark {
@@ -1460,5 +1486,22 @@ impl SandboxCanvas {
             };
             frame.stroke(&rrect(rect, radius), Stroke::default().with_color(edge).with_width(1.0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_preview_has_the_shadows_of_the_settings() {
+        let mut current = Current::default();
+        assert_eq!(preview_shadows(&current, true), [0.44, 0.26]);
+        assert_eq!(preview_shadows(&current, false), [0.16, 0.09]);
+        current.set("shadowFocused", &json!(100));
+        current.set("shadowUnfocused", &json!(0));
+        assert_eq!(preview_shadows(&current, true), [0.88, 0.0]);
+        current.set("shadowEnabled", &json!(false));
+        assert_eq!(preview_shadows(&current, true), [0.0, 0.0]);
     }
 }
