@@ -408,7 +408,7 @@ where
         }
 
         if let Some(p) = cursor_position.position_in(layout.bounds()) {
-            let terminal = self.terminal.lock().unwrap();
+            let mut terminal = self.terminal.lock().unwrap();
             let buffer_size = terminal.with_buffer(|buffer| buffer.size());
 
             let x = p.x - self.padding.left;
@@ -424,7 +424,7 @@ where
 
                     let location = terminal
                         .viewport_to_point(TermPoint::new(row as usize, TermColumn(col as usize)));
-                    if get_hyperlink(&terminal, location).is_some() {
+                    if get_hyperlink(&mut terminal, location).is_some() {
                         return mouse::Interaction::Pointer;
                     }
                 }
@@ -1456,7 +1456,7 @@ where
                                             Some(location),
                                             None,
                                         );
-                                        let link = get_hyperlink(&terminal, location);
+                                        let link = get_hyperlink(&mut terminal, location);
                                         shell.publish(on_context_menu(Some(MenuState { link })));
                                     }
                                 }
@@ -1494,7 +1494,7 @@ where
                         .viewport_to_point(TermPoint::new(row as usize, TermColumn(col as usize)));
                     if state.modifiers.control()
                         && let Some(on_open_hyperlink) = &self.on_open_hyperlink
-                        && let Some(hyperlink) = get_hyperlink(&terminal, location)
+                        && let Some(hyperlink) = get_hyperlink(&mut terminal, location)
                     {
                         shell.publish(on_open_hyperlink(hyperlink));
                         shell.capture_event();
@@ -1697,22 +1697,19 @@ where
 }
 
 fn get_hyperlink(
-    terminal: &std::sync::MutexGuard<'_, Terminal>,
+    terminal: &mut std::sync::MutexGuard<'_, Terminal>,
     location: TermPoint,
 ) -> Option<String> {
     if let Some(link) = osc8_hyperlink_at(terminal, location) {
         return Some(link.uri().to_string());
     }
-    if let Some(match_) = terminal
-        .regex_matches
+    let match_ = terminal
+        .ensure_regex_matches()
         .iter()
         .find(|bounds| bounds.contains(&location))
-    {
-        let term = terminal.term.lock();
-        Some(term.bounds_to_string(*match_.start(), *match_.end()))
-    } else {
-        None
-    }
+        .cloned()?;
+    let term = terminal.term.lock();
+    Some(term.bounds_to_string(*match_.start(), *match_.end()))
 }
 
 fn get_hyperlink_id(
@@ -1799,18 +1796,14 @@ fn update_active_regex_match(
         terminal.active_hyperlink_id = None;
         terminal.needs_update = true;
     }
-    if let Some(match_) = terminal
-        .regex_matches
+    let found_match = terminal
+        .ensure_regex_matches()
         .iter()
         .find(|bounds| bounds.contains(&location))
-    {
-        'update: {
-            if let Some(active_match) = &terminal.active_regex_match
-                && active_match == match_
-            {
-                break 'update;
-            }
-            terminal.active_regex_match = Some(match_.clone());
+        .cloned();
+    if let Some(match_) = found_match {
+        if terminal.active_regex_match.as_ref() != Some(&match_) {
+            terminal.active_regex_match = Some(match_);
             terminal.needs_update = true;
         }
     } else if terminal.active_regex_match.is_some() {

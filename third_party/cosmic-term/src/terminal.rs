@@ -31,7 +31,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Instant,
 };
@@ -550,14 +550,58 @@ struct SyncParams<'a> {
     active_hyperlink_id: Option<&'a str>,
 }
 
+type RegexViewportKey = (usize, usize, usize, usize, bool);
+
+fn collect_visible_url_matches<T>(
+    term: &Term<T>,
+    url_regex_search: &mut RegexSearch,
+    out: &mut Vec<alacritty_terminal::term::search::Match>,
+) {
+    out.clear();
+    let mut regex_matches: Vec<_> =
+        visible_regex_match_iter(term, url_regex_search).collect();
+    out.extend(regex_matches.drain(..).flat_map(|rm| -> Vec<_> {
+        HintPostProcessor::new(term, url_regex_search, rm).collect()
+    }));
+}
+
+fn refresh_regex_matches_if_needed<T>(
+    term: &Term<T>,
+    url_regex_search: &mut RegexSearch,
+    regex_matches: &mut Vec<alacritty_terminal::term::search::Match>,
+    dirty: &AtomicBool,
+    cached_viewport: &mut Option<RegexViewportKey>,
+) -> bool {
+    let grid = term.grid();
+    let viewport = (
+        grid.screen_lines(),
+        grid.columns(),
+        grid.history_size(),
+        grid.display_offset(),
+        term.mode().contains(TermMode::ALT_SCREEN),
+    );
+    if dirty.swap(false, Ordering::Relaxed) || *cached_viewport != Some(viewport) {
+        collect_visible_url_matches(term, url_regex_search, regex_matches);
+        *cached_viewport = Some(viewport);
+        true
+    } else {
+        false
+    }
+}
+
+struct SyncResult {
+    cursor_cell: Option<CursorCell>,
+    rows_replaced: usize,
+    text_changed: bool,
+}
+
 /// Synchronize the visible terminal viewport into `buffer`, rotating reused
 /// `BufferLine`s on scroll and skipping untouched lines on partial damage.
-/// Returns `(cursor_cell, rows_replaced)`.
 fn sync_term_to_buffer<T: EventListener>(
     term: &mut Term<T>,
     buffer: &mut Buffer,
     params: SyncParams<'_>,
-) -> (Option<CursorCell>, usize) {
+) -> SyncResult {
     let default_bg = convert_color(params.colors, Color::Named(NamedColor::Background));
     let default_fg = convert_color(params.colors, Color::Named(NamedColor::Foreground));
     let default_meta_idx = params.default_attrs.metadata;
@@ -644,6 +688,14 @@ fn sync_term_to_buffer<T: EventListener>(
     let mut attrs_list = AttrsList::new(params.default_attrs);
     let mut cursor_cell = None;
     let mut rows_replaced = 0usize;
+    let mut text_changed = reset_metadata
+        || params.last_viewport.as_ref().is_none_or(|prev| {
+            prev.screen_lines != screen_lines
+                || prev.columns != columns
+                || prev.history_size != history_size
+                || prev.display_offset != display_offset
+                || prev.alt_screen != alt_screen
+        });
 
     let can_partial = if let (Some(prev), Some(mut damaged_rows)) =
         (params.last_viewport.as_ref(), partial_rows)
@@ -699,13 +751,17 @@ fn sync_term_to_buffer<T: EventListener>(
                 &mut cursor_cell,
             );
             let line = &mut buffer.lines[row_i];
-            if line.text() != text.as_str()
+            let row_text_changed = line.text() != text.as_str();
+            if row_text_changed
                 || line.ending() != LineEnding::default()
                 || line.attrs_list() != &attrs_list
             {
                 line.set_text(&text, LineEnding::default(), attrs_list.clone());
                 buffer.set_redraw(true);
                 rows_replaced += 1;
+                if row_text_changed {
+                    text_changed = true;
+                }
             }
         }
     } else {
@@ -739,10 +795,12 @@ fn sync_term_to_buffer<T: EventListener>(
                 Shaping::Advanced,
             ));
             buffer.set_redraw(true);
+            text_changed = true;
         }
         if buffer.lines.len() != screen_lines {
             buffer.lines.truncate(screen_lines);
             buffer.set_redraw(true);
+            text_changed = true;
         }
 
         for row_i in 0..screen_lines {
@@ -758,19 +816,27 @@ fn sync_term_to_buffer<T: EventListener>(
                 &mut cursor_cell,
             );
             let line = &mut buffer.lines[row_i];
-            if line.text() != text.as_str()
+            let row_text_changed = line.text() != text.as_str();
+            if row_text_changed
                 || line.ending() != LineEnding::default()
                 || line.attrs_list() != &attrs_list
             {
                 line.set_text(&text, LineEnding::default(), attrs_list.clone());
                 buffer.set_redraw(true);
                 rows_replaced += 1;
+                if row_text_changed {
+                    text_changed = true;
+                }
             }
         }
     }
 
     *params.last_viewport = Some(new_state);
-    (cursor_cell, rows_replaced)
+    SyncResult {
+        cursor_cell,
+        rows_replaced,
+        text_changed,
+    }
 }
 
 pub struct Terminal {
@@ -809,6 +875,8 @@ pub struct Terminal {
     zoom_adj: i8,
     last_viewport: Option<ViewportState>,
     metadata_reset_needed: bool,
+    regex_matches_dirty: AtomicBool,
+    regex_matches_viewport: Option<RegexViewportKey>,
 }
 
 impl Terminal {
@@ -918,6 +986,8 @@ impl Terminal {
             selection_colors: None,
             last_viewport: None,
             metadata_reset_needed: false,
+            regex_matches_dirty: AtomicBool::new(true),
+            regex_matches_viewport: None,
         })
     }
 
@@ -1054,14 +1124,20 @@ impl Terminal {
             });
 
             self.needs_update = true;
+            self.regex_matches_dirty.store(true, Ordering::Relaxed);
 
             log::debug!("resize {:?}", instant.elapsed());
         }
     }
 
     pub fn scroll(&self, scroll: TerminalScroll) {
-        let mut term = self.term.lock();
-        scroll_term_if_needed(&mut term, scroll);
+        let changed = {
+            let mut term = self.term.lock();
+            scroll_term_if_needed(&mut term, scroll)
+        };
+        if changed {
+            self.regex_matches_dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn scroll_to(&self, ratio: f32) {
@@ -1074,6 +1150,7 @@ impl Terminal {
         term.scroll_display(TerminalScroll::Delta(
             new_display_offset - old_display_offset,
         ));
+        self.regex_matches_dirty.store(true, Ordering::Relaxed);
     }
 
     pub fn scrollbar(&self) -> Option<(f32, f32)> {
@@ -1322,25 +1399,32 @@ impl Terminal {
         self.update();
     }
 
+    /// Populate `self.regex_matches` for the current viewport on demand.
+    ///
+    /// Runs the full-viewport URL regex only when links are actually queried
+    /// (Ctrl+hover, Ctrl+click, or right-click) and reuses the result while
+    /// the viewport and its text remain unchanged.
+    pub fn ensure_regex_matches(&mut self) -> &[alacritty_terminal::term::search::Match] {
+        let term = self.term.lock();
+        refresh_regex_matches_if_needed(
+            &term,
+            &mut self.url_regex_search,
+            &mut self.regex_matches,
+            &self.regex_matches_dirty,
+            &mut self.regex_matches_viewport,
+        );
+        &self.regex_matches
+    }
+
     pub fn update(&mut self) -> bool {
         let instant = Instant::now();
 
         {
             let buffer = Arc::make_mut(&mut self.buffer);
-            let cursor_cell = {
+            let sync = {
                 let mut term = self.term.lock();
 
-                self.regex_matches.clear();
-                {
-                    let mut regex_matches: Vec<_> =
-                        visible_regex_match_iter(&term, &mut self.url_regex_search).collect();
-                    self.regex_matches
-                        .extend(regex_matches.drain(..).flat_map(|rm| -> Vec<_> {
-                            HintPostProcessor::new(&term, &mut self.url_regex_search, rm).collect()
-                        }));
-                }
-
-                let (cursor_cell, _rows_replaced) = sync_term_to_buffer(
+                sync_term_to_buffer(
                     &mut term,
                     buffer,
                     SyncParams {
@@ -1358,10 +1442,12 @@ impl Terminal {
                         active_regex_match: self.active_regex_match.as_ref(),
                         active_hyperlink_id: self.active_hyperlink_id.as_deref(),
                     },
-                );
-                cursor_cell
+                )
             };
-            self.cursor_cell = cursor_cell;
+            self.cursor_cell = sync.cursor_cell;
+            if sync.text_changed {
+                self.regex_matches_dirty.store(true, Ordering::Relaxed);
+            }
 
             // Shape and trim shape run cache
             {
@@ -1786,7 +1872,7 @@ mod tests {
             self.parser.advance(&mut self.term, bytes);
         }
 
-        fn sync_without_shape(&mut self) -> (Option<CursorCell>, usize) {
+        fn sync_without_shape(&mut self) -> SyncResult {
             sync_term_to_buffer(
                 &mut self.term,
                 &mut self.buffer,
@@ -1808,7 +1894,7 @@ mod tests {
             )
         }
 
-        fn sync(&mut self) -> (Option<CursorCell>, usize) {
+        fn sync(&mut self) -> SyncResult {
             let res = self.sync_without_shape();
             self.buffer.shape_until_scroll(&mut self.font_system, true);
             res
@@ -1918,7 +2004,7 @@ mod tests {
         // Scroll up 6 lines into scrollback: only the 6 newly entering top
         // lines should be replaced; the 18 shifted rows keep their shaping.
         h.term.scroll_display(Scroll::Delta(6));
-        let (_, replaced) = h.sync_without_shape();
+        let replaced = h.sync_without_shape().rows_replaced;
         assert_eq!(replaced, 6);
         for row_i in 0..6 {
             assert!(h.buffer.lines[row_i].shape_opt().is_none(), "entering row {row_i} must reshape");
@@ -1932,7 +2018,7 @@ mod tests {
 
         // Scroll down 4 lines: only the 4 bottom entering rows should reshape.
         h.term.scroll_display(Scroll::Delta(-4));
-        let (_, replaced) = h.sync_without_shape();
+        let replaced = h.sync_without_shape().rows_replaced;
         assert_eq!(replaced, 4);
         for row_i in 0..20 {
             assert!(h.buffer.lines[row_i].shape_opt().is_some(), "reused row {row_i} must stay shaped");
@@ -1948,7 +2034,7 @@ mod tests {
         h.term.scroll_display(Scroll::Bottom);
         h.sync();
         h.feed(b"new line A\r\nnew line B\r\nnew line C\r\n");
-        let (_, replaced) = h.sync_without_shape();
+        let replaced = h.sync_without_shape().rows_replaced;
         assert!(replaced <= 4, "expected at most 4 replaced rows, got {replaced}");
         for row_i in 0..20 {
             assert!(h.buffer.lines[row_i].shape_opt().is_some(), "shifted row {row_i} must stay shaped");
@@ -2041,7 +2127,7 @@ mod tests {
 
         // Scroll with emoji/CJK/combining marks.
         h.term.scroll_display(Scroll::Delta(5));
-        let (_, replaced) = h.sync_without_shape();
+        let replaced = h.sync_without_shape().rows_replaced;
         assert_eq!(replaced, 5);
         h.buffer.shape_until_scroll(&mut h.font_system, true);
         h.assert_matches_full_rebuild();
@@ -2070,7 +2156,7 @@ mod tests {
 
         // Single echoed character produces partial damage on only the cursor row.
         h.feed(b"x");
-        let (_, replaced) = h.sync_without_shape();
+        let replaced = h.sync_without_shape().rows_replaced;
         assert_eq!(replaced, 1);
         let shaped_count = h
             .buffer
@@ -2102,5 +2188,93 @@ mod tests {
         }
         assert!(h.metadata_set.len() <= METADATA_SET_MAX);
         h.assert_matches_full_rebuild();
+    }
+
+    #[test]
+    fn url_regex_runs_lazily_and_reuses_cache_until_viewport_or_text_changes() {
+        let mut h = TestHarness::new(80, 24);
+        for i in 0..40 {
+            let line = format!("row {i:02} https://example.com/item/{i} end\r\n");
+            h.feed(line.as_bytes());
+        }
+        let mut url_search = url_regex_search();
+        let mut matches = Vec::new();
+        let dirty = AtomicBool::new(true);
+        let mut viewport_key = None;
+
+        // Syncing viewport does not populate URL matches until queried.
+        let sync = h.sync();
+        assert!(sync.text_changed);
+        assert!(matches.is_empty());
+
+        // First link lookup (e.g., Ctrl+hover) scans once and populates matches.
+        assert!(refresh_regex_matches_if_needed(
+            &h.term,
+            &mut url_search,
+            &mut matches,
+            &dirty,
+            &mut viewport_key,
+        ));
+        assert!(!matches.is_empty());
+        let first_url = h
+            .term
+            .bounds_to_string(*matches[0].start(), *matches[0].end());
+        assert!(first_url.starts_with("https://example.com/item/"));
+
+        // Repeated hover queries on the same screen reuse cached matches.
+        assert!(!refresh_regex_matches_if_needed(
+            &h.term,
+            &mut url_search,
+            &mut matches,
+            &dirty,
+            &mut viewport_key,
+        ));
+
+        // Underlining the hovered URL changes attributes only, not text, so
+        // the cached matches stay valid.
+        h.active_regex_match = Some(matches[0].clone());
+        let underline_sync = h.sync();
+        assert!(!underline_sync.text_changed);
+        assert!(!refresh_regex_matches_if_needed(
+            &h.term,
+            &mut url_search,
+            &mut matches,
+            &dirty,
+            &mut viewport_key,
+        ));
+
+        // Scrolling invalidates the viewport key and rescans on next query.
+        h.term.scroll_display(Scroll::Delta(5));
+        assert!(refresh_regex_matches_if_needed(
+            &h.term,
+            &mut url_search,
+            &mut matches,
+            &dirty,
+            &mut viewport_key,
+        ));
+        let scrolled_url = h
+            .term
+            .bounds_to_string(*matches[0].start(), *matches[0].end());
+        assert_ne!(scrolled_url, first_url);
+
+        // New text output marks the cache dirty via `sync.text_changed`.
+        h.term.scroll_display(Scroll::Bottom);
+        h.sync();
+        h.feed(b"visit https://lumeos.org/docs now\r\n");
+        let output_sync = h.sync();
+        assert!(output_sync.text_changed);
+        dirty.store(true, Ordering::Relaxed);
+        assert!(refresh_regex_matches_if_needed(
+            &h.term,
+            &mut url_search,
+            &mut matches,
+            &dirty,
+            &mut viewport_key,
+        ));
+        let urls: Vec<String> = matches
+            .iter()
+            .map(|m| h.term.bounds_to_string(*m.start(), *m.end()))
+            .collect();
+        assert!(urls.iter().any(|u| u == "https://lumeos.org/docs"));
     }
 }
