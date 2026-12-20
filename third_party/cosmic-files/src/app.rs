@@ -2065,11 +2065,18 @@ impl App {
                         .into(),
                     );
                 }
+                let label = if controller.is_finishing() {
+                    "Finishing…".to_string()
+                } else if controller.phase() == crate::operation::ControllerPhase::RollingBack {
+                    "Restoring files…".to_string()
+                } else {
+                    op.pending_text(progress, controller.state())
+                };
                 section = section.add(widget::column::with_children([
                     widget::row::with_children(bar_row)
                         .align_y(Alignment::Center)
                         .into(),
-                    widget::text::body(op.pending_text_for(progress, controller)).into(),
+                    widget::text::body(label).into(),
                 ]));
             }
             children.push(section.into());

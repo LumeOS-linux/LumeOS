@@ -128,6 +128,24 @@ fn is_persistent_operation_error(err: &str) -> bool {
         || err.contains("changed after copy and was kept")
 }
 
+/// Honest status line for a running operation:
+/// - `"Finishing…"` ONLY once the operation has entered `ControllerState::Finishing`
+///   (past the point of no return — never mid-copy during periodic `Syncing`!).
+/// - `"Restoring files…"` during `ControllerPhase::RollingBack`.
+/// - Normal operation text (with percentage and source/destination names) during
+///   both `Transfer` and `Syncing` (while the 60 s slow-phase stall ceiling stays active).
+pub fn pending_op_text(op: &Operation, progress: f32, controller: &Controller) -> String {
+    if controller.is_finishing() {
+        return "Finishing…".to_string();
+    }
+    if controller.phase() == cosmic_files::operation::ControllerPhase::RollingBack {
+        return "Restoring files…".to_string();
+    }
+    op.pending_text(progress, controller.state())
+}
+
+const CANCELLING_REFUSAL_NOTICE: &str = "Window is closing — cannot start a new operation";
+
 /// Footer status shown when a deferred close is waiting on active operations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CloseNotice {
@@ -202,6 +220,10 @@ struct PendingOp {
     operation: Operation,
     controller: Controller,
     progress: f32,
+    /// Set when this operation was cancelled as part of `Cancel & Close`, so
+    /// even a 2nd/3rd operation failing after the 1st error cleared `close_notice`
+    /// keeps its error banner persistent until dismissed by the user.
+    persist_error: bool,
 }
 
 pub struct Ops {
@@ -406,7 +428,8 @@ impl Ops {
     /// Signals cancellation to every running operation and cancels any queued
     /// Replace conflict prompts so workers can unwind cleanly before exit.
     pub fn cancel_all_operations(&mut self) -> Task<Message> {
-        for op in self.pending.values() {
+        for op in self.pending.values_mut() {
+            op.persist_error = true;
             op.controller.cancel();
         }
         self.dismiss_close_while_busy();
@@ -470,22 +493,34 @@ impl Ops {
         })
     }
 
-    pub fn open_permanently_delete(&mut self, paths: Box<[PathBuf]>) {
-        if !paths.is_empty() && !self.is_cancelling_to_close() {
-            self.dialogs.push_back(Dialog::PermanentlyDelete { paths });
+    pub fn open_permanently_delete(&mut self, paths: Box<[PathBuf]>) -> Task<Message> {
+        if paths.is_empty() {
+            return Task::none();
         }
+        if self.is_cancelling_to_close() {
+            return self.refuse_while_cancelling();
+        }
+        self.dialogs.push_back(Dialog::PermanentlyDelete { paths });
+        Task::none()
     }
 
-    pub fn open_delete_trash(&mut self, items: Vec<TrashItem>) {
-        if !items.is_empty() && !self.is_cancelling_to_close() {
-            self.dialogs.push_back(Dialog::DeleteTrash { items });
+    pub fn open_delete_trash(&mut self, items: Vec<TrashItem>) -> Task<Message> {
+        if items.is_empty() {
+            return Task::none();
         }
+        if self.is_cancelling_to_close() {
+            return self.refuse_while_cancelling();
+        }
+        self.dialogs.push_back(Dialog::DeleteTrash { items });
+        Task::none()
     }
 
-    pub fn open_empty_trash(&mut self) {
-        if !self.is_cancelling_to_close() {
-            self.dialogs.push_back(Dialog::EmptyTrash);
+    pub fn open_empty_trash(&mut self) -> Task<Message> {
+        if self.is_cancelling_to_close() {
+            return self.refuse_while_cancelling();
         }
+        self.dialogs.push_back(Dialog::EmptyTrash);
+        Task::none()
     }
 
     /// Opens the modal Properties dialog, replacing any previous Properties
@@ -553,12 +588,45 @@ impl Ops {
         self.sync_reveal(None);
     }
 
+    /// Shows a one-line refusal notice when the user attempts to start a new
+    /// operation while the window is in `Cancel & Close` mode (deduplicated).
+    pub fn refuse_while_cancelling(&mut self) -> Task<Message> {
+        if self.errors.iter().any(|(_, msg)| msg == CANCELLING_REFUSAL_NOTICE) {
+            return Task::none();
+        }
+        self.show_error(CANCELLING_REFUSAL_NOTICE.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_op(
+        &mut self,
+        id: u64,
+        operation: Operation,
+        controller: Controller,
+        progress: f32,
+    ) {
+        self.pending.insert(
+            id,
+            PendingOp {
+                operation,
+                controller,
+                progress,
+                persist_error: false,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error_messages(&self) -> Vec<&str> {
+        self.errors.iter().map(|(_, s)| s.as_str()).collect()
+    }
+
     /// Dispatches `operation` to the compio thread and streams progress,
     /// conflict prompts, and completion back to the UI.
     /// Refuses starting new operations once the window is in `Cancelling` mode.
     pub fn start(&mut self, operation: Operation) -> Task<Message> {
         if self.is_cancelling_to_close() {
-            return Task::none();
+            return self.refuse_while_cancelling();
         }
         let id = self.next_op_id;
         self.next_op_id += 1;
@@ -576,6 +644,7 @@ impl Ops {
                 operation,
                 controller,
                 progress: 0.0,
+                persist_error: false,
             },
         );
         self.sync_reveal(None);
@@ -723,7 +792,7 @@ impl Ops {
     /// as a template's or a duplicate's), shown as `operation`.
     pub fn copy_as(&mut self, pairs: Vec<(PathBuf, PathBuf)>, operation: Operation) -> Task<Message> {
         if self.is_cancelling_to_close() {
-            return Task::none();
+            return self.refuse_while_cancelling();
         }
         let id = self.next_op_id;
         self.next_op_id += 1;
@@ -740,6 +809,7 @@ impl Ops {
                 operation,
                 controller,
                 progress: 0.0,
+                persist_error: false,
             },
         );
         self.sync_reveal(None);
@@ -867,9 +937,11 @@ impl Ops {
                     let errored = !op.controller.is_cancelled();
                     let task = if errored {
                         if self.close_notice != CloseNotice::None
+                            || op.persist_error
                             || is_persistent_operation_error(&err)
                         {
-                            // Error aborted a deferred close or left backup/source
+                            // Error aborted a deferred close, belonged to a
+                            // `Cancel & Close` batch, or left backup/source
                             // items behind (incomplete rollback/cleanup): never
                             // auto-dismiss so the user can read the exact paths.
                             self.show_persistent_error(err);
@@ -1063,7 +1135,7 @@ impl Ops {
                 continue;
             }
             let finishing = op.controller.is_finishing();
-            let text = op.operation.pending_text_for(op.progress, &op.controller);
+            let text = pending_op_text(&op.operation, op.progress, &op.controller);
             let mut top = widget::row::with_capacity(2)
                 .push(lume_ui::text::subheadline(text).width(Length::Fill))
                 .spacing(8)
@@ -1352,7 +1424,7 @@ impl Ops {
                     .pending
                     .values()
                     .filter(|op| is_close_blocking_op(&op.operation))
-                    .map(|op| op.operation.pending_text_for(op.progress, &op.controller))
+                    .map(|op| pending_op_text(&op.operation, op.progress, &op.controller))
                     .collect();
                 let all_finishing = self.all_close_blocking_finishing();
                 let count = summaries.len();
@@ -1871,24 +1943,20 @@ mod finder_names {
 
         let ctrl_copy = Controller::default();
         let ctrl_mkdir = Controller::default();
-        ops.pending.insert(
+        ops.insert_test_op(
             1,
-            PendingOp {
-                operation: Operation::Copy {
-                    paths: vec![PathBuf::from("/tmp/src")],
-                    to: PathBuf::from("/tmp/dst"),
-                },
-                controller: ctrl_copy.clone(),
-                progress: 0.4,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
             },
+            ctrl_copy.clone(),
+            0.4,
         );
-        ops.pending.insert(
+        ops.insert_test_op(
             2,
-            PendingOp {
-                operation: Operation::NewFolder { path: PathBuf::from("/tmp/new") },
-                controller: ctrl_mkdir.clone(),
-                progress: 0.0,
-            },
+            Operation::NewFolder { path: PathBuf::from("/tmp/new") },
+            ctrl_mkdir.clone(),
+            0.0,
         );
         assert_eq!(ops.close_blocking_count(), 1);
         assert!(ops.has_close_blocking_operations());
@@ -1912,19 +1980,19 @@ mod finder_names {
 
     #[test]
     fn close_notice_rows_and_progress_signature_track_cancelling_wait_and_stall() {
+        use cosmic_files::operation::ControllerPhase;
+
         let mut ops = Ops::new();
         let ctrl = Controller::default();
-        ops.pending.insert(
+        ops.insert_test_op(
             7,
-            PendingOp {
-                operation: Operation::Move {
-                    paths: vec![PathBuf::from("/tmp/src")],
-                    to: PathBuf::from("/tmp/dst"),
-                    cross_device_copy: false,
-                },
-                controller: ctrl.clone(),
-                progress: 0.0,
+            Operation::Move {
+                paths: vec![PathBuf::from("/tmp/src/photo.jpg")],
+                to: PathBuf::from("/tmp/usb"),
+                cross_device_copy: false,
             },
+            ctrl.clone(),
+            0.40,
         );
 
         assert_eq!(ops.visible_rows(), (1, 0));
@@ -1942,25 +2010,42 @@ mod finder_names {
         let sig2 = ops.close_blocking_progress_signature();
         assert_ne!(sig1, sig2);
 
-        // Slow phases (Syncing / RollingBack) enable the 60 s stall threshold
-        // and display "Finishing…".
+        // Defect 2: `Syncing` enables the 60 s slow-phase threshold while
+        // keeping the normal text with percentage & folder names (never "Finishing…"
+        // mid-copy at 40%); `RollingBack` displays "Restoring files…"; only
+        // `ControllerState::Finishing` displays "Finishing…".
         assert!(!ops.has_slow_phase_operation());
-        ctrl.set_phase(cosmic_files::operation::ControllerPhase::Syncing);
+        ctrl.set_phase(ControllerPhase::Syncing);
         assert!(ops.has_slow_phase_operation());
-        assert_eq!(
-            ops.pending.get(&7).unwrap().operation.pending_text_for(0.99, &ctrl),
-            "Finishing…"
-        );
+        let op_ref = &ops.pending.get(&7).unwrap().operation;
+        let sync_text = pending_op_text(op_ref, 0.40, &ctrl);
+        let sync_plain = sync_text.replace(['\u{2068}', '\u{2069}'], "");
+        assert_ne!(sync_text, "Finishing…", "Syncing at 40% must NOT say Finishing…");
+        assert_eq!(sync_text, op_ref.pending_text(0.40, ctrl.state()));
+        assert!(sync_plain.contains("40%"), "Syncing must keep percentage, got: {sync_plain}");
+        assert!(sync_plain.contains("src") && sync_plain.contains("usb"), "Syncing must keep names, got: {sync_plain}");
+
+        ctrl.set_phase(ControllerPhase::RollingBack);
+        assert!(ops.has_slow_phase_operation());
+        assert_eq!(pending_op_text(op_ref, 0.40, &ctrl), "Restoring files…");
 
         ops.set_close_notice(CloseNotice::Cancelling { stalled: false });
         assert_eq!(ops.visible_rows(), (1, 1));
 
-        // Defect 4: while cancelling to close, starting new operations is refused.
+        // Defect 3: while cancelling to close, starting new operations is refused
+        // with a deduplicated one-line notice (never silent).
         let _ = ops.start(Operation::Copy {
             paths: vec![PathBuf::from("/tmp/new_src")],
             to: PathBuf::from("/tmp/new_dst"),
         });
+        let _ = ops.start(Operation::Copy {
+            paths: vec![PathBuf::from("/tmp/new_src2")],
+            to: PathBuf::from("/tmp/new_dst2"),
+        });
         assert_eq!(ops.pending.len(), 1, "new op must be refused during CancellingToClose");
+        assert_eq!(ops.errors.len(), 1, "refusal notice should appear once (deduplicated)");
+        assert_eq!(ops.errors[0].1, CANCELLING_REFUSAL_NOTICE);
+        ops.errors.clear();
 
         ops.set_close_notice(CloseNotice::Cancelling { stalled: true });
         assert_eq!(ops.visible_rows(), (1, 2));
@@ -1971,8 +2056,8 @@ mod finder_names {
         ops.set_close_notice(CloseNotice::WaitForFinish { stalled: true });
         assert_eq!(ops.visible_rows(), (1, 2));
 
-        // Defect 2: a real error aborting a deferred close produces a persistent
-        // error banner (Task::none — no 6 s auto-dismiss timer).
+        // Defect 2 (round 2): a real error aborting a deferred close produces a
+        // persistent error banner (Task::none — no 6 s auto-dismiss timer).
         let (err_task, done) = ops.update(Event::Error(7, "rollback incomplete".into()));
         assert!(done.unwrap().errored);
         assert_eq!(ops.errors.len(), 1);
@@ -1995,8 +2080,8 @@ mod finder_names {
             paths: vec![PathBuf::from("/tmp/src/b")],
             to: PathBuf::from("/tmp/dst"),
         };
-        ops.pending.insert(1, PendingOp { operation: op1.clone(), controller: ctrl1.clone(), progress: 0.55 });
-        ops.pending.insert(2, PendingOp { operation: op2, controller: ctrl2.clone(), progress: 0.20 });
+        ops.insert_test_op(1, op1.clone(), ctrl1.clone(), 0.55);
+        ops.insert_test_op(2, op2, ctrl2.clone(), 0.20);
 
         assert!(!ops.all_close_blocking_finishing());
 
@@ -2006,7 +2091,7 @@ mod finder_names {
         assert!(ctrl1.is_finishing());
         assert!(!ctrl1.is_cancelled());
         assert!(!ctrl1.is_paused());
-        assert_eq!(op1.pending_text(0.55, ctrl1.state()), "Finishing…");
+        assert_eq!(pending_op_text(&op1, 0.55, &ctrl1), "Finishing…");
         assert!(!ops.all_close_blocking_finishing());
 
         ctrl2.set_finishing();
@@ -2014,7 +2099,7 @@ mod finder_names {
     }
 
     #[test]
-    fn incomplete_rollback_error_stays_persistent_even_without_closing() {
+    fn incomplete_rollback_and_second_cancel_close_errors_stay_persistent() {
         let mut ops = Ops::new();
         let ctrl1 = Controller::default();
         let ctrl2 = Controller::default();
@@ -2023,8 +2108,8 @@ mod finder_names {
             to: PathBuf::from("/tmp/dst"),
             cross_device_copy: false,
         };
-        ops.pending.insert(1, PendingOp { operation: op.clone(), controller: ctrl1, progress: 0.4 });
-        ops.pending.insert(2, PendingOp { operation: op, controller: ctrl2, progress: 0.6 });
+        ops.insert_test_op(1, op.clone(), ctrl1, 0.4);
+        ops.insert_test_op(2, op.clone(), ctrl2, 0.6);
 
         // CloseNotice is None (user just clicked Cancel in the progress panel):
         // incomplete rollback error listing backup path must NOT auto-expire.
@@ -2039,5 +2124,32 @@ mod finder_names {
         let (task_normal, done_normal) = ops.update(Event::Error(2, "Permission denied".into()));
         assert!(done_normal.unwrap().errored);
         assert_eq!(task_normal.units(), 1, "ordinary error should still schedule auto-dismiss");
+
+        // Defect 4: TWO operations failing after `Cancel & Close`: the first error
+        // clears `close_notice` to None, yet the SECOND error from the same
+        // `Cancel & Close` batch must ALSO stay persistent (never auto-dismiss in 6 s).
+        let ctrl3 = Controller::default();
+        let ctrl4 = Controller::default();
+        ops.insert_test_op(3, op.clone(), ctrl3.clone(), 0.3);
+        ops.insert_test_op(4, op, ctrl4.clone(), 0.5);
+        ops.set_close_notice(CloseNotice::Cancelling { stalled: false });
+        let _ = ops.cancel_all_operations();
+        // Both ops fail with real errors (OperationError::from_err sets Failed).
+        ctrl3.set_state(cosmic_files::operation::ControllerState::Failed);
+        ctrl4.set_state(cosmic_files::operation::ControllerState::Failed);
+
+        let (t1, d1) = ops.update(Event::Error(3, "Permission denied".into()));
+        assert!(d1.unwrap().errored);
+        assert_eq!(t1.units(), 0, "first error in Cancel & Close must be persistent");
+        // App resets close_notice to None after the first error aborts closing.
+        ops.set_close_notice(CloseNotice::None);
+
+        let (t2, d2) = ops.update(Event::Error(4, "No space left on device".into()));
+        assert!(d2.unwrap().errored);
+        assert_eq!(
+            t2.units(),
+            0,
+            "Defect 4: second error from the same Cancel & Close batch must ALSO be persistent"
+        );
     }
 }

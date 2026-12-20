@@ -426,11 +426,20 @@ fn spawn_new_window(targets: &[target::Target], layout: Option<Layout>) -> Resul
     spawn_new_window_with_token(targets, layout, None)
 }
 
+#[cfg(test)]
+static TEST_SPAWNED_WINDOWS: std::sync::Mutex<Option<Vec<(Vec<target::Target>, Option<String>)>>> =
+    std::sync::Mutex::new(None);
+
 fn spawn_new_window_with_token(
     targets: &[target::Target],
     layout: Option<Layout>,
     activation_token: Option<&str>,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(log) = TEST_SPAWNED_WINDOWS.lock().unwrap().as_mut() {
+        log.push((targets.to_vec(), activation_token.map(str::to_string)));
+        return Ok(());
+    }
     let current = std::env::current_exe().ok();
     let path_env = std::env::var_os("PATH");
     let home = dirs::home_dir();
@@ -2049,7 +2058,7 @@ impl App {
             Message::Delete => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
-                    self.ops.open_delete_trash(items);
+                    return self.ops.open_delete_trash(items);
                 } else {
                     let paths = self.tab().selected_paths();
                     let mut trash = Vec::new();
@@ -2063,22 +2072,24 @@ impl App {
                             permanent.push(path);
                         }
                     }
+                    let mut tasks = Vec::new();
                     if !permanent.is_empty() {
-                        self.ops.open_permanently_delete(permanent.into_boxed_slice());
+                        tasks.push(self.ops.open_permanently_delete(permanent.into_boxed_slice()));
                     }
                     if !trash.is_empty() {
-                        return self.ops.start(Operation::Delete { paths: trash });
+                        tasks.push(self.ops.start(Operation::Delete { paths: trash }));
                     }
+                    return Task::batch(tasks);
                 }
             }
             Message::PermanentlyDelete => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
-                    self.ops.open_delete_trash(items);
+                    return self.ops.open_delete_trash(items);
                 } else {
                     let paths = self.tab().selected_paths();
                     if !paths.is_empty() {
-                        self.ops.open_permanently_delete(paths.into_boxed_slice());
+                        return self.ops.open_permanently_delete(paths.into_boxed_slice());
                     }
                 }
             }
@@ -2093,12 +2104,12 @@ impl App {
             Message::DeleteTrash => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
-                    self.ops.open_delete_trash(items);
+                    return self.ops.open_delete_trash(items);
                 }
             }
             Message::EmptyTrashPrompt => {
                 if self.tab().location.is_trash() && !self.tab().items.is_empty() {
-                    self.ops.open_empty_trash();
+                    return self.ops.open_empty_trash();
                 }
             }
             Message::NewFolderOpen => {
@@ -2106,6 +2117,9 @@ impl App {
                     && !self.tab().location.is_trash()
                     && let Some(parent) = self.tab().location.path_opt().cloned()
                 {
+                    if self.ops.is_cancelling_to_close() {
+                        return self.ops.refuse_while_cancelling();
+                    }
                     let dest = unique_new_folder_path(&parent);
                     self.pending_rename = Some((self.tab().id, dest.clone()));
                     return self.ops.start(Operation::NewFolder { path: dest });
@@ -2117,10 +2131,14 @@ impl App {
                     && !self.tab().showing_search()
                     && !self.tab().location.is_trash()
                     && let Some(dir) = self.tab().location.path_opt().cloned()
-                    && let Some((dest, task)) = self.ops.start_template_copy(template, dir)
                 {
-                    self.pending_rename = Some((self.tab().id, dest));
-                    return task;
+                    if self.ops.is_cancelling_to_close() {
+                        return self.ops.refuse_while_cancelling();
+                    }
+                    if let Some((dest, task)) = self.ops.start_template_copy(template, dir) {
+                        self.pending_rename = Some((self.tab().id, dest));
+                        return task;
+                    }
                 }
             }
             Message::ToggleBookmark => {
@@ -2196,6 +2214,10 @@ impl App {
                 }
                 if to.symlink_metadata().is_ok() {
                     return self.ops.show_error("An item with that name already exists".into());
+                }
+                if self.ops.is_cancelling_to_close() {
+                    // Keep the inline rename input open so the typed name is not lost.
+                    return self.ops.refuse_while_cancelling();
                 }
                 self.tab_mut().rename = None;
                 return self.ops.start(Operation::Rename { from: rename.from, to });
@@ -5161,5 +5183,173 @@ mod args_tests {
             tracker.on_timer(g6, t0 + Duration::from_secs(145), vec![], false, threshold),
             StallCheck::Ignore
         );
+    }
+
+    fn make_test_app() -> App {
+        let flags = Flags {
+            layout: Layout::default(),
+            layout_from_settings: false,
+            paths: vec![target::Target::Path(PathBuf::from("/tmp"))],
+            settings: gsettings::Settings::default(),
+            chooser: None,
+        };
+        let (app, _init_task) = <App as cosmic::Application>::init(Core::default(), flags);
+        app
+    }
+
+    #[test]
+    fn app_dbus_message_enforces_close_policy_on_wait_and_cancelling() {
+        use cosmic::Application;
+        use cosmic_files::operation::Controller;
+
+        let mut app = make_test_app();
+        let ctrl = Controller::default();
+        app.ops.insert_test_op(
+            1,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
+            },
+            ctrl,
+            0.3,
+        );
+
+        // 1. WaitForFinish + Message::Dbus(Open) MUST cancel deferred close and open here.
+        let _ = app.begin_deferred_close(CloseMode::WaitForFinish);
+        assert_eq!(app.close_mode, CloseMode::WaitForFinish);
+        let tabs_before = app.tabs.len();
+        let _ = app.update(Message::Dbus(dbus::Event::Open {
+            targets: vec![target::Target::Path(PathBuf::from("/usr"))],
+            activation_token: String::new(),
+        }));
+        assert_eq!(
+            app.close_mode,
+            CloseMode::None,
+            "Defect 6: Message::Dbus in WaitForFinish must cancel deferred close"
+        );
+        assert_eq!(app.tabs.len(), tabs_before + 1, "Message::Dbus must open requested folder here");
+
+        // 2. CancellingToClose + Message::Dbus(Open) MUST spawn a new window with the token
+        //    and NOT open a tab in the closing window.
+        *TEST_SPAWNED_WINDOWS.lock().unwrap() = Some(Vec::new());
+        let _ = app.begin_deferred_close(CloseMode::CancellingToClose);
+        let tabs_cancelling = app.tabs.len();
+        let _ = app.update(Message::Dbus(dbus::Event::Open {
+            targets: vec![target::Target::Path(PathBuf::from("/var"))],
+            activation_token: "tok-cancel-1".into(),
+        }));
+        let spawned = TEST_SPAWNED_WINDOWS.lock().unwrap().take().unwrap();
+        assert_eq!(app.close_mode, CloseMode::CancellingToClose);
+        assert_eq!(
+            app.tabs.len(),
+            tabs_cancelling,
+            "Defect 6: Message::Dbus in CancellingToClose must not open tab in closing window"
+        );
+        assert_eq!(
+            spawned,
+            vec![(
+                vec![target::Target::Path(PathBuf::from("/var"))],
+                Some("tok-cancel-1".to_string()),
+            )],
+            "Defect 6: Message::Dbus in CancellingToClose must spawn --new-window with token"
+        );
+    }
+
+    #[test]
+    fn app_close_stall_threshold_and_activity_event_wiring() {
+        use cosmic::Application;
+        use cosmic_files::operation::{Controller, ControllerPhase};
+
+        let mut app = make_test_app();
+        let ctrl = Controller::default();
+        app.ops.insert_test_op(
+            9,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
+            },
+            ctrl.clone(),
+            0.4,
+        );
+
+        assert_eq!(app.close_stall_threshold(), Duration::from_secs(6));
+        ctrl.set_phase(ControllerPhase::Syncing);
+        assert_eq!(
+            app.close_stall_threshold(),
+            Duration::from_secs(60),
+            "Defect 6: close_stall_threshold must return 60 s in Syncing"
+        );
+        ctrl.set_phase(ControllerPhase::RollingBack);
+        assert_eq!(
+            app.close_stall_threshold(),
+            Duration::from_secs(60),
+            "Defect 6: close_stall_threshold must return 60 s in RollingBack"
+        );
+        ctrl.set_finishing();
+        assert_eq!(
+            app.close_stall_threshold(),
+            Duration::from_secs(60),
+            "Defect 6: close_stall_threshold must return 60 s in Finishing"
+        );
+
+        // Event::Activity through App::update clears stall and re-arms timer.
+        let _ = app.begin_deferred_close(CloseMode::WaitForFinish);
+        app.close_stall.stalled = true;
+        app.close_stall.timer_armed = false;
+        ctrl.bump_activity();
+        let task = app.update(Message::Op(ops::Event::Activity(9)));
+        assert!(
+            !app.close_stall.stalled,
+            "Defect 6: Message::Op(Event::Activity) must clear stalled state"
+        );
+        assert!(
+            task.units() > 0,
+            "Defect 6: Message::Op(Event::Activity) must re-arm stall check timer"
+        );
+    }
+
+    #[test]
+    fn app_rename_submit_preserves_input_and_warns_during_cancelling_to_close() {
+        use cosmic::Application;
+        use cosmic_files::operation::Controller;
+
+        let mut app = make_test_app();
+        app.ops.insert_test_op(
+            3,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
+            },
+            Controller::default(),
+            0.5,
+        );
+        let _ = app.begin_deferred_close(CloseMode::CancellingToClose);
+        let dir = std::env::temp_dir().join(format!("lume-rename-cancel-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let orig = dir.join("old.txt");
+        let _ = std::fs::write(&orig, b"hi");
+        app.tab_mut().rename = Some(tab::Rename {
+            from: orig.clone(),
+            text: "my-new-name.txt".into(),
+            id: widget::Id::unique(),
+            opened: Instant::now(),
+        });
+
+        let _ = app.update(Message::RenameSubmit);
+
+        assert_eq!(
+            app.tab().rename.as_ref().map(|r| r.text.as_str()),
+            Some("my-new-name.txt"),
+            "Defect 3: RenameSubmit during Cancel & Close must keep the field open with typed text"
+        );
+        assert!(
+            app.ops
+                .error_messages()
+                .iter()
+                .any(|m| m.contains("cannot start a new operation")),
+            "Defect 3: RenameSubmit refusal must show a one-line notice, got {:?}",
+            app.ops.error_messages()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
