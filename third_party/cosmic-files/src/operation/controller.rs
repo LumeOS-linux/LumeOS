@@ -11,6 +11,7 @@ pub enum ControllerState {
     Failed,
     Paused,
     Running,
+    Finishing,
 }
 
 #[derive(Debug)]
@@ -46,7 +47,7 @@ impl Controller {
                 ControllerState::Cancelled => return Err(ControllerState::Cancelled),
                 ControllerState::Failed => return Err(ControllerState::Failed),
                 ControllerState::Paused => (),
-                ControllerState::Running => return Ok(()),
+                ControllerState::Running | ControllerState::Finishing => return Ok(()),
             }
 
             self.inner.notify.notified().await;
@@ -75,12 +76,25 @@ impl Controller {
         self.inner.notify.notify_waiters();
     }
 
+    pub fn is_finishing(&self) -> bool {
+        matches!(self.state(), ControllerState::Finishing)
+    }
+
+    /// Enters the non-cancellable finishing phase (e.g. post-commit source
+    /// cleanup after destination files are safely synced). Subsequent cancel
+    /// and pause requests become no-ops.
+    pub fn set_finishing(&self) {
+        self.set_state(ControllerState::Finishing);
+    }
+
     pub fn is_cancelled(&self) -> bool {
         matches!(self.state(), ControllerState::Cancelled)
     }
 
     pub fn cancel(&self) {
-        self.set_state(ControllerState::Cancelled);
+        if !self.is_finishing() {
+            self.set_state(ControllerState::Cancelled);
+        }
     }
 
     pub fn is_failed(&self) -> bool {
@@ -92,7 +106,9 @@ impl Controller {
     }
 
     pub fn pause(&self) {
-        self.set_state(ControllerState::Paused);
+        if !self.is_finishing() {
+            self.set_state(ControllerState::Paused);
+        }
     }
 
     /// Returns when the state is paused.
@@ -125,7 +141,7 @@ impl Controller {
     }
 
     pub fn unpause(&self) {
-        if !self.is_cancelled() | !self.is_failed() {
+        if self.is_paused() {
             self.set_state(ControllerState::Running);
         }
     }

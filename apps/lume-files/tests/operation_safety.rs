@@ -2308,3 +2308,620 @@ fn fs_safe_exists(p: &Path) -> bool {
 fn running_as_root() -> bool {
     fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }
+
+fn run_compio<F: std::future::Future>(fut: F) -> F::Output {
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let _guard = tokio_rt.enter();
+    let compio_rt = compio::runtime::RuntimeBuilder::new()
+        .build()
+        .expect("compio runtime");
+    compio_rt.block_on(fut)
+}
+
+#[cfg(unix)]
+fn replace_file_with_new_inode_same_metadata(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).unwrap();
+    let old_ino = meta.ino();
+    let bytes = fs::read(path).unwrap();
+    let mtime = meta.modified().unwrap();
+    let tmp = path.parent().unwrap().join(format!(
+        ".evict-sim-{}-{}",
+        std::process::id(),
+        old_ino
+    ));
+    let mut f = fs::File::create(&tmp).unwrap();
+    std::io::Write::write_all(&mut f, &bytes).unwrap();
+    let times = fs::FileTimes::new().set_modified(mtime);
+    f.set_times(times).unwrap();
+    drop(f);
+    fs::rename(&tmp, path).unwrap();
+    let new_ino = fs::symlink_metadata(path).unwrap().ino();
+    assert_ne!(old_ino, new_ino, "expected inode to change for eviction simulation");
+}
+
+#[test]
+fn round3_defect1_flush_error_at_64th_file_rolls_back_all_64_items() {
+    let root_dir = TempDir::new("r3-d1-flush64");
+    let root = root_dir.path();
+    let src_pack = root.join("src/pack");
+    let dst_pack = root.join("dst/pack");
+    fs::create_dir_all(&src_pack).unwrap();
+    fs::create_dir_all(&dst_pack).unwrap();
+
+    for i in 0..80 {
+        let name = format!("f{i:03}.txt");
+        fs::write(src_pack.join(&name), format!("new-{i:03}\n")).unwrap();
+        fs::write(dst_pack.join(&name), format!("old-{i:03}\n")).unwrap();
+    }
+
+    let ctrl = Controller::default();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl)
+            .fail_flush_on_batch(0)
+            .on_replace(|_, _| Box::pin(async { ReplaceResult::Replace(true) }));
+        ctx.recursive_copy_or_move(vec![(src_pack.clone(), dst_pack.clone())], CopyMethod::Copy)
+            .await
+    });
+    assert!(res.is_err(), "expected injected flush failure on 64th file");
+
+    // ALL 80 files in dst/pack — including the 64th file that triggered SYNC_BATCH flush —
+    // must be rolled back to their original old content, with zero .cosmic-bak-* left.
+    for i in 0..80 {
+        let name = format!("f{i:03}.txt");
+        let got = fs::read_to_string(dst_pack.join(&name)).unwrap();
+        assert_eq!(got, format!("old-{i:03}\n"), "file {name} was not rolled back after 64-file flush error");
+    }
+    let leftovers: Vec<_> = fs::read_dir(&dst_pack)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let s = e.file_name().to_string_lossy().into_owned();
+            s.contains(".cosmic-bak-") || s.contains(".cosmic-tmp-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "stray temp/backup files left after flush rollback: {leftovers:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn round3_defect2_vfat_unstable_inodes_clean_backups_but_strict_on_new_dest() {
+    use cosmic_files::operation::fs_safe;
+    use cosmic_files::operation::recursive::OpFlow;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // 1. Magic detection & own-backup filename matching.
+    assert!(fs_safe::is_unstable_inode_magic(fs_safe::MSDOS_SUPER_MAGIC));
+    assert!(fs_safe::is_unstable_inode_magic(fs_safe::EXFAT_SUPER_MAGIC));
+    assert!(!fs_safe::is_unstable_inode_magic(0xef53)); // ext4
+    assert!(!fs_safe::is_unstable_inode_magic(0x9123_683e)); // btrfs
+    assert!(!fs_safe::is_unstable_inode_magic(0x0102_1994)); // tmpfs
+
+    let pid = std::process::id();
+    assert!(fs_safe::is_own_backup_name(OsStr::new(&format!("photo.jpg.cosmic-bak-{pid}-12"))));
+    let mut non_utf8_bak = b"relat\xff.cosmic-bak-".to_vec();
+    non_utf8_bak.extend_from_slice(format!("{pid}-9").as_bytes());
+    assert!(fs_safe::is_own_backup_name(OsStr::from_bytes(&non_utf8_bak)));
+    assert!(!fs_safe::is_own_backup_name(OsStr::new("photo.jpg")));
+    assert!(!fs_safe::is_own_backup_name(OsStr::new(&format!(
+        "photo.jpg.cosmic-bak-{}-12",
+        pid.wrapping_add(1)
+    ))));
+
+    // 2. Success on vfat/exfat with evicted backup inodes: delete_replace_backups
+    //    must cleanly remove every `.cosmic-bak-<pid>-<seq>` matching type/size/mtime.
+    let root_dir = TempDir::new("r3-d2-vfat");
+    let root = root_dir.path();
+    let src_ok = root.join("ok/src");
+    let dst_ok = root.join("ok/dst");
+    fs::create_dir_all(&src_ok).unwrap();
+    fs::create_dir_all(&dst_ok).unwrap();
+    let pairs_ok: Vec<_> = (0..4)
+        .map(|i| {
+            let name = format!("f{i}.txt");
+            fs::write(src_ok.join(&name), format!("new-{i}\n")).unwrap();
+            fs::write(dst_ok.join(&name), format!("old-{i}\n")).unwrap();
+            (src_ok.join(&name), dst_ok.join(&name))
+        })
+        .collect();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_cb = seen.clone();
+    let dst_ok_cb = dst_ok.clone();
+    let res_ok = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default())
+            .assume_unstable_inodes_for_test(true)
+            .on_replace(move |_, _| {
+                let n = seen_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 3 {
+                    // Evict inodes of all 3 backups created so far while keeping type/size/mtime.
+                    for ent in fs::read_dir(&dst_ok_cb).unwrap().flatten() {
+                        if ent.file_name().to_string_lossy().contains(".cosmic-bak-") {
+                            replace_file_with_new_inode_same_metadata(&ent.path());
+                        }
+                    }
+                }
+                Box::pin(async { ReplaceResult::Replace(false) })
+            });
+        ctx.recursive_copy_or_move(pairs_ok, CopyMethod::Copy).await
+    });
+    assert!(res_ok.is_ok(), "copy should succeed");
+    let bak_left: Vec<_> = fs::read_dir(&dst_ok)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".cosmic-bak-"))
+        .collect();
+    assert!(bak_left.is_empty(), "vfat/exfat backup fallback should clean all own backups: {bak_left:?}");
+
+    // 3. Cancel on vfat/exfat with evicted backup inodes (dest inodes unchanged):
+    //    rollback must restore every old file from its `.cosmic-bak-<pid>-<seq>`.
+    let src_can = root.join("can/src");
+    let dst_can = root.join("can/dst");
+    fs::create_dir_all(&src_can).unwrap();
+    fs::create_dir_all(&dst_can).unwrap();
+    let pairs_can: Vec<_> = (0..4)
+        .map(|i| {
+            let name = format!("f{i}.txt");
+            fs::write(src_can.join(&name), format!("new-{i}\n")).unwrap();
+            fs::write(dst_can.join(&name), format!("old-{i}\n")).unwrap();
+            (src_can.join(&name), dst_can.join(&name))
+        })
+        .collect();
+    let seen2 = Arc::new(AtomicUsize::new(0));
+    let seen2_cb = seen2.clone();
+    let dst_can_cb = dst_can.clone();
+    let res_can = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default())
+            .assume_unstable_inodes_for_test(true)
+            .on_replace(move |_, _| {
+                let n = seen2_cb.fetch_add(1, Ordering::SeqCst);
+                let ans = if n == 3 {
+                    for ent in fs::read_dir(&dst_can_cb).unwrap().flatten() {
+                        if ent.file_name().to_string_lossy().contains(".cosmic-bak-") {
+                            replace_file_with_new_inode_same_metadata(&ent.path());
+                        }
+                    }
+                    ReplaceResult::Cancel
+                } else {
+                    ReplaceResult::Replace(false)
+                };
+                Box::pin(async move { ans })
+            });
+        ctx.recursive_copy_or_move(pairs_can, CopyMethod::Copy).await
+    });
+    assert!(matches!(res_can, Ok(OpFlow::Cancelled)), "expected clean cancelled rollback");
+    for i in 0..4 {
+        assert_eq!(fs::read_to_string(dst_can.join(format!("f{i}.txt"))).unwrap(), format!("old-{i}\n"));
+    }
+    let bak_left2: Vec<_> = fs::read_dir(&dst_can)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".cosmic-bak-"))
+        .collect();
+    assert!(bak_left2.is_empty(), "vfat/exfat rollback should restore all backups cleanly: {bak_left2:?}");
+
+    // 4. Strictness on NEW destination file `to`: even on vfat/exfat with identical
+    //    size and mtime, if `to`'s inode changed, rollback MUST NOT delete `to` and
+    //    MUST return Err naming both `to` and its `.cosmic-bak-*`.
+    let src_strict = root.join("strict/src");
+    let dst_strict = root.join("strict/dst");
+    fs::create_dir_all(&src_strict).unwrap();
+    fs::create_dir_all(&dst_strict).unwrap();
+    let pairs_strict: Vec<_> = (0..2)
+        .map(|i| {
+            let name = format!("f{i}.txt");
+            fs::write(src_strict.join(&name), format!("new-{i}\n")).unwrap();
+            fs::write(dst_strict.join(&name), format!("old-{i}\n")).unwrap();
+            (src_strict.join(&name), dst_strict.join(&name))
+        })
+        .collect();
+    let seen3 = Arc::new(AtomicUsize::new(0));
+    let seen3_cb = seen3.clone();
+    let dst_strict_cb = dst_strict.clone();
+    let res_strict = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default())
+            .assume_unstable_inodes_for_test(true)
+            .on_replace(move |_, _| {
+                let n = seen3_cb.fetch_add(1, Ordering::SeqCst);
+                let ans = if n == 1 {
+                    // Swap destination f0.txt with a new inode of identical size & mtime,
+                    // simulating either FAT eviction or a concurrent writer.
+                    let target = dst_strict_cb.join("f0.txt");
+                    let mtime = fs::symlink_metadata(&target).unwrap().modified().unwrap();
+                    let tmp = dst_strict_cb.join(".other-writer");
+                    let mut f = fs::File::create(&tmp).unwrap();
+                    std::io::Write::write_all(&mut f, b"ALT-0\n").unwrap(); // exact same 6 bytes!
+                    f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+                    drop(f);
+                    fs::rename(&tmp, &target).unwrap();
+                    ReplaceResult::Cancel
+                } else {
+                    ReplaceResult::Replace(false)
+                };
+                Box::pin(async move { ans })
+            });
+        ctx.recursive_copy_or_move(pairs_strict, CopyMethod::Copy).await
+    });
+    let Err(err) = res_strict else {
+        panic!("expected Err when destination file inode mismatched on rollback");
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("f0.txt") && msg.contains(".cosmic-bak-"), "error must name destination and backup: {msg}");
+    // Strict rule: new/ambiguous file at `to` MUST NOT be deleted!
+    assert_eq!(fs::read_to_string(dst_strict.join("f0.txt")).unwrap(), "ALT-0\n");
+    let bak_count = fs::read_dir(&dst_strict)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".cosmic-bak-"))
+        .count();
+    assert_eq!(bak_count, 1, "original backup must remain intact on disk");
+}
+
+#[cfg(unix)]
+#[test]
+fn round3_defect3_rollback_failures_return_error_with_paths_never_ok() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root_dir = TempDir::new("r3-d3-rollback-err");
+    let root = root_dir.path();
+
+    // Case 3a: Another program overwrites the first replaced file before Cancel ->
+    // alien file stays, old stays in `.cosmic-bak-*`, and operation returns Err naming both!
+    let src_a = root.join("a/src/pack");
+    let dst_a = root.join("a/dst/pack");
+    fs::create_dir_all(&src_a).unwrap();
+    fs::create_dir_all(&dst_a).unwrap();
+    for i in 0..3 {
+        fs::write(src_a.join(format!("f{i}.txt")), format!("new-{i}\n")).unwrap();
+        fs::write(dst_a.join(format!("f{i}.txt")), format!("old-{i}\n")).unwrap();
+    }
+    let idx_a = Arc::new(AtomicUsize::new(0));
+    let idx_a_cb = idx_a.clone();
+    let first_to_a = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+    let first_to_a_cb = first_to_a.clone();
+    let dst_a_cb = dst_a.clone();
+    let (res_a, _) = run_operation(
+        Operation::Move {
+            paths: vec![src_a.clone()],
+            to: root.join("a/dst"),
+            cross_device_copy: false,
+        },
+        move |_, to, _| {
+            let n = idx_a_cb.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                *first_to_a_cb.lock().unwrap() = Some(to);
+                ReplaceResult::Replace(false)
+            } else {
+                let victim = first_to_a_cb.lock().unwrap().clone().unwrap();
+                let tmp = dst_a_cb.join(".alien");
+                fs::write(&tmp, "ALIEN-SAVED\n").unwrap();
+                fs::rename(&tmp, &victim).unwrap();
+                ReplaceResult::Cancel
+            }
+        },
+    );
+    let victim_a = first_to_a.lock().unwrap().clone().unwrap();
+    let victim_a_name = victim_a.file_name().unwrap().to_string_lossy().into_owned();
+    let Err(err_a) = res_a else {
+        panic!("Case 3a: expected Err on incomplete rollback, never Ok/Moved");
+    };
+    let msg_a = err_a.to_string();
+    assert!(
+        msg_a.contains(&victim_a_name) && msg_a.contains(".cosmic-bak-"),
+        "Case 3a err missing paths ({victim_a_name}): {msg_a}"
+    );
+    assert_eq!(fs::read_to_string(&victim_a).unwrap(), "ALIEN-SAVED\n");
+
+    // Case 3b: Source vanishes before Cancel -> destination holds the only copy of
+    // new, old stays in `.cosmic-bak-*`, and operation returns Err naming both!
+    let src_b = root.join("b/src/pack");
+    let dst_b = root.join("b/dst/pack");
+    fs::create_dir_all(&src_b).unwrap();
+    fs::create_dir_all(&dst_b).unwrap();
+    for i in 0..3 {
+        fs::write(src_b.join(format!("f{i}.txt")), format!("new-{i}\n")).unwrap();
+        fs::write(dst_b.join(format!("f{i}.txt")), format!("old-{i}\n")).unwrap();
+    }
+    let idx_b = Arc::new(AtomicUsize::new(0));
+    let idx_b_cb = idx_b.clone();
+    let first_pair_b = Arc::new(std::sync::Mutex::new(None::<(PathBuf, PathBuf)>));
+    let first_pair_b_cb = first_pair_b.clone();
+    let (res_b, _) = run_operation(
+        Operation::Move {
+            paths: vec![src_b.clone()],
+            to: root.join("b/dst"),
+            cross_device_copy: false,
+        },
+        move |from, to, _| {
+            let n = idx_b_cb.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                *first_pair_b_cb.lock().unwrap() = Some((from, to));
+                ReplaceResult::Replace(false)
+            } else {
+                let (src_victim, _) = first_pair_b_cb.lock().unwrap().clone().unwrap();
+                fs::remove_file(&src_victim).unwrap();
+                ReplaceResult::Cancel
+            }
+        },
+    );
+    let (_, dst_victim_b) = first_pair_b.lock().unwrap().clone().unwrap();
+    let dst_victim_b_name = dst_victim_b.file_name().unwrap().to_string_lossy().into_owned();
+    let Err(err_b) = res_b else {
+        panic!("Case 3b: expected Err when source vanished before rollback, never Ok/Moved");
+    };
+    let msg_b = err_b.to_string();
+    assert!(
+        msg_b.contains(&dst_victim_b_name) && msg_b.contains(".cosmic-bak-"),
+        "Case 3b err missing paths ({dst_victim_b_name}): {msg_b}"
+    );
+    assert!(fs::read_to_string(&dst_victim_b).unwrap().starts_with("new-"));
+
+    // Case 3c: Destination folder becomes read-only before Cancel (non-root) ->
+    // rollback cannot restore and MUST return Err listing un-reverted paths.
+    if !running_as_root() {
+        let src_c = root.join("c/src/pack");
+        let dst_c = root.join("c/dst/pack");
+        fs::create_dir_all(&src_c).unwrap();
+        fs::create_dir_all(&dst_c).unwrap();
+        for i in 0..4 {
+            fs::write(src_c.join(format!("f{i}.txt")), format!("new-{i}\n")).unwrap();
+            fs::write(dst_c.join(format!("f{i}.txt")), format!("old-{i}\n")).unwrap();
+        }
+        let idx_c = Arc::new(AtomicUsize::new(0));
+        let idx_c_cb = idx_c.clone();
+        let dst_c_cb = dst_c.clone();
+        let (res_c, _) = run_operation(
+            Operation::Move {
+                paths: vec![src_c.clone()],
+                to: root.join("c/dst"),
+                cross_device_copy: false,
+            },
+            move |_, _, _| {
+                let n = idx_c_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 3 {
+                    fs::set_permissions(&dst_c_cb, fs::Permissions::from_mode(0o555)).unwrap();
+                    ReplaceResult::Cancel
+                } else {
+                    ReplaceResult::Replace(false)
+                }
+            },
+        );
+        let _ = fs::set_permissions(&dst_c, fs::Permissions::from_mode(0o755));
+        let Err(err_c) = res_c else {
+            panic!("Case 3c: expected Err when destination dir became read-only during rollback");
+        };
+        let msg_c = err_c.to_string();
+        assert!(msg_c.contains(".cosmic-bak-"), "Case 3c err must point to saved backups: {msg_c}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn round3_defect4_pre_rename_entry_id_never_deletes_concurrent_writer_file() {
+    use std::sync::atomic::AtomicBool;
+
+    let root_dir = TempDir::new("r3-d4-concurrent-writer");
+    let root = root_dir.path();
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    // Run 300 tight Copy+Replace+Cancel rounds where a background thread spins
+    // on `lstat(dst/f0.txt)` and immediately renames a pre-staged `"ALIEN-{iter}"`
+    // file onto `dst/f0.txt` the microsecond its inode changes. On 48744cb this
+    // hits the post-rename `entry_id(to)` window and deletes the alien file;
+    // capturing `entry_id(staged)` BEFORE `rename_noreplace` closes it completely.
+    let mut alien_hits = 0usize;
+    for iter in 0..300usize {
+        let f0_src = src_dir.join("f0.txt");
+        let f1_src = src_dir.join("f1.txt");
+        let f0_dst = dst_dir.join("f0.txt");
+        let f1_dst = dst_dir.join("f1.txt");
+        fs::write(&f0_src, format!("new0-{iter}\n")).unwrap();
+        fs::write(&f1_src, format!("new1-{iter}\n")).unwrap();
+        fs::write(&f0_dst, format!("old0-{iter}\n")).unwrap();
+        fs::write(&f1_dst, format!("old1-{iter}\n")).unwrap();
+        let old_ino = fs::symlink_metadata(&f0_dst).unwrap().ino();
+        let alien_tmp = dst_dir.join(format!(".alien-ready-{iter}"));
+        fs::write(&alien_tmp, format!("ALIEN-{iter}\n")).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let alien_wrote = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let exited_t = exited.clone();
+        let wrote_t = alien_wrote.clone();
+        let f0_dst_t = f0_dst.clone();
+        let alien_tmp_t = alien_tmp.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                if let Ok(m) = fs::symlink_metadata(&f0_dst_t)
+                    && m.ino() != old_ino
+                {
+                    if fs::rename(&alien_tmp_t, &f0_dst_t).is_ok() {
+                        wrote_t.store(true, Ordering::SeqCst);
+                    }
+                    break;
+                }
+            }
+            exited_t.store(true, Ordering::Release);
+        });
+
+        let stop_cb = stop.clone();
+        let exited_cb = exited.clone();
+        let idx = Arc::new(AtomicUsize::new(0));
+        let idx_cb = idx.clone();
+        let res = run_compio(async {
+            let mut ctx = CopyContext::new(Controller::default()).on_replace(move |_, _| {
+                let n = idx_cb.fetch_add(1, Ordering::SeqCst);
+                let ans = if n == 1 {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    // Ensure the concurrent writer has completely stopped BEFORE
+                    // rollback_journal runs, isolating the publish rename->entry_id
+                    // window (Defect 4) from the kernel statx->unlinkat window.
+                    stop_cb.store(true, Ordering::SeqCst);
+                    while !exited_cb.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    ReplaceResult::Cancel
+                } else {
+                    ReplaceResult::Replace(false)
+                };
+                Box::pin(async move { ans })
+            });
+            ctx.recursive_copy_or_move(
+                vec![(f0_src.clone(), f0_dst.clone()), (f1_src.clone(), f1_dst.clone())],
+                CopyMethod::Copy,
+            )
+            .await
+        });
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+
+        if alien_wrote.load(Ordering::SeqCst) {
+            alien_hits += 1;
+            let content = fs::read_to_string(&f0_dst).unwrap_or_default();
+            assert_eq!(
+                content,
+                format!("ALIEN-{iter}\n"),
+                "iter {iter}: rollback deleted or overwrote concurrent writer's alien file! got={content:?}, res_err={}",
+                res.is_err()
+            );
+            assert!(
+                res.is_err(),
+                "iter {iter}: expected Err reporting un-reverted f0 + backup when alien overwrote f0"
+            );
+        }
+        for ent in fs::read_dir(&dst_dir).unwrap().flatten() {
+            let _ = fs::remove_file(ent.path());
+        }
+    }
+    assert!(alien_hits > 0, "concurrent writer should have raced at least once");
+}
+
+#[test]
+fn round3_defect5_rollback_removes_created_subdirs_before_returning_quick_moved_dir() {
+    let root_dir = TempDir::new("r3-d5-empty-dirs");
+    let root = root_dir.path();
+    let p_x = root.join("p/x");
+    let q_x = root.join("q/x");
+    let dst = root.join("dst");
+    fs::create_dir_all(&p_x).unwrap();
+    fs::create_dir_all(q_x.join("sub/nested")).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    fs::write(p_x.join("a.txt"), "from-p\n").unwrap();
+    fs::write(q_x.join("sub/nested/b.txt"), "from-q-nested\n").unwrap();
+    fs::write(q_x.join("a.txt"), "from-q-conflict\n").unwrap();
+
+    // `p/x` quick-moves to `dst/x`; then `q/x` merges into `dst/x`, creating
+    // `dst/x/sub` and `dst/x/sub/nested`, and hits conflict on `dst/x/a.txt` -> Cancel.
+    // Rollback must delete `dst/x/sub/nested` and `dst/x/sub` BEFORE moving `dst/x`
+    // back to `p/x`, leaving zero stray empty folders inside `p/x`.
+    let (res, prompts) = run_operation(
+        Operation::Move {
+            paths: vec![p_x.clone(), q_x.clone()],
+            to: dst.clone(),
+            cross_device_copy: false,
+        },
+        |_, _, _| ReplaceResult::Cancel,
+    );
+    assert!(res.is_ok(), "clean cancel should not fail: {res:?}");
+    assert_eq!(prompts, 1);
+    assert!(!dst.join("x").exists(), "dst/x should be completely rolled back");
+    assert_eq!(fs::read_to_string(p_x.join("a.txt")).unwrap(), "from-p\n");
+    assert!(
+        !p_x.join("sub").exists(),
+        "Defect 5: stray empty folder `sub` was carried back into p/x!"
+    );
+    assert!(q_x.join("sub/nested/b.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn round3_defect7_and_8_non_utf8_filename_prompts_replace_and_preserves_backup_name() {
+    use cosmic_files::operation::fs_safe;
+    use cosmic_files::operation::recursive::unique_backup_path;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root_dir = TempDir::new("r3-d7-d8-nonutf8");
+    let root = root_dir.path();
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    // Defect 8: `unique_backup_path` preserves non-UTF-8 bytes instead of falling back to "file",
+    // and stays <= 240 bytes even for a 250-byte non-UTF-8 filename.
+    let raw_name = OsStr::from_bytes(b"relat\xe9rio-\xff.pdf");
+    let bak = unique_backup_path(&dst_dir.join(raw_name));
+    let bak_name = bak.file_name().unwrap();
+    assert!(
+        bak_name.as_bytes().starts_with(b"relat\xe9rio-\xff.pdf.cosmic-bak-"),
+        "expected recognizable non-UTF-8 prefix, got {:?}",
+        bak_name
+    );
+    assert!(fs_safe::is_own_backup_name(bak_name));
+
+    let mut long_bytes = vec![b'x'; 245];
+    long_bytes[10] = 0xff;
+    long_bytes[200] = 0xfe;
+    let long_bak = unique_backup_path(&dst_dir.join(OsStr::from_bytes(&long_bytes)));
+    let long_bak_name = long_bak.file_name().unwrap();
+    assert!(
+        long_bak_name.as_bytes().len() <= 240,
+        "backup filename exceeded 240 bytes: {}",
+        long_bak_name.as_bytes().len()
+    );
+    assert!(long_bak_name.as_bytes().starts_with(&long_bytes[..20]));
+    assert!(fs_safe::is_own_backup_name(long_bak_name));
+
+    // Defect 7: Conflict on a non-UTF-8 filename must invoke Replace dialog (not silently cancel).
+    let src_file = src_dir.join(raw_name);
+    let dst_file = dst_dir.join(raw_name);
+    fs::write(&src_file, "new-nonutf8\n").unwrap();
+    fs::write(&dst_file, "old-nonutf8\n").unwrap();
+
+    let (res, prompts) = run_operation(
+        Operation::Move {
+            paths: vec![src_file.clone()],
+            to: dst_dir.clone(),
+            cross_device_copy: false,
+        },
+        |_, _, _| ReplaceResult::Replace(false),
+    );
+    assert!(res.is_ok(), "Move with non-UTF-8 conflict failed: {res:?}");
+    assert_eq!(prompts, 1, "Defect 7: non-UTF-8 conflict must raise Replace prompt instead of cancelling");
+    assert_eq!(fs::read_to_string(&dst_file).unwrap(), "new-nonutf8\n");
+    assert!(!src_file.exists());
+}
+
+#[test]
+fn round3_finishing_state_ignores_cancel_and_pause_and_shows_finishing_text() {
+    use cosmic_files::operation::ControllerState;
+
+    let ctrl = Controller::default();
+    ctrl.set_finishing();
+    assert!(ctrl.is_finishing());
+    assert_eq!(ctrl.state(), ControllerState::Finishing);
+
+    ctrl.cancel();
+    assert!(ctrl.is_finishing());
+    assert!(!ctrl.is_cancelled());
+
+    ctrl.pause();
+    assert!(ctrl.is_finishing());
+    assert!(!ctrl.is_paused());
+
+    let op = Operation::Move {
+        paths: vec![PathBuf::from("/tmp/src/a")],
+        to: PathBuf::from("/tmp/dst"),
+        cross_device_copy: false,
+    };
+    assert_eq!(op.pending_text(0.55, ctrl.state()), "Finishing…");
+}

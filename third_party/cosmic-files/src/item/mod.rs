@@ -186,15 +186,7 @@ fn get_desktop_file_display_name(path: &Path) -> Option<String> {
 
 pub fn get_filename_from_path(path: &Path) -> Result<String, String> {
     Ok(match path.file_name() {
-        Some(name_os) => name_os
-            .to_str()
-            .ok_or_else(|| {
-                format!(
-                    "failed to parse file name for {}: {name_os:?} is not valid UTF-8",
-                    path.display()
-                )
-            })?
-            .to_string(),
+        Some(name_os) => name_os.to_string_lossy().into_owned(),
         None => fl!("filesystem"),
     })
 }

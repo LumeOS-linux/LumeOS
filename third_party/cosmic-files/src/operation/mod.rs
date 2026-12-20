@@ -207,13 +207,30 @@ async fn copy_or_move(
                 for (from, dest) in raw_pairs {
                     if let Err(s) = controller.check().await {
                         // Roll back any quick renames already completed before
-                        // this cancellation.
+                        // this cancellation, reporting every item that fails to return.
+                        let mut failures = Vec::new();
                         for (q_from, q_dest, q_id) in quick_moves.into_iter().rev() {
-                            let _ = match q_id {
+                            let moved_back = match q_id {
                                 Some(id) => fs_safe::rename_noreplace_if_entry_id(&q_dest, &q_from, id)
-                                    .map(|_| ()),
-                                None => fs_safe::rename_noreplace(&q_dest, &q_from),
+                                    .unwrap_or(false),
+                                None => fs_safe::rename_noreplace(&q_dest, &q_from).is_ok(),
                             };
+                            if !moved_back {
+                                failures.push(format!(
+                                    "{} (could not return to {})",
+                                    q_dest.display(),
+                                    q_from.display()
+                                ));
+                            }
+                        }
+                        if !failures.is_empty() {
+                            return Err(OperationError::from_err(
+                                format!(
+                                    "Operation cancelled, but some items could not be restored: {}",
+                                    failures.join("; ")
+                                ),
+                                &controller,
+                            ));
                         }
                         return Err(OperationError::from_state(s, &controller));
                     }
@@ -230,8 +247,9 @@ async fn copy_or_move(
                     let from_c = from.clone();
                     let dest_c = dest.clone();
                     let rename_res = compio::runtime::spawn_blocking(move || {
+                        let src_id = fs_safe::entry_id(&from_c);
                         fs_safe::rename_noreplace(&from_c, &dest_c)?;
-                        Ok::<Option<fs_safe::EntryId>, std::io::Error>(fs_safe::entry_id(&dest_c))
+                        Ok::<Option<fs_safe::EntryId>, std::io::Error>(src_id)
                     })
                     .await
                     .map_err(wrap_compio_spawn_error)?;
@@ -595,12 +613,16 @@ impl std::fmt::Display for OperationError {
 
 impl Operation {
     pub fn pending_text(&self, ratio: f32, state: ControllerState) -> String {
+        if state == ControllerState::Finishing {
+            return "Finishing…".to_string();
+        }
         let percent = (ratio * 100.0) as i32;
         let progress = || match state {
             ControllerState::Running => fl!("progress", percent = percent),
             ControllerState::Paused => fl!("progress-paused", percent = percent),
             ControllerState::Cancelled => fl!("progress-cancelled", percent = percent),
             ControllerState::Failed => fl!("progress-failed", percent = percent),
+            ControllerState::Finishing => "Finishing…".to_string(),
         };
         match self {
             Self::Compress { paths, to, .. } => fl!(

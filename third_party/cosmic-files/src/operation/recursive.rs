@@ -14,6 +14,7 @@ use futures::{FutureExt, StreamExt};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -37,45 +38,69 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+fn truncate_name_bytes(name: &OsStr, max_bytes: usize) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = name.as_bytes();
+        if bytes.len() <= max_bytes {
+            return name.to_os_string();
+        }
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return OsString::from(truncate_utf8_bytes(s, max_bytes));
+        }
+        OsString::from_vec(bytes[..max_bytes].to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        let raw = name.to_string_lossy();
+        OsString::from(truncate_utf8_bytes(&raw, max_bytes))
+    }
+}
+
 pub(crate) fn unique_staging_path(dest: &Path) -> PathBuf {
     let dir = dest.parent().unwrap_or(Path::new("."));
     let pid = std::process::id();
     let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
     let suffix = format!(".cosmic-tmp-{pid}-{seq}");
-    let raw_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    // Stay safely below Linux NAME_MAX (255 bytes) even for long filenames.
+    // Stay safely below Linux NAME_MAX (255 bytes) even for long or non-UTF-8 filenames.
     let max_prefix = 240usize.saturating_sub(suffix.len() + 1);
-    let prefix = truncate_utf8_bytes(raw_name, max_prefix);
+    let prefix = dest
+        .file_name()
+        .map(|n| truncate_name_bytes(n, max_prefix))
+        .unwrap_or_default();
+    let mut out = OsString::from(".");
     if prefix.is_empty() {
-        dir.join(format!(".file{suffix}"))
+        out.push("file");
     } else {
-        dir.join(format!(".{prefix}{suffix}"))
+        out.push(prefix);
     }
+    out.push(&suffix);
+    dir.join(out)
 }
 
 /// Adjacent visible backup path for an existing destination entry being
-/// replaced: keeps the original filename up front (no added leading dot) so if
-/// the process is killed mid-operation the replaced file remains recognizable
-/// in the same folder.
-pub(crate) fn unique_backup_path(dest: &Path) -> PathBuf {
+/// replaced: keeps the original filename up front (no added leading dot,
+/// preserving non-UTF-8 bytes verbatim) so if the process is killed
+/// mid-operation the replaced file remains recognizable in the same folder.
+pub fn unique_backup_path(dest: &Path) -> PathBuf {
     let dir = dest.parent().unwrap_or(Path::new("."));
     let pid = std::process::id();
     let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
     let suffix = format!(".cosmic-bak-{pid}-{seq}");
-    let raw_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
     let max_prefix = 240usize.saturating_sub(suffix.len());
-    let prefix = truncate_utf8_bytes(raw_name, max_prefix);
+    let prefix = dest
+        .file_name()
+        .map(|n| truncate_name_bytes(n, max_prefix))
+        .unwrap_or_default();
+    let mut out = OsString::new();
     if prefix.is_empty() {
-        dir.join(format!("file{suffix}"))
+        out.push("file");
     } else {
-        dir.join(format!("{prefix}{suffix}"))
+        out.push(prefix);
     }
+    out.push(&suffix);
+    dir.join(out)
 }
 
 fn record_preserved_ancestors(
@@ -113,6 +138,10 @@ enum RollbackEntry {
         backup: Option<(PathBuf, Option<fs_safe::EntryId>)>,
         new_id: Option<fs_safe::EntryId>,
     },
+    /// A newly created destination directory, recorded in exact chronological
+    /// order so rollback removes nested empty folders BEFORE moving back any
+    /// quick-moved parent folder.
+    CreatedDir { path: PathBuf },
 }
 
 struct ReplaceBackup {
@@ -124,15 +153,19 @@ struct ReplaceBackup {
 /// pre-existing entry at `to` is first moved to an adjacent recognizable backup
 /// path (`<name>.cosmic-bak-<pid>-<seq>`) via `rename_noreplace` and only
 /// deleted once the entire operation passes the point of no return.
+///
+/// Captures `staged`'s entry id BEFORE renaming into `to` so a concurrent
+/// writer replacing `to` right after the rename can never have its file
+/// misidentified as ours during rollback.
 fn publish_staged_with_backup(
     staged: &Path,
     to: &Path,
     replace_existing: bool,
     move_source: Option<PathBuf>,
 ) -> std::io::Result<(RollbackEntry, Option<ReplaceBackup>)> {
+    let new_id = fs_safe::entry_id(staged);
     if !replace_existing {
         fs_safe::rename_noreplace(staged, to)?;
-        let new_id = fs_safe::entry_id(to);
         return Ok((
             RollbackEntry::CreatedNew {
                 to: to.to_path_buf(),
@@ -153,14 +186,13 @@ fn publish_staged_with_backup(
     if let Err(err) = fs_safe::rename_noreplace(staged, to) {
         if let Some((ref bak, bak_id)) = backup_info {
             let _ = match bak_id {
-                Some(id) => fs_safe::rename_noreplace_if_entry_id(bak, to, id).map(|_| ()),
+                Some(id) => fs_safe::rename_noreplace_backup_if_matches(bak, to, id, false).map(|_| ()),
                 None => fs_safe::rename_noreplace(bak, to),
             };
         }
         return Err(err);
     }
 
-    let new_id = fs_safe::entry_id(to);
     match backup_info {
         Some((bak, backup_id)) => Ok((
             RollbackEntry::Replaced {
@@ -188,14 +220,17 @@ fn publish_staged_with_backup(
 
 /// Moves `from` directly to `to` (for filesystems without hard links), saving
 /// any replaced destination into an adjacent visible backup first.
+///
+/// Captures `from`'s entry id BEFORE renaming into `to` to avoid adopting a
+/// concurrent writer's file if `to` is swapped immediately after the rename.
 fn rename_direct_with_backup(
     from: &Path,
     to: &Path,
     replace_existing: bool,
 ) -> std::io::Result<(RollbackEntry, Option<ReplaceBackup>)> {
+    let new_id = fs_safe::entry_id(from);
     if !replace_existing {
         fs_safe::rename_noreplace(from, to)?;
-        let new_id = fs_safe::entry_id(to);
         return Ok((
             RollbackEntry::MovedDirect {
                 from: from.to_path_buf(),
@@ -217,14 +252,13 @@ fn rename_direct_with_backup(
     if let Err(err) = fs_safe::rename_noreplace(from, to) {
         if let Some((ref bak, bak_id)) = backup_info {
             let _ = match bak_id {
-                Some(id) => fs_safe::rename_noreplace_if_entry_id(bak, to, id).map(|_| ()),
+                Some(id) => fs_safe::rename_noreplace_backup_if_matches(bak, to, id, false).map(|_| ()),
                 None => fs_safe::rename_noreplace(bak, to),
             };
         }
         return Err(err);
     }
 
-    let new_id = fs_safe::entry_id(to);
     let backup_record = backup_info.as_ref().map(|(bak, bid)| ReplaceBackup {
         path: bak.clone(),
         id: *bid,
@@ -240,12 +274,32 @@ fn rename_direct_with_backup(
     ))
 }
 
+fn restore_backup_to_dest(
+    backup: &Path,
+    to: &Path,
+    backup_id: Option<fs_safe::EntryId>,
+    assume_unstable_inodes: bool,
+) -> bool {
+    match backup_id {
+        Some(bid) => fs_safe::rename_noreplace_backup_if_matches(
+            backup,
+            to,
+            bid,
+            assume_unstable_inodes,
+        )
+        .unwrap_or(false),
+        None => fs_safe::rename_noreplace(backup, to).is_ok(),
+    }
+}
+
 /// Rolls back all changes recorded before the point of no return in reverse
-/// order: removes newly created destination entries (verified by entry id /
-/// same-mount duplicate hard link via parent dirfd), restores replaced backups
-/// without overwriting anything, returns direct renames to source, and prunes
-/// newly created empty directories.
-fn rollback_journal(entries: &mut Vec<RollbackEntry>, created_dirs: &mut Vec<PathBuf>) {
+/// order and returns descriptions (with paths) of every item that could not be
+/// cleanly restored so callers report an explicit error instead of silent `Ok`.
+fn rollback_journal(
+    entries: &mut Vec<RollbackEntry>,
+    assume_unstable_inodes: bool,
+) -> Vec<String> {
+    let mut failures = Vec::new();
     for entry in entries.drain(..).rev() {
         match entry {
             RollbackEntry::CreatedNew {
@@ -253,10 +307,20 @@ fn rollback_journal(entries: &mut Vec<RollbackEntry>, created_dirs: &mut Vec<Pat
                 new_id,
                 move_source,
             } => {
-                if let Some(src) = move_source {
-                    let _ = fs_safe::unlink_duplicate_hard_link(&src, &to, new_id);
+                if !fs_safe::path_exists_no_follow(&to) {
+                    continue;
+                }
+                let removed = if let Some(ref src) = move_source {
+                    fs_safe::unlink_duplicate_hard_link(src, &to, new_id)
                 } else if let Some(id) = new_id {
-                    let _ = fs_safe::unlink_if_entry_id(&to, id);
+                    // Strict inode match on user-visible destination name: on
+                    // doubt (even on vfat/exfat), do not delete and report.
+                    fs_safe::unlink_if_entry_id(&to, id)
+                } else {
+                    false
+                };
+                if !removed {
+                    failures.push(format!("{} (could not remove new file)", to.display()));
                 }
             }
             RollbackEntry::Replaced {
@@ -268,19 +332,29 @@ fn rollback_journal(entries: &mut Vec<RollbackEntry>, created_dirs: &mut Vec<Pat
             } => {
                 let to_cleared = if !fs_safe::path_exists_no_follow(&to) {
                     true
-                } else if let Some(src) = move_source {
-                    fs_safe::unlink_duplicate_hard_link(&src, &to, new_id)
+                } else if let Some(ref src) = move_source {
+                    fs_safe::unlink_duplicate_hard_link(src, &to, new_id)
                 } else if let Some(id) = new_id {
+                    // Strict inode match on user-visible destination name: on
+                    // doubt, keep the destination file and report the backup.
                     fs_safe::unlink_if_entry_id(&to, id)
                 } else {
                     false
                 };
                 if to_cleared {
-                    let _ = match backup_id {
-                        Some(bid) => fs_safe::rename_noreplace_if_entry_id(&backup, &to, bid)
-                            .map(|_| ()),
-                        None => fs_safe::rename_noreplace(&backup, &to),
-                    };
+                    if !restore_backup_to_dest(&backup, &to, backup_id, assume_unstable_inodes) {
+                        failures.push(format!(
+                            "{} (previous file saved at {})",
+                            to.display(),
+                            backup.display()
+                        ));
+                    }
+                } else {
+                    failures.push(format!(
+                        "{} (previous file saved at {})",
+                        to.display(),
+                        backup.display()
+                    ));
                 }
             }
             RollbackEntry::MovedDirect {
@@ -289,35 +363,86 @@ fn rollback_journal(entries: &mut Vec<RollbackEntry>, created_dirs: &mut Vec<Pat
                 backup,
                 new_id,
             } => {
+                // Strict inode match on user-visible destination name.
                 let moved_back = match new_id {
                     Some(id) => fs_safe::rename_noreplace_if_entry_id(&to, &from, id)
                         .unwrap_or(false),
                     None => fs_safe::rename_noreplace(&to, &from).is_ok(),
                 };
-                if (moved_back || !fs_safe::path_exists_no_follow(&to))
-                    && let Some((bak, bak_id)) = backup
-                {
-                    let _ = match bak_id {
-                        Some(bid) => fs_safe::rename_noreplace_if_entry_id(&bak, &to, bid)
-                            .map(|_| ()),
-                        None => fs_safe::rename_noreplace(&bak, &to),
-                    };
+                if moved_back || !fs_safe::path_exists_no_follow(&to) {
+                    if !moved_back {
+                        failures.push(format!(
+                            "{} (could not return to {})",
+                            to.display(),
+                            from.display()
+                        ));
+                    }
+                    if let Some((bak, bak_id)) = backup
+                        && !restore_backup_to_dest(&bak, &to, bak_id, assume_unstable_inodes)
+                    {
+                        failures.push(format!(
+                            "{} (previous file saved at {})",
+                            to.display(),
+                            bak.display()
+                        ));
+                    }
+                } else if let Some((bak, _)) = backup {
+                    failures.push(format!(
+                        "{} (could not return to {}; previous file saved at {})",
+                        to.display(),
+                        from.display(),
+                        bak.display()
+                    ));
+                } else {
+                    failures.push(format!(
+                        "{} (could not return to {})",
+                        to.display(),
+                        from.display()
+                    ));
                 }
             }
+            RollbackEntry::CreatedDir { path } => match fs::remove_dir(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    failures.push(format!(
+                        "{} (could not remove created folder)",
+                        path.display()
+                    ));
+                }
+            },
         }
     }
-    for dir in created_dirs.drain(..).rev() {
-        let _ = fs::remove_dir(dir);
+    failures
+}
+
+fn format_rollback_failures(prefix: &str, failures: &[String]) -> String {
+    const MAX_SHOWN: usize = 5;
+    let shown = failures
+        .iter()
+        .take(MAX_SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if failures.len() > MAX_SHOWN {
+        format!(
+            "{prefix} ({} items): {shown} (+{} more)",
+            failures.len(),
+            failures.len() - MAX_SHOWN
+        )
+    } else {
+        format!("{prefix}: {shown}")
     }
 }
 
 /// Removes saved Replace backups once the operation has committed past the
-/// point of no return (verified by entry id so an unrelated file is never removed).
-fn delete_replace_backups(backups: &mut Vec<ReplaceBackup>) {
+/// point of no return (verified by entry id, with metadata fallback on
+/// vfat/exfat for this process's `.cosmic-bak-<pid>-<seq>` names).
+fn delete_replace_backups(backups: &mut Vec<ReplaceBackup>, assume_unstable_inodes: bool) {
     for ReplaceBackup { path, id } in backups.drain(..) {
         match id {
             Some(entry_id) => {
-                let _ = fs_safe::unlink_if_entry_id(&path, entry_id);
+                let _ = fs_safe::unlink_backup_if_matches(&path, entry_id, assume_unstable_inodes);
             }
             None => {
                 let _ = fs::remove_file(&path);
@@ -440,6 +565,11 @@ pub struct Context {
     /// Pre-seeded rollback entries (e.g. quick renames completed in `copy_or_move`
     /// before falling back to recursive operations).
     initial_rollback: Vec<RollbackEntry>,
+    /// Test-only flush batch failure injection (0-based batch index).
+    flush_batch_count: Cell<usize>,
+    fail_flush_on_batch: Option<usize>,
+    /// Test-only override to exercise vfat/exfat unstable-inode fallback on tmpfs/ext4.
+    assume_unstable_inodes: bool,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -468,6 +598,65 @@ impl Context {
             remaining_conflicts: 0,
             created_dests: HashSet::new(),
             initial_rollback: Vec::new(),
+            flush_batch_count: Cell::new(0),
+            fail_flush_on_batch: None,
+            assume_unstable_inodes: false,
+        }
+    }
+
+    /// Test helper: injects an I/O error on the given 0-based `flush` call
+    /// (e.g. `0` fails on the first 64-file `SYNC_BATCH` flush).
+    #[doc(hidden)]
+    pub fn fail_flush_on_batch(mut self, batch_index: usize) -> Self {
+        self.fail_flush_on_batch = Some(batch_index);
+        self
+    }
+
+    /// Test helper: forces the `vfat`/`exfat` unstable-inode backup fallback
+    /// regardless of the backing test filesystem's `statfs` magic.
+    #[doc(hidden)]
+    pub fn assume_unstable_inodes_for_test(mut self, yes: bool) -> Self {
+        self.assume_unstable_inodes = yes;
+        self
+    }
+
+    fn rollback_on_cancel(
+        &self,
+        rollback_log: &mut Vec<RollbackEntry>,
+        state: Option<super::ControllerState>,
+    ) -> Result<OpFlow, OperationError> {
+        let failures = rollback_journal(rollback_log, self.assume_unstable_inodes);
+        if !failures.is_empty() {
+            return Err(OperationError::from_err(
+                format_rollback_failures(
+                    "Operation cancelled, but some items could not be restored",
+                    &failures,
+                ),
+                &self.controller,
+            ));
+        }
+        match state {
+            Some(s) => Err(OperationError::from_state(s, &self.controller)),
+            None => Ok(OpFlow::Cancelled),
+        }
+    }
+
+    fn rollback_on_err(
+        &self,
+        rollback_log: &mut Vec<RollbackEntry>,
+        base_err: String,
+    ) -> OperationError {
+        let failures = rollback_journal(rollback_log, self.assume_unstable_inodes);
+        if !failures.is_empty() {
+            OperationError::from_err(
+                format!(
+                    "{base_err}; {}",
+                    format_rollback_failures("could not fully restore destination", &failures)
+                ),
+                &self.controller,
+            )
+        } else {
+            OperationError::from_err(base_err, &self.controller)
         }
     }
 
@@ -512,11 +701,9 @@ impl Context {
         let mut top_level_froms = HashSet::new();
         let mut rollback_log = std::mem::take(&mut self.initial_rollback);
         let mut replace_backups: Vec<ReplaceBackup> = Vec::new();
-        let mut created_dirs: Vec<PathBuf> = Vec::new();
         for (from_parent, to_parent) in from_to_pairs {
             if let Err(s) = self.controller.check().await {
-                rollback_journal(&mut rollback_log, &mut created_dirs);
-                return Err(OperationError::from_state(s, &self.controller));
+                return self.rollback_on_cancel(&mut rollback_log, Some(s));
             }
 
             if from_parent == to_parent || fs_safe::is_same_entry_alias(&from_parent, &to_parent) {
@@ -532,14 +719,13 @@ impl Context {
                     Method::Copy => "copy",
                     Method::Move { .. } => "move",
                 };
-                rollback_journal(&mut rollback_log, &mut created_dirs);
-                return Err(OperationError::from_err(
+                return Err(self.rollback_on_err(
+                    &mut rollback_log,
                     format!(
                         "Cannot {verb} folder {} into itself ({})",
                         from_parent.display(),
                         to_parent.display()
                     ),
-                    &self.controller,
                 ));
             }
 
@@ -559,21 +745,19 @@ impl Context {
 
             for entry in WalkDir::new(&from_parent).follow_root_links(false) {
                 if let Err(s) = self.controller.check().await {
-                    rollback_journal(&mut rollback_log, &mut created_dirs);
-                    return Err(OperationError::from_state(s, &self.controller));
+                    return self.rollback_on_cancel(&mut rollback_log, Some(s));
                 }
 
                 let entry = match entry {
                     Ok(e) => e,
                     Err(err) => {
-                        rollback_journal(&mut rollback_log, &mut created_dirs);
-                        return Err(OperationError::from_err(
+                        return Err(self.rollback_on_err(
+                            &mut rollback_log,
                             format!(
                                 "failed to walk directory {}: {}",
                                 from_parent.display(),
                                 err
                             ),
-                            &self.controller,
                         ));
                     }
                 };
@@ -586,15 +770,14 @@ impl Context {
                     let relative = match from.strip_prefix(&from_parent) {
                         Ok(r) => r,
                         Err(err) => {
-                            rollback_journal(&mut rollback_log, &mut created_dirs);
-                            return Err(OperationError::from_err(
+                            return Err(self.rollback_on_err(
+                                &mut rollback_log,
                                 format!(
                                     "failed to remove prefix {} from {}: {}",
                                     from_parent.display(),
                                     from.display(),
                                     err
                                 ),
-                                &self.controller,
                             ));
                         }
                     };
@@ -633,20 +816,18 @@ impl Context {
                     let target = match fs::read_link(&from) {
                         Ok(t) => t,
                         Err(err) => {
-                            rollback_journal(&mut rollback_log, &mut created_dirs);
-                            return Err(OperationError::from_err(
+                            return Err(self.rollback_on_err(
+                                &mut rollback_log,
                                 format!("failed to read link {}: {}", from_parent.display(), err),
-                                &self.controller,
                             ));
                         }
                     };
                     OpKind::Symlink { target }
                 } else {
-                    rollback_journal(&mut rollback_log, &mut created_dirs);
                     //TODO: present dialog and allow continue
-                    return Err(OperationError::from_err(
+                    return Err(self.rollback_on_err(
+                        &mut rollback_log,
                         format!("{} is not a known file type", from.display()),
-                        &self.controller,
                     ));
                 };
                 let op = Op {
@@ -703,8 +884,7 @@ impl Context {
             if !cleanup_started {
                 if let Err(s) = self.controller.check().await {
                     dirty_fds.clear();
-                    rollback_journal(&mut rollback_log, &mut created_dirs);
-                    return Err(OperationError::from_state(s, &self.controller));
+                    return self.rollback_on_cancel(&mut rollback_log, Some(s));
                 }
             }
 
@@ -720,16 +900,15 @@ impl Context {
                 if !(dirty_fds.is_empty() && dirty_dirs.is_empty()) {
                     if let Err(err) = self.sync(&mut dirty_fds, &mut dirty_dirs).await {
                         dirty_fds.clear();
-                        rollback_journal(&mut rollback_log, &mut created_dirs);
-                        return Err(err);
+                        return Err(self.rollback_on_err(&mut rollback_log, err.to_string()));
                     }
                 }
                 // Commit point (point of no return): all destination entries
-                // are in place and synced. Remove saved Replace backups and
-                // enter uninterrupted source cleanup.
-                delete_replace_backups(&mut replace_backups);
+                // are in place and synced. Enter the non-cancellable finishing
+                // phase, remove saved Replace backups, and clean up source.
+                self.controller.set_finishing();
+                delete_replace_backups(&mut replace_backups, self.assume_unstable_inodes);
                 rollback_log.clear();
-                created_dirs.clear();
                 cleanup_started = true;
             }
 
@@ -760,8 +939,8 @@ impl Context {
                         continue;
                     }
                     dirty_fds.clear();
-                    rollback_journal(&mut rollback_log, &mut created_dirs);
-                    return Err(OperationError::from_err(
+                    return Err(self.rollback_on_err(
+                        &mut rollback_log,
                         format!(
                             "failed to {:?} {} to {}: {}",
                             op.kind,
@@ -769,7 +948,6 @@ impl Context {
                             op.to.display(),
                             err
                         ),
-                        &self.controller,
                     ));
                 }
             };
@@ -794,19 +972,8 @@ impl Context {
                 }
             }
 
-            if let Some(file) = sync_file {
-                dirty_fds.push((file, op.to.clone()));
-                if dirty_fds.len() >= SYNC_BATCH {
-                    if let Err(err) = self.flush(std::mem::take(&mut dirty_fds)).await {
-                        if !cleanup_started {
-                            dirty_fds.clear();
-                            rollback_journal(&mut rollback_log, &mut created_dirs);
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-
+            // Record rollback/backup entries BEFORE any batch `flush` so an
+            // I/O failure on the 64th file rolls back this item as well.
             match flow {
                 OpFlow::Continue => {
                     if !op.is_cleanup {
@@ -817,7 +984,9 @@ impl Context {
                             replace_backups.push(bak);
                         }
                         if created_dir {
-                            created_dirs.push(op.to.clone());
+                            rollback_log.push(RollbackEntry::CreatedDir {
+                                path: op.to.clone(),
+                            });
                             // Newly created directories belong to this batch so
                             // twin folders in the same batch re-prompt on conflict.
                             self.record_created_dest(&op.to);
@@ -829,7 +998,7 @@ impl Context {
                             self.record_created_dest(&op.to);
                         }
                         if top_level_froms.contains(&op.from) {
-                            self.op_sel.selected.push(op.to);
+                            self.op_sel.selected.push(op.to.clone());
                         }
                     }
                 }
@@ -837,11 +1006,24 @@ impl Context {
                 OpFlow::Cancelled => {
                     if !cleanup_started {
                         dirty_fds.clear();
-                        rollback_journal(&mut rollback_log, &mut created_dirs);
                         self.op_sel.selected.clear();
                         self.op_sel.ignored.clear();
+                        return self.rollback_on_cancel(&mut rollback_log, None);
                     }
                     return Ok(OpFlow::Cancelled);
+                }
+            }
+
+            if let Some(file) = sync_file {
+                dirty_fds.push((file, op.to.clone()));
+                if dirty_fds.len() >= SYNC_BATCH {
+                    if let Err(err) = self.flush(std::mem::take(&mut dirty_fds)).await {
+                        if !cleanup_started {
+                            dirty_fds.clear();
+                            return Err(self.rollback_on_err(&mut rollback_log, err.to_string()));
+                        }
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -849,19 +1031,17 @@ impl Context {
         if !cleanup_started {
             if let Err(s) = self.controller.check().await {
                 dirty_fds.clear();
-                rollback_journal(&mut rollback_log, &mut created_dirs);
-                return Err(OperationError::from_state(s, &self.controller));
+                return self.rollback_on_cancel(&mut rollback_log, Some(s));
             }
             if let Err(err) = self.sync(&mut dirty_fds, &mut dirty_dirs).await {
                 dirty_fds.clear();
-                rollback_journal(&mut rollback_log, &mut created_dirs);
-                return Err(err);
+                return Err(self.rollback_on_err(&mut rollback_log, err.to_string()));
             }
             // Commit point for operations without source cleanup (Copy,
             // cross-device Move in copy mode, etc.).
-            delete_replace_backups(&mut replace_backups);
+            self.controller.set_finishing();
+            delete_replace_backups(&mut replace_backups, self.assume_unstable_inodes);
             rollback_log.clear();
-            created_dirs.clear();
         } else if cleanup_failed > 0 {
             return Err(OperationError::from_err(
                 format!(
@@ -907,6 +1087,14 @@ impl Context {
     }
 
     async fn flush(&self, fds: Vec<(compio::fs::File, PathBuf)>) -> Result<(), OperationError> {
+        let batch = self.flush_batch_count.get();
+        self.flush_batch_count.set(batch + 1);
+        if self.fail_flush_on_batch == Some(batch) {
+            return Err(OperationError::from_err(
+                format!("injected flush I/O error on batch {batch}"),
+                &self.controller,
+            ));
+        }
         sync_to_disk(fds)
             .await
             .map_err(|e| OperationError::from_err(e, &self.controller))
@@ -1091,6 +1279,7 @@ impl Op {
                 } else {
                     self.to.clone()
                 };
+                let src_id = fs_safe::entry_id(&self.from);
                 match compio::fs::hard_link(&self.from, &link_target).await {
                     Ok(()) => {
                         if replace_existing {
@@ -1112,12 +1301,11 @@ impl Op {
                                 }
                             }
                         }
-                        let new_id = fs_safe::entry_id(&self.to);
                         return Ok(OpResult::continue_journaled(
                             None,
                             RollbackEntry::CreatedNew {
                                 to: self.to.clone(),
-                                new_id,
+                                new_id: src_id,
                                 move_source: Some(self.from.clone()),
                             },
                             None,

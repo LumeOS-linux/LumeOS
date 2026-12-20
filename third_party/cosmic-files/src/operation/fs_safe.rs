@@ -12,14 +12,85 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Platform entry identity (`lstat` device + inode on Unix).
+/// Platform entry identity (`lstat` device, inode, file type, size, and mtime on Unix).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryId {
     pub dev: u64,
     pub ino: u64,
+    pub file_type: u32,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
 }
 
-/// Reads the `(dev, ino)` identity of `path` without following symlinks.
+impl EntryId {
+    /// Strict `(dev, ino)` match (always required for user-visible destination names).
+    pub const fn same_dev_ino(self, other: Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+
+    /// Fallback metadata match (same device, file type, byte size, and mtime)
+    /// used ONLY on unstable-inode filesystems (`vfat`/`exfat`) for this
+    /// process's own `.cosmic-bak-<pid>-<seq>` backup filenames.
+    pub const fn same_metadata_signature(self, other: Self) -> bool {
+        self.dev == other.dev
+            && self.file_type == other.file_type
+            && self.size == other.size
+            && self.mtime_sec == other.mtime_sec
+            && self.mtime_nsec == other.mtime_nsec
+    }
+}
+
+/// Linux `statfs::f_type` magic values for filesystems whose synthetic inode
+/// numbers can change after inode-cache eviction (`vfat`/`msdos` and `exfat`).
+pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+pub const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
+
+pub const fn is_unstable_inode_magic(fs_magic: u64) -> bool {
+    fs_magic == MSDOS_SUPER_MAGIC || fs_magic == EXFAT_SUPER_MAGIC
+}
+
+/// Returns `true` when `name` ends with `.cosmic-bak-<this_pid>-<digits>`,
+/// meaning it is an operation-private backup created by the current process.
+pub fn is_own_backup_name(name: &std::ffi::OsStr) -> bool {
+    let marker = format!(".cosmic-bak-{}-", std::process::id());
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes()
+    };
+    #[cfg(not(unix))]
+    let owned = name.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = owned.as_bytes();
+
+    let needle = marker.as_bytes();
+    let Some(pos) = bytes
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+    else {
+        return false;
+    };
+    let tail = &bytes[pos + needle.len()..];
+    !tail.is_empty() && tail.iter().all(|b| b.is_ascii_digit())
+}
+
+/// Checks whether an operation-private backup entry still matches `expected`:
+/// exact `(dev, ino)` everywhere, plus `(dev, file_type, size, mtime)` on
+/// `vfat`/`exfat` when the filename belongs to this process's `.cosmic-bak-<pid>-<seq>`.
+pub const fn entry_matches_backup(
+    actual: EntryId,
+    expected: EntryId,
+    unstable_inode_fs: bool,
+    own_backup_name: bool,
+) -> bool {
+    if actual.same_dev_ino(expected) {
+        return true;
+    }
+    unstable_inode_fs && own_backup_name && actual.same_metadata_signature(expected)
+}
+
+/// Reads the entry identity and metadata signature of `path` without following symlinks.
 pub fn entry_id(path: &Path) -> Option<EntryId> {
     #[cfg(unix)]
     {
@@ -28,6 +99,10 @@ pub fn entry_id(path: &Path) -> Option<EntryId> {
         Some(EntryId {
             dev: meta.dev(),
             ino: meta.ino(),
+            file_type: meta.mode() & libc::S_IFMT,
+            size: meta.size(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
         })
     }
     #[cfg(not(unix))]
@@ -100,15 +175,29 @@ fn open_parent_dir(path: &Path) -> Option<DirEntry> {
 }
 
 #[cfg(unix)]
-fn dirfd_id(dirfd: std::os::unix::io::RawFd) -> Option<EntryId> {
+fn dirfd_id(dirfd: std::os::unix::io::RawFd) -> Option<(u64, u64)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(dirfd, &mut st) } != 0 {
         return None;
     }
-    Some(EntryId {
-        dev: st.st_dev as u64,
-        ino: st.st_ino as u64,
-    })
+    Some((st.st_dev as u64, st.st_ino as u64))
+}
+
+#[cfg(unix)]
+fn dirfd_has_unstable_inodes(dirfd: std::os::unix::io::RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(dirfd, &mut stfs) } != 0 {
+            return false;
+        }
+        is_unstable_inode_magic(stfs.f_type as u64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dirfd;
+        false
+    }
 }
 
 #[cfg(unix)]
@@ -129,12 +218,17 @@ fn stat_entry_at(entry: &DirEntry) -> Option<EntryStat> {
         };
         if rc == 0 {
             let dev = libc::makedev(stx.stx_dev_major, stx.stx_dev_minor) as u64;
-            let is_dir = (u32::from(stx.stx_mode) & libc::S_IFMT) == libc::S_IFDIR;
+            let file_type = u32::from(stx.stx_mode) & libc::S_IFMT;
+            let is_dir = file_type == libc::S_IFDIR;
             let mnt_id = ((stx.stx_mask & libc::STATX_MNT_ID) != 0).then_some(stx.stx_mnt_id);
             return Some(EntryStat {
                 id: EntryId {
                     dev,
                     ino: stx.stx_ino,
+                    file_type,
+                    size: stx.stx_size,
+                    mtime_sec: stx.stx_mtime.tv_sec,
+                    mtime_nsec: i64::from(stx.stx_mtime.tv_nsec),
                 },
                 is_dir,
                 nlink: u64::from(stx.stx_nlink),
@@ -155,11 +249,16 @@ fn stat_entry_at(entry: &DirEntry) -> Option<EntryStat> {
     if rc != 0 {
         return None;
     }
-    let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    let file_type = (st.st_mode & libc::S_IFMT) as u32;
+    let is_dir = file_type == libc::S_IFDIR;
     Some(EntryStat {
         id: EntryId {
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
+            file_type,
+            size: st.st_size as u64,
+            mtime_sec: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
         },
         is_dir,
         nlink: st.st_nlink as u64,
@@ -181,11 +280,11 @@ fn check_duplicate_hard_link_fds(
     if ks.is_dir || rs.is_dir {
         return false;
     }
-    if ks.id != rs.id || rs.nlink < 2 {
+    if !ks.id.same_dev_ino(rs.id) || rs.nlink < 2 {
         return false;
     }
     if let Some(exp) = expected_rem
-        && rs.id != exp
+        && !rs.id.same_dev_ino(exp)
     {
         return false;
     }
@@ -243,8 +342,9 @@ pub fn is_same_entry_alias(from: &Path, to: &Path) -> bool {
 }
 
 /// Unlinks `remove` via its parent directory fd only if it still refers to
-/// `expected` (shrinking the check-to-unlink window and eliminating parent-dir
-/// symlink TOCTOU). Returns `true` if the entry was unlinked.
+/// `expected` by strict `(dev, ino)` identity (shrinking the check-to-unlink
+/// window and eliminating parent-dir symlink TOCTOU). Returns `true` if the
+/// entry was unlinked.
 pub fn unlink_if_entry_id(remove: &Path, expected: EntryId) -> bool {
     #[cfg(unix)]
     {
@@ -256,7 +356,7 @@ pub fn unlink_if_entry_id(remove: &Path, expected: EntryId) -> bool {
         let Some(st) = stat_entry_at(&entry) else {
             return false;
         };
-        if st.is_dir || st.id != expected {
+        if st.is_dir || !st.id.same_dev_ino(expected) {
             return false;
         }
         unsafe { libc::unlinkat(entry.dirfd.as_raw_fd(), entry.name.as_ptr(), 0) == 0 }
@@ -264,6 +364,43 @@ pub fn unlink_if_entry_id(remove: &Path, expected: EntryId) -> bool {
     #[cfg(not(unix))]
     {
         let _ = (remove, expected);
+        false
+    }
+}
+
+/// Unlinks an operation-private `.cosmic-bak-<pid>-<seq>` backup via its parent
+/// directory fd if it matches `expected` strictly by `(dev, ino)`, or — on
+/// unstable-inode filesystems (`vfat`/`exfat` via `fstatfs`, or when
+/// `assume_unstable_inodes` is set by tests) — by matching `(dev, file_type,
+/// size, mtime)`.
+pub fn unlink_backup_if_matches(
+    backup: &Path,
+    expected: EntryId,
+    assume_unstable_inodes: bool,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let Some(entry) = open_parent_dir(backup) else {
+            return false;
+        };
+        let Some(st) = stat_entry_at(&entry) else {
+            return false;
+        };
+        if st.is_dir {
+            return false;
+        }
+        let unstable = assume_unstable_inodes || dirfd_has_unstable_inodes(entry.dirfd.as_raw_fd());
+        let own_backup = backup.file_name().is_some_and(is_own_backup_name);
+        if !entry_matches_backup(st.id, expected, unstable, own_backup) {
+            return false;
+        }
+        unsafe { libc::unlinkat(entry.dirfd.as_raw_fd(), entry.name.as_ptr(), 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (backup, expected, assume_unstable_inodes);
         false
     }
 }
@@ -299,17 +436,51 @@ pub fn unlink_duplicate_hard_link(
 }
 
 /// Moves `from` to `to` without overwriting only if `from` still has `expected`
-/// entry identity. Returns `Ok(true)` if moved, `Ok(false)` if `from` changed
-/// or vanished, or `Err` on rename failure.
+/// strict `(dev, ino)` identity. Returns `Ok(true)` if moved, `Ok(false)` if
+/// `from` changed or vanished, or `Err` on rename failure.
 pub fn rename_noreplace_if_entry_id(
     from: &Path,
     to: &Path,
     expected: EntryId,
 ) -> io::Result<bool> {
-    if entry_id(from) != Some(expected) {
+    if !entry_id(from).is_some_and(|actual| actual.same_dev_ino(expected)) {
         return Ok(false);
     }
     rename_noreplace(from, to)?;
+    Ok(true)
+}
+
+/// Restores an operation-private `.cosmic-bak-<pid>-<seq>` backup to `to`
+/// without overwriting, verifying strict `(dev, ino)` or — on `vfat`/`exfat`
+/// (`fstatfs`, or when `assume_unstable_inodes` is set by tests) — matching
+/// `(dev, file_type, size, mtime)`.
+pub fn rename_noreplace_backup_if_matches(
+    backup: &Path,
+    to: &Path,
+    expected: EntryId,
+    assume_unstable_inodes: bool,
+) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let Some(entry) = open_parent_dir(backup) else {
+            return Ok(false);
+        };
+        let Some(st) = stat_entry_at(&entry) else {
+            return Ok(false);
+        };
+        let unstable = assume_unstable_inodes || dirfd_has_unstable_inodes(entry.dirfd.as_raw_fd());
+        let own_backup = backup.file_name().is_some_and(is_own_backup_name);
+        if !entry_matches_backup(st.id, expected, unstable, own_backup) {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (expected, assume_unstable_inodes);
+    }
+    rename_noreplace(backup, to)?;
     Ok(true)
 }
 
