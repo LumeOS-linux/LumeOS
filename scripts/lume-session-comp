@@ -6,6 +6,7 @@ export PATH="$HOME/.local/bin:$PATH"
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=LumeOS
 export XDG_SESSION_DESKTOP=lumeos
+unset HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE
 export QT_QPA_PLATFORM=wayland
 export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-gtk3}"
 export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-kvantum}"
@@ -57,6 +58,7 @@ INNER="${XDG_RUNTIME_DIR:-/tmp}/lume-session-comp-inner.sh"
 cat > "$INNER" <<'EOF'
 #!/usr/bin/env bash
 export PATH="$HOME/.local/bin:$PATH"
+unset HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE
 LOGDIR="${XDG_RUNTIME_DIR:-/tmp}/lume-session"
 mkdir -p "$LOGDIR"
 
@@ -158,6 +160,28 @@ dbus-update-activation-environment --systemd \
     WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
     LUME_COMP_SOCK QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE \
     QS_ICON_THEME XCURSOR_THEME XCURSOR_SIZE PATH 2>/dev/null || true
+
+# Clear Hyprland variables from systemd --user and restart portals left over
+# from another session (e.g. Hyprland with Linger=yes) in the background so
+# wallpaper, launcher, and bar startup are never delayed.
+if command -v systemctl >/dev/null 2>&1; then
+    (
+        systemctl --user unset-environment HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
+        for _unit in \
+            xdg-desktop-portal-hyprland.service \
+            xdg-desktop-portal-gnome.service \
+            xdg-desktop-portal-kde.service \
+            xdg-desktop-portal-wlr.service \
+            xdg-desktop-portal-gtk.service \
+            org.freedesktop.impl.portal.desktop.cosmic.service \
+            xdg-desktop-portal-gr08-files.service; do
+            if systemctl --user is-active --quiet "$_unit" 2>/dev/null; then
+                systemctl --user stop "$_unit" 2>/dev/null || true
+            fi
+        done
+        systemctl --user try-restart xdg-desktop-portal.service 2>/dev/null || true
+    ) >"$LOGDIR/portals.log" 2>&1 &
+fi
 
 # 1. Polkit authentication agent (standard Wayland/Qt — works without Hyprland)
 if [[ -n "${LUME_POLKIT_AGENT+x}" ]]; then

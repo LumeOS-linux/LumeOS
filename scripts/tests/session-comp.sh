@@ -80,7 +80,7 @@ def is_alive(pid: int) -> bool:
         for line in status.splitlines():
             if line.startswith("State:") and "\tZ" in line:
                 return False
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     return True
 
@@ -369,6 +369,81 @@ try:
     assert not (run / "lume-session" / "cliphist-text.log").exists()
     assert not (run / "lume-session" / "cliphist-image.log").exists()
     print("[OK] without wl-paste: neither clipboard watcher starts")
+
+    # 6. Portal refresh: unset Hyprland env, stop active stale portals, try-restart
+    #    xdg-desktop-portal without blocking wallpaper/bar or failing on missing units.
+    inner, env, rec, run = make_env("portals", mode="stay")
+    fbin = work / "portals" / "bin"
+    systemctl_fake = fbin / "systemctl"
+    systemctl_fake.write_text(
+        f"""#!/usr/bin/env bash
+printf "%s\\n" "$*" >> "{rec}/systemctl.log"
+case "$*" in
+    "--user is-active --quiet xdg-desktop-portal-hyprland.service"|"--user is-active --quiet xdg-desktop-portal-gtk.service")
+        exit 0 ;;
+    "--user is-active --quiet "*)
+        exit 4 ;;
+    "--user try-restart xdg-desktop-portal.service")
+        sleep 0.4
+        printf "done\\n" > "{rec}/portal_restarted"
+        exit 0 ;;
+esac
+exit 0
+"""
+    )
+    systemctl_fake.chmod(0o755)
+    # Record whether Hyprland env leaked into lume-bar
+    bar_path = fbin / "lume-bar"
+    bar_src = bar_path.read_text()
+    bar_path.write_text(
+        bar_src.replace(
+            'exec sleep 60',
+            f'printf "cmd=%s sig=%s\\n" "${{HYPRLAND_CMD:-}}" "${{HYPRLAND_INSTANCE_SIGNATURE:-}}" > "{rec}/bar_hypr_env"\nexec sleep 60',
+        )
+    )
+    bar_path.chmod(0o755)
+
+    env_with_hypr = dict(env)
+    env_with_hypr["HYPRLAND_CMD"] = "Hyprland"
+    env_with_hypr["HYPRLAND_INSTANCE_SIGNATURE"] = "stale-sig-123"
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [str(inner)],
+        env=env_with_hypr,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=reset_signals,
+    )
+    pids = wait_for_pids(rec / "pids.log", 8)
+    startup_dt = time.monotonic() - t0
+    # Bar and wallpaper must start BEFORE the 0.4s slow portal restart finishes.
+    assert startup_dt < 0.35, f"portal restart delayed session startup ({startup_dt:.3f}s)"
+    assert not (rec / "portal_restarted").exists(), "session startup waited for portal try-restart"
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not (rec / "portal_restarted").exists():
+        time.sleep(0.02)
+    assert (rec / "portal_restarted").exists(), "xdg-desktop-portal try-restart did not finish"
+
+    sc_lines = (rec / "systemctl.log").read_text().splitlines()
+    unset_cmd = "--user unset-environment HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE"
+    stop_hypr = "--user stop xdg-desktop-portal-hyprland.service"
+    stop_gtk = "--user stop xdg-desktop-portal-gtk.service"
+    restart_xdp = "--user try-restart xdg-desktop-portal.service"
+    assert unset_cmd in sc_lines, f"missing unset-environment in {sc_lines}"
+    assert stop_hypr in sc_lines, f"active hyprland portal was not stopped: {sc_lines}"
+    assert stop_gtk in sc_lines, f"active gtk portal was not stopped: {sc_lines}"
+    assert "--user stop xdg-desktop-portal-kde.service" not in sc_lines, "inactive/missing unit was stopped"
+    assert restart_xdp in sc_lines, f"missing xdg-desktop-portal try-restart: {sc_lines}"
+    assert sc_lines.index(unset_cmd) < sc_lines.index(stop_hypr) < sc_lines.index(restart_xdp)
+    assert (rec / "bar_hypr_env").read_text().strip() == "cmd= sig=", "Hyprland env leaked into lume-bar"
+
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=5)
+    assert err == "", f"unexpected stderr in portal test: {err!r}"
+    assert_all_dead(pids, "portals")
+    print(f"[OK] portal refresh ran asynchronously ({startup_dt*1000:.0f}ms to daemons), cleared Hyprland env, stopped stale portals, restarted xdg-desktop-portal")
 
     print("ALL SESSION TESTS PASSED")
 finally:
