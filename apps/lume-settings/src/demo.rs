@@ -73,16 +73,17 @@ impl Run {
 
 /// Between two frames of a window out of sight (minimized, on another
 /// desktop), as lume-comp paces it (`HIDDEN_THROTTLE`, 995 ms); a window in
-/// sight gets one a refresh.
-const HIDDEN_GAP: Duration = Duration::from_millis(700);
+/// sight gets one a refresh. Close to the pace: a window shown again while
+/// a frame is asked for gets it at once, sooner than this.
+const HIDDEN_GAP: Duration = Duration::from_millis(950);
 
 /// How far a [`Run`] has gone, kept in the widget's own state (it survives
 /// the page's views) and stepped by whole refreshes on each frame.
 ///
 /// Out of sight it stops: when two frames in a row come a hidden window's
 /// pace apart it asks for no more, and it goes on (from where it was) at the
-/// window's next sign of life: its focus, the pointer, a frame asked by
-/// anything else. Its end is told only while the window has the focus or
+/// window's next sign of life: its focus, the pointer, a frame it did not
+/// ask for (the window shown again, or drawn for anything else). Its end is told only while the window has the focus or
 /// the pointer, so a demonstration that plays again on its end (Motion's
 /// Loop) waits, under another window, until it is looked at.
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +96,8 @@ pub struct Playhead {
     last: Option<Instant>,
     slow: bool,
     hidden: bool,
+    /// A frame asked for and not come yet.
+    asked: bool,
     /// The window's focus, and the pointer over it (kept across runs).
     focused: bool,
     pointer: bool,
@@ -110,6 +113,7 @@ impl Default for Playhead {
             last: None,
             slow: false,
             hidden: false,
+            asked: false,
             focused: true,
             pointer: false,
         }
@@ -146,9 +150,19 @@ impl Playhead {
         if run.secs <= 0.0 {
             return false;
         }
+        if woke {
+            // In sight: what came slow before does not count.
+            self.slow = false;
+            self.last = None;
+        }
         if let Event::Window(window::Event::RedrawRequested(now)) = event
             && self.travelled < run.secs
         {
+            if !self.asked {
+                // Not asked for: the window is drawn again, so it is in sight.
+                self.slow = false;
+                self.last = None;
+            }
             let slow = self.last.is_some_and(|last| now.saturating_duration_since(last) >= HIDDEN_GAP);
             if slow && self.slow {
                 // Out of sight: rest here, and start the clock over when back.
@@ -156,6 +170,7 @@ impl Playhead {
                 self.slow = false;
                 self.last = None;
                 self.clock = FrameClock::default();
+                self.asked = false;
                 return false;
             }
             // A frame asked for by something else while out of sight: back.
@@ -166,7 +181,13 @@ impl Playhead {
         } else if woke && self.hidden {
             self.hidden = false;
         }
-        !self.hidden && self.travelled < run.secs
+        let wants = !self.hidden && self.travelled < run.secs;
+        if wants {
+            self.asked = true;
+        } else if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+            self.asked = false;
+        }
+        wants
     }
 
     /// Where `run` is, 0 to 1 (at rest, 1).
@@ -535,6 +556,42 @@ mod tests {
         assert!(head.update(run, &Event::Window(window::Event::Focused)));
         assert!(head.update(run, &frame(ms(9000))));
         assert!(head.t(run) - held < 0.02, "{} after {held}", head.t(run));
+    }
+
+    /// Shown again while a frame is asked for, the window gets it at once:
+    /// sooner than the hidden pace, so it goes on. Before: a frame 700 ms or
+    /// more after a slow one was taken for the second hidden frame, and the
+    /// run slept on, restored, until the window was focused.
+    #[test]
+    fn restored_while_asking_it_goes_on() {
+        let t0 = Instant::now();
+        let run = Run::new(6, 3000.0);
+        let mut head = Playhead::default();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        assert!(head.update(run, &frame(ms(0))));
+        assert!(head.update(run, &frame(ms(1000))), "one slow frame");
+        // Restored 800 ms later: the frame asked for comes at once.
+        assert!(head.update(run, &frame(ms(1800))));
+        assert!(head.update(run, &frame(ms(1817))));
+        // Hidden again, then drawn again unasked (shown): it goes on.
+        assert!(head.update(run, &frame(ms(2812))));
+        assert!(!head.update(run, &frame(ms(3807))), "two slow frames: out of sight");
+        assert!(head.update(run, &frame(ms(9000))), "a frame it did not ask for: shown again");
+        assert!(head.update(run, &frame(ms(9017))));
+    }
+
+    /// The focus or the pointer coming back wipes a slow frame: the next one
+    /// is not the second.
+    #[test]
+    fn a_sign_of_life_wipes_a_slow_frame() {
+        let t0 = Instant::now();
+        let run = Run::new(8, 3000.0);
+        let mut head = Playhead::default();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        assert!(head.update(run, &frame(ms(0))));
+        assert!(head.update(run, &frame(ms(1000))));
+        assert!(head.update(run, &Event::Window(window::Event::Focused)));
+        assert!(head.update(run, &frame(ms(2000))), "after the focus, a slow frame is the first");
     }
 
     /// Its end is told while the window is looked at, and held while it is not.
