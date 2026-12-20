@@ -64,7 +64,7 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How far the pointer goes, pressed, before it is a drag.
 const DRAG_START: f32 = 4.0;
 const MENU_W: f32 = 230.0;
-const GALLERY: Size = Size::new(440.0, 300.0);
+const GALLERY: Size = Size::new(440.0, 236.0);
 const NOTICE: Size = Size::new(440.0, 64.0);
 const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// Under the icons' names, so that they read on any wallpaper.
@@ -147,6 +147,7 @@ enum Message {
     Add(Kind, Span),
     CloseGallery,
     NoticeOver(u64),
+    NotOpened(window::Id, String),
     Noop,
 }
 
@@ -428,6 +429,10 @@ impl Desktop {
                 }
                 Task::none()
             }
+            Message::NotOpened(on, name) => {
+                let text = format!("{} “{}”", tr("Nenhum app abre", "No app opens"), name);
+                self.tell(on, text)
+            }
             Message::Noop => Task::none(),
         }
     }
@@ -670,10 +675,13 @@ impl Desktop {
                     };
                     tasks.push(self.tell(on, text));
                 }
-                action => tasks.push(cosmic::task::future(async move {
-                    let _ = tokio::task::spawn_blocking(move || launch::perform(action)).await;
-                    Message::Noop
-                })),
+                action => {
+                    let name = e.name.clone();
+                    tasks.push(cosmic::task::future(async move {
+                        let opened = tokio::task::spawn_blocking(move || launch::perform(action)).await.unwrap_or(false);
+                        if opened { Message::Noop } else { Message::NotOpened(on, name) }
+                    }))
+                }
             }
         }
         Task::batch(tasks)
@@ -700,7 +708,14 @@ impl Desktop {
             }
             mouse::Event::ButtonPressed(button) if status == event::Status::Ignored => {
                 let Some(at) = cursor_on(id) else { return Task::none() };
-                // A click outside a menu or the gallery only closes it.
+                // A click on a menu's or the gallery's own card, between its
+                // buttons, does nothing; outside it, it only closes it.
+                let size = self.screens[i].size;
+                let on_menu = self.menu.as_ref().is_some_and(|m| m.surface == id && m.rect.contains(at));
+                let on_gallery = self.gallery == Some(id) && size.is_some_and(|s| gallery_rect(s).contains(at));
+                if on_menu || on_gallery {
+                    return Task::none();
+                }
                 if self.menu.take().is_some() | self.gallery.take().is_some() {
                     return Task::none();
                 }
@@ -940,8 +955,11 @@ impl Desktop {
         let widgets: Vec<Rectangle> = arr.widgets.iter().map(|(_, r)| *r).collect();
         let icons: Vec<Rectangle> = arr.icons.iter().map(|(_, _, r)| *r).collect();
         let step = 2.0 * GRID;
+        // A new widget keeps the same gap from the others as the step it is
+        // searched by, so it never lands touching one.
         let fits = |r: &Rectangle, avoid_icons: bool| {
-            !widgets.iter().any(|w| layout::overlaps(*w, *r)) && !(avoid_icons && icons.iter().any(|c| layout::overlaps(*c, *r)))
+            let roomy = Rectangle::new(Point::new(r.x - step, r.y - step), Size::new(r.width + 2.0 * step, r.height + 2.0 * step));
+            !widgets.iter().any(|w| layout::overlaps(*w, roomy)) && !(avoid_icons && icons.iter().any(|c| layout::overlaps(*c, *r)))
         };
         let mut spot = Spot { corner: layout::Corner::TopLeft, dx: 0, dy: 0 };
         'search: for avoid_icons in [true, false] {

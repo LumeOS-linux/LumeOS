@@ -159,49 +159,61 @@ fn launch_with(cache: &MimeAppCache, mime: &Mime, path: &Path) -> bool {
     false
 }
 
-fn open_default(path: &Path, mime: &Mime) {
+fn open_default(path: &Path, mime: &Mime) -> bool {
     let cache = apps();
     if launch_with(&cache, mime, path) {
-        return;
+        return true;
     }
     for parent in mime_icon::parent_mime_types(mime).unwrap_or_default() {
         if launch_with(&cache, &parent, path) {
-            return;
+            return true;
         }
     }
-    if let Err(e) = open::that_detached(path) {
-        log::warn!("opening {}: {e}", path.display());
+    match open::that_detached(path) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("opening {}: {e}", path.display());
+            false
+        }
     }
 }
 
-/// Does `action`. Blocking: call it off the UI thread.
-pub fn perform(action: Action) {
+/// Does `action`; false when nothing was started for it. Blocking: call it
+/// off the UI thread.
+pub fn perform(action: Action) -> bool {
     match action {
         Action::Open(path) => {
             let mime = mime_icon::mime_for_path(&path, None, false);
-            open_default(&path, &mime);
+            open_default(&path, &mime)
         }
         Action::OpenAsText(path) => {
             let text: Mime = "text/plain".parse().expect("a mime type");
             let cache = apps();
-            if !launch_with(&cache, &text, &path) {
+            let ok = launch_with(&cache, &text, &path);
+            if !ok {
                 log::warn!("no app opens {} as text", path.display());
             }
+            ok
         }
         Action::Run(path, exec) => {
             let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut ok = false;
             for mut command in exec_to_command(&exec, &name, Some(&path), &[] as &[&str]).unwrap_or_default() {
-                if let Err(e) = spawn_detached(&mut command) {
-                    log::warn!("running {}: {e}", path.display());
+                match spawn_detached(&mut command) {
+                    Ok(()) => ok = true,
+                    Err(e) => log::warn!("running {}: {e}", path.display()),
                 }
             }
+            ok
         }
-        Action::Url(url) => {
-            if let Err(e) = open::that_detached(&url) {
+        Action::Url(url) => match open::that_detached(&url) {
+            Ok(()) => true,
+            Err(e) => {
                 log::warn!("opening {url}: {e}");
+                false
             }
-        }
-        Action::Refuse(_) => {}
+        },
+        Action::Refuse(_) => false,
     }
 }
 

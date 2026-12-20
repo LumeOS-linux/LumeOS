@@ -41,9 +41,14 @@ pub struct Placed {
 }
 
 /// The key of a monitor: its make and model, and the connector when two
-/// monitors connected now share them.
+/// monitors connected now share them, or when it has neither (a display
+/// without EDID says "Unknown").
 pub fn monitor_key(make: &str, model: &str, connector: &str, twins: bool) -> String {
-    let (make, model) = (make.trim(), model.trim());
+    fn known(s: &str) -> &str {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("unknown") { "" } else { s }
+    }
+    let (make, model) = (known(make), known(model));
     match (make.is_empty() && model.is_empty(), twins) {
         (true, _) => format!("@{connector}"),
         (false, false) => format!("{make} {model}"),
@@ -105,6 +110,7 @@ mod tests {
         assert_eq!(monitor_key("Samsung", "U28E590", "HDMI-A-1", false), "Samsung U28E590");
         assert_eq!(monitor_key("Samsung", "U28E590", "DP-2", true), "Samsung U28E590 @DP-2");
         assert_eq!(monitor_key("", " ", "Virtual-1", false), "@Virtual-1");
+        assert_eq!(monitor_key("Unknown", "Unknown", "Virtual-1", true), "@Virtual-1");
     }
 
     #[test]
