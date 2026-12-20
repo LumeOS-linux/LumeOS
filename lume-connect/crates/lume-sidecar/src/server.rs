@@ -34,7 +34,10 @@ use crate::protocol::{
     ResizeRequest, ServerHello, decode_key_packet, decode_pointer_packet, decode_stylus_packet,
     decode_touch_frame, read_frame, read_preamble, write_frame, write_preamble, write_video_au,
 };
-use crate::lumecomp::{CompEvent, CompKeyMessage, CompPenMessage, PointerState, ScreenMap, TouchState};
+use crate::lumecomp::{
+    CompEvent, CompKeyMessage, CompPenMessage, MAX_TEXT_COMMIT, PointerState, ScreenMap, TouchState,
+    text_commit_too_long,
+};
 use crate::uinput::{DeviceNames, InputInjector};
 
 #[derive(Clone)]
@@ -799,7 +802,9 @@ async fn handle_client(
                 if let Ok(text) = String::from_utf8(frame.payload)
                     && !text.is_empty()
                 {
-                    if let Some(comp) = display.comp.as_mut() {
+                    if text_commit_too_long(&text) {
+                        warn!(max = MAX_TEXT_COMMIT, "text from the tablet too long: not typed");
+                    } else if let Some(comp) = display.comp.as_mut() {
                         // lume-comp types it into the focused app; the clipboard is left alone.
                         if let Err(e) = comp.send_text(&text) {
                             warn!(error = %e, "sidecar.sock text send failed");
@@ -835,16 +840,21 @@ async fn handle_client(
                     let nh = r.height.clamp(480, 3840) & !1;
                     let nfps = r.fps.unwrap_or(display.fps).clamp(24, 120);
                     let nscale = r.scale.unwrap_or(display.scale).clamp(0.5, 3.0);
-                    if let Err(e) = display.reconfigure(nw, nh, nfps, nscale).await {
-                        warn!(error = %e, "failed to resize virtual display");
-                    } else {
-                        if let Some(comp) = &display.comp {
+                    let result = display.reconfigure(nw, nh, nfps, nscale).await;
+                    if let Some(comp) = &display.comp {
+                        // lume-comp let go of what was down as soon as it got the `mode`, whether
+                        // the change took or not (`sidecar::change_mode`): both start from nothing.
+                        touch_state.clear();
+                        pointer_state.clear();
+                        if result.is_ok() {
                             screen_map = Some(ScreenMap::of(&comp.info));
-                            // lume-comp let go of what was down when the mode changed.
-                            touch_state.clear();
-                            pointer_state.clear();
                         }
-                        let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
+                    }
+                    match result {
+                        Err(e) => warn!(error = %e, "failed to resize virtual display"),
+                        Ok(()) => {
+                            let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
+                        }
                     }
                 }
             }
@@ -855,6 +865,12 @@ async fn handle_client(
                 // Lightweight Delayed-ACK breaker from client; no response needed.
             }
             _ => {}
+        }
+        // A write was cut, or a request got no reply: lume-comp ends the session, no need to
+        // wait for `Closed` behind the frames still queued.
+        if display.comp.as_ref().is_some_and(|c| c.is_broken()) {
+            warn!("sidecar.sock closed; the Sidecar session ends");
+            break;
         }
     }
 

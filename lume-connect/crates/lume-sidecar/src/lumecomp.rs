@@ -46,6 +46,10 @@ pub const MAX_KEY: u16 = 0x2ff;
 pub const MAX_DELTA: f64 = 10_000.0;
 /// `text`: characters of one line.
 pub const MAX_TEXT: usize = 1000;
+/// The most characters one `TextCommit` of the app may bring: what an IME commits, or a paste of
+/// a few paragraphs. A frame may be 16 MiB; split, that would be thousands of `text` lines, each a
+/// keymap lume-comp builds on its main thread. Longer is dropped whole, with a warning.
+pub const MAX_TEXT_COMMIT: usize = 4 * MAX_TEXT;
 pub const MAX_SCALE: f64 = 4.0;
 
 /// Resolves `$XDG_RUNTIME_DIR/lume-sidecar/sidecar.sock`.
@@ -466,8 +470,11 @@ pub struct CompTextMessage {
 
 impl CompTextMessage {
     /// The `text` lines for `text`: at most [`MAX_TEXT`] characters each, without NULs (which
-    /// lume-comp refuses).
+    /// lume-comp refuses). None at all for more than [`MAX_TEXT_COMMIT`] characters.
     pub fn split(session_id: u32, text: &str) -> Vec<Self> {
+        if text_commit_too_long(text) {
+            return Vec::new();
+        }
         let chars: Vec<char> = text.chars().filter(|&c| c != '\0').collect();
         chars
             .chunks(MAX_TEXT)
@@ -538,6 +545,11 @@ fn connect_error(sock: &Path, err: io::Error, config_path: Option<&Path>) -> Str
     format!("failed connecting to {}: {err}", sock.display())
 }
 
+/// More than [`MAX_TEXT_COMMIT`] characters: not typed, by lume-comp or by uinput.
+pub fn text_commit_too_long(text: &str) -> bool {
+    text.chars().nth(MAX_TEXT_COMMIT).is_some()
+}
+
 /// A session of `lume-comp` over `sidecar.sock`, alive while this lives.
 pub struct CompSession {
     stream: UnixStream,
@@ -550,6 +562,8 @@ pub struct CompSession {
     broken: bool,
     /// Said once that the compositor takes no keyboard, mouse or text.
     told_old: bool,
+    /// How long a request waits for its reply ([`REPLY_TIMEOUT`]; shorter in tests).
+    reply_timeout: Duration,
 }
 
 impl CompSession {
@@ -604,6 +618,7 @@ impl CompSession {
             token: None,
             broken: false,
             told_old: false,
+            reply_timeout: REPLY_TIMEOUT,
         };
         let mut req = serde_json::to_value(request).map_err(|e| e.to_string())?;
         req["op"] = "start".into();
@@ -627,6 +642,12 @@ impl CompSession {
         }
         self.info = info;
         Ok(())
+    }
+
+    /// The connection was shut down after a failed write or a request without a reply: the
+    /// session is over.
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     /// Writes one line, whole or not at all: after a failed write (the timeout may cut it in the
@@ -696,6 +717,10 @@ impl CompSession {
         if !self.takes("text") {
             return Ok(());
         }
+        if text_commit_too_long(text) {
+            warn!(max = MAX_TEXT_COMMIT, "text from the tablet too long: not typed");
+            return Ok(());
+        }
         for msg in CompTextMessage::split(self.info.id, text) {
             self.send("text", &msg)?;
         }
@@ -716,7 +741,7 @@ impl CompSession {
         // A reply that came after its request gave up would be taken for this one's.
         while self.replies.try_recv().is_ok() {}
         self.write_line("a request", req.to_string())?;
-        let reply = match self.replies.recv_timeout(REPLY_TIMEOUT) {
+        let reply = match self.replies.recv_timeout(self.reply_timeout) {
             Ok(reply) => reply,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(
@@ -725,7 +750,13 @@ impl CompSession {
                 );
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err("lume-comp did not answer on sidecar.sock".to_string());
+                // Its reply may still come, and would be taken for the next request's: lines have
+                // no ids. The connection is not used again (lume-comp ends the session).
+                self.broken = true;
+                let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                return Err(
+                    "lume-comp did not answer on sidecar.sock (connection closed)".to_string()
+                );
             }
         };
         if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -1182,6 +1213,78 @@ mod tests {
         assert!(parts.iter().all(|p| p.text.chars().count() <= MAX_TEXT));
         assert_eq!(parts.iter().map(|p| p.text.as_str()).collect::<String>(), long);
         assert_eq!(CompTextMessage::split(1, "a\0b")[0].text, "ab");
+    }
+
+    /// One `TextCommit` is at most [`MAX_TEXT_COMMIT`] characters: a frame of 16 MiB is not
+    /// thousands of `text` lines (each a keymap lume-comp builds on its main thread).
+    #[test]
+    fn a_huge_text_commit_is_not_typed() {
+        let most: String = "é".repeat(MAX_TEXT_COMMIT);
+        assert!(!text_commit_too_long(&most));
+        assert_eq!(CompTextMessage::split(1, &most).len(), MAX_TEXT_COMMIT / MAX_TEXT);
+        let more = format!("{most}x");
+        assert!(text_commit_too_long(&more));
+        assert!(CompTextMessage::split(1, &more).is_empty());
+        let frame_sized = "x".repeat(16 * 1024 * 1024);
+        assert!(CompTextMessage::split(1, &frame_sized).is_empty());
+    }
+
+    /// A request that got no reply in time closes the connection: its reply may still come,
+    /// and would be taken for the next request's (lines have no ids).
+    #[test]
+    fn a_request_without_a_reply_closes_the_connection() {
+        let dir = std::env::temp_dir().join(format!("lume-sidecar-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sidecar.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut statuses = 0;
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                match req["op"].as_str().unwrap() {
+                    "start" => writeln!(out, r#"{{"ok":true,"session":{START_SESSION}}}"#).unwrap(),
+                    "status" => {
+                        statuses += 1;
+                        if statuses == 1 {
+                            // Too late for the first one, in time to be taken for a second one.
+                            std::thread::sleep(Duration::from_millis(400));
+                            let _ = writeln!(out, r#"{{"ok":false,"error":"stale"}}"#);
+                        } else {
+                            let _ = writeln!(out, r#"{{"ok":true,"sessions":[{MODE_SESSION}]}}"#);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            statuses
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = StartRequest {
+            mode: CompMode::Mirror,
+            width: 2560,
+            height: 1600,
+            refresh_mhz: None,
+            scale: None,
+            name: None,
+            side: None,
+            target: Some("HDMI-A-1".into()),
+            resume: None,
+        };
+        let mut session = CompSession::start_with_config(&sock, None, &req, tx).unwrap();
+        session.reply_timeout = Duration::from_millis(200);
+        let first = session.status().unwrap_err();
+        assert!(first.contains("did not answer"), "{first}");
+        assert!(session.is_broken());
+        // Not sent: nothing can be mixed up any more.
+        let second = session.status().unwrap_err();
+        assert!(second.contains("closed"), "{second}");
+        drop(session);
+        assert_eq!(server.join().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// F4: a write cut by the timeout must never be followed by another line on the same
