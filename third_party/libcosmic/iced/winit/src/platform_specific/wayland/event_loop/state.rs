@@ -1375,22 +1375,25 @@ impl SctkState {
                             let to_destroy = if settings.grab {
                                 if let Some((grab_chain, p_i)) = self.popmgr.active_grab().and_then(|g| self.popmgr.chain_for_popup(g.popup.wl_surface())) {
 
-                                    if let Some(pos) = grab_chain.iter().position(|p| p.data.id  == settings.parent) {
+                                    if let Some(parent) = grab_chain.iter().find(|p| p.data.id  == settings.parent) {
                                         // destroy children of parent
-                                        grab_chain.get(pos + 1).map(|g| g.data.id)
+                                        self.popmgr.opened_from(parent.popup.wl_surface())
                                     }
                                     else {
                                         // destroy whole chain...
-                                        grab_chain.get(0).map(|g| g.data.id)
+                                        grab_chain.first().map(|g| g.data.id).into_iter().collect()
                                     }
                                 } else {
-                                    None
+                                    Vec::new()
                                 }
                             } else {
-                                None
+                                Vec::new()
                             };
-                            if let Some(to_destroy) = to_destroy {
-                                _ = self.destroy_popup(to_destroy, true, settings.id);
+                            for to_destroy in to_destroy.into_iter().rev() {
+                                // One may have gone with another.
+                                if self.popmgr.popup_id(to_destroy).is_some() {
+                                    _ = self.destroy_popup(to_destroy, true, settings.id);
+                                }
                             }
 
                             if self.popmgr.popup_id(settings.id).is_some() {
