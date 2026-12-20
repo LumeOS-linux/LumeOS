@@ -83,7 +83,7 @@ mkdir -p "$HOME/.config/lumeos" "$HOME/.cache/lumeos"
 
 # Seed a clean first-boot settings.json when starting on a fresh account so
 # lume-bar, lume-cosmic-theme and settings watchers start cleanly without noise.
-if [[ ! -f "$HOME/.config/lumeos/settings.json" ]]; then
+if [[ ! -e "$HOME/.config/lumeos/settings.json" && ! -L "$HOME/.config/lumeos/settings.json" ]]; then
     _tmp_settings="$HOME/.config/lumeos/.settings.json.init.$$"
     cat > "$_tmp_settings" <<'JSONEOF'
 {
@@ -99,7 +99,10 @@ if [[ ! -f "$HOME/.config/lumeos/settings.json" ]]; then
   ]
 }
 JSONEOF
-    mv -n "$_tmp_settings" "$HOME/.config/lumeos/settings.json" 2>/dev/null || rm -f "$_tmp_settings"
+    # GNU coreutils >= 9.2 exits 0 from `mv -n` when the destination already
+    # exists, so always clean up the temporary file afterward.
+    mv -n "$_tmp_settings" "$HOME/.config/lumeos/settings.json" 2>/dev/null || true
+    rm -f "$_tmp_settings"
 fi
 
 # Ensure COSMIC theme matches LumeOS settings.json
