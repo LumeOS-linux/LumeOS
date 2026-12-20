@@ -1292,6 +1292,42 @@ pub fn items_in_rect(
     hit
 }
 
+/// Resolves the dragged file paths and ghost pill label when a pointer drag
+/// begins over an item at `content_point` (scrolled content-local coordinates).
+fn drag_payload_at(
+    tab: &Tab,
+    layout: &Layout,
+    content_w: f32,
+    top_inset: f32,
+    content_point: cosmic::iced::Point,
+) -> Option<crate::marquee::DragPayload> {
+    let hit = items_in_rect(
+        tab,
+        layout,
+        content_w,
+        top_inset,
+        cosmic::iced::Rectangle { x: content_point.x, y: content_point.y, width: 1.0, height: 1.0 },
+    );
+    let &pos = hit.first()?;
+    let paths = if tab.selected.contains(&pos) {
+        tab.selected_paths()
+    } else {
+        tab.item_at(pos).and_then(|i| i.path_opt().cloned()).into_iter().collect()
+    };
+    if paths.is_empty() {
+        return None;
+    }
+    let label = if paths.len() == 1 {
+        paths[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| paths[0].display().to_string())
+    } else {
+        format!("{} Items", paths.len())
+    };
+    Some(crate::marquee::DragPayload { paths, label })
+}
+
 /// The items of `tab`, scrolling; list or grid. A press on the empty space
 /// clears the selection, dragging draws a rubber-band selection box, a right
 /// press opens the folder's menu, and Ctrl+wheel zooms in/out without scrolling.
@@ -1308,6 +1344,8 @@ pub fn items<'a>(
     top_inset: f32,
     locked: bool,
     allow_multi: bool,
+    dnd_window: Option<cosmic::iced::window::Id>,
+    dark: bool,
 ) -> Element<'a, Message> {
     if tab.is_other_locations() && !tab.showing_search() {
         return widget::container(other_locations(other))
@@ -1367,7 +1405,13 @@ pub fn items<'a>(
         View::Grid => top_inset,
     };
     let marquee_enabled = !locked && allow_multi && tab.rename.is_none();
-    let wrapped = crate::marquee::marquee(
+    let dnd_enabled = !locked
+        && tab.rename.is_none()
+        && !tab.is_other_locations()
+        && !tab.location.is_trash()
+        && dnd_window.is_some();
+    let layout_copy = *layout;
+    let mut wrapped = crate::marquee::Marquee::new(
         scroll,
         marquee_enabled,
         !locked,
@@ -1387,6 +1431,12 @@ pub fn items<'a>(
         || Message::MarqueeCancel,
         || Message::EmptyClick,
     );
+    if dnd_enabled {
+        wrapped = wrapped.item_drag(dnd_window, dark, move |pt| {
+            drag_payload_at(tab, &layout_copy, content_w, top_inset, pt)
+        });
+    }
+    let wrapped: Element<'a, Message> = Element::new(wrapped);
     let area = cosmic_files::mouse_area::MouseArea::new(wrapped)
         .on_scroll(on_wheel)
         .on_right_press(Message::ContextEmpty)

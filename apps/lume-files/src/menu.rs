@@ -138,6 +138,7 @@ mod accel {
     pub const PASTE: &str = "⌃V";
     pub const QUICK_LOOK: &str = "Space";
     pub const MOVE_HERE: &str = "⌥⌃V";
+    pub const NEW_WINDOW: &str = "⌃N";
     pub const NEW_FOLDER: &str = "⌃⇧N";
     pub const PHONE: &str = "⌃⇧P";
     pub const HIDDEN: &str = "⌃H";
@@ -184,6 +185,7 @@ pub fn item_rows<'a>(tab: &Tab, starred: &Starred, open_with: &[AppChoice], sub:
     let mut rows = Vec::new();
     if all_dirs {
         rows.push(Row::action_icon("Open in New Tab", sym::ARROW_UP_RIGHT_SQUARE, "", Message::OpenInNewTab));
+        rows.push(Row::action_icon("Open in New Window", sym::ARROW_UP_RIGHT_SQUARE, "", Message::OpenInNewWindow));
     } else {
         rows.push(Row::action_icon("Open", sym::ARROW_UP_RIGHT_SQUARE, accel::OPEN, Message::Open));
         if !open_with.is_empty() {
@@ -358,6 +360,7 @@ pub fn folder_rows<'a>(tab: &Tab, bookmarks: &[(PathBuf, String)], sub: Option<S
     let mut rows = vec![
         Row::action_icon("New Folder", sym::FOLDER_BADGE_PLUS, accel::NEW_FOLDER, Message::NewFolderOpen),
         Row::action_icon("Open in New Tab", sym::ARROW_UP_RIGHT_SQUARE, "", Message::TabNew),
+        Row::action_icon("Open in New Window", sym::ARROW_UP_RIGHT_SQUARE, accel::NEW_WINDOW, Message::NewWindow),
         Row::Separator,
         Row::action_icon("Get Info", sym::INFO_CIRCLE, accel::INFO, Message::PropertiesFolder),
         Row::Action {
@@ -741,5 +744,77 @@ mod tests {
         // Clicking the same submenu again closes it.
         menu.toggle_sub(Sub::NewDocument);
         assert_eq!(menu.sub, None);
+    }
+
+    #[test]
+    fn folder_menus_place_open_in_new_window_right_below_new_tab() {
+        use cosmic_files::item::{DirSize, Item, ItemMetadata, ItemState};
+        use cosmic_files::location::Location;
+        use lume_ui::symbol::sym;
+
+        let dir = std::env::temp_dir();
+        let mut tab = Tab::new(1, Location::Path(dir.clone()), View::List);
+        let icon = widget::icon::from_name("folder").handle();
+        let folder = Item {
+            name: "sub".into(),
+            is_mount_point: false,
+            display_name: "sub".into(),
+            metadata: ItemMetadata::Path {
+                metadata: std::fs::metadata(&dir).unwrap(),
+                children_opt: None,
+            },
+            hidden: false,
+            location_opt: Some(Location::Path(dir.clone())),
+            mime: "inode/directory".parse().unwrap(),
+            image_dimensions: None,
+            icon_handle_grid: icon.clone(),
+            icon_handle_list: icon.clone(),
+            icon_handle_list_condensed: icon,
+            thumbnail_opt: None,
+            dir_size: DirSize::NotDirectory,
+            state: ItemState::default(),
+        };
+        tab.scanned(
+            crate::tab::Scan {
+                tab: 1,
+                scan_gen: tab.scan_gen,
+                items: vec![folder],
+                modified: vec![String::new()],
+                modified_full: vec![String::new()],
+                free: None,
+            },
+            crate::viewprefs::Columns::default(),
+        );
+        tab.selected.insert(0);
+
+        let starred = Starred::new();
+        let rows = item_rows(&tab, &starred, &[], None);
+        let tab_pos = rows
+            .iter()
+            .position(|r| matches!(r, Row::Action { label, .. } if label == "Open in New Tab"))
+            .expect("Open in New Tab present");
+        match &rows[tab_pos + 1] {
+            Row::Action { label, icon, message, .. } => {
+                assert_eq!(label, "Open in New Window");
+                assert_eq!(*icon, Some(sym::ARROW_UP_RIGHT_SQUARE));
+                assert!(matches!(message, Some(Message::OpenInNewWindow)));
+            }
+            _ => panic!("expected Open in New Window action right below Open in New Tab"),
+        }
+
+        let frows = folder_rows(&tab, &[], None);
+        let ftab_pos = frows
+            .iter()
+            .position(|r| matches!(r, Row::Action { label, .. } if label == "Open in New Tab"))
+            .expect("Open in New Tab present in folder_rows");
+        match &frows[ftab_pos + 1] {
+            Row::Action { label, icon, accel, message, .. } => {
+                assert_eq!(label, "Open in New Window");
+                assert_eq!(*icon, Some(sym::ARROW_UP_RIGHT_SQUARE));
+                assert_eq!(*accel, accel::NEW_WINDOW);
+                assert!(matches!(message, Some(Message::NewWindow)));
+            }
+            _ => panic!("expected Open in New Window action right below Open in New Tab"),
+        }
     }
 }

@@ -6,15 +6,21 @@
 //! and live-selects intersecting items in content coordinates (surviving
 //! scrolling and supporting auto-scroll near the top/bottom edges).
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
-use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
+use cosmic::iced::advanced::clipboard::{DndDestinationRectangles, DndSource, IconSurface, start_dnd};
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, InputMethod, Renderer as _, Shell, mouse, overlay, renderer};
+use cosmic::iced::clipboard::dnd::DndAction;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::keyboard::{self, Key, key::Named};
-use cosmic::iced::{Background, Border, Color, Event, Length, Point, Rectangle, Size, Vector, touch, window};
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::{Alignment, Background, Border, Color, Event, Length, Point, Rectangle, Shadow, Size, Vector, touch, window};
+use cosmic::widget;
+use cosmic_files::clipboard::{ClipboardCopy, ClipboardKind};
 
 /// Minimum pointer travel (logical px) before a press turns into a marquee drag.
 const DRAG_THRESHOLD: f32 = 5.0;
@@ -198,6 +204,12 @@ enum Phase {
     },
 }
 
+/// Files and pill label resolved lazily when a drag begins over an item.
+pub struct DragPayload {
+    pub paths: Vec<PathBuf>,
+    pub label: String,
+}
+
 pub struct Marquee<'a, M> {
     content: Element<'a, M>,
     enabled: bool,
@@ -214,9 +226,68 @@ pub struct Marquee<'a, M> {
     on_end: Box<dyn Fn() -> M + 'a>,
     on_cancel: Box<dyn Fn() -> M + 'a>,
     on_empty_click: Box<dyn Fn() -> M + 'a>,
+    drag_window: Option<window::Id>,
+    drag_dark: bool,
+    on_item_drag: Option<Box<dyn Fn(Point) -> Option<DragPayload> + 'a>>,
+}
+
+impl<'a, M: 'a> Marquee<'a, M> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        content: impl Into<Element<'a, M>>,
+        enabled: bool,
+        allow_empty_click: bool,
+        scope: (u64, u64),
+        scroll_y: f32,
+        watch_thumbs: bool,
+        sticky_top: f32,
+        extract_scroll: fn(&M) -> Option<(u64, f32, f32)>,
+        make_scrolled: fn(u64, f32, f32) -> M,
+        on_start: impl Fn(Rectangle) -> M + 'a,
+        on_move: impl Fn(Rectangle) -> M + 'a,
+        on_auto_scroll: impl Fn(f32, Rectangle) -> M + 'a,
+        on_end: impl Fn() -> M + 'a,
+        on_cancel: impl Fn() -> M + 'a,
+        on_empty_click: impl Fn() -> M + 'a,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            enabled,
+            allow_empty_click,
+            scope,
+            scroll_y,
+            watch_thumbs,
+            sticky_top,
+            extract_scroll,
+            make_scrolled,
+            on_start: Box::new(on_start),
+            on_move: Box::new(on_move),
+            on_auto_scroll: Box::new(on_auto_scroll),
+            on_end: Box::new(on_end),
+            on_cancel: Box::new(on_cancel),
+            on_empty_click: Box::new(on_empty_click),
+            drag_window: None,
+            drag_dark: false,
+            on_item_drag: None,
+        }
+    }
+
+    /// Enables Wayland file drag-and-drop when a drag starts on a child item.
+    pub fn item_drag(
+        mut self,
+        window_id: Option<window::Id>,
+        dark: bool,
+        resolver: impl Fn(Point) -> Option<DragPayload> + 'a,
+    ) -> Self {
+        self.drag_window = window_id;
+        self.drag_dark = dark;
+        self.on_item_drag = Some(Box::new(resolver));
+        self
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn marquee<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     enabled: bool,
@@ -234,8 +305,8 @@ pub fn marquee<'a, M: 'a>(
     on_cancel: impl Fn() -> M + 'a,
     on_empty_click: impl Fn() -> M + 'a,
 ) -> Element<'a, M> {
-    Element::new(Marquee {
-        content: content.into(),
+    Element::new(Marquee::new(
+        content,
         enabled,
         allow_empty_click,
         scope,
@@ -244,13 +315,53 @@ pub fn marquee<'a, M: 'a>(
         sticky_top,
         extract_scroll,
         make_scrolled,
-        on_start: Box::new(on_start),
-        on_move: Box::new(on_move),
-        on_auto_scroll: Box::new(on_auto_scroll),
-        on_end: Box::new(on_end),
-        on_cancel: Box::new(on_cancel),
-        on_empty_click: Box::new(on_empty_click),
-    })
+        on_start,
+        on_move,
+        on_auto_scroll,
+        on_end,
+        on_cancel,
+        on_empty_click,
+    ))
+}
+
+fn drag_ghost_pill(title: String, is_dark: bool) -> Element<'static, ()> {
+    let (bg, edge, fg) = if is_dark {
+        (
+            Color::from_rgba(0.14, 0.16, 0.21, 0.92),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.94),
+        )
+    } else {
+        (
+            Color::from_rgba(0.99, 0.99, 1.0, 0.94),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.16),
+            Color::from_rgba(0.059, 0.090, 0.165, 0.92),
+        )
+    };
+    let label = lume_ui::text::emphasized(title, lume_ui::text::Style::Subheadline)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .class(cosmic::style::Text::Color(fg));
+    widget::container(label)
+        .padding([5.0, 14.0])
+        .max_width(220.0)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border { radius: 999.0.into(), width: 1.0, color: edge },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if is_dark { 0.45 } else { 0.20 }),
+                    offset: Vector::new(0.0, 8.0),
+                    blur_radius: 18.0,
+                },
+                ..Default::default()
+            }
+        })))
+        .width(Length::Shrink)
+        .height(Length::Fixed(28.0))
+        .into()
 }
 
 impl<M> Marquee<'_, M> {
@@ -541,6 +652,25 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                                 shell,
                                 viewport,
                             );
+                            if let (Some(win_id), Some(resolver)) = (self.drag_window, self.on_item_drag.as_ref())
+                                && let Some(payload) = resolver(orig_content)
+                                && !payload.paths.is_empty()
+                            {
+                                state.phase = Phase::Idle;
+                                let pill = drag_ghost_pill(payload.label, self.drag_dark);
+                                let pill_state = pill.as_widget().state();
+                                let copy = ClipboardCopy::new(ClipboardKind::Copy, &payload.paths);
+                                start_dnd(
+                                    clipboard,
+                                    false,
+                                    Some(DndSource::Surface(win_id)),
+                                    Some(IconSurface::new(pill, pill_state, Vector::new(-12.0, -12.0))),
+                                    Box::new(copy),
+                                    DndAction::Copy | DndAction::Move,
+                                );
+                                shell.capture_event();
+                                return;
+                            }
                         }
                         if let Some((id, y, h)) = state.scroll.flush() {
                             shell.publish((self.make_scrolled)(id, y, h));
@@ -1150,5 +1280,164 @@ mod tests {
             )),
         );
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn dragging_item_starts_dnd_with_valid_icon_state_and_empty_space_starts_marquee() {
+        use cosmic::iced::core::clipboard::{self, DynIconSurface};
+        use cosmic::iced::clipboard::mime::AsMimeTypes;
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::widget;
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Msg {
+            Scrolled(u64, f32, f32),
+            Clicked,
+            MarqueeStart,
+            Other,
+        }
+
+        struct RecordingClipboard {
+            starts: Vec<(bool, Option<DndSource>, Option<DynIconSurface>, Vec<u8>, DndAction)>,
+        }
+
+        impl Clipboard for RecordingClipboard {
+            fn read(&self, _kind: clipboard::Kind) -> Option<String> {
+                None
+            }
+            fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
+            fn start_dnd(
+                &mut self,
+                internal: bool,
+                source_surface: Option<DndSource>,
+                icon_surface: Option<DynIconSurface>,
+                content: Box<dyn AsMimeTypes + Send + 'static>,
+                actions: DndAction,
+            ) {
+                let uri_list = content
+                    .as_bytes("text/uri-list")
+                    .map(|b| b.into_owned())
+                    .unwrap_or_default();
+                self.starts.push((internal, source_surface, icon_surface, uri_list, actions));
+            }
+        }
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let size = Size::new(400.0, 300.0);
+        let win_id = window::Id::unique();
+
+        let build_view = || -> Element<'static, Msg> {
+            // A 40px-tall item button at the top, followed by empty space below.
+            let row_btn = widget::button::custom(widget::Space::new().width(Length::Fill).height(40.0))
+                .width(Length::Fill)
+                .height(40.0)
+                .on_press(Msg::Clicked);
+            let body = widget::column::with_capacity(2)
+                .push(row_btn)
+                .push(widget::Space::new().width(Length::Fill).height(Length::Fill));
+            Element::new(
+                Marquee::new(
+                    body,
+                    true,
+                    true,
+                    (1, 1),
+                    0.0,
+                    false,
+                    0.0,
+                    |m| match *m {
+                        Msg::Scrolled(id, y, h) => Some((id, y, h)),
+                        _ => None,
+                    },
+                    Msg::Scrolled,
+                    |_| Msg::MarqueeStart,
+                    |_| Msg::Other,
+                    |_, _| Msg::Other,
+                    || Msg::Other,
+                    || Msg::Other,
+                    || Msg::Other,
+                )
+                .item_drag(Some(win_id), false, |pt| {
+                    (pt.y < 40.0).then(|| DragPayload {
+                        paths: vec![PathBuf::from("/tmp/dragme.txt")],
+                        label: "dragme.txt".into(),
+                    })
+                }),
+            )
+        };
+
+        // 1. Press on the item row and drag past DRAG_THRESHOLD: starts DnD,
+        // does not fire Clicked or MarqueeStart, and the icon surface lays out
+        // cleanly using the state provided to IconSurface (same path as iced_winit).
+        let mut cache = Cache::default();
+        let mut cb = RecordingClipboard { starts: Vec::new() };
+        let mut msgs = Vec::new();
+        let dispatch = |renderer: &mut cosmic::Renderer,
+                        cache: &mut Cache,
+                        cb: &mut RecordingClipboard,
+                        msgs: &mut Vec<Msg>,
+                        pt: Point,
+                        event: Event| {
+            let mut ui = UserInterface::build(build_view(), size, std::mem::take(cache), renderer);
+            let _ = ui.update(&[event], mouse::Cursor::Available(pt), renderer, cb, msgs);
+            *cache = ui.into_cache();
+        };
+
+        dispatch(
+            &mut renderer,
+            &mut cache,
+            &mut cb,
+            &mut msgs,
+            Point::new(50.0, 20.0),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        dispatch(
+            &mut renderer,
+            &mut cache,
+            &mut cb,
+            &mut msgs,
+            Point::new(80.0, 25.0),
+            Event::Mouse(mouse::Event::CursorMoved { position: Point::new(80.0, 25.0) }),
+        );
+        assert_eq!(cb.starts.len(), 1, "expected exactly 1 start_dnd call");
+        assert!(msgs.is_empty(), "item drag must not click or start marquee, got {msgs:?}");
+        let (internal, source, icon, uri_list, actions) = cb.starts.pop().unwrap();
+        assert!(!internal);
+        assert!(matches!(source, Some(DndSource::Surface(id)) if id == win_id));
+        assert!(String::from_utf8_lossy(&uri_list).contains("file:///tmp/dragme.txt"));
+        assert!(actions.contains(DndAction::Copy) && actions.contains(DndAction::Move));
+
+        let mut icon = icon.expect("ghost pill icon").downcast::<cosmic::Theme, cosmic::Renderer>();
+        let lim = layout::Limits::new(Size::new(1.0, 1.0), size);
+        let mut icon_tree = Tree {
+            id: icon.element.as_widget().id(),
+            tag: icon.element.as_widget().tag(),
+            state: icon.state,
+            children: icon.element.as_widget().children(),
+        };
+        let node = icon.element.as_widget_mut().layout(&mut icon_tree, &renderer, &lim);
+        icon.element.as_widget_mut().diff(&mut icon_tree);
+        assert!(node.size().width > 0.0 && node.size().height > 0.0);
+
+        // 2. Press on empty space below the item and drag: starts marquee, not DnD.
+        dispatch(
+            &mut renderer,
+            &mut cache,
+            &mut cb,
+            &mut msgs,
+            Point::new(50.0, 120.0),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        dispatch(
+            &mut renderer,
+            &mut cache,
+            &mut cb,
+            &mut msgs,
+            Point::new(90.0, 160.0),
+            Event::Mouse(mouse::Event::CursorMoved { position: Point::new(90.0, 160.0) }),
+        );
+        assert!(cb.starts.is_empty(), "empty-space drag must not start DnD");
+        assert!(msgs.contains(&Msg::MarqueeStart), "expected MarqueeStart, got {msgs:?}");
     }
 }

@@ -8,7 +8,7 @@
 
 use std::any::TypeId;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc};
@@ -254,18 +254,66 @@ fn format_strv(items: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
+enum WriteJob {
+    GSettings {
+        schema: &'static str,
+        key: &'static str,
+        value: String,
+    },
+    GioSet {
+        dir: std::path::PathBuf,
+        opts: &'static [&'static str],
+        rest: Vec<String>,
+    },
+}
+
+/// Serializes `gsettings set` / `gio set` writes inside this process in strict
+/// FIFO order on a lazily spawned worker thread (zero threads at startup, zero
+/// wakeups when idle) so rapid clicks never race out of order.
+fn enqueue_write(job: WriteJob) {
+    static WRITER: OnceLock<mpsc::Sender<WriteJob>> = OnceLock::new();
+    let tx = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<WriteJob>();
+        let _ = std::thread::Builder::new()
+            .name("lume-files-gsettings-write".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        WriteJob::GSettings { schema, key, value } => {
+                            let status = Command::new("gsettings")
+                                .args(["set", schema, key, &value])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                            if !status.is_ok_and(|s| s.success()) {
+                                log::warn!("gsettings set {schema} {key} {value} failed");
+                            }
+                        }
+                        WriteJob::GioSet { dir, opts, rest } => {
+                            let ok = Command::new("gio")
+                                .arg("set")
+                                .args(opts)
+                                .arg(&dir)
+                                .args(&rest)
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status()
+                                .is_ok_and(|s| s.success());
+                            if !ok {
+                                log::warn!("gio set {} {rest:?} failed", dir.display());
+                            }
+                        }
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send(job);
+}
+
 /// Writes one key in the background (dconf's writer does the rest).
 pub fn set(schema: &'static str, key: &'static str, value: String) {
-    std::thread::spawn(move || {
-        let status = Command::new("gsettings")
-            .args(["set", schema, key, &value])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !status.is_ok_and(|s| s.success()) {
-            log::warn!("gsettings set {schema} {key} {value} failed");
-        }
-    });
+    enqueue_write(WriteJob::GSettings { schema, key, value });
 }
 
 pub fn set_list_zoom(level: u8) {
@@ -329,20 +377,7 @@ fn parse_gio_strv(value: &str) -> Vec<String> {
 
 /// `gio set [opts] DIR ATTRIBUTE [VALUE…]` in the background.
 fn gio_set(dir: std::path::PathBuf, opts: &'static [&'static str], rest: Vec<String>) {
-    std::thread::spawn(move || {
-        let ok = Command::new("gio")
-            .arg("set")
-            .args(opts)
-            .arg(&dir)
-            .args(&rest)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            log::warn!("gio set {} {rest:?} failed", dir.display());
-        }
-    });
+    enqueue_write(WriteJob::GioSet { dir, opts, rest });
 }
 
 /// Saves a folder's sort, as Nautilus does whenever it changes.

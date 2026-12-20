@@ -13,7 +13,7 @@
 //! Alt+Up goes up, Alt+Left/Right back/forward, Ctrl+L types a path, Ctrl+H
 //! hidden files, Ctrl+1/2 list/grid, Ctrl+−/=/0 zoom, Ctrl+T/W tabs.
 //!
-//!   lume-files [--layout nautilus|finder] [PATH...]
+//!   lume-files [--layout nautilus|finder] [--new-window] [PATH...]
 
 mod anim;
 mod chooser;
@@ -36,6 +36,7 @@ mod open;
 mod ops;
 mod other;
 mod pathbar;
+mod persist;
 mod phone;
 mod places;
 mod portal;
@@ -101,6 +102,7 @@ fn profile_mark_view() {
 enum CliMode {
     Normal {
         layout: Option<Layout>,
+        new_window: bool,
         paths: Vec<target::Target>,
     },
     Portal,
@@ -109,6 +111,13 @@ enum CliMode {
         in_path: Option<PathBuf>,
         out_path: Option<PathBuf>,
     },
+}
+
+/// Parsed normal-mode CLI flags and targets.
+struct ParsedArgs {
+    layout: Option<Layout>,
+    new_window: bool,
+    paths: Vec<target::Target>,
 }
 
 fn main() -> cosmic::iced::Result {
@@ -148,10 +157,10 @@ fn main() -> cosmic::iced::Result {
                 },
             )
         }
-        CliMode::Normal { layout, paths } => {
-            // Claim single-instance D-Bus ownership in parallel with reading
-            // Nautilus's settings in-process via GIO so neither waits on the other.
-            let single = dbus::spawn_start_or_forward(&paths);
+        CliMode::Normal { layout, new_window, paths } => {
+            // Decide multi-window queueing vs single-instance forwarding in
+            // parallel with reading Nautilus's settings in-process via GIO.
+            let single = dbus::spawn_start_or_forward(&paths, new_window);
             let nautilus = gsettings::spawn_read();
             if single.forwarded() {
                 return Ok(());
@@ -193,27 +202,41 @@ fn parse_cli() -> CliMode {
     if portal {
         return CliMode::Portal;
     }
-    let (layout, paths) = parse_args_from(env_layout, rest.into_iter());
+    let parsed = parse_args_from(env_layout, rest.into_iter());
     if chooser {
-        return CliMode::Chooser { layout, in_path, out_path };
+        return CliMode::Chooser { layout: parsed.layout, in_path, out_path };
     }
-    CliMode::Normal { layout, paths }
+    CliMode::Normal { layout: parsed.layout, new_window: parsed.new_window, paths: parsed.paths }
 }
 
-/// The command line: `--layout NAME`, then paths and URIs (the desktop
-/// entry's `%U`, any number of them; `target::Target` says which).
-fn parse_args_from(mut layout: Option<Layout>, mut args: impl Iterator<Item = String>) -> (Option<Layout>, Vec<target::Target>) {
+/// The command line: `--layout NAME`, `--new-window`, then paths and URIs
+/// (the desktop entry's `%U`, any number of them; `target::Target` says which).
+fn parse_args_from(mut layout: Option<Layout>, mut args: impl Iterator<Item = String>) -> ParsedArgs {
+    let mut new_window = false;
     let mut targets = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--layout" => layout = args.next().and_then(|n| Layout::from_name(&n)).or(layout),
-            _ => match target::Target::parse(&arg) {
-                Some(t) => targets.push(t),
-                None => log::warn!("ignored argument {arg:?}"),
-            },
+            "--new-window" => new_window = true,
+            other => {
+                if let Some(val) = other.strip_prefix("--new-window=") {
+                    new_window = true;
+                    if !val.is_empty() {
+                        match target::Target::parse(val) {
+                            Some(t) => targets.push(t),
+                            None => log::warn!("ignored argument {other:?}"),
+                        }
+                    }
+                } else {
+                    match target::Target::parse(other) {
+                        Some(t) => targets.push(t),
+                        None => log::warn!("ignored argument {other:?}"),
+                    }
+                }
+            }
         }
     }
-    (layout, targets)
+    ParsedArgs { layout, new_window, paths: targets }
 }
 
 
@@ -309,6 +332,73 @@ fn open_in_terminal(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Converts a tab's current location into a CLI target for `--new-window`.
+fn tab_target(tab: &Tab) -> Option<target::Target> {
+    if tab.is_starred() {
+        return Some(target::Target::Starred);
+    }
+    if tab.is_other_locations() {
+        return Some(target::Target::Network);
+    }
+    location_target(&tab.location)
+}
+
+fn location_target(location: &Location) -> Option<target::Target> {
+    match location {
+        Location::Path(path) => Some(target::Target::Path(path.clone())),
+        Location::Trash => Some(target::Target::Trash),
+        Location::Recents => Some(target::Target::Recent),
+        Location::Network(uri, ..) => target::Target::parse(uri).or(Some(target::Target::Network)),
+        _ => None,
+    }
+}
+
+/// Launches a detached `lume-files --new-window [targets...]` process in its
+/// own session so closing either window never affects the other and leaves no
+/// zombie child behind.
+fn spawn_new_window(targets: &[target::Target], layout: Option<Layout>) {
+    let Ok(exe) = std::env::current_exe() else {
+        log::warn!("failed to locate lume-files executable for new window");
+        return;
+    };
+    let mut args: Vec<String> = Vec::with_capacity(targets.len() + 3);
+    args.push("--new-window".into());
+    if let Some(l) = layout {
+        args.push("--layout".into());
+        args.push(l.name().into());
+    }
+    args.extend(targets.iter().map(target::Target::to_arg));
+
+    let via_setsid = std::process::Command::new("setsid")
+        .arg("-f")
+        .arg(&exe)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if via_setsid.is_ok_and(|s| s.success()) {
+        return;
+    }
+
+    match std::process::Command::new(&exe)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("lume-files-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(err) => log::warn!("failed to open new window: {err}"),
+    }
+}
+
 /// Physical-pixel icon sizes for backend scans at the current window `scale`.
 fn icon_sizes(layout: &Layout, scale: f32) -> IconSizes {
     let scale = scale.max(1.0);
@@ -345,6 +435,7 @@ pub enum Message {
     BookmarksChanged,
     ContextBookmark(PathBuf, String, Option<Point>),
     BookmarkOpenNewTab(PathBuf),
+    BookmarkOpenNewWindow(PathBuf),
     BookmarkRenameStart(PathBuf, String),
     BookmarkRenameInput(String),
     BookmarkRenameSubmit,
@@ -401,6 +492,7 @@ pub enum Message {
     SearchSubmit,
     SearchEvent(search::Event),
     TabNew,
+    NewWindow,
     TabClose(usize),
     TabActivate(usize),
     EditLocation(bool),
@@ -423,6 +515,7 @@ pub enum Message {
     Starred(starred::Event),
     Open,
     OpenInNewTab,
+    OpenInNewWindow,
     ToggleHidden,
     Copy,
     Cut,
@@ -430,6 +523,8 @@ pub enum Message {
     Paste,
     /// The clipboard's items into a folder; moved when true (Move Item Here).
     PasteContents(PathBuf, ClipboardPaste, bool),
+    /// Files dropped onto the current folder via Wayland drag-and-drop.
+    DndDrop(PathBuf, Option<ClipboardPaste>, cosmic::iced::clipboard::dnd::DndAction),
     /// The Finder's Move Item Here (⌥⌃V): the clipboard's items moved.
     PasteMove,
     /// The Finder's Quick Look of the item at the cursor: open or closed.
@@ -520,6 +615,8 @@ pub enum Message {
 pub struct App {
     core: Core,
     layout: Layout,
+    /// Set when `--layout` / `LUME_FILES_LAYOUT` explicitly pinned a preset.
+    explicit_layout: Option<Layout>,
     /// The traffic lights' state (the window's focus, the pointer on them).
     lights: lume_ui::lights::State,
     sizes: IconSizes,
@@ -711,6 +808,9 @@ impl App {
             }
             Message::BookmarkOpenNewTab(path) => {
                 return self.new_tab(Location::Path(path), Vec::new());
+            }
+            Message::BookmarkOpenNewWindow(path) => {
+                spawn_new_window(&[target::Target::Path(path)], self.explicit_layout);
             }
             Message::BookmarkRenameStart(path, label) => {
                 self.menu = None;
@@ -1319,6 +1419,10 @@ impl App {
                 let location = self.tab().location.clone();
                 return self.new_tab(location, Vec::new());
             }
+            Message::NewWindow => {
+                let targets: Vec<target::Target> = tab_target(self.tab()).into_iter().collect();
+                spawn_new_window(&targets, self.explicit_layout);
+            }
             Message::TabClose(i) => {
                 if self.tabs.len() == 1 {
                     return match self.core.main_window_id() {
@@ -1490,6 +1594,17 @@ impl App {
                     folders.into_iter().map(|l| self.new_tab(l, Vec::new())).collect::<Vec<_>>(),
                 );
             }
+            Message::OpenInNewWindow => {
+                let targets: Vec<target::Target> = self
+                    .tab()
+                    .selected_items()
+                    .filter(|i| i.metadata.is_dir())
+                    .filter_map(|i| i.location_opt.as_ref().and_then(location_target))
+                    .collect();
+                if !targets.is_empty() {
+                    spawn_new_window(&targets, self.explicit_layout);
+                }
+            }
             Message::ToggleHidden => {
                 let sizes = self.sizes;
                 let next = !self.tab().show_hidden;
@@ -1591,6 +1706,12 @@ impl App {
                     return self.ops.start(op);
                 }
             }
+            Message::DndDrop(to, Some(contents), action) => {
+                if let Some(op) = resolve_drop_operation(to, contents, action) {
+                    return self.ops.start(op);
+                }
+            }
+            Message::DndDrop(_, None, _) => {}
             Message::Delete => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
@@ -3347,6 +3468,12 @@ impl App {
         if ctrl {
             return if shift && ch("n") {
                 self.update(Message::NewFolderOpen)
+            } else if ch("n") {
+                if self.chooser.is_some() {
+                    Task::none()
+                } else {
+                    self.update(Message::NewWindow)
+                }
             } else if ch("c") {
                 self.update(Message::Copy)
             } else if ch("x") {
@@ -3822,6 +3949,7 @@ impl Application for App {
         let mut app = App {
             core,
             layout,
+            explicit_layout: (!flags.layout_from_settings).then_some(layout),
             lights: lume_ui::lights::State::default(),
             sizes,
             tabs: Vec::new(),
@@ -4040,6 +4168,8 @@ impl Application for App {
         // A tab switch brings the new folder in from the side it was
         // reached by (only the drawing moves).
         let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
+        let dnd_window = self.chooser.is_none().then(|| self.core.main_window_id()).flatten();
+        let dark = lume_ui::glass::Look::current().dark;
         let items = lume_ui::tab_entrance(
             view::items(
                 tab,
@@ -4053,10 +4183,36 @@ impl Application for App {
                 header_h,
                 popup_open,
                 allow_multi,
+                dnd_window,
+                dark,
             ),
             self.tab_motion.content(now),
             view::content_bg,
         );
+        // Keep `DndDestination` permanently in the widget tree (same TypeId on
+        // every view) so switching between real and virtual folders never
+        // resets `FastWheel` scroll state.
+        let drop_dir = (self.chooser.is_none() && !tab.is_virtual() && !tab.location.is_trash())
+            .then(|| tab.location.path_opt().cloned())
+            .flatten();
+        let items: Element<'_, Message> = match drop_dir {
+            Some(dest) => widget::DndDestination::for_data::<ClipboardPaste>(items, move |data, action| {
+                Message::DndDrop(dest.clone(), data, action)
+            })
+            .id(widget::Id::new("lume-files-drop-pane"))
+            .drag_id(1)
+            .action(cosmic::iced::clipboard::dnd::DndAction::Copy | cosmic::iced::clipboard::dnd::DndAction::Move)
+            .preferred_action(cosmic::iced::clipboard::dnd::DndAction::Move)
+            .into(),
+            None => widget::DndDestination::with_id(
+                items,
+                widget::Id::new("lume-files-drop-pane"),
+                Vec::new(),
+            )
+            .drag_id(1)
+            .action(cosmic::iced::clipboard::dnd::DndAction::empty())
+            .into(),
+        };
         let mut item_layers = vec![items];
         item_layers.extend(view::selection_bar(tab));
         item_layers.push(header_col.width(Length::Fill).into());
@@ -4284,6 +4440,36 @@ impl Application for ChooserApp {
     }
 }
 
+/// Converts a Wayland drag-and-drop file payload into a copy or move
+/// operation for `to`, ignoring invalid self/descendant drops and no-op
+/// same-folder moves.
+fn resolve_drop_operation(
+    to: PathBuf,
+    mut contents: ClipboardPaste,
+    action: cosmic::iced::clipboard::dnd::DndAction,
+) -> Option<Operation> {
+    use cosmic::iced::clipboard::dnd::DndAction;
+
+    let is_copy = action == DndAction::Copy;
+    contents.paths.retain(|p| {
+        if ops::same_dir(p, &to) || to.starts_with(p) {
+            return false;
+        }
+        if !is_copy && p.parent().is_some_and(|parent| ops::same_dir(parent, &to)) {
+            return false;
+        }
+        true
+    });
+    if contents.paths.is_empty() {
+        return None;
+    }
+    if is_copy {
+        Some(Operation::Copy { paths: contents.paths, to })
+    } else {
+        Some(Operation::Move { paths: contents.paths, to, cross_device_copy: true })
+    }
+}
+
 #[cfg(test)]
 mod args_tests {
     use super::*;
@@ -4291,10 +4477,122 @@ mod args_tests {
     #[test]
     fn file_uris_and_paths_as_percent_u_passes_them() {
         let args = ["file:///tmp/a%20b", "/etc", "https://example.org/x", "file:///home/u/Docs/c%C3%A1.txt"];
-        let (_, paths) = parse_args_from(None, args.iter().map(|s| s.to_string()));
+        let parsed = parse_args_from(None, args.iter().map(|s| s.to_string()));
         let path = |p: &str| target::Target::Path(PathBuf::from(p));
-        assert_eq!(paths, [path("/tmp/a b"), path("/etc"), path("/home/u/Docs/cá.txt")]);
-        let (_, rel) = parse_args_from(None, ["sub/dir".to_string()].into_iter());
-        assert_eq!(rel, [target::Target::Path(std::env::current_dir().unwrap().join("sub/dir"))]);
+        assert!(!parsed.new_window);
+        assert_eq!(parsed.paths, [path("/tmp/a b"), path("/etc"), path("/home/u/Docs/cá.txt")]);
+        let rel = parse_args_from(None, ["sub/dir".to_string()].into_iter());
+        assert_eq!(rel.paths, [target::Target::Path(std::env::current_dir().unwrap().join("sub/dir"))]);
+    }
+
+    #[test]
+    fn launch_decision_handles_no_path_with_path_and_new_window() {
+        let parse = |raw: &[&str]| parse_args_from(None, raw.iter().map(|s| s.to_string()));
+
+        // No path: always opens a new window (launcher, shortcut, bar "New Window").
+        let empty = parse(&[]);
+        assert_eq!(dbus::launch_action(empty.new_window, !empty.paths.is_empty()), dbus::LaunchAction::NewWindow);
+        assert!(empty.paths.is_empty());
+
+        // Path or URI without --new-window: forwards into an existing window as a tab.
+        let with_path = parse(&["/etc"]);
+        assert_eq!(
+            dbus::launch_action(with_path.new_window, !with_path.paths.is_empty()),
+            dbus::LaunchAction::ForwardOrOpen
+        );
+        let with_uri = parse(&["file:///var/log"]);
+        assert_eq!(
+            dbus::launch_action(with_uri.new_window, !with_uri.paths.is_empty()),
+            dbus::LaunchAction::ForwardOrOpen
+        );
+
+        // --new-window (with or without path, or --new-window=PATH): never forwards.
+        let flag_only = parse(&["--new-window"]);
+        assert!(flag_only.new_window);
+        assert!(flag_only.paths.is_empty());
+        assert_eq!(
+            dbus::launch_action(flag_only.new_window, !flag_only.paths.is_empty()),
+            dbus::LaunchAction::NewWindow
+        );
+
+        let flag_and_path = parse(&["--new-window", "/etc"]);
+        assert!(flag_and_path.new_window);
+        assert_eq!(flag_and_path.paths, [target::Target::Path(PathBuf::from("/etc"))]);
+        assert_eq!(
+            dbus::launch_action(flag_and_path.new_window, !flag_and_path.paths.is_empty()),
+            dbus::LaunchAction::NewWindow
+        );
+
+        let flag_eq = parse(&["--new-window=/var"]);
+        assert!(flag_eq.new_window);
+        assert_eq!(flag_eq.paths, [target::Target::Path(PathBuf::from("/var"))]);
+        assert_eq!(
+            dbus::launch_action(flag_eq.new_window, !flag_eq.paths.is_empty()),
+            dbus::LaunchAction::NewWindow
+        );
+    }
+
+    #[test]
+    fn tab_target_preserves_folder_and_virtual_views() {
+        let folder = Tab::new(1, Location::Path(PathBuf::from("/etc")), View::List);
+        assert_eq!(tab_target(&folder), Some(target::Target::Path(PathBuf::from("/etc"))));
+
+        let trash = Tab::new(2, Location::Trash, View::List);
+        assert_eq!(tab_target(&trash), Some(target::Target::Trash));
+
+        let recents = Tab::new(3, Location::Recents, View::List);
+        assert_eq!(tab_target(&recents), Some(target::Target::Recent));
+
+        let starred = Tab::new_starred(4, View::List);
+        assert_eq!(tab_target(&starred), Some(target::Target::Starred));
+
+        let other = Tab::new_other_locations(5, View::List);
+        assert_eq!(tab_target(&other), Some(target::Target::Network));
+    }
+
+    #[test]
+    fn resolve_drop_operation_handles_move_copy_and_guards() {
+        use cosmic::iced::clipboard::dnd::DndAction;
+
+        let paste = |paths: &[&str]| ClipboardPaste {
+            kind: ClipboardKind::Copy,
+            paths: paths.iter().map(PathBuf::from).collect(),
+        };
+
+        // Cross-folder move produces Operation::Move with cross_device_copy=true.
+        match resolve_drop_operation(PathBuf::from("/tmp/b"), paste(&["/tmp/a/file.txt"]), DndAction::Move) {
+            Some(Operation::Move { paths, to, cross_device_copy }) => {
+                assert_eq!(paths, [PathBuf::from("/tmp/a/file.txt")]);
+                assert_eq!(to, PathBuf::from("/tmp/b"));
+                assert!(cross_device_copy);
+            }
+            other => panic!("expected Move, got {other:?}"),
+        }
+
+        // Cross-folder copy produces Operation::Copy.
+        match resolve_drop_operation(PathBuf::from("/tmp/b"), paste(&["/tmp/a/file.txt"]), DndAction::Copy) {
+            Some(Operation::Copy { paths, to }) => {
+                assert_eq!(paths, [PathBuf::from("/tmp/a/file.txt")]);
+                assert_eq!(to, PathBuf::from("/tmp/b"));
+            }
+            other => panic!("expected Copy, got {other:?}"),
+        }
+
+        // Moving onto the same folder or dropping a folder into itself/descendant is a no-op.
+        assert!(
+            resolve_drop_operation(PathBuf::from("/tmp/a"), paste(&["/tmp/a/file.txt"]), DndAction::Move).is_none()
+        );
+        assert!(
+            resolve_drop_operation(PathBuf::from("/tmp/a/sub"), paste(&["/tmp/a"]), DndAction::Move).is_none()
+        );
+        assert!(
+            resolve_drop_operation(PathBuf::from("/tmp/a/sub"), paste(&["/tmp/a"]), DndAction::Copy).is_none()
+        );
+
+        // Copying onto the same folder is allowed (duplicates the file).
+        assert!(matches!(
+            resolve_drop_operation(PathBuf::from("/tmp/a"), paste(&["/tmp/a/file.txt"]), DndAction::Copy),
+            Some(Operation::Copy { .. })
+        ));
     }
 }

@@ -208,49 +208,61 @@ fn join_lines(lines: Vec<String>) -> String {
 }
 
 fn write_atomic(file: &Path, content: &str) -> Result<(), String> {
-    let parent = file.parent().ok_or_else(|| "invalid bookmarks path".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-    let tmp = parent.join(format!(".bookmarks.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, content)
-        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
-    if let Err(err) = std::fs::rename(&tmp, file) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("failed to replace {}: {err}", file.display()));
-    }
-    Ok(())
+    crate::persist::write_atomic(file, content.as_bytes())
+}
+
+fn update_bookmarks_file<T>(
+    file: &Path,
+    f: impl FnOnce(&str) -> Result<(String, T), String>,
+) -> Result<T, String> {
+    let lock = crate::persist::sibling_lock(file)?;
+    crate::persist::with_lock(&lock, || {
+        let current = std::fs::read_to_string(file).unwrap_or_default();
+        let (updated, value) = f(&current)?;
+        write_atomic(file, &updated)?;
+        Ok(value)
+    })
+}
+
+fn rename_bookmark_in(file: &Path, target: &Path, new_name: &str) -> Result<(), String> {
+    update_bookmarks_file(file, |current| Ok((rewrite_bookmarks_rename(current, target, new_name), ())))
+}
+
+fn toggle_bookmark_in(file: &Path, path: &Path) -> Result<bool, String> {
+    update_bookmarks_file(file, |current| {
+        if parse_bookmarks(current).iter().any(|(p, _)| same_dir(p, path)) {
+            return Ok((rewrite_bookmarks_remove(current, path), false));
+        }
+        let url =
+            url::Url::from_file_path(path).map_err(|()| "bookmark path must be absolute".to_string())?;
+        let mut lines: Vec<String> =
+            current.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+        lines.push(url.to_string());
+        Ok((join_lines(lines), true))
+    })
+}
+
+fn remove_bookmark_in(file: &Path, target: &Path) -> Result<(), String> {
+    update_bookmarks_file(file, |current| Ok((rewrite_bookmarks_remove(current, target), ())))
 }
 
 /// Persists a renamed bookmark label in GTK's bookmarks file atomically.
 pub fn rename_bookmark(target: &Path, new_name: &str) -> Result<(), String> {
     let file = bookmarks_file().ok_or_else(|| "config directory unavailable".to_string())?;
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
-    let updated = rewrite_bookmarks_rename(&current, target, new_name);
-    write_atomic(&file, &updated)
+    rename_bookmark_in(&file, target, new_name)
 }
 
-/// Removes a bookmark from GTK's bookmarks file atomically.
 /// Adds `path` to the GTK bookmarks, or removes it when already there (the
 /// folder menu's Add to / Remove from Bookmarks). `Ok(true)` when added.
 pub fn toggle_bookmark(path: &Path) -> Result<bool, String> {
     let file = bookmarks_file().ok_or_else(|| "XDG config directory unavailable".to_string())?;
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
-    if parse_bookmarks(&current).iter().any(|(p, _)| same_dir(p, path)) {
-        write_atomic(&file, &rewrite_bookmarks_remove(&current, path))?;
-        return Ok(false);
-    }
-    let url = url::Url::from_file_path(path).map_err(|()| "bookmark path must be absolute".to_string())?;
-    let mut lines: Vec<String> = current.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
-    lines.push(url.to_string());
-    write_atomic(&file, &join_lines(lines))?;
-    Ok(true)
+    toggle_bookmark_in(&file, path)
 }
 
+/// Removes a bookmark from GTK's bookmarks file atomically.
 pub fn remove_bookmark(target: &Path) -> Result<(), String> {
     let file = bookmarks_file().ok_or_else(|| "config directory unavailable".to_string())?;
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
-    let updated = rewrite_bookmarks_remove(&current, target);
-    write_atomic(&file, &updated)
+    remove_bookmark_in(&file, target)
 }
 
 /// Watches `$XDG_CONFIG_HOME/gtk-3.0` via inotify (zero polling) so bookmarks
@@ -715,6 +727,7 @@ pub fn bookmark_menu<'a>(menu: &BookmarkMenu) -> (Element<'a, Message>, f32, f32
     use lume_ui::symbol::sym;
     let rows = vec![
         Row::action_icon("Open in New Tab", sym::ARROW_UP_RIGHT_SQUARE, "", Message::BookmarkOpenNewTab(menu.path.clone())),
+        Row::action_icon("Open in New Window", sym::ARROW_UP_RIGHT_SQUARE, "", Message::BookmarkOpenNewWindow(menu.path.clone())),
         Row::Action {
             label: "Rename…".into(),
             icon: Some(sym::PENCIL),
@@ -787,6 +800,30 @@ file:///home/user/Downloads
                 (PathBuf::from("/tmp/b"), "b".to_string()),
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_bookmark_edits_do_not_lose_entries() {
+        let dir = std::env::temp_dir().join(format!("lume-files-bookmarks-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("bookmarks");
+
+        let mut handles = Vec::new();
+        for w in 0..4usize {
+            let file = file.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10usize {
+                    let p = PathBuf::from(format!("/tmp/bm-w{w}-{i}"));
+                    assert!(toggle_bookmark_in(&file, &p).unwrap());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let entries = parse_bookmarks(&std::fs::read_to_string(&file).unwrap());
+        assert_eq!(entries.len(), 40, "concurrent bookmark writes lost entries");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

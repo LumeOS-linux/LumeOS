@@ -12,6 +12,7 @@
 use std::time::Instant;
 
 use cosmic::Element;
+use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer;
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget};
@@ -283,6 +284,23 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for MuteCursor<'_> {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
         self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+
+    fn drag_destinations(
+        &self,
+        state: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dnd_rectangles: &mut DndDestinationRectangles,
+    ) {
+        if !self.muted {
+            self.content.as_widget().drag_destinations(
+                &state.children[0],
+                layout,
+                renderer,
+                dnd_rectangles,
+            );
+        }
     }
 }
 
