@@ -317,6 +317,19 @@ fn lume_comp_set_output(
     lume_comp_request(&req.to_string()).map(|_| ())
 }
 
+/// The output to mirror when the tablet names none: an enabled monitor that is not a Sidecar output,
+/// preferring a real connector. A VM's only screen is `Virtual-1` (virtio-gpu), so a name that looks
+/// virtual is still a target when nothing else is there.
+fn mirror_target(monitors: &[HyprMonitor]) -> Option<String> {
+    let usable = |m: &&HyprMonitor| !m.disabled && !m.name.starts_with("SIDECAR-");
+    monitors
+        .iter()
+        .filter(usable)
+        .find(|m| !is_virtual_output_name(&m.name))
+        .or_else(|| monitors.iter().find(usable))
+        .map(|m| m.name.clone())
+}
+
 fn is_virtual_output_name(name: &str) -> bool {
     name.starts_with("Virtual-")
         || name.starts_with("HEADLESS")
@@ -680,13 +693,13 @@ impl SidecarDisplay {
             SidecarMode::Mirror => {
                 let target = match mirror_output {
                     Some(name) => name.to_string(),
-                    None => tokio::task::spawn_blocking(lume_comp_list_monitors)
-                        .await
-                        .map_err(|e| e.to_string())??
-                        .into_iter()
-                        .find(|m| !m.disabled && !is_virtual_output_name(&m.name) && !m.name.starts_with("SIDECAR-"))
-                        .map(|m| m.name)
-                        .ok_or_else(|| "no enabled monitor found to mirror".to_string())?,
+                    None => {
+                        let monitors = tokio::task::spawn_blocking(lume_comp_list_monitors)
+                            .await
+                            .map_err(|e| e.to_string())??;
+                        mirror_target(&monitors)
+                            .ok_or_else(|| "no enabled monitor found to mirror".to_string())?
+                    }
                 };
                 comp_request(CompMode::Mirror, width, height, fps, scale, Some(target))
             }
@@ -878,6 +891,30 @@ fn comp_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mon(name: &str, disabled: bool) -> HyprMonitor {
+        HyprMonitor {
+            name: name.into(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            scale: 1.0,
+            transform: 0,
+            refresh_rate: 60.0,
+            disabled,
+        }
+    }
+
+    #[test]
+    fn mirror_prefers_a_real_screen_and_never_a_sidecar_one() {
+        let desk = [mon("SIDECAR-1", false), mon("HEADLESS-2", false), mon("DP-1", true), mon("HDMI-A-1", false)];
+        assert_eq!(mirror_target(&desk).as_deref(), Some("HDMI-A-1"));
+        // a VM: the only screen is virtio-gpu's Virtual-1, and it is still the one to mirror
+        let vm = [mon("SIDECAR-1", false), mon("Virtual-1", false)];
+        assert_eq!(mirror_target(&vm).as_deref(), Some("Virtual-1"));
+        assert_eq!(mirror_target(&[mon("SIDECAR-1", false), mon("DP-1", true)]), None);
+    }
 
     #[test]
     fn comp_requests_carry_what_each_mode_takes() {
