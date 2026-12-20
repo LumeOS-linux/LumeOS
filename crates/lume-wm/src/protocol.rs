@@ -236,6 +236,13 @@ pub enum WmAction {
         border_size: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shadow: Option<bool>,
+        /// How strong the shadow of the focused window is: 0 is none, 50 the
+        /// compositor's own and 100 twice as opaque.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_focused: Option<u8>,
+        /// The same for all the other windows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_unfocused: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssd_enabled: Option<bool>,
     },
@@ -332,6 +339,8 @@ mod tests {
             rounding: Some(14),
             border_size: Some(2),
             shadow: Some(true),
+            shadow_focused: Some(80),
+            shadow_unfocused: Some(0),
             ssd_enabled: Some(true),
         };
 
@@ -378,6 +387,8 @@ mod tests {
             rounding: Some(16),
             border_size: None,
             shadow: None,
+            shadow_focused: None,
+            shadow_unfocused: None,
             ssd_enabled: Some(false),
         };
         assert_eq!(
@@ -388,6 +399,70 @@ mod tests {
             serde_json::from_str::<WmAction>(r#"{"type":"set_decorations","rounding":16,"ssd_enabled":false}"#)
                 .unwrap(),
             sparse_deco
+        );
+        let shadows = WmAction::SetDecorations {
+            rounding: None,
+            border_size: None,
+            shadow: None,
+            shadow_focused: Some(100),
+            shadow_unfocused: Some(0),
+            ssd_enabled: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&shadows).unwrap(),
+            r#"{"type":"set_decorations","shadow_focused":100,"shadow_unfocused":0}"#
+        );
+
+        // A compositor from before the strengths reads what this sends, and the rest of the message
+        // stays; what an older app sends still reads here.
+        #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Before {
+            SetDecorations {
+                #[serde(default)]
+                rounding: Option<u8>,
+                #[serde(default)]
+                border_size: Option<u8>,
+                #[serde(default)]
+                shadow: Option<bool>,
+                #[serde(default)]
+                ssd_enabled: Option<bool>,
+            },
+        }
+        let everything = WmAction::SetDecorations {
+            rounding: Some(9),
+            border_size: Some(1),
+            shadow: Some(true),
+            shadow_focused: Some(100),
+            shadow_unfocused: Some(0),
+            ssd_enabled: Some(false),
+        };
+        assert_eq!(
+            serde_json::from_str::<Before>(&serde_json::to_string(&everything).unwrap()).unwrap(),
+            Before::SetDecorations {
+                rounding: Some(9),
+                border_size: Some(1),
+                shadow: Some(true),
+                ssd_enabled: Some(false),
+            }
+        );
+        let old = serde_json::to_string(&Before::SetDecorations {
+            rounding: Some(9),
+            border_size: None,
+            shadow: Some(false),
+            ssd_enabled: None,
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<WmAction>(&old).unwrap(),
+            WmAction::SetDecorations {
+                rounding: Some(9),
+                border_size: None,
+                shadow: Some(false),
+                shadow_focused: None,
+                shadow_unfocused: None,
+                ssd_enabled: None,
+            }
         );
         let default_disabled: WmAction = serde_json::from_str(
             r#"{"type":"set_outputs","outputs":[{"name":"eDP-1","x":0,"y":0,"width":1920,"height":1080,"refresh_mhz":60000,"scale":1.0,"transform":0}]}"#,
