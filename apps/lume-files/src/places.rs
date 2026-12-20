@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc, executor};
+use cosmic::iced::futures::channel::mpsc as futures_mpsc;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Point, Subscription, stream};
 use cosmic::Element;
 use cosmic::widget;
@@ -24,8 +24,6 @@ use lume_ui::symbol::Symbol;
 use lume_ui::text::Style::Body;
 use cosmic_files::location::Location;
 use cosmic_files::mounter::{MounterItem, MounterItems, MounterKey};
-use notify_debouncer_full::new_debouncer;
-use notify_debouncer_full::notify::{self};
 
 use crate::Message;
 use crate::layout::Layout;
@@ -264,7 +262,7 @@ pub fn bookmarks_subscription() -> Subscription<()> {
     };
     Subscription::run_with((TypeId::of::<BookmarksWatch>(), config_dir), |(_, config_dir)| {
         let config_dir = config_dir.clone();
-        stream::channel(8, move |mut out: futures_mpsc::Sender<()>| async move {
+        stream::channel(8, move |out: futures_mpsc::Sender<()>| async move {
             let gtk_dir = config_dir.join("gtk-3.0");
             let watch_dir = if gtk_dir.is_dir() {
                 gtk_dir.clone()
@@ -275,49 +273,27 @@ pub fn bookmarks_subscription() -> Subscription<()> {
                 return;
             };
             let watching_gtk = watch_dir == gtk_dir;
-            let mut cb_out = out.clone();
-            let debouncer = new_debouncer(
+            crate::watch::run_flag_watcher(
+                watch_dir,
                 BOOKMARK_WATCH_DEBOUNCE,
-                Some(BOOKMARK_WATCH_DEBOUNCE),
-                move |res: notify_debouncer_full::DebounceEventResult| match res {
-                    Ok(events) => {
-                        let relevant = events.into_iter().any(|ev| {
-                            if matches!(ev.kind, notify::EventKind::Access(_)) {
-                                return false;
-                            }
-                            ev.event.paths.iter().any(|p| {
-                                let name = p.file_name().and_then(|n| n.to_str());
-                                if watching_gtk {
-                                    name == Some("bookmarks")
-                                } else {
-                                    name == Some("gtk-3.0") || name == Some("bookmarks")
-                                }
-                            })
-                        });
-                        if relevant {
-                            let _ = executor::block_on(cb_out.send(()));
+                "bookmarks",
+                move |ev| {
+                    if matches!(ev.kind, notify::EventKind::Access(_)) {
+                        return false;
+                    }
+                    ev.paths.iter().any(|p| {
+                        let name = p.file_name().and_then(|n| n.to_str());
+                        if watching_gtk {
+                            name == Some("bookmarks")
+                        } else {
+                            name == Some("gtk-3.0") || name == Some("bookmarks")
                         }
-                    }
-                    Err(errs) => {
-                        log::warn!("bookmarks watch error: {errs:?}");
-                    }
+                    })
                 },
-            );
-            let _guard = match debouncer {
-                Ok(mut d) => {
-                    if let Err(err) = d.watch(&watch_dir, notify::RecursiveMode::NonRecursive) {
-                        log::debug!("failed to watch {}: {err}", watch_dir.display());
-                    }
-                    Some(d)
-                }
-                Err(err) => {
-                    log::warn!("failed to create bookmarks watcher: {err:?}");
-                    None
-                }
-            };
-            let _ = &mut out;
-            std::future::pending::<()>().await;
-            drop(_guard);
+                out,
+                || (),
+            )
+            .await;
         })
     })
 }
