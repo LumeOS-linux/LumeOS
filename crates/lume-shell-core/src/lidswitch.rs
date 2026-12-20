@@ -223,7 +223,11 @@ async fn run(tx: watch::Sender<State>, mut inputs: mpsc::UnboundedReceiver<Input
             Input::Outputs => {}
             Input::Settings => {
                 if let Err(e) = settings.reload() {
-                    log::warn!("lidswitch: settings.json: {e}");
+                    if e.is_not_found() {
+                        log::debug!("lidswitch: settings.json: {e}");
+                    } else {
+                        log::warn!("lidswitch: settings.json: {e}");
+                    }
                 }
             }
             Input::Override => {

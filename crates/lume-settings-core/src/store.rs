@@ -36,6 +36,13 @@ pub enum Error {
     Io(std::io::Error),
 }
 
+impl Error {
+    /// True when the underlying failure is `ENOENT` (expected on first boot).
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -68,7 +75,11 @@ impl Store {
     pub fn open(path: impl Into<PathBuf>) -> Store {
         let mut s = Store { path: path.into(), values: Map::new(), read: false };
         if let Err(e) = s.reload() {
-            log::warn!("{e}");
+            if e.is_not_found() {
+                log::debug!("{e}");
+            } else {
+                log::warn!("{e}");
+            }
         }
         s
     }
