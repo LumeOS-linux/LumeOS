@@ -54,6 +54,16 @@ pub(crate) fn window_frame_inset(maximized: bool) -> f32 {
     if maximized { 0.0 } else { 1.0 }
 }
 
+/// Logical thickness of the compositor's focus border on unmaximized windows
+/// (`lume-comp`: `(2.0 * scale).ceil()` -> 2 logical px). Stopping the popup's
+/// right edge before this strip clips the right tail of the card shadow right
+/// at the focus border so the popup never darkens the focus ring.
+const FOCUS_BORDER_INSET: i32 = 2;
+
+pub(crate) fn focus_border_inset(maximized: bool) -> i32 {
+    if maximized { 0 } else { FOCUS_BORDER_INSET }
+}
+
 /// Popup placement in main-window coordinates and the matching inner padding
 /// that puts the menu card on the exact same logical coordinate and physical
 /// subpixel phase as the in-window menu.
@@ -68,10 +78,12 @@ pub(crate) struct PopupPlacement {
 
 pub(crate) fn popup_placement(win_size: Size, maximized: bool) -> PopupPlacement {
     let inset = window_frame_inset(maximized);
+    let right_clip = focus_border_inset(maximized);
     // Keep `surf_right` (and therefore `surf_left = surf_right - SURF_W`)
-    // even so `surf_left * scale` lands on an exact physical pixel at 1.5x
-    // without overflowing past the window's right edge.
-    let surf_right = ((win_size.width.floor() as i32) & !1).max(SURF_W as i32);
+    // even so `surf_left * scale` lands on an exact physical pixel at 1.5x,
+    // stopping before the compositor's focus border on unmaximized windows so
+    // the card's shadow never overlaps the focus ring.
+    let surf_right = ((win_size.width.floor() as i32 - right_clip) & !1).max(SURF_W as i32);
     let surf_left = surf_right - SURF_W as i32;
     let card_left = (win_size.width - inset - CARD_RIGHT_MARGIN - MENU_W).max(surf_left as f32);
     let pad_l = (card_left - surf_left as f32).clamp(0.0, SURF_W as f32 - MENU_W);
@@ -100,10 +112,11 @@ pub(crate) fn popup_surface_size(pane_count: usize) -> (u32, u32) {
 }
 
 /// Builds the `xdg_positioner` anchoring the menu popup to the top-right of the
-/// main window without overflowing past its right edge.
+/// main window, stopping before the focus border when unmaximized.
 pub(crate) fn popup_positioner(
     win_size: Size,
     pane_count: usize,
+    maximized: bool,
 ) -> cosmic::iced::platform_specific::runtime::wayland::popup::SctkPositioner {
     use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
     use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPositioner;
@@ -111,7 +124,7 @@ pub(crate) fn popup_positioner(
     let (w, h) = popup_surface_size(pane_count);
     let wf = w as f32;
     let hf = h as f32;
-    let place = popup_placement(win_size, false);
+    let place = popup_placement(win_size, maximized);
     // SlideY (2) | FlipY (8) = 10: preserve horizontal alignment in tiled
     // windows while still preventing the menu from going off-screen vertically.
     SctkPositioner {
@@ -147,7 +160,7 @@ pub(crate) fn popup_settings(
 ) -> cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings {
     use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings;
 
-    let positioner = popup_positioner(win_size, pane_count);
+    let positioner = popup_positioner(win_size, pane_count, maximized);
     let card_zone = popup_card_zone(win_size, pane_count, maximized);
     SctkPopupSettings {
         parent,
@@ -161,9 +174,14 @@ pub(crate) fn popup_settings(
 }
 
 /// Builds the `xdg_popup.reposition` task for an already-open menu popup when
-/// the parent window changes size (maximize, restore, tile, or drag resize).
-pub(crate) fn reposition_popup_task(popup_id: window::Id, win_size: Size, pane_count: usize) -> Task<Message> {
-    let positioner = popup_positioner(win_size, pane_count);
+/// the parent window changes size or maximize state.
+pub(crate) fn reposition_popup_task(
+    popup_id: window::Id,
+    win_size: Size,
+    pane_count: usize,
+    maximized: bool,
+) -> Task<Message> {
+    let positioner = popup_positioner(win_size, pane_count, maximized);
     cosmic::iced::platform_specific::shell::commands::popup::reposition(popup_id, positioner)
 }
 
@@ -698,7 +716,7 @@ impl App {
 
     pub(crate) fn reposition_menu_popup(&self, popup_id: window::Id) -> Task<Message> {
         let pane_count = self.pane_model.panes.panes.len();
-        reposition_popup_task(popup_id, self.win_size, pane_count)
+        reposition_popup_task(popup_id, self.win_size, pane_count, self.core.window.is_maximized)
     }
 
     pub(crate) fn sync_menu_popup_layout(&mut self) -> Task<Message> {
@@ -715,13 +733,18 @@ impl App {
                 let parked = !self.menu;
                 return Task::batch([close_old, self.spawn_menu_popup(new_id, parked)]);
             }
-            if self.menu_active() && self.menu_popup_maximized != self.core.window.is_maximized {
+            if self.menu_popup_maximized != self.core.window.is_maximized {
                 self.menu_popup_maximized = self.core.window.is_maximized;
-                let card_zone = popup_card_zone(self.win_size, pane_count, self.menu_popup_maximized);
-                return cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
-                    old_id,
-                    Some(vec![card_zone]),
-                );
+                let reposition = reposition_popup_task(old_id, self.win_size, pane_count, self.menu_popup_maximized);
+                if self.menu_active() {
+                    let card_zone = popup_card_zone(self.win_size, pane_count, self.menu_popup_maximized);
+                    let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
+                        old_id,
+                        Some(vec![card_zone]),
+                    );
+                    return Task::batch([reposition, zone]);
+                }
+                return reposition;
             }
         }
         Task::none()
@@ -1398,7 +1421,11 @@ mod tests {
                     let surf_right = settings.positioner.anchor_rect.x + settings.positioner.offset.0;
                     let surf_left = surf_right - w as i32;
                     let surf_top = settings.positioner.anchor_rect.y + settings.positioner.offset.1;
-                    assert!(surf_right <= win_size.width as i32, "must not overflow past window right edge");
+                    let border_clip = focus_border_inset(maximized);
+                    assert!(
+                        surf_right <= win_size.width as i32 - border_clip,
+                        "win={win_size:?} max={maximized}: surf_right {surf_right} must stop before the {border_clip}px focus border"
+                    );
                     assert_eq!(surf_left % 2, 0, "surface left {surf_left} must stay even for exact 1.5x alignment");
                     assert_eq!(surf_top % 4, 0, "surface top {surf_top} must be a multiple of 4");
                     assert!(surf_top >= 0, "popup top {surf_top} must stay inside the window");
@@ -1557,22 +1584,29 @@ mod tests {
         use cosmic::iced::runtime::{Action, task};
 
         let popup_id = window::Id::unique();
-        let maximized = Size::new(1280.0, 762.0);
-        let task = reposition_popup_task(popup_id, maximized, 1);
-        let actions: Vec<_> = cosmic::iced::futures::executor::block_on(async {
-            task::into_stream(task).expect("reposition task stream").collect().await
-        });
+        for (size, maximized, expected_right) in [
+            (Size::new(1280.0, 762.0), true, 1280),
+            (Size::new(1024.0, 762.0), false, 1022),
+        ] {
+            let task = reposition_popup_task(popup_id, size, 1, maximized);
+            let actions: Vec<_> = cosmic::iced::futures::executor::block_on(async {
+                task::into_stream(task).expect("reposition task stream").collect().await
+            });
 
-        assert_eq!(actions.len(), 1);
-        match &actions[0] {
-            Action::PlatformSpecific(platform_specific::Action::Wayland(wayland::Action::Popup(
-                wayland::popup::Action::Reposition { id, positioner },
-            ))) => {
-                assert_eq!(*id, popup_id);
-                let surf_right = positioner.anchor_rect.x + positioner.offset.0;
-                assert_eq!(surf_right, 1280, "repositioned popup must hug the maximized window's right edge");
+            assert_eq!(actions.len(), 1);
+            match &actions[0] {
+                Action::PlatformSpecific(platform_specific::Action::Wayland(wayland::Action::Popup(
+                    wayland::popup::Action::Reposition { id, positioner },
+                ))) => {
+                    assert_eq!(*id, popup_id);
+                    let surf_right = positioner.anchor_rect.x + positioner.offset.0;
+                    assert_eq!(
+                        surf_right, expected_right,
+                        "size={size:?} max={maximized}: repositioned popup right edge"
+                    );
+                }
+                _ => panic!("expected popup Reposition action, never get_popup with an existing id"),
             }
-            _ => panic!("expected popup Reposition action, never get_popup with an existing id"),
         }
     }
 
