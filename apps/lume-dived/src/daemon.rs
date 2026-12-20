@@ -145,7 +145,7 @@ pub(crate) struct SharedState {
 }
 
 impl SharedState {
-    fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
+    pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
         let status = DiveStatus {
             phase: DivePhase::Idle,
             engine: config.engine,
@@ -743,6 +743,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             }))
         }
         ClientRequest::McpCapture { window_id, max_dim } => {
+            // An agent that looks is about to act: Esc twice must already stop it (R2-B5a).
+            arm_kill_switch(shared).await;
             let (wm_state, config, screen_cache) = {
                 let comp = { shared.lock().await.comp.clone() };
                 let fresh = comp.snapshot().await;
@@ -868,12 +870,19 @@ async fn execute_mcp_open(
     app: Option<String>,
     args: Vec<String>,
 ) -> DaemonReply {
+    let epoch = task_gen(shared).await;
     let config_snapshot = {
         let st = shared.lock().await;
         if st.status.mode != DiveMode::Act {
             return DaemonReply::err(
                 "dive_open denied: currently in Guide mode. Switch the HUD to Act mode to open apps or URLs.",
             );
+        }
+        if !st.config.enabled {
+            return DaemonReply::err(DIVE_OFF);
+        }
+        if !st.may_act(epoch) {
+            return DaemonReply::err(STOPPED);
         }
         st.config.clone()
     };
@@ -897,6 +906,10 @@ async fn execute_mcp_open(
     let present = if bin.contains('/') { std::path::Path::new(&bin).is_file() } else { command_exists(&bin) };
     if !present {
         return DaemonReply::err(format!("'{bin}' is not installed"));
+    }
+    // A stop while the app was looked up: it does not open.
+    if !shared.lock().await.may_act(epoch) {
+        return DaemonReply::err(STOPPED);
     }
     let mut cmd = app_command(&bin);
     cmd.args(&final_args)
@@ -1325,7 +1338,10 @@ async fn start_prompt_turn(
     };
 
     let shared_clone = Arc::clone(shared);
-    tokio::spawn(async move {
+    // The turn runs under the generation it starts with: a stop from now on refuses what it asks.
+    let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+    tokio::spawn(in_task(epoch, async move {
+        arm_kill_switch(&shared_clone).await;
         // FAST PATH A: Claude Inline Vision on persistent warm worker (~1.5–2.0 s single-roundtrip!)
         if tier == ExecutionTier::Fast && engine == DiveEngine::Claude {
             run_claude_skydive_loop(
@@ -1386,7 +1402,7 @@ async fn start_prompt_turn(
                 }
             }
         }
-    });
+    }));
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
@@ -1507,6 +1523,14 @@ async fn run_claude_skydive_loop(
             st.push_overlays(plan.guide.clone());
         }
 
+        // Stop or Esc twice while the model answered: nothing it planned happens.
+        let epoch = task_gen(&shared).await;
+        if *cancel_rx.borrow() || !shared.lock().await.may_act(epoch) {
+            overall_ok = false;
+            final_say = "Cancelled by user.".into();
+            break;
+        }
+
         // Execute window action / open app / pointer+keyboard ops in Act mode
         let mut mutated_ui = false;
         if mode == DiveMode::Act {
@@ -1523,6 +1547,7 @@ async fn run_claude_skydive_loop(
             if let Some(ref win_val) = plan.window
                 && let Ok(act) = serde_json::from_value::<lume_wm::WmAction>(win_val.clone())
                 && is_allowed_window_action(&act)
+                && shared.lock().await.may_act(epoch)
             {
                 let comp = { shared.lock().await.comp.clone() };
                 let _ = comp.send_action(act).await;
@@ -1829,11 +1854,19 @@ pub(crate) async fn native_input(shared: &Arc<Mutex<SharedState>>) -> bool {
             let mut st = shared.lock().await;
             if st.may_act(epoch) {
                 st.lease = Some(client);
+                st.set_lease_active(true);
             }
             true
         }
         Err(err) => !matches!(classify_dive_error(&err), DiveFailure::NoDiveProtocol),
     }
+}
+
+/// Holds the lease from the start of a task in Act, so Esc twice stops it while the model thinks
+/// or looks, and not only after its first input: lume-comp watches for it only under a lease.
+/// Nothing happens in Guide, with the Dive off, after a stop, or without a compositor.
+pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) {
+    let _ = native_input(shared).await;
 }
 
 /// Takes the control lease out of the shared state, or asks the compositor for one. Refuses once
@@ -1932,6 +1965,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         .or_else(|| wm.windows.iter().find(|w| w.focused));
     let blocked = |w: &lume_wm::WmWindow| is_window_blocked(&w.app_id, &w.title, config);
     let mut target: Option<&lume_wm::WmWindow> = None;
+    let mut needs_focused = false;
     let mut keys = false;
     for op in ops {
         let point = match op {
@@ -1959,6 +1993,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
                 .filter(|w| shown(w) && inside(w))
                 .or_else(|| wm.windows.iter().filter(shown).filter(inside).find(|w| w.floating))
                 .or_else(|| wm.windows.iter().filter(shown).find(inside));
+            needs_focused |= target.is_none();
         }
     }
     if keys || needs_focused {
@@ -1968,7 +2003,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         if blocked(win) {
             return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", win.app_id));
         }
-    let mut needs_focused = false;
+        target = target.or(Some(win));
     }
     Ok(target.map(|w| w.id.clone()))
 }
@@ -1993,7 +2028,6 @@ async fn send_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, reply: &Daemo
     writer.write_all(line.as_bytes()).await?;
     writer.flush().await
 }
-            needs_focused |= target.is_none();
 
 async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &DaemonEvent) -> io::Result<()> {
     let mut line = serde_json::to_string(event).map_err(io::Error::other)?;
@@ -2003,7 +2037,6 @@ async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &Daemo
 }
 
 async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
-        target = target.or(Some(win));
     let (config, mic_gate, stop_rx, realtime) = {
         let mut st = shared.lock().await;
         st.status.elevenlabs_ready = resolve_elevenlabs_key().is_some();
@@ -2138,6 +2171,9 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                     }
                     LiveVoiceEvent::SpeechStopped(speech) => {
                         trace::emit("speech.stopped", json!({}));
+                        // From here the model thinks: Esc twice must already stop it.
+                        let armed = Arc::clone(&shared_clone);
+                        tokio::spawn(async move { arm_kill_switch(&armed).await });
                         let (ready, state) = (eyes.take(), Arc::clone(&shared_clone));
                         let input = input_tx.clone();
                         tokio::spawn(async move {
@@ -2251,7 +2287,8 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                 LiveVoiceEvent::Heard(text) => {
                     let text = text.trim().to_string();
                     if text.is_empty() {
-                        let _ = brain_tx.send(BrainInput::Heard { text, view: None }).await;
+                        let stops = shared_clone.lock().await.stops;
+                        let _ = brain_tx.send(BrainInput::Heard { text, view: None, stops }).await;
                         continue;
                     }
                     trace::heard(&text);
@@ -2279,10 +2316,10 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                         // Esc twice or Stop while the screen was read: what was said before is dropped.
                         if heard_before_a_stop(&state, stops).await {
                             trace::emit("voice.dropped", json!({ "why": "stopped while the screen was read" }));
-                            let _ = brain.send(BrainInput::Heard { text: String::new(), view: None }).await;
+                            let _ = brain.send(BrainInput::Heard { text: String::new(), view: None, stops }).await;
                             return;
                         }
-                        let _ = brain.send(BrainInput::Heard { text, view: Some(view) }).await;
+                        let _ = brain.send(BrainInput::Heard { text, view: Some(view), stops }).await;
                     });
                 }
                 _ => {}
@@ -2322,6 +2359,8 @@ async fn handle_voice_tool(shared: Arc<Mutex<SharedState>>, call: RealtimeToolCa
 pub(crate) async fn run_voice_tool(shared: &Arc<Mutex<SharedState>>, name: &str, arguments: &serde_json::Value) -> RealtimeToolResult {
     let started = Instant::now();
     trace::emit("tool.call", json!({ "tool": name, "arguments": trace::without_typing(arguments) }));
+    // Esc twice must stop the task during a look as well (R2-B5a).
+    arm_kill_switch(shared).await;
     let shared = Arc::clone(shared);
     let result = match name {
         "dive_act" => {
@@ -2469,6 +2508,12 @@ mod tests {
         st.comp = LumeCompBackend::with_socket(socket);
         st.status.mode = DiveMode::Act;
         st.config.enabled = true;
+        // a focused window, which keys need (R2-B6b)
+        st.wm_state = WmState {
+            windows: vec![window("1", "foot", (0, 0, 800, 600), true)],
+            focused_window: Some("1".into()),
+            ..WmState::default()
+        };
         Arc::new(Mutex::new(st))
     }
 
@@ -2508,12 +2553,6 @@ mod tests {
         assert!(shared.lock().await.lease.is_none(), "the lease did not come back to life");
 
         // a lease taken before the stop is not given back after it
-        // a focused window, which keys need (R2-B6b)
-        st.wm_state = WmState {
-            windows: vec![window("1", "foot", (0, 0, 800, 600), true)],
-            focused_window: Some("1".into()),
-            ..WmState::default()
-        };
         let shared = acting(&sock);
         as_task(&shared, async {
             let gate = Arc::clone(&shared.lock().await.lease_gate);
@@ -2531,6 +2570,51 @@ mod tests {
         assert!(dispatch_ops(&shared, &key()).await.unwrap_err().contains("stopped by the user"));
         shared.lock().await.status.mode = DiveMode::Act;
         assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Ok("lume-comp"));
+    }
+
+    #[tokio::test]
+    async fn esc_twice_stops_a_task_before_its_first_input() {
+        // R2-B5a: the lease is held from the start of the task, so the compositor watches for Esc
+        // twice while the model thinks or looks; the step that comes after is refused
+        let (sock, seen) = fake_comp("armed", "ok");
+        let shared = acting(&sock);
+        let late_step = as_task(&shared, async {
+            arm_kill_switch(&shared).await;
+            let id = shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id).expect("armed");
+            assert_eq!(inputs(&seen), 0, "armed without any input");
+            assert!(shared.lock().await.status.lease_active);
+            // the model is still thinking when the user presses Esc twice
+            on_lease_aborted(&mut *shared.lock().await, id, DiveAbortReason::DoubleEscape);
+            dispatch_ops(&shared, &key()).await
+        })
+        .await;
+        assert!(late_step.unwrap_err().contains("stopped by the user"));
+        assert_eq!(inputs(&seen), 0);
+        // off, in Guide or after the stop: arming asks for nothing
+        let (sock, seen) = fake_comp("unarmed", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.enabled = false;
+        arm_kill_switch(&shared).await;
+        shared.lock().await.config.enabled = true;
+        shared.lock().await.status.mode = DiveMode::Guide;
+        arm_kill_switch(&shared).await;
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_app_does_not_open_after_a_stop() {
+        // R2-B5b: dive_open of a task stopped while it looked up the app
+        let (sock, _seen) = fake_comp("open", "ok");
+        let shared = acting(&sock);
+        let reply = as_task(&shared, async {
+            shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+            execute_mcp_open(&shared, Some("https://example.com".into()), Some("firefox".into()), vec![]).await
+        })
+        .await;
+        assert!(!reply.ok && reply.error.as_deref().is_some_and(|e| e.contains("stopped by the user")), "{reply:?}");
+        shared.lock().await.config.enabled = false;
+        let off = execute_mcp_open(&shared, None, Some("firefox".into()), vec![]).await;
+        assert!(off.error.as_deref().is_some_and(|e| e.contains("the Dive is off")));
     }
 
     #[tokio::test]
