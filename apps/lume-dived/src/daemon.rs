@@ -263,6 +263,12 @@ impl SharedState {
         self.status.mode == DiveMode::Act && self.halt.load(Ordering::Acquire) == epoch
     }
 
+    /// Whether window actions and the reflexes that focus or open apps may run: Act mode, and the
+    /// user turned the Dive on (R3-D1).
+    pub(crate) fn acts_on_windows(&self) -> bool {
+        self.status.mode == DiveMode::Act && self.config.enabled
+    }
+
     /// Sets `lease_active` and tells the clients, only when it changes.
     pub(crate) fn set_lease_active(&mut self, active: bool) {
         if self.status.lease_active != active {
@@ -831,6 +837,10 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         ClientRequest::McpWindowAction { action } => {
             let comp = {
                 let st = shared.lock().await;
+                if !st.config.enabled {
+                    // "Off: only looks" holds for windows too (R3-D1).
+                    return DaemonReply::err(DIVE_OFF);
+                }
                 if st.status.mode != DiveMode::Act {
                     return DaemonReply::err("window actions need Act mode: Guide only looks");
                 }
@@ -1125,11 +1135,7 @@ async fn start_prompt_turn(
         }
         st.last_turn_at = Some(Instant::now());
 
-        let route = route_prompt(
-            &prompt,
-            st.status.mode == DiveMode::Act,
-            &st.config.app_aliases,
-        );
+        let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
 
         // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip + PARALLEL TTS!
         match route {
@@ -2620,6 +2626,23 @@ mod tests {
         shared.lock().await.config.enabled = false;
         let off = execute_mcp_open(&shared, None, Some("firefox".into()), vec![]).await;
         assert!(off.error.as_deref().is_some_and(|e| e.contains("the Dive is off")));
+    }
+
+    #[tokio::test]
+    async fn an_off_dive_moves_no_window() {
+        // R3-D1: "Off: only looks" holds for focus, minimize and close, and for the window reflexes
+        let (sock, seen) = fake_comp("windows", "ok");
+        let shared = acting(&sock);
+        assert!(shared.lock().await.acts_on_windows());
+        shared.lock().await.config.enabled = false;
+        assert!(!shared.lock().await.acts_on_windows(), "no reflex focuses or opens an app");
+        let action = lume_wm::WmAction::CloseWindow { id: "1".into() };
+        let reply = dispatch_request(ClientRequest::McpWindowAction { action }, &shared).await;
+        assert_eq!(reply.error.as_deref(), Some(DIVE_OFF));
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the compositor");
+        shared.lock().await.config.enabled = true;
+        shared.lock().await.status.mode = DiveMode::Guide;
+        assert!(!shared.lock().await.acts_on_windows());
     }
 
     #[tokio::test]
