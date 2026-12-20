@@ -92,6 +92,8 @@ little-endian. Golden vectors are tested on both sides.
 | `0x84` Axis | comp → daemon | `f32 v120_x, v120_y, px_x, px_y` (positive = right/down) |
 | `0x85` Key | comp → daemon | `u32 evdev KEY_*, u8 pressed` |
 | `0x86` Leave | comp → daemon | `u8 link, u8 reason` (1 returned, 2 Ctrl+Alt+Esc, 3 locked, 4 disarmed, 5 absolute pointer) |
+| `0x87` Carry | comp → daemon | `utf8 path` (absolute, ≤ 4096 bytes; one frame per file of a carried drag) |
+| `0x88` CarryEnd | comp → daemon | `u32 evdev BTN_* holding the drag, u16 count` |
 
 The compositor leaves on its own, at once, when the session locks, the VT
 switches, a layer surface with exclusive keyboard interactivity (a password
@@ -124,3 +126,48 @@ pointer-speed setting; velocity forgotten after a 40 ms gap). So:
    estimate is corrected at the same height; `resist` px more return control.
 4. The screen size is read on link, on every entry and every exit; a rotation
    during a visit parks and places the pointer again. Only display 0 counts.
+
+## Dragging files to the device
+
+Files dragged on the desktop (any client whose drag offers `text/uri-list`)
+follow the pointer past the edge, as on macOS:
+
+1. **Compositor.** A held button normally keeps the pointer on the desktop;
+   one that holds such a drag crosses. Desktop targets see the drag leave and
+   no drag icon is drawn while away. The compositor asks the source for its
+   `text/uri-list`, keeps the local `file://` paths (this host, percent-decoded,
+   UTF-8, at most 512) and sends them as `Carry` frames, then `CarryEnd`.
+   When the button comes up on the device, the desktop drag ends with no
+   target (cancelled for its source; no window takes the focus for it).
+   Coming back with the button still held resumes the desktop drag.
+2. **Daemon.** The button the desktop pressed is not pressed on the device
+   yet. If Lume Connect is installed, the daemon opens a one-time token on its
+   drag bridge (TCP, 127.0.0.1 only), maps a device port to it with
+   `adb reverse` and starts `com.lume.connect/.universal.DragActivity` with
+   `am start` (the activity requires `android.permission.DUMP`: the shell
+   user can start it, apps cannot). The activity connects back, gets the
+   names, sizes and types (never the desktop paths), and says it is ready;
+   only then does the button go down on the device, on that invisible
+   activity, which starts a global Android drag of `content://` URIs of its
+   own provider. Its window then stops taking input, so the drag moves over
+   the app below, and the release drops the files on whatever app takes
+   them. The provider serves a copy fetched in the background (seekable), or
+   streams from the computer until the copy is complete.
+3. **No app took them**, or Lume Connect is not there, or the drag has a
+   folder, or the button came up before the app was ready: they are saved in
+   Download (the app through MediaStore; the daemon with `adb push`, never
+   over an existing name, then a media scan and a notification from the
+   shell).
+4. **Going back to the desktop** with the button held, Ctrl+Alt+Esc, a lock:
+   the daemon has the app end its drag (`cancelDragAndDrop`, answered within
+   400 ms) before the button comes up on the device, so nothing is dropped
+   where the pointer happened to be.
+
+`LUME_UNIVERSAL_APK=0` skips the app (everything goes to Download).
+`LUME_UNIVERSAL_EXTRA_SERIALS` admits non-USB serials such as an emulator on
+a test bench; network serials are refused even then.
+
+Bridge lines are JSON, one per line. App → daemon: `hello {token}`, `get
+{token, index}` (on its own connection; the bytes follow, then EOF),
+`ready`, `dragging`, `failed {why}`, `ended {accepted}`, `cancelled`, `saved
+{names}`. Daemon → app: `files {files:[{name,size,mime}]}`, `cancel`, `close`.
