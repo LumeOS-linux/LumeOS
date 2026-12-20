@@ -40,6 +40,20 @@ PERF_SCENES = [
 
 ALL_SCENES = PERF_SCENES + ["leak", "quadros-a-toa"]
 
+# Measurement validity floors for `quadros-a-toa`.
+# - 40 key presses and 20 wheel notches are injected into bench.type-app on Virtual-1.
+# - Each key press commits one SHM buffer (~60 ms apart); requiring >= 20 frames on
+#   Virtual-1 (50% of key commits) proves type_app actually rendered on Virtual-1 while
+#   tolerating occasional coalescing under VM load.
+# - ffplay renders testsrc2 at 30 fps on Virtual-2 across both phases (~3.4 s -> ~100 frames);
+#   requiring >= 15 fps (50% of nominal 30 fps, floor 15 frames total) and > 0 frames in each
+#   phase catches dead, stalled, or misplaced video with generous margin for virtual-GPU jitter.
+QUADROS_EXPECTED_KEYS = 40
+QUADROS_EXPECTED_WHEEL_STEPS = 20
+QUADROS_MIN_V1_FRAMES = 20
+QUADROS_V2_MIN_FPS = 15.0
+QUADROS_MIN_V2_FRAMES = 15
+
 GABRIEL_OUTPUTS_RON = """(
     config: {
         [
@@ -1540,8 +1554,6 @@ class VmHarness:
         outs0 = {o["name"]: o for o in snap0.get("outputs", [])}
         if "Virtual-1" not in outs0 or "Virtual-2" not in outs0:
             raise RuntimeError(f"quadros-a-toa: expected 2 outputs, got {sorted(outs0)}")
-        ws_v1 = outs0["Virtual-1"]["active_workspace"]
-        ws_v2 = outs0["Virtual-2"]["active_workspace"]
 
         # Clean Wayland-only env (matching Z7's q1-vm-two-screens.sh) so SDL2 uses Wayland cleanly.
         vid_env = {
@@ -1553,133 +1565,197 @@ class VmHarness:
         vid_env["SDL_VIDEO_DRIVER"] = "wayland"
 
         ff_log_path = self.work_dir / "ffplay.log"
-        ff_log = ff_log_path.open("wb")
-        ff_proc = subprocess.Popen(
-            [
-                "ffplay",
-                "-loglevel",
-                "info",
-                "-hide_banner",
-                "-an",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=1280x720:rate=30",
-            ],
-            env=vid_env,
-            stdin=subprocess.DEVNULL,
-            stdout=ff_log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        ff_win = self.wait_window("ffplay", timeout=6.0) or self.wait_window("testsrc", timeout=3.0)
-        if not ff_win:
-            rc = ff_proc.poll()
-            ff_proc.kill()
-            ff_log.close()
-            raw_log = ff_log_path.read_text(errors="replace")
-            cur = self.snapshot()
-            wins = [(w.get("app_id"), w.get("title"), w.get("output")) for w in cur.get("windows", [])]
-            raise RuntimeError(
-                f"quadros-a-toa: ffplay window did not appear (rc={rc}, foc={cur.get('focused_output')}, "
-                f"wd={vid_env.get('WAYLAND_DISPLAY')}, wins={wins})\nHEAD:\n{raw_log[:500]}\nTAIL:\n{raw_log[-300:]}"
-            )
-        # Place ffplay deterministically on Virtual-2's active workspace.
-        if ff_win.get("output") != "Virtual-2":
-            self.ipc(
-                {
-                    "op": "action",
-                    "action": {
-                        "type": "move_window_to_workspace",
-                        "id": ff_win["id"],
-                        "workspace": ws_v2,
-                    },
-                }
-            )
-            time.sleep(0.3)
-
-        # Ensure Virtual-1 is focused and spawn type_app.py on Virtual-1.
-        self.ensure_focus_virtual1()
         ready_path = self.work_dir / "type-app.ready"
         out_path = self.work_dir / "type-app.json"
         ready_path.unlink(missing_ok=True)
         out_path.unlink(missing_ok=True)
-        app_proc = subprocess.Popen(
-            ["python3", "-u", str(self.work_dir / "type_app.py"), str(ready_path), str(out_path)],
-            env=self.wayland_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        t_dead = time.monotonic() + 5.0
-        while not ready_path.exists() and time.monotonic() < t_dead:
-            time.sleep(0.05)
-        app_win = self.wait_window("bench.type-app", timeout=5.0)
-        if not app_win:
-            app_proc.kill()
-            ff_proc.kill()
-            raise RuntimeError("quadros-a-toa: bench.type-app window did not appear")
-        if app_win.get("output") != "Virtual-1":
-            self.ipc(
-                {
-                    "op": "action",
-                    "action": {
-                        "type": "move_window_to_workspace",
-                        "id": app_win["id"],
-                        "workspace": ws_v1,
-                    },
-                }
-            )
-            time.sleep(0.25)
-            app_win = self.wait_window("bench.type-app", timeout=3.0) or app_win
-        self.ipc({"op": "action", "action": {"type": "focus_window", "id": app_win["id"]}})
-        time.sleep(0.3)
 
-        # Position pointer inside type_app on Virtual-1 for wheel test.
-        ax, ay = self.logical_to_out4k_abs(app_win["x"] + app_win["width"] * 0.5, app_win["y"] + app_win["height"] * 0.5)
-        self.mouse.send({"op": "abs", "x": ax, "y": ay, "steps": 4, "step_ms": 8})
-        time.sleep(0.15)
+        ff_log = None
+        ff_proc: subprocess.Popen | None = None
+        app_proc: subprocess.Popen | None = None
+        ff_rc_after_typing: int | None = None
+        ff_rc_after_phases: int | None = None
+        app_rc_before_quit: int | None = None
+        app_exit_rc: int | None = None
+        app_timed_out = False
+        fs_typing: dict = {}
+        fs_wheel: dict = {}
+        elapsed_s = 0.0
+        cpu_diff: dict[str, float] = {}
 
-        extra = {"ffplay"}
         try:
+            # Spawn ffplay on Virtual-1 (where SDL2 maps its Wayland window reliably)
+            # and drag its titlebar across to Virtual-2 (x=0..1920). Note: IPC
+            # move_window_to_workspace only moves within the same output.
+            self.ensure_focus_virtual1()
+            ff_log = ff_log_path.open("wb")
+            ff_proc = subprocess.Popen(
+                [
+                    "ffplay",
+                    "-loglevel",
+                    "info",
+                    "-hide_banner",
+                    "-an",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=1280x720:rate=30",
+                ],
+                env=vid_env,
+                stdin=subprocess.DEVNULL,
+                stdout=ff_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            ff_win = self.wait_window("ffplay", timeout=6.0) or self.wait_window("testsrc", timeout=3.0)
+            if not ff_win:
+                rc = ff_proc.poll()
+                ff_log.flush()
+                raw_log = ff_log_path.read_text(errors="replace") if ff_log_path.exists() else ""
+                cur = self.snapshot()
+                wins = [(w.get("app_id"), w.get("title"), w.get("output")) for w in cur.get("windows", [])]
+                raise RuntimeError(
+                    f"quadros-a-toa: ffplay window did not appear (rc={rc}, foc={cur.get('focused_output')}, "
+                    f"wd={vid_env.get('WAYLAND_DISPLAY')}, wins={wins})\nHEAD:\n{raw_log[:500]}\nTAIL:\n{raw_log[-300:]}"
+                )
+            if ff_win.get("output") != "Virtual-2":
+                if not ff_win.get("floating", True):
+                    self.ipc({"op": "action", "action": {"type": "toggle_float", "id": ff_win["id"]}})
+                    time.sleep(0.25)
+                    ff_win = self.wait_window("ffplay", timeout=3.0) or self.wait_window("testsrc", timeout=2.0) or ff_win
+                gx, gy = self.logical_to_out4k_abs(
+                    ff_win["x"] + ff_win["width"] * 0.5, ff_win["y"] + 14.0
+                )
+                self.mouse.send({"op": "abs", "x": gx, "y": gy, "steps": 5, "step_ms": 8})
+                time.sleep(0.08)
+                self.mouse.send({"op": "btn", "button": "left", "down": True, "device": "rel"})
+                time.sleep(0.08)
+                try:
+                    self.mouse.send({"op": "rel", "dx": -2600, "dy": 0, "steps": 16})
+                    time.sleep(0.1)
+                finally:
+                    self.mouse.send({"op": "btn", "button": "left", "down": False, "device": "rel"})
+                time.sleep(0.25)
+                ff_win = self.wait_window("ffplay", timeout=3.0) or self.wait_window("testsrc", timeout=2.0) or ff_win
+            if ff_win.get("output") != "Virtual-2":
+                raise RuntimeError(
+                    f"quadros-a-toa: ffplay remained on {ff_win.get('output')!r} instead of 'Virtual-2'"
+                )
+
+            # Move pointer back to Virtual-1 (x=1920..4480) so seat.active_output() is
+            # Virtual-1 when type_app maps (snapshot.focused_output stays on ffplay's
+            # output until a window on Virtual-1 is focused).
+            self.mouse.send({"op": "rel", "dx": 2800, "dy": 0, "steps": 14})
+            time.sleep(0.12)
+            self.mouse.send({"op": "btn", "button": "left", "down": True, "device": "rel"})
+            time.sleep(0.04)
+            self.mouse.send({"op": "btn", "button": "left", "down": False, "device": "rel"})
+            time.sleep(0.18)
+
+            app_proc = subprocess.Popen(
+                ["python3", "-u", str(self.work_dir / "type_app.py"), str(ready_path), str(out_path)],
+                env=self.wayland_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            t_dead = time.monotonic() + 5.0
+            while not ready_path.exists() and app_proc.poll() is None and time.monotonic() < t_dead:
+                time.sleep(0.05)
+            app_win = self.wait_window("bench.type-app", timeout=5.0)
+            if not app_win:
+                raise RuntimeError(
+                    f"quadros-a-toa: bench.type-app window did not appear (rc={app_proc.poll()})"
+                )
+            if app_win.get("output") != "Virtual-1":
+                raise RuntimeError(
+                    f"quadros-a-toa: bench.type-app opened on {app_win.get('output')!r} instead of 'Virtual-1'"
+                )
+            self.ipc({"op": "action", "action": {"type": "focus_window", "id": app_win["id"]}})
+            time.sleep(0.3)
+
+            # Position pointer inside type_app on Virtual-1 for wheel test.
+            ax, ay = self.logical_to_out4k_abs(
+                app_win["x"] + app_win["width"] * 0.5, app_win["y"] + app_win["height"] * 0.5
+            )
+            self.mouse.send({"op": "abs", "x": ax, "y": ay, "steps": 4, "step_ms": 8})
+            time.sleep(0.15)
+
+            extra = {"ffplay"}
             # Phase A: 40 keystrokes in Virtual-1 while 30fps video plays on Virtual-2.
             self.frame_stats()
             cpu_before = snapshot_cpu_ms(self.comm_aliases, extra)
             t0 = time.monotonic()
             keycodes = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36]  # a..j
-            codes = [keycodes[i % len(keycodes)] for i in range(40)]
+            codes = [keycodes[i % len(keycodes)] for i in range(QUADROS_EXPECTED_KEYS)]
             self.mouse.send({"op": "type_keys", "codes": codes, "hold_ms": 12.0, "gap_ms": 48.0})
             time.sleep(0.18)
             fs_typing = self.frame_stats() or {}
+            ff_rc_after_typing = ff_proc.poll()
 
             # Phase B: 20 wheel notches over Virtual-1 while 30fps video plays on Virtual-2.
-            self.mouse.send({"op": "scroll", "steps": 10, "delta": -1, "interval_ms": 30.0, "reverse": True})
+            self.mouse.send(
+                {
+                    "op": "scroll",
+                    "steps": QUADROS_EXPECTED_WHEEL_STEPS // 2,
+                    "delta": -1,
+                    "interval_ms": 30.0,
+                    "reverse": True,
+                }
+            )
             time.sleep(0.18)
             fs_wheel = self.frame_stats() or {}
+            ff_rc_after_phases = ff_proc.poll()
+            app_rc_before_quit = app_proc.poll()
 
             elapsed_s = round(time.monotonic() - t0, 3)
             cpu_after = snapshot_cpu_ms(self.comm_aliases, extra)
             cpu_diff = diff_cpu_ms(cpu_before, cpu_after)
 
             # Quit type_app cleanly via 'q' (keycode 16) to collect wp_presentation latencies.
-            self.mouse.send({"op": "type_keys", "codes": [16], "hold_ms": 15.0, "gap_ms": 0.0})
-            try:
-                app_proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                app_proc.kill()
+            if app_rc_before_quit is None:
+                self.mouse.send({"op": "type_keys", "codes": [16], "hold_ms": 15.0, "gap_ms": 0.0})
+                try:
+                    app_exit_rc = app_proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    app_timed_out = True
+                    app_proc.kill()
+                    try:
+                        app_proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            else:
+                app_exit_rc = app_rc_before_quit
         finally:
-            if app_proc.poll() is None:
-                app_proc.kill()
-            ff_proc.terminate()
-            try:
-                ff_proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                ff_proc.kill()
-            try:
-                ff_log.close()
-            except Exception:
-                pass
+            for proc in (app_proc, ff_proc):
+                if proc is None:
+                    continue
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+            if ff_log is not None:
+                try:
+                    ff_log.close()
+                except Exception:
+                    pass
             self.kill_test_apps()
 
         type_info = {}
@@ -1695,6 +1771,60 @@ class VmHarness:
 
         def get_stat(outs_d: dict, out_name: str, field: str) -> int:
             return int(outs_d.get(out_name, {}).get(field, 0))
+
+        t_v1_frames = get_stat(t_outs, "Virtual-1", "frames")
+        t_v2_frames = get_stat(t_outs, "Virtual-2", "frames")
+        w_v1_frames = get_stat(w_outs, "Virtual-1", "frames")
+        w_v2_frames = get_stat(w_outs, "Virtual-2", "frames")
+        v1_frames = t_v1_frames + w_v1_frames
+        v2_frames = t_v2_frames + w_v2_frames
+        min_v2_frames = max(QUADROS_MIN_V2_FRAMES, int(elapsed_s * QUADROS_V2_MIN_FPS))
+
+        keys_pressed = type_info.get("keys_pressed")
+        wheel_steps = (type_info.get("wheel_ev_recv_ms") or {}).get("n") if isinstance(type_info, dict) else None
+
+        failures: list[str] = []
+        if ff_rc_after_typing is not None:
+            failures.append(f"ffplay exited during typing phase (rc={ff_rc_after_typing})")
+        elif ff_rc_after_phases is not None:
+            failures.append(f"ffplay exited during wheel phase (rc={ff_rc_after_phases})")
+        if app_rc_before_quit is not None:
+            failures.append(f"bench.type-app exited before quit (rc={app_rc_before_quit})")
+        elif app_timed_out:
+            failures.append("bench.type-app did not exit on quit key (lost focus or hung)")
+        elif app_exit_rc not in (None, 0):
+            failures.append(f"bench.type-app exited with rc={app_exit_rc}")
+        if not type_info:
+            failures.append("bench.type-app produced no JSON output")
+        if keys_pressed != QUADROS_EXPECTED_KEYS:
+            failures.append(f"keys_pressed={keys_pressed} != {QUADROS_EXPECTED_KEYS}")
+        if wheel_steps != QUADROS_EXPECTED_WHEEL_STEPS:
+            failures.append(f"wheel_steps={wheel_steps} != {QUADROS_EXPECTED_WHEEL_STEPS}")
+        if v1_frames < QUADROS_MIN_V1_FRAMES:
+            failures.append(
+                f"Virtual-1 frames={v1_frames} < {QUADROS_MIN_V1_FRAMES} "
+                f"(typing={t_v1_frames}, wheel={w_v1_frames})"
+            )
+        if v2_frames < min_v2_frames:
+            failures.append(
+                f"Virtual-2 frames={v2_frames} < {min_v2_frames} "
+                f"(typing={t_v2_frames}, wheel={w_v2_frames}, duration={elapsed_s:.3f}s, "
+                f"min_fps={QUADROS_V2_MIN_FPS:g})"
+            )
+        elif t_v2_frames <= 0 or w_v2_frames <= 0:
+            failures.append(
+                f"Virtual-2 drew no frames in a phase (typing={t_v2_frames}, wheel={w_v2_frames})"
+            )
+        if failures:
+            raise RuntimeError(
+                "quadros-a-toa: invalid measurement: "
+                + "; ".join(failures)
+                + f" [keys={keys_pressed}/{QUADROS_EXPECTED_KEYS}, "
+                + f"wheel={wheel_steps}/{QUADROS_EXPECTED_WHEEL_STEPS}, "
+                + f"v1_frames={v1_frames} (typing={t_v1_frames}, wheel={w_v1_frames}), "
+                + f"v2_frames={v2_frames} (typing={t_v2_frames}, wheel={w_v2_frames}, min={min_v2_frames}), "
+                + f"duration={elapsed_s:.3f}s, ff_rc={ff_rc_after_phases}, app_rc={app_exit_rc}]"
+            )
 
         t_v1_empty = get_stat(t_outs, "Virtual-1", "empty")
         t_v2_empty = get_stat(t_outs, "Virtual-2", "empty")

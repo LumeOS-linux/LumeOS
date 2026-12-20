@@ -17,7 +17,7 @@ sys.path.insert(0, str(BENCH_DIR / "vm"))
 
 from lib.leak import compute_vram_budget_bytes, evaluate_leak  # noqa: E402
 from lib.stats import compare_runs, format_compare_table  # noqa: E402
-from vm_harness import parse_frame_log  # noqa: E402
+from vm_harness import VmHarness, parse_frame_log  # noqa: E402
 
 
 def make_run(overrides: dict | None = None, panics: int = 0, source: str = "ipc") -> dict:
@@ -676,6 +676,280 @@ class QuadrosAToaTests(unittest.TestCase):
         )
         self.assertFalse(rep_nodata["passed"])
         self.assertEqual(rep_nodata["scenes"]["quadros-a-toa"]["verdict"], "no_data")
+
+    def _run_scene_with_fakes(
+        self,
+        *,
+        keys_pressed: int = 40,
+        wheel_steps: int = 20,
+        ff_die_on_phase: str | None = None,
+        app_die_on_phase: str | None = None,
+        app_hang_on_quit: bool = False,
+        typing_v1_frames: int = 40,
+        typing_v2_frames: int = 78,
+        wheel_v1_frames: int = 0,
+        wheel_v2_frames: int = 23,
+        app_window_appears: bool = True,
+        ff_output: str = "Virtual-2",
+    ):
+        import argparse
+        from unittest import mock
+
+        class FakeProc:
+            def __init__(self, name: str, on_quit_write=None):
+                self.name = name
+                self.returncode: int | None = None
+                self.terminated = False
+                self.killed = False
+                self.waited = False
+                self._on_quit_write = on_quit_write
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+                if self.returncode is None:
+                    self.returncode = -15
+
+            def kill(self):
+                self.killed = True
+                if self.returncode is None:
+                    self.returncode = -9
+
+            def wait(self, timeout=None):
+                self.waited = True
+                if self.returncode is None:
+                    if self.name == "type_app" and app_hang_on_quit:
+                        raise subprocess.TimeoutExpired(cmd="type_app", timeout=timeout or 1.0)
+                    if self._on_quit_write:
+                        self._on_quit_write()
+                    self.returncode = 0
+                return self.returncode
+
+        with tempfile.TemporaryDirectory() as td:
+            args = argparse.Namespace(
+                work_dir=td,
+                bar="/bin/true",
+                comp="/bin/true",
+                launcher="",
+                scenes="quadros-a-toa",
+            )
+            harness = VmHarness(args)
+            harness.env = {
+                "XDG_RUNTIME_DIR": td,
+                "WAYLAND_DISPLAY": "wayland-test",
+                "LUME_COMP_SOCK": str(Path(td) / "comp.sock"),
+            }
+            harness.out_4k = {
+                "name": "Virtual-1",
+                "x": 1920,
+                "y": 0,
+                "width": 3840,
+                "height": 2160,
+                "scale": 1.5,
+                "lw": 2560.0,
+                "lh": 1440.0,
+            }
+            harness.out_1080 = {
+                "name": "Virtual-2",
+                "x": 0,
+                "y": 0,
+                "width": 1920,
+                "height": 1200,
+                "scale": 1.0,
+                "lw": 1920.0,
+                "lh": 1200.0,
+            }
+
+            clock = [100.0]
+            procs: dict[str, FakeProc] = {}
+            kill_calls = [0]
+
+            def fake_monotonic():
+                return clock[0]
+
+            def write_type_app_json(out_file: str):
+                payload = {
+                    "keys_pressed": keys_pressed,
+                    "keys_released": keys_pressed,
+                    "key_ev_recv_ms": {"n": keys_pressed, "med": 1.0, "p95": 2.0, "max": 3.0} if keys_pressed else {"n": 0},
+                    "key_ev_pres_ms": {"n": keys_pressed, "med": 14.5, "p95": 17.0, "max": 19.0} if keys_pressed else {"n": 0},
+                    "wheel_ev_recv_ms": {"n": wheel_steps, "med": 0.5, "p95": 1.0, "max": 1.5} if wheel_steps else {"n": 0},
+                }
+                Path(out_file).write_text(json.dumps(payload) + "\n")
+
+            def fake_popen(cmd, **kwargs):
+                if cmd and cmd[0] == "ffplay":
+                    p = FakeProc("ffplay")
+                    procs["ffplay"] = p
+                    return p
+                ready_file = cmd[3]
+                out_file = cmd[4]
+                Path(ready_file).write_text("12345")
+                p = FakeProc("type_app", on_quit_write=lambda: write_type_app_json(out_file))
+                procs["type_app"] = p
+                return p
+
+            class FakeMouse:
+                def send(self, payload):
+                    op = payload.get("op")
+                    if op == "type_keys" and payload.get("codes") != [16]:
+                        clock[0] += 2.58
+                        if ff_die_on_phase == "typing" and "ffplay" in procs:
+                            procs["ffplay"].returncode = -9
+                        if app_die_on_phase == "typing" and "type_app" in procs:
+                            procs["type_app"].returncode = -9
+                    elif op == "scroll":
+                        clock[0] += 0.78
+                        if ff_die_on_phase == "wheel" and "ffplay" in procs:
+                            procs["ffplay"].returncode = 1
+                        if app_die_on_phase == "wheel" and "type_app" in procs:
+                            procs["type_app"].returncode = -9
+                    elif op == "type_keys" and payload.get("codes") == [16]:
+                        if "type_app" in procs and procs["type_app"].returncode is None and not app_hang_on_quit:
+                            procs["type_app"].wait()
+                    return {"ok": True, "t_first_ms": clock[0] * 1000.0}
+
+            harness.mouse = FakeMouse()
+            harness.snapshot = lambda: {
+                "outputs": [
+                    {"name": "Virtual-1", "active_workspace": 1},
+                    {"name": "Virtual-2", "active_workspace": 2},
+                ],
+                "windows": [],
+                "focused_output": "Virtual-1",
+            }
+            harness.ipc = lambda obj, timeout=3.0: {"ok": True}
+
+            def fake_wait_window(substr, timeout=5.0):
+                if substr in ("ffplay", "testsrc"):
+                    return {"id": 10, "output": ff_output, "x": 2000 if ff_output == "Virtual-1" else 0, "y": 100, "width": 853, "height": 512, "floating": True}
+                if substr == "bench.type-app":
+                    if not app_window_appears:
+                        return None
+                    return {"id": 20, "output": "Virtual-1", "x": 2000, "y": 100, "width": 800, "height": 600}
+                return None
+
+            harness.wait_window = fake_wait_window
+            harness.ensure_focus_virtual1 = lambda: None
+
+            def fake_kill_test_apps():
+                kill_calls[0] += 1
+
+            harness.kill_test_apps = fake_kill_test_apps
+
+            fs_calls = [0]
+
+            def fake_frame_stats():
+                fs_calls[0] += 1
+                if fs_calls[0] == 1:
+                    return {"ok": True, "outputs": {}}
+                if fs_calls[0] == 2:
+                    return {
+                        "ok": True,
+                        "outputs": {
+                            "Virtual-1": {"frames": typing_v1_frames, "late": 0, "longest_ms": 15.0, "empty": 0},
+                            "Virtual-2": {"frames": typing_v2_frames, "late": 0, "longest_ms": 16.0, "empty": 0},
+                        },
+                    }
+                return {
+                    "ok": True,
+                    "outputs": {
+                        "Virtual-1": {"frames": wheel_v1_frames, "late": 0, "longest_ms": 0.0, "empty": 0},
+                        "Virtual-2": {"frames": wheel_v2_frames, "late": 0, "longest_ms": 16.0, "empty": 0},
+                    },
+                }
+
+            harness.frame_stats = fake_frame_stats
+
+            with (
+                mock.patch("vm_harness.subprocess.Popen", side_effect=fake_popen),
+                mock.patch("vm_harness.time.sleep", return_value=None),
+                mock.patch("vm_harness.time.monotonic", side_effect=fake_monotonic),
+                mock.patch("vm_harness.snapshot_cpu_ms", return_value={"lume-comp": 0.0, "lume-bar": 0.0}),
+            ):
+                try:
+                    res = harness.scene_quadros_a_toa()
+                    return res, None, procs, kill_calls[0]
+                except Exception as exc:
+                    return None, exc, procs, kill_calls[0]
+
+    def test_scene_quadros_a_toa_happy_path(self):
+        res, err, procs, _ = self._run_scene_with_fakes()
+        self.assertIsNone(err)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["empty_frames"]["total"], 0)
+        self.assertEqual(res["type_app"]["keys_pressed"], 40)
+        self.assertEqual(res["type_app"]["wheel_ev_recv_ms"]["n"], 20)
+        self.assertIsNotNone(procs["ffplay"].poll())
+        self.assertIsNotNone(procs["type_app"].poll())
+
+    def test_scene_quadros_a_toa_rejects_fewer_than_40_keys(self):
+        res, err, procs, _ = self._run_scene_with_fakes(keys_pressed=12)
+        self.assertIsNone(res)
+        self.assertIsInstance(err, RuntimeError)
+        self.assertIn("keys_pressed=12", str(err))
+        self.assertIsNotNone(procs["ffplay"].poll())
+        self.assertIsNotNone(procs["type_app"].poll())
+
+    def test_scene_quadros_a_toa_rejects_fewer_than_20_wheel_steps(self):
+        res, err, procs, _ = self._run_scene_with_fakes(wheel_steps=5)
+        self.assertIsNone(res)
+        self.assertIsInstance(err, RuntimeError)
+        self.assertIn("wheel_steps=5", str(err))
+        self.assertIsNotNone(procs["ffplay"].poll())
+        self.assertIsNotNone(procs["type_app"].poll())
+
+    def test_scene_quadros_a_toa_rejects_ffplay_dead_mid_run(self):
+        res, err, procs, _ = self._run_scene_with_fakes(ff_die_on_phase="typing")
+        self.assertIsNone(res)
+        self.assertIsInstance(err, RuntimeError)
+        self.assertIn("ffplay", str(err))
+        self.assertIsNotNone(procs["type_app"].poll())
+
+        res2, err2, procs2, _ = self._run_scene_with_fakes(ff_die_on_phase="wheel")
+        self.assertIsNone(res2)
+        self.assertIsInstance(err2, RuntimeError)
+        self.assertIn("ffplay", str(err2))
+        self.assertIsNotNone(procs2["type_app"].poll())
+
+    def test_scene_quadros_a_toa_rejects_type_app_dead_mid_run(self):
+        res, err, procs, _ = self._run_scene_with_fakes(app_die_on_phase="typing")
+        self.assertIsNone(res)
+        self.assertIsInstance(err, RuntimeError)
+        self.assertIn("bench.type-app", str(err))
+        self.assertIsNotNone(procs["ffplay"].poll())
+
+    def test_scene_quadros_a_toa_rejects_insufficient_frames_on_either_screen(self):
+        # Virtual-2 drew almost nothing despite 3.36 s duration (30 fps video expected ~100 frames)
+        res_v2, err_v2, _, _ = self._run_scene_with_fakes(typing_v2_frames=2, wheel_v2_frames=0)
+        self.assertIsNone(res_v2)
+        self.assertIsInstance(err_v2, RuntimeError)
+        self.assertIn("Virtual-2", str(err_v2))
+
+        # Virtual-1 drew nothing (type_app did not render on Virtual-1)
+        res_v1, err_v1, _, _ = self._run_scene_with_fakes(typing_v1_frames=0, wheel_v1_frames=0)
+        self.assertIsNone(res_v1)
+        self.assertIsInstance(err_v1, RuntimeError)
+        self.assertIn("Virtual-1", str(err_v1))
+
+    def test_scene_quadros_a_toa_cleans_up_procs_when_setup_raises(self):
+        # Failure after ffplay spawned (ffplay stayed on Virtual-1 instead of Virtual-2):
+        # ffplay must be terminated, never left alive.
+        res1, err1, procs1, kills1 = self._run_scene_with_fakes(ff_output="Virtual-1")
+        self.assertIsNone(res1)
+        self.assertIsInstance(err1, RuntimeError)
+        self.assertIsNotNone(procs1["ffplay"].poll())
+        self.assertGreaterEqual(kills1, 2)  # initial cleanup + finally cleanup
+
+        # Failure when bench.type-app window never appears: both procs must be stopped and kill_test_apps run.
+        res2, err2, procs2, kills2 = self._run_scene_with_fakes(app_window_appears=False)
+        self.assertIsNone(res2)
+        self.assertIsInstance(err2, RuntimeError)
+        self.assertIsNotNone(procs2["ffplay"].poll())
+        self.assertIsNotNone(procs2["type_app"].poll())
+        self.assertGreaterEqual(kills2, 2)
 
 
 if __name__ == "__main__":
