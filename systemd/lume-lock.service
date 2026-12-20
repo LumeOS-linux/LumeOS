@@ -1,0 +1,17 @@
+[Unit]
+Description=LumeOS Wayland Lockscreen Bridge
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=simple
+Slice=lume-ui.slice
+KillMode=process
+ExecCondition=/bin/sh -c '! pgrep -x -u "$(id -u)" hypridle >/dev/null 2>&1'
+ExecStart=%h/.local/bin/lume-lock-session --listen
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
