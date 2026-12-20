@@ -29,7 +29,20 @@ command -v greetd >/dev/null 2>&1 || {
 
 _resolve_src() {
     local override="$1" name="$2" c
-    for c in "$override" "$REAL_HOME/.local/bin/$name" "/usr/local/bin/$name" "/usr/bin/$name"; do
+    local candidates=()
+    if [[ $EUID -eq 0 ]]; then
+        candidates=("$override" "/usr/local/bin/$name" "/usr/bin/$name")
+        if [[ -n "$REAL_HOME" ]]; then
+            candidates+=("$REAL_HOME/.local/bin/$name")
+        fi
+    else
+        candidates=("$override")
+        if [[ -n "$REAL_HOME" ]]; then
+            candidates+=("$REAL_HOME/.local/bin/$name")
+        fi
+        candidates+=("/usr/local/bin/$name" "/usr/bin/$name")
+    fi
+    for c in "${candidates[@]}"; do
         if [[ -n "$c" && -x "$c" ]]; then
             printf '%s\n' "$c"
             return 0
@@ -39,11 +52,11 @@ _resolve_src() {
 }
 
 LUME_COMP_SRC="$(_resolve_src "${LUME_COMP_BIN:-}" lume-comp)" || {
-    echo "Missing lume-comp binary (checked ~/.local/bin, /usr/local/bin, /usr/bin)" >&2
+    echo "Missing lume-comp binary (checked /usr/local/bin, /usr/bin, ~/.local/bin)" >&2
     exit 1
 }
 LUME_GREETER_SRC="$(_resolve_src "${LUME_GREETER_BIN:-}" lume-greeter)" || {
-    echo "Missing lume-greeter binary (checked ~/.local/bin, /usr/local/bin, /usr/bin)" >&2
+    echo "Missing lume-greeter binary (checked /usr/local/bin, /usr/bin, ~/.local/bin)" >&2
     exit 1
 }
 
@@ -62,10 +75,10 @@ install -d -m 0755 /etc/greetd /etc/lumeos /usr/share/lumeos /usr/share/wayland-
     /var/cache/lume-greeter /var/cache/lume-greeter/config /var/cache/lume-greeter/cache /var/cache/lume-greeter/state
 chown -R greeter:greeter /var/cache/lume-greeter
 
-if [[ "$LUME_COMP_SRC" != "/usr/local/bin/lume-comp" ]]; then
+if [[ ! "$LUME_COMP_SRC" -ef /usr/local/bin/lume-comp ]]; then
     install -m 0755 "$LUME_COMP_SRC" /usr/local/bin/lume-comp
 fi
-if [[ "$LUME_GREETER_SRC" != "/usr/local/bin/lume-greeter" ]]; then
+if [[ ! "$LUME_GREETER_SRC" -ef /usr/local/bin/lume-greeter ]]; then
     install -m 0755 "$LUME_GREETER_SRC" /usr/local/bin/lume-greeter
 fi
 install -m 0755 "$SCRIPT_DIR/lume-greeter-session" /usr/local/bin/lume-greeter-session

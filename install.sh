@@ -893,12 +893,19 @@ install_greeter() {
   step "Installing LumeOS greetd + lume-greeter"
   local greeter_script="${ASSETS_ROOT}/scripts/greeter/install-greeter.sh"
   [[ -x "$greeter_script" ]] || { warn "Greeter installer not found at ${greeter_script}"; return 0; }
+  local comp_bin="${LUME_COMP_BIN:-}" greeter_bin="${LUME_GREETER_BIN:-}"
+  if [[ -x "${BIN_DIR}/lume-comp" ]]; then
+    comp_bin="${BIN_DIR}/lume-comp"
+  fi
+  if [[ -x "${BIN_DIR}/lume-greeter" ]]; then
+    greeter_bin="${BIN_DIR}/lume-greeter"
+  fi
   if [[ $EUID -eq 0 ]]; then
-    "$greeter_script"
+    LUME_COMP_BIN="$comp_bin" LUME_GREETER_BIN="$greeter_bin" "$greeter_script"
   elif has_cmd sudo; then
-    sudo "$greeter_script"
+    sudo env "LUME_COMP_BIN=$comp_bin" "LUME_GREETER_BIN=$greeter_bin" "$greeter_script"
   else
-    warn "Root privileges required to install greetd/lume-greeter; run: sudo ${greeter_script}"
+    warn "Root privileges required to install greetd/lume-greeter; run: sudo env LUME_COMP_BIN=\"${comp_bin}\" LUME_GREETER_BIN=\"${greeter_bin}\" ${greeter_script}"
   fi
 }
 
