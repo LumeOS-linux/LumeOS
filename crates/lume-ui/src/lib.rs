@@ -164,6 +164,10 @@ pub mod framed {
     /// Where `end` ends, from the window's right edge (for a popover under
     /// its last control): before the `⌄`.
     pub const END_X: f32 = END + WINDOW_MENU_W + tokens::header::SPACING;
+    /// Room at the right end, before the `⌄`, so a title alone in the
+    /// middle sits in the window's middle: the lights' side is this much
+    /// wider than the `⌄`'s (with an empty `start`).
+    pub const TITLE_BALANCE: f32 = LEFT + LIGHTS_SLOT - WINDOW_MENU_W - END;
 }
 
 /// [`header_bar`] with the window's frame in it: `lights` ([`lights::view`])

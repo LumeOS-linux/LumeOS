@@ -1,11 +1,12 @@
 //! The window's traffic lights, drawn by the app (F7's, from Files): close,
-//! minimize and zoom as macOS Tahoe has them, 14 across and 23 apart, the
-//! first one's centre 26 × 26 from the window's corner. For a window whose
-//! class has `hyprbars:no_bar`: hyprbars draws nothing there, so the app
-//! does. Today that is Files only (the owner's choice; COMUM): any other
-//! app keeps them behind an option that is off until he decides, hyprbars'
-//! lights otherwise. In a [`crate::unified_toolbar`] they go in
-//! `Toolbar::lights_view`.
+//! minimize and zoom as macOS Tahoe has them, 14 across and 23 apart. Where
+//! they sit is the frame's: in a [`crate::unified_toolbar`]
+//! (`Toolbar::lights_view`) the first one's centre is 26 × 26 from the
+//! window's corner; in [`crate::header_bar_framed`] (Viewer, Edit, Calc,
+//! Player, Monitor), Files' sidebar and the compositor's own title bar it is
+//! 16 from the left edge. On lume-comp every LumeOS app draws its own frame
+//! (client-side decorations); on Hyprland the class needs
+//! `hyprbars:no_bar` (hypr/config/hyprbars.lua) so hyprbars draws none.
 //!
 //! Glyphs (×, −, the zoom's arrows: SF Symbols) show on all three while the
 //! pointer is over the group; an inactive window's lights are grey until
@@ -186,6 +187,35 @@ impl Click {
     fn release(&mut self, over: bool) -> bool {
         std::mem::take(&mut self.pressed) && over
     }
+
+    /// The gesture ended with no release here: the pointer left the window
+    /// or the touch was lost. A later release must not act.
+    fn cancel(&mut self) {
+        self.pressed = false;
+    }
+}
+
+/// What an input event is to a light. A touch counts as the left button, as
+/// it does for `mouse_area` (iced puts the finger's position in the cursor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Press,
+    Release,
+    Cancel,
+}
+
+fn input(event: &cosmic::iced::Event) -> Option<Input> {
+    use cosmic::iced::{Event, mouse, touch};
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Input::Press),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+        | Event::Touch(touch::Event::FingerLifted { .. }) => Some(Input::Release),
+        Event::Mouse(mouse::Event::CursorLeft) | Event::Touch(touch::Event::FingerLost { .. }) => {
+            Some(Input::Cancel)
+        }
+        _ => None,
+    }
 }
 
 /// One light: its dot, `on_release` for a [`Click`] on it.
@@ -195,7 +225,7 @@ struct Press<'a, M> {
 }
 
 mod press {
-    use super::{Click, Press};
+    use super::{Click, Input, Press, input};
     use cosmic::iced::advanced::layout::{self, Layout};
     use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
     use cosmic::iced::advanced::{Clipboard, Shell, mouse, renderer};
@@ -239,20 +269,21 @@ mod press {
                 .update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
             let click = tree.state.downcast_mut::<Click>();
             let over = cursor.is_over(layout.bounds());
-            match event {
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+            match input(event) {
+                Some(Input::Press) => {
                     // The press is the light's: the strip under it must not drag.
                     if click.press(over) {
                         shell.capture_event();
                     }
                 }
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                Some(Input::Release) => {
                     if click.release(over) {
                         shell.capture_event();
                         shell.publish(self.on_release.clone());
                     }
                 }
-                _ => {}
+                Some(Input::Cancel) => click.cancel(),
+                None => {}
             }
         }
         fn mouse_interaction(
@@ -532,6 +563,30 @@ mod tests {
         c.press(true);
         assert!(c.release(true));
         assert!(!c.release(true));
+    }
+
+    #[test]
+    fn a_touch_is_a_press_and_leaving_ends_it() {
+        use cosmic::iced::{Event, Point, mouse, touch};
+        let id = touch::Finger(0);
+        let at = Point::ORIGIN;
+        // A finger presses and lifts as the left button does.
+        assert_eq!(input(&Event::Touch(touch::Event::FingerPressed { id, position: at })), Some(Input::Press));
+        assert_eq!(input(&Event::Touch(touch::Event::FingerLifted { id, position: at })), Some(Input::Release));
+        assert_eq!(input(&Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))), Some(Input::Press));
+        assert_eq!(input(&Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))), Some(Input::Release));
+        // Other buttons and a moving finger are not the light's.
+        assert_eq!(input(&Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))), None);
+        assert_eq!(input(&Event::Touch(touch::Event::FingerMoved { id, position: at })), None);
+        // The pointer leaving the window, or a lost touch, ends the press:
+        // a release after it, back on the light, does not act.
+        for end in [Event::Mouse(mouse::Event::CursorLeft), Event::Touch(touch::Event::FingerLost { id, position: at })] {
+            assert_eq!(input(&end), Some(Input::Cancel));
+            let mut c = Click::default();
+            assert!(c.press(true));
+            c.cancel();
+            assert!(!c.release(true));
+        }
     }
 
     #[test]

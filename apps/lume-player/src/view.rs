@@ -14,6 +14,7 @@ use cosmic::{Element, Theme};
 use cosmic_player::iced_video_player::VideoPlayer;
 
 use crate::{App, Menu, Message, VOLUME_MAX};
+use lume_ui::framed::TITLE_BALANCE;
 
 /// Speeds offered in the menu ([ and ] reach any other).
 const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -93,11 +94,6 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
     widget::container(page.push(body)).width(Length::Fill).height(Length::Fill).class(fill(window_bg)).into()
 }
-
-/// Room at the header's right end so the title sits in the window's middle:
-/// the lights' side is this much wider than the `⌄`'s.
-const TITLE_BALANCE: f32 =
-    lume_ui::framed::LEFT + lume_ui::framed::LIGHTS_SLOT - lume_ui::framed::WINDOW_MENU_W - lume_ui::framed::END;
 
 /// The header: the lights, the title and the window menu's `⌄`; none in
 /// full screen.

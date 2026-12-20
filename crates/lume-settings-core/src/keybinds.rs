@@ -36,7 +36,7 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
             title: "WINDOW MANAGEMENT".to_string(),
             binds: vec![
                 bind("Super + Q", "Close focused window", false),
-                bind("Super + D", "Toggle maximize", false),
+                bind("Super + R", "Toggle maximize", false),
                 bind("Super + M", "Minimize focused window", false),
                 bind("Super + F", "Toggle fullscreen", false),
                 bind("Super + T", "Toggle floating window", false),
@@ -573,5 +573,14 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
             assert!(actions.insert(b.action.to_lowercase()), "duplicate action: {}", b.action);
             assert!(keys.insert(b.keys.to_lowercase()), "duplicate keys: {}", b.keys);
         }
+    }
+
+    #[test]
+    fn lume_comp_maximizes_on_super_r_and_leaves_super_d_free() {
+        // lume-comp's match_key: Super+R toggles maximize; Super+D does nothing.
+        let binds: Vec<Bind> = lume_comp_defaults().into_iter().flat_map(|g| g.binds).collect();
+        let keys_of = |action: &str| binds.iter().find(|b| b.action == action).map(|b| b.keys.as_str());
+        assert_eq!(keys_of("Toggle maximize"), Some("Super + R"));
+        assert!(binds.iter().all(|b| b.keys != "Super + D"));
     }
 }
