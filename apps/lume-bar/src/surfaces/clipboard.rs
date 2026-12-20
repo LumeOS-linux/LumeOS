@@ -257,10 +257,10 @@ impl Surface for Clipboard {
     fn on_close_task(&mut self) -> Task<Msg> {
         self.open = false;
         self.idle_gen = self.idle_gen.wrapping_add(1);
-        let gen = self.idle_gen;
+        let epoch = self.idle_gen;
         cosmic::task::future(async move {
             tokio::time::sleep(IDLE_EVICT_AFTER).await;
-            Msg::IdleEvict(gen)
+            Msg::IdleEvict(epoch)
         })
     }
 
@@ -433,8 +433,8 @@ impl Clipboard {
             Msg::Frame => self.slide.tick(),
             Msg::HoverDel(i) => self.hover_del = i,
             Msg::HoverClear(on) => self.hover_clear = on,
-            Msg::IdleEvict(gen) => {
-                if !self.open && gen == self.idle_gen {
+            Msg::IdleEvict(epoch) => {
+                if !self.open && epoch == self.idle_gen {
                     let evicted = self.evict_idle_caches();
                     if !evicted.is_empty() {
                         return image_cache::evict(evicted);

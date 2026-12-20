@@ -174,10 +174,10 @@ impl Surface for NotificationCenter {
     fn on_close_task(&mut self) -> Task<Msg> {
         self.open = false;
         self.idle_gen = self.idle_gen.wrapping_add(1);
-        let gen = self.idle_gen;
+        let epoch = self.idle_gen;
         cosmic::task::future(async move {
             tokio::time::sleep(IDLE_EVICT_AFTER).await;
-            Msg::IdleEvict(gen)
+            Msg::IdleEvict(epoch)
         })
     }
 
@@ -374,8 +374,8 @@ impl Surface for NotificationCenter {
             }
             // The well keeps its size: nothing to remeasure, the message itself redraws.
             Msg::ThumbReady => return Task::none(),
-            Msg::IdleEvict(gen) => {
-                if !self.open && gen == self.idle_gen {
+            Msg::IdleEvict(epoch) => {
+                if !self.open && epoch == self.idle_gen {
                     let live: HashSet<PathBuf> = cx
                         .shared
                         .sv
