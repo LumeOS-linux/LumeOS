@@ -1550,7 +1550,6 @@ async fn run_instance<P>(
                         }
                         wake!(id, window);
                     }
-                    let interact_span = debug::interact(id);
                     let mut window_events = vec![];
 
                     events.retain(|(window_id, event)| {
@@ -1576,6 +1575,7 @@ async fn run_instance<P>(
                         continue;
                     }
 
+                    let interact_span = debug::interact(id);
                     let message_count = messages.len();
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
