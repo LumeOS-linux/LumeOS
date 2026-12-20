@@ -1732,6 +1732,38 @@ impl<'a, T> Iterator for HintPostProcessor<'a, T> {
     }
 }
 
+/// Evict stale shaped runs left in the global `ShapeRunCache` after closing a
+/// terminal tab. Surviving tabs keep their shaped visible lines in `Buffer`, so
+/// clearing the shared run cache drops multi-megabyte `Vec<ShapeGlyph>` heap
+/// allocations from closed scrollback bursts without re-shaping unchanged rows.
+fn clear_shape_run_cache(cache: &mut cosmic_text::ShapeRunCache) {
+    // First trim advances `age` past all existing entries; the second drops
+    // every entry whose age is now behind `self.age`.
+    cache.trim(0);
+    cache.trim(0);
+}
+
+fn trim_shape_run_cache() {
+    if let Ok(mut fs) = font_system().try_write() {
+        clear_shape_run_cache(&mut fs.raw().shape_run_cache);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heap_after_drop() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and only returns free
+    // heap arena pages to the kernel.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heap_after_drop() {}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         // Ensure shutdown on terminal drop
@@ -1744,6 +1776,19 @@ impl Drop for Terminal {
             scrolling_history: 0,
             ..Default::default()
         });
+        // Release owned buffers/DFAs before trimming so glibc returns freed
+        // small Row<Cell> arena pages (~2-5 KiB each, below mmap threshold)
+        // to the OS immediately on tab close.
+        self.metadata_set.clear();
+        self.metadata_set.shrink_to_fit();
+        self.regex_matches.clear();
+        self.regex_matches.shrink_to_fit();
+        self.search_regex_opt = None;
+        self.search_value.clear();
+        self.search_value.shrink_to_fit();
+        self.buffer = Arc::new(Buffer::new_empty(self.buffer.metrics()));
+        trim_shape_run_cache();
+        trim_heap_after_drop();
     }
 }
 
@@ -1795,6 +1840,58 @@ mod scroll_tests {
         assert!(scroll_term_if_needed(&mut term, TerminalScroll::Bottom));
         assert_eq!(term.grid().display_offset(), 0);
         assert!(events.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn release_scrollback_and_trim_heap_empties_history() {
+        let size = Size {
+            width: 120 * 8,
+            height: 24 * 16,
+            cell_width: 8.0,
+            cell_height: 16.0,
+        };
+        let mut term = Term::new(
+            TermConfig {
+                scrolling_history: 5_000,
+                ..Default::default()
+            },
+            &size,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
+        for i in 0..5_000 {
+            parser.advance(&mut term, format!("scrollback line {i:05}\r\n").as_bytes());
+        }
+        assert!(term.grid().history_size() >= 4_900);
+
+        term.set_options(TermConfig {
+            scrolling_history: 0,
+            ..Default::default()
+        });
+        assert_eq!(term.grid().history_size(), 0);
+        trim_heap_after_drop();
+    }
+
+    #[test]
+    fn clear_shape_run_cache_evicts_previous_tab_runs() {
+        let mut cache = cosmic_text::ShapeRunCache::default();
+        let key = cosmic_text::ShapeRunKey {
+            text: "full 050000 0123456789".to_string(),
+            default_attrs: cosmic_text::AttrsOwned::new(&Attrs::new()),
+            attrs_spans: Vec::new(),
+        };
+        cache.insert(key.clone(), Vec::new());
+        assert!(cache.get(&key).is_some());
+
+        clear_shape_run_cache(&mut cache);
+        assert!(
+            cache.get(&key).is_none(),
+            "stale shaped runs from a closed tab must be evicted"
+        );
+
+        // Fresh inserts after clearing continue to work normally.
+        cache.insert(key.clone(), Vec::new());
+        assert!(cache.get(&key).is_some());
     }
 }
 
