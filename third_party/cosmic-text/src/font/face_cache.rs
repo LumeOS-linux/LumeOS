@@ -20,7 +20,7 @@ use std::time::UNIX_EPOCH;
 
 use fontdb::{Database, FaceInfo, Language, Source, Stretch, Style, Weight, ID};
 
-const HEADER: &str = "cosmic-text faces 1";
+const HEADER: &str = "cosmic-text faces 2";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Stamp {
@@ -38,6 +38,123 @@ impl Stamp {
             nanos: since.subsec_nanos(),
             size: meta.len(),
         })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WatchStamp {
+    Missing,
+    Present {
+        secs: u64,
+        nanos: u32,
+        size: u64,
+        ino: u64,
+    },
+}
+
+impl WatchStamp {
+    fn of(path: &Path) -> Self {
+        let Ok(meta) = fs::metadata(path) else {
+            return Self::Missing;
+        };
+        let Ok(since) = meta
+            .modified()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other))
+        else {
+            return Self::Missing;
+        };
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        #[cfg(not(unix))]
+        let ino = 0;
+        Self::Present {
+            secs: since.as_secs(),
+            nanos: since.subsec_nanos(),
+            size: meta.len(),
+            ino,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FontconfigEnv {
+    file: Option<String>,
+    path: Option<String>,
+    xdg_config_home: Option<String>,
+    xdg_data_home: Option<String>,
+    home: Option<String>,
+}
+
+impl FontconfigEnv {
+    fn current() -> Self {
+        Self {
+            file: std::env::var("FONTCONFIG_FILE").ok(),
+            path: std::env::var("FONTCONFIG_PATH").ok(),
+            xdg_config_home: std::env::var("XDG_CONFIG_HOME").ok(),
+            xdg_data_home: std::env::var("XDG_DATA_HOME").ok(),
+            home: std::env::var("HOME").ok(),
+        }
+    }
+
+    fn xdg_config_dir(&self) -> Option<PathBuf> {
+        if let Some(ref val) = self.xdg_config_home {
+            Some(PathBuf::from(val))
+        } else {
+            self.home
+                .as_deref()
+                .map(|h| Path::new(h).join(".config"))
+        }
+    }
+
+    fn storable(&self) -> bool {
+        [
+            self.file.as_deref(),
+            self.path.as_deref(),
+            self.xdg_config_home.as_deref(),
+            self.xdg_data_home.as_deref(),
+            self.home.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(clean)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FontconfigCache {
+    env: FontconfigEnv,
+    watches: Vec<(PathBuf, WatchStamp)>,
+    aliases: Vec<(String, String)>,
+    dirs: Vec<PathBuf>,
+}
+
+impl FontconfigCache {
+    fn is_valid(&self, current_env: &FontconfigEnv) -> bool {
+        self.env == *current_env
+            && !self.dirs.is_empty()
+            && self
+                .watches
+                .iter()
+                .all(|(path, stamp)| WatchStamp::of(path) == *stamp)
+    }
+
+    fn storable(&self) -> bool {
+        self.env.storable()
+            && self
+                .watches
+                .iter()
+                .all(|(p, _)| p.to_str().is_some_and(clean))
+            && self
+                .aliases
+                .iter()
+                .all(|(k, v)| clean(k) && clean(v))
+            && self
+                .dirs
+                .iter()
+                .all(|p| p.to_str().is_some_and(clean))
     }
 }
 
@@ -89,6 +206,7 @@ struct Entry {
 pub(crate) struct Cache {
     /// None: nothing read from or written to disk.
     path: Option<PathBuf>,
+    fontconfig: Option<FontconfigCache>,
     files: HashMap<PathBuf, Entry>,
     /// The files met in this walk.
     seen: HashSet<PathBuf>,
@@ -106,6 +224,7 @@ impl Cache {
             Some(dir) => Self::at(dir.join("cosmic-text").join("faces")),
             None => Self {
                 path: None,
+                fontconfig: None,
                 files: HashMap::new(),
                 seen: HashSet::new(),
                 dirty: false,
@@ -115,12 +234,13 @@ impl Cache {
 
     /// The cache kept in `path`.
     pub(crate) fn at(path: PathBuf) -> Self {
-        let files = fs::read_to_string(&path)
+        let (fontconfig, files) = fs::read_to_string(&path)
             .ok()
             .and_then(|text| parse(&text))
-            .unwrap_or_default();
+            .unwrap_or_else(|| (None, HashMap::new()));
         Self {
             path: Some(path),
+            fontconfig,
             files,
             seen: HashSet::new(),
             dirty: false,
@@ -172,9 +292,44 @@ impl Cache {
         }
         self.dirty = false;
         let Some(path) = &self.path else { return };
-        let mut text = String::with_capacity(self.files.len() * 160);
+        let mut text = String::with_capacity(self.files.len() * 160 + 4096);
         text.push_str(HEADER);
         text.push('\n');
+        if let Some(fc) = self.fontconfig.as_ref().filter(|fc| fc.storable()) {
+            let enc = |opt: &Option<String>| match opt {
+                Some(s) => format!("={s}"),
+                None => "-".to_string(),
+            };
+            text.push_str(&format!(
+                "E\t{}\t{}\t{}\t{}\t{}\n",
+                enc(&fc.env.file),
+                enc(&fc.env.path),
+                enc(&fc.env.xdg_config_home),
+                enc(&fc.env.xdg_data_home),
+                enc(&fc.env.home),
+            ));
+            for (wpath, stamp) in &fc.watches {
+                if let Some(name) = wpath.to_str() {
+                    match stamp {
+                        WatchStamp::Missing => text.push_str(&format!("W\t-\t0\t0\t0\t{name}\n")),
+                        WatchStamp::Present {
+                            secs,
+                            nanos,
+                            size,
+                            ino,
+                        } => text.push_str(&format!("W\t{secs}\t{nanos}\t{size}\t{ino}\t{name}\n")),
+                    }
+                }
+            }
+            for (alias, family) in &fc.aliases {
+                text.push_str(&format!("A\t{alias}\t{family}\n"));
+            }
+            for dir in &fc.dirs {
+                if let Some(name) = dir.to_str() {
+                    text.push_str(&format!("D\t{name}\n"));
+                }
+            }
+        }
         for (file, entry) in &self.files {
             let Some(name) = file.to_str().filter(|n| clean(n)) else {
                 continue;
@@ -274,17 +429,64 @@ fn stretch(n: u16) -> Option<Stretch> {
     })
 }
 
+fn parse_env_field(field: &str) -> Option<Option<String>> {
+    if field == "-" {
+        Some(None)
+    } else {
+        field.strip_prefix('=').map(|s| Some(s.to_string()))
+    }
+}
+
 /// None: not a cache of this kind, or broken; read every font again.
-fn parse(text: &str) -> Option<HashMap<PathBuf, Entry>> {
+fn parse(text: &str) -> Option<(Option<FontconfigCache>, HashMap<PathBuf, Entry>)> {
     let mut lines = text.lines();
     if lines.next() != Some(HEADER) {
         return None;
     }
+    let mut fc_env: Option<FontconfigEnv> = None;
+    let mut fc_watches: Vec<(PathBuf, WatchStamp)> = Vec::new();
+    let mut fc_aliases: Vec<(String, String)> = Vec::new();
+    let mut fc_dirs: Vec<PathBuf> = Vec::new();
     let mut files = HashMap::new();
     let mut current: Option<(PathBuf, Entry)> = None;
     for line in lines {
         let mut it = line.split('\t');
         match it.next()? {
+            "E" => {
+                fc_env = Some(FontconfigEnv {
+                    file: parse_env_field(it.next()?)?,
+                    path: parse_env_field(it.next()?)?,
+                    xdg_config_home: parse_env_field(it.next()?)?,
+                    xdg_data_home: parse_env_field(it.next()?)?,
+                    home: parse_env_field(it.next()?)?,
+                });
+            }
+            "W" => {
+                let first = it.next()?;
+                let nanos: u32 = it.next()?.parse().ok()?;
+                let size: u64 = it.next()?.parse().ok()?;
+                let ino: u64 = it.next()?.parse().ok()?;
+                let path = PathBuf::from(it.next()?);
+                let stamp = if first == "-" {
+                    WatchStamp::Missing
+                } else {
+                    WatchStamp::Present {
+                        secs: first.parse().ok()?,
+                        nanos,
+                        size,
+                        ino,
+                    }
+                };
+                fc_watches.push((path, stamp));
+            }
+            "A" => {
+                let alias = it.next()?.to_string();
+                let family = it.next()?.to_string();
+                fc_aliases.push((alias, family));
+            }
+            "D" => {
+                fc_dirs.push(PathBuf::from(it.next()?));
+            }
             "F" => {
                 if let Some((path, entry)) = current.take() {
                     files.insert(path, entry);
@@ -338,7 +540,13 @@ fn parse(text: &str) -> Option<HashMap<PathBuf, Entry>> {
     if let Some((path, entry)) = current {
         files.insert(path, entry);
     }
-    Some(files)
+    let fontconfig = fc_env.map(|env| FontconfigCache {
+        env,
+        watches: fc_watches,
+        aliases: fc_aliases,
+        dirs: fc_dirs,
+    });
+    Some((fontconfig, files))
 }
 
 fn write(path: &Path, text: &str) -> std::io::Result<()> {
@@ -370,23 +578,213 @@ pub(crate) fn load_system_fonts(db: &mut Database, cache: &mut Cache) {
     cache.save();
 }
 
-// fontdb 0.23's `load_fontconfig`, the same files read in the same order.
-fn load_fontconfig(db: &mut Database, cache: &mut Cache) -> bool {
-    let mut fontconfig = fontconfig_parser::FontConfig::default();
-    let home = std::env::var("HOME");
+fn apply_aliases(db: &mut Database, aliases: &[(String, String)]) {
+    for (alias, name) in aliases {
+        match alias.as_str() {
+            "serif" => db.set_serif_family(name),
+            "sans-serif" | "sans serif" => db.set_sans_serif_family(name),
+            "monospace" => db.set_monospace_family(name),
+            "cursive" => db.set_cursive_family(name),
+            "fantasy" => db.set_fantasy_family(name),
+            _ => {}
+        }
+    }
+}
 
-    if let Ok(ref config_file) = std::env::var("FONTCONFIG_FILE") {
+fn strip_xml_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_include_tags(xml: &str) -> Vec<(Option<String>, String)> {
+    let cleaned = strip_xml_comments(xml);
+    let mut out = Vec::new();
+    let mut rest = cleaned.as_str();
+    while let Some(pos) = rest.find("<include") {
+        let after_tag = &rest[pos + "<include".len()..];
+        let Some(first_ch) = after_tag.chars().next() else {
+            break;
+        };
+        if !first_ch.is_whitespace() && first_ch != '>' {
+            rest = after_tag;
+            continue;
+        }
+        let Some(gt) = after_tag.find('>') else {
+            break;
+        };
+        let attrs = &after_tag[..gt];
+        let body_start = &after_tag[gt + 1..];
+        let Some(end) = body_start.find("</include>") else {
+            rest = body_start;
+            continue;
+        };
+        let target = body_start[..end].trim().to_string();
+        let prefix = attrs
+            .find("prefix=")
+            .and_then(|i| {
+                let v = &attrs[i + "prefix=".len()..];
+                let quote = v.chars().next().filter(|&c| c == '"' || c == '\'')?;
+                let inner = &v[1..];
+                let qend = inner.find(quote)?;
+                Some(inner[..qend].to_string())
+            });
+        if !target.is_empty() {
+            out.push((prefix, target));
+        }
+        rest = &body_start[end + "</include>".len()..];
+    }
+    out
+}
+
+fn watch_config_path(
+    path: &Path,
+    env: &FontconfigEnv,
+    watches: &mut Vec<(PathBuf, WatchStamp)>,
+    visited: &mut HashSet<PathBuf>,
+) {
+    if !visited.insert(path.to_path_buf()) {
+        return;
+    }
+    let stamp = WatchStamp::of(path);
+    watches.push((path.to_path_buf(), stamp));
+    if stamp == WatchStamp::Missing {
+        return;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".conf"))
+            })
+            .collect();
+        children.sort();
+        for child in children {
+            watch_config_path(&child, env, watches, visited);
+        }
+    } else if meta.is_file() {
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        let fc_base = env
+            .path
+            .as_deref()
+            .and_then(|p| p.split(':').find(|s| !s.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/fonts"));
+        for (prefix, target) in extract_include_tags(&text) {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            match prefix.as_deref() {
+                Some("xdg") => {
+                    if let Some(xdg) = env.xdg_config_dir() {
+                        candidates.push(xdg.join(&target));
+                    }
+                }
+                Some("relative") => {
+                    let base = path.parent().unwrap_or_else(|| Path::new("/"));
+                    candidates.push(base.join(&target));
+                }
+                _ => {
+                    if let Some(rest) = target.strip_prefix('~') {
+                        if let Some(ref home) = env.home {
+                            candidates.push(Path::new(home).join(rest.trim_start_matches('/')));
+                        }
+                    } else if Path::new(&target).is_absolute() {
+                        candidates.push(PathBuf::from(&target));
+                    } else {
+                        let base_cand = fc_base.join(&target);
+                        candidates.push(base_cand.clone());
+                        if let Some(parent) = path.parent() {
+                            let rel_cand = parent.join(&target);
+                            if rel_cand != base_cand {
+                                candidates.push(rel_cand);
+                            }
+                        }
+                    }
+                }
+            }
+            for cand in candidates {
+                watch_config_path(&cand, env, watches, visited);
+            }
+        }
+    }
+}
+
+fn collect_fontconfig_watches(env: &FontconfigEnv) -> Vec<(PathBuf, WatchStamp)> {
+    let mut watches = Vec::new();
+    let mut visited = HashSet::new();
+    if let Some(ref config_file) = env.file {
+        watch_config_path(Path::new(config_file), env, &mut watches, &mut visited);
+    } else {
+        if let Some(xdg) = env.xdg_config_dir() {
+            watch_config_path(
+                &xdg.join("fontconfig/fonts.conf"),
+                env,
+                &mut watches,
+                &mut visited,
+            );
+        }
+        watch_config_path(
+            Path::new("/etc/fonts/local.conf"),
+            env,
+            &mut watches,
+            &mut visited,
+        );
+        watch_config_path(
+            Path::new("/etc/fonts/fonts.conf"),
+            env,
+            &mut watches,
+            &mut visited,
+        );
+    }
+    watches
+}
+
+// fontdb 0.23's `load_fontconfig`, the same files read in the same order,
+// with resolved dirs and aliases kept in the cache header until any watched
+// fontconfig file/directory or environment variable changes.
+fn load_fontconfig(db: &mut Database, cache: &mut Cache) -> bool {
+    let env = FontconfigEnv::current();
+
+    if let Some(fc) = cache
+        .fontconfig
+        .as_ref()
+        .filter(|fc| fc.is_valid(&env))
+        .cloned()
+    {
+        apply_aliases(db, &fc.aliases);
+        let mut seen = HashSet::new();
+        for dir in &fc.dirs {
+            walk(db, cache, dir, &mut seen);
+        }
+        return true;
+    }
+
+    let mut fontconfig = fontconfig_parser::FontConfig::default();
+
+    if let Some(ref config_file) = env.file {
         let _ = fontconfig.merge_config(Path::new(config_file));
     } else {
-        let xdg_config_home = if let Ok(val) = std::env::var("XDG_CONFIG_HOME") {
-            Some(val.into())
-        } else if let Ok(ref home) = home {
-            Some(Path::new(home).join(".config"))
-        } else {
-            None
-        };
-
-        let read_global = match xdg_config_home {
+        let read_global = match env.xdg_config_dir() {
             Some(p) => fontconfig
                 .merge_config(&p.join("fontconfig/fonts.conf"))
                 .is_err(),
@@ -399,6 +797,7 @@ fn load_fontconfig(db: &mut Database, cache: &mut Cache) -> bool {
         let _ = fontconfig.merge_config(Path::new("/etc/fonts/fonts.conf"));
     }
 
+    let mut aliases: Vec<(String, String)> = Vec::new();
     for fontconfig_parser::Alias {
         alias,
         default,
@@ -412,26 +811,34 @@ fn load_fontconfig(db: &mut Database, cache: &mut Cache) -> bool {
             .or_else(|| default.first());
 
         if let Some(name) = name {
-            match alias.to_lowercase().as_str() {
-                "serif" => db.set_serif_family(name),
-                "sans-serif" => db.set_sans_serif_family(name),
-                "sans serif" => db.set_sans_serif_family(name),
-                "monospace" => db.set_monospace_family(name),
-                "cursive" => db.set_cursive_family(name),
-                "fantasy" => db.set_fantasy_family(name),
-                _ => {}
+            let key = alias.to_lowercase();
+            let canonical = match key.as_str() {
+                "serif" => "serif",
+                "sans-serif" | "sans serif" => "sans-serif",
+                "monospace" => "monospace",
+                "cursive" => "cursive",
+                "fantasy" => "fantasy",
+                _ => continue,
+            };
+            if let Some(slot) = aliases.iter_mut().find(|(k, _)| k == canonical) {
+                slot.1 = name.clone();
+            } else {
+                aliases.push((canonical.to_string(), name.clone()));
             }
         }
     }
 
+    apply_aliases(db, &aliases);
+
     if fontconfig.dirs.is_empty() {
+        cache.fontconfig = None;
         return false;
     }
 
-    let mut seen = HashSet::new();
+    let mut dirs = Vec::with_capacity(fontconfig.dirs.len());
     for dir in fontconfig.dirs {
         let path = if dir.path.starts_with("~") {
-            if let Ok(ref home) = home {
+            if let Some(ref home) = env.home {
                 Path::new(home).join(dir.path.strip_prefix("~").unwrap())
             } else {
                 continue;
@@ -439,7 +846,28 @@ fn load_fontconfig(db: &mut Database, cache: &mut Cache) -> bool {
         } else {
             dir.path
         };
-        walk(db, cache, &path, &mut seen);
+        dirs.push(path);
+    }
+
+    if cache.path.is_some() {
+        let watches = collect_fontconfig_watches(&env);
+        let next_fc = FontconfigCache {
+            env,
+            watches,
+            aliases,
+            dirs: dirs.clone(),
+        };
+        if next_fc.storable() {
+            cache.fontconfig = Some(next_fc);
+            cache.dirty = true;
+        } else {
+            cache.fontconfig = None;
+        }
+    }
+
+    let mut seen = HashSet::new();
+    for path in &dirs {
+        walk(db, cache, path, &mut seen);
     }
 
     true
@@ -550,6 +978,7 @@ mod tests {
 
     #[test]
     fn the_same_faces_as_fontdb_read_or_kept() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut plain = Database::new();
         plain.load_system_fonts();
         assert!(
@@ -624,5 +1053,202 @@ mod tests {
             .0
             .starts_with("Noto Sans"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &Path) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn fontconfig_cache_detects_new_deleted_fonts_and_conf_changes() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Pick two distinct real system .ttf files so the test is self-contained
+        // without relying on vendored font fixtures.
+        let mut sys = Database::new();
+        sys.load_system_fonts();
+        let mut sample_fonts: Vec<(PathBuf, String)> = Vec::new();
+        for face in sys.faces() {
+            let Source::File(p) = &face.source else {
+                continue;
+            };
+            if p.extension().and_then(|e| e.to_str()) != Some("ttf") {
+                continue;
+            }
+            let Some((fam, _)) = face.families.first() else {
+                continue;
+            };
+            if sample_fonts
+                .iter()
+                .all(|(sp, sf)| sp != p && sf != fam)
+            {
+                sample_fonts.push((p.clone(), fam.clone()));
+                if sample_fonts.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            sample_fonts.len(),
+            2,
+            "need at least two system .ttf files with distinct families"
+        );
+        let (src_font1, fam1) = &sample_fonts[0];
+        let (src_font2, fam2) = &sample_fonts[1];
+
+        let root = std::env::temp_dir().join(format!(
+            "cosmic-text-fc-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dir1 = root.join("fonts1");
+        let dir2 = root.join("fonts2");
+        let conf_d = root.join("conf.d");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+        fs::create_dir_all(&conf_d).unwrap();
+
+        let font1_dst = dir1.join("font1.ttf");
+        let font2_dst = dir1.join("font2.ttf");
+        let dir2_font = dir2.join("font1_copy.ttf");
+        fs::copy(src_font1, &font1_dst).unwrap();
+
+        let conf = root.join("fonts.conf");
+        let write_conf = |alias: &str, include_dir2: bool| {
+            let extra = if include_dir2 {
+                format!("<dir>{}</dir>", dir2.display())
+            } else {
+                String::new()
+            };
+            let xml = format!(
+                r#"<?xml version="1.0"?>
+<fontconfig>
+  <dir>{}</dir>
+  {extra}
+  <alias>
+    <family>sans-serif</family>
+    <prefer><family>{alias}</family></prefer>
+  </alias>
+  <include ignore_missing="yes" prefix="relative">conf.d</include>
+</fontconfig>
+"#,
+                dir1.display()
+            );
+            // Atomic rename guarantees a fresh inode + mtime even inside one fs tick.
+            let tmp = root.join("fonts.conf.tmp");
+            fs::write(&tmp, xml).unwrap();
+            fs::rename(&tmp, &conf).unwrap();
+        };
+
+        write_conf(fam1, false);
+        let _guard = EnvGuard::set("FONTCONFIG_FILE", &conf);
+        let cache_path = root.join("faces");
+
+        // Round 1 (cold): populates fontconfig header + font1.
+        let mut db = Database::new();
+        let mut cache = Cache::at(cache_path.clone());
+        load_system_fonts(&mut db, &mut cache);
+        let n1 = db.len();
+        assert!(n1 >= 1);
+        assert_eq!(db.family_name(&fontdb::Family::SansSerif), fam1);
+
+        // Round 2 (warm hit): header is valid and matches.
+        let mut db = Database::new();
+        let mut cache = Cache::at(cache_path.clone());
+        assert!(cache
+            .fontconfig
+            .as_ref()
+            .is_some_and(|fc| fc.is_valid(&FontconfigEnv::current())));
+        load_system_fonts(&mut db, &mut cache);
+        assert_eq!(db.len(), n1);
+        assert_eq!(db.family_name(&fontdb::Family::SansSerif), fam1);
+
+        // Adding a new font file is noticed immediately.
+        fs::copy(src_font2, &font2_dst).unwrap();
+        let mut db = Database::new();
+        let mut cache = Cache::at(cache_path.clone());
+        load_system_fonts(&mut db, &mut cache);
+        let n12 = db.len();
+        assert!(n12 > n1, "added font must be discovered ({n12} > {n1})");
+
+        // Deleting a font file is noticed immediately.
+        fs::remove_file(&font1_dst).unwrap();
+        let mut db = Database::new();
+        let mut cache = Cache::at(cache_path.clone());
+        load_system_fonts(&mut db, &mut cache);
+        let n2 = db.len();
+        assert!(n2 < n12 && n2 >= 1, "deleted font must disappear");
+        assert!(db
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n == fam2)));
+        assert!(!db
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n == fam1)));
+
+        // Modifying fonts.conf (alias + new <dir>) invalidates the cached header.
+        fs::copy(src_font1, &dir2_font).unwrap();
+        write_conf(fam2, true);
+        let mut db = Database::new();
+        let mut cache = Cache::at(cache_path.clone());
+        assert!(
+            !cache
+                .fontconfig
+                .as_ref()
+                .unwrap()
+                .is_valid(&FontconfigEnv::current()),
+            "modified fonts.conf must invalidate fontconfig header"
+        );
+        load_system_fonts(&mut db, &mut cache);
+        assert_eq!(db.family_name(&fontdb::Family::SansSerif), fam2);
+        assert_eq!(db.len(), n12, "new <dir> in fonts.conf must be walked");
+
+        // Adding a new snippet under included conf.d also invalidates the header.
+        let dropin = conf_d.join("99-override.conf");
+        fs::write(
+            &dropin,
+            r#"<?xml version="1.0"?>
+<fontconfig>
+  <alias>
+    <family>monospace</family>
+    <prefer><family>DejaVu Sans Mono</family></prefer>
+  </alias>
+</fontconfig>
+"#,
+        )
+        .unwrap();
+        let mut db = Database::new();
+        let mut cache = Cache::at(cache_path.clone());
+        load_system_fonts(&mut db, &mut cache);
+        assert_eq!(
+            db.family_name(&fontdb::Family::Monospace),
+            "DejaVu Sans Mono",
+            "new conf.d drop-in must invalidate fontconfig header"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
