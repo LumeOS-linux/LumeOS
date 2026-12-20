@@ -40,9 +40,14 @@ pub const CHUNK_SYNC_BYTES: u64 = 16 * 1024 * 1024;
 /// point, source at rest and freshly written): cloning was faster than the
 /// streaming copy at every size from 200 B to 4 MiB (-10% at 1-2 KB, -27% at
 /// 4 KiB, -41% at 128 KiB, -84% at 4 MiB), and 5,000 x 1 KB went from 10.3 s
-/// to 8.7 s. Any cutoff above 1 byte only made copies slower, so every
-/// non-empty file is tried. Kept as a knob (`reflink_min_bytes_for_test`) in
-/// case another kernel or filesystem shows the opposite.
+/// to 8.7 s. Any cutoff above 1 byte only made copies slower there, so every
+/// non-empty file is tried.
+///
+/// This gain is specific to kernel 7.x, which LumeOS ships. On kernel 6.8
+/// (Ubuntu build VM, real disk) the review measured the opposite for small
+/// files: `FICLONE` plus the per-file `fsync` cost +14% to +48% up to 16 KiB
+/// and up to +13% at 128 KiB. Raise this knob (`reflink_min_bytes_for_test`
+/// in tests) if the target kernel changes.
 pub const REFLINK_MIN_BYTES: u64 = 1;
 
 #[cfg(target_os = "linux")]
@@ -2236,11 +2241,20 @@ impl Op {
                             return Err(why).context("failed to clone file")?;
                         }
                     }
+                    // A clone that failed part-way may have changed the
+                    // staging file's size; stream into an empty file.
+                    if !reflinked && let Err(why) = to_file.set_len(0).await {
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(why).context("failed to reset staging file")?;
+                    }
                 }
             }
         }
 
-        if reflinked {
+        // A cancel requested while a slow `FICLONE` was running is honoured
+        // here, before publishing a clone or starting the streaming copy.
+        {
             if let Err(state) = ctx.controller.check().await {
                 tracing::warn!(
                     "operation to copy from {:?} to {:?} cancelled",
@@ -2256,7 +2270,8 @@ impl Op {
                 )
                 .await);
             }
-        } else {
+        }
+        if !reflinked {
             // Prevent spamming the progress callbacks.
             let mut last_progress_update = Instant::now();
             // io_uring/IOCP requires transferring ownership of the buffer to the kernel.
