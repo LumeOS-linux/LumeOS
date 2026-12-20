@@ -257,6 +257,31 @@ fn read() -> Task<Msg> {
     })
 }
 
+/// The monitors as lume-comp publishes them. Its state changes with every
+/// focus and window change too; only a change in the monitors reaches the
+/// page, so a page at rest is not woken. The stream lives as long as the
+/// subscription: leaving the page ends it, and its connection.
+fn lume_comp_monitors() -> impl cosmic::iced::futures::Stream<Item = Msg> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut rx = monitors::lume_wm::lume_comp::subscribe();
+        let mut last: Option<(Vec<Monitor>, Vec<hypr::Monitor>)> = None;
+        while rx.changed().await.is_ok() {
+            let now = {
+                let wm = rx.borrow_and_update();
+                (monitors::monitors_from_wm(&wm), hypr::state_from_wm(&wm).monitors)
+            };
+            if last.as_ref() == Some(&now) {
+                continue;
+            }
+            last = Some(now.clone());
+            if out.send(Msg::Read(now.0, Some(now.1))).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
 fn later(ms: u64, msg: Msg) -> Task<Msg> {
     Task::future(async move {
         tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -1992,9 +2017,15 @@ impl Page {
         if self.drag.is_some() || self.dock_edge_drag.is_some() {
             return release;
         }
-        // Hyprland emits no event for a mode, scale or mirror change made
-        // elsewhere: re-read (over the socket, no process) every 2 s.
-        Subscription::batch([release, cosmic::iced::time::every(Duration::from_secs(2)).map(|_| Msg::Refresh)])
+        // lume-comp pushes its state on every change, so the page hears a
+        // mode, scale or mirror change made elsewhere without asking. Hyprland
+        // emits no event for one: re-read (over the socket, no process) every 2 s.
+        let changes = if hypr::is_lume_comp() {
+            Subscription::run(lume_comp_monitors)
+        } else {
+            cosmic::iced::time::every(Duration::from_secs(2)).map(|_| Msg::Refresh)
+        };
+        Subscription::batch([release, changes])
     }
 }
 
