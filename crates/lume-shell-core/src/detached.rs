@@ -136,6 +136,8 @@ fn spawn_direct_detached(program: &std::ffi::OsStr, args: &[std::ffi::OsString])
 }
 
 const UI_SCOPE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(600);
+const UI_SOCKET_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const UI_HANDOFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
 enum StartLock {
     Acquired(Option<File>),
@@ -154,6 +156,52 @@ fn try_lock_ui_start(lock_path: &std::path::Path) -> StartLock {
         StartLock::Busy
     } else {
         StartLock::Acquired(None)
+    }
+}
+
+fn is_lock_busy(lock_path: &std::path::Path) -> bool {
+    matches!(try_lock_ui_start(lock_path), StartLock::Busy)
+}
+
+fn ui_instance_lock_path(name: &str) -> PathBuf {
+    runtime_dir().join(format!("lume-ui-{}.lock", program_basename(name)))
+}
+
+fn ui_start_lock_path(name: &str) -> PathBuf {
+    runtime_dir().join(format!("lume-ui-start-{}.lock", program_basename(name)))
+}
+
+/// Exclusive resident lock held by a UI daemon (`lume-launcher-ui`,
+/// `lume-launchpad`) for its entire lifetime. The kernel releases it
+/// automatically if the daemon exits or crashes.
+pub struct UiInstanceLock(#[allow(dead_code)] Option<File>);
+
+/// Acquires the resident lock for `name` without blocking. Returns `None` iff
+/// another live instance already holds it (even before its socket is bound).
+pub fn acquire_ui_instance_lock(name: &str) -> Option<UiInstanceLock> {
+    acquire_ui_instance_lock_at(&ui_instance_lock_path(name))
+}
+
+fn acquire_ui_instance_lock_at(lock_path: &std::path::Path) -> Option<UiInstanceLock> {
+    match try_lock_ui_start(lock_path) {
+        StartLock::Acquired(f) => Some(UiInstanceLock(f)),
+        StartLock::Busy => None,
+    }
+}
+
+fn write_ui_socket(sock: &std::path::Path, msg: &str) -> bool {
+    std::os::unix::net::UnixStream::connect(sock)
+        .and_then(|mut s| s.write_all(msg.as_bytes()))
+        .is_ok()
+}
+
+/// Polls `sock` up to `timeout` until it accepts connections and writes `msg`.
+pub fn wait_and_send_ui_socket(sock: &std::path::Path, msg: &str, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if write_ui_socket(sock, msg) { return true; }
+        if std::time::Instant::now() >= deadline { return false; }
+        std::thread::sleep(std::time::Duration::from_millis(15));
     }
 }
 
@@ -184,6 +232,118 @@ fn run_ui_scope_bounded(srun_bin: &std::ffi::OsStr, all: &[std::ffi::OsString], 
     }
 }
 
+/// Delivers `cmd_if_running` to an already-running UI daemon on `sock` (fast
+/// path: single connect+write, zero locks, zero added latency). If the socket
+/// is not ready yet:
+/// - when another instance already holds either the resident lock or the
+///   startup lock, does NOT spawn a duplicate; if `deliver_if_starting` is
+///   `Some`, waits off-thread (up to 3 s) for `sock` and delivers the message;
+/// - otherwise spawns `program` in `lume-ui.slice` (600 ms cap with kill before
+///   fallback), holding the startup lock briefly until the new resident grabs
+///   its own resident lock.
+pub fn ensure_ui_daemon<I, S>(
+    name: &str,
+    sock: &std::path::Path,
+    program: &std::ffi::OsStr,
+    spawn_args: I,
+    cmd_if_running: Option<&str>,
+    deliver_if_starting: Option<&str>,
+) -> Option<std::thread::JoinHandle<()>>
+where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
+    let srun = has_user_manager().then_some(std::ffi::OsStr::new("systemd-run"));
+    ensure_ui_daemon_using(
+        srun,
+        sock,
+        program,
+        spawn_args.into_iter().map(|a| a.as_ref().to_owned()).collect(),
+        cmd_if_running,
+        deliver_if_starting,
+        &ui_instance_lock_path(name),
+        &ui_start_lock_path(name),
+        UI_SCOPE_TIMEOUT,
+        UI_SOCKET_WAIT_TIMEOUT,
+        UI_HANDOFF_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_ui_daemon_using(
+    srun: Option<&std::ffi::OsStr>,
+    sock: &std::path::Path,
+    program: &std::ffi::OsStr,
+    spawn_args: Vec<std::ffi::OsString>,
+    cmd_if_running: Option<&str>,
+    deliver_if_starting: Option<&str>,
+    live_lock_path: &std::path::Path,
+    start_lock_path: &std::path::Path,
+    scope_timeout: std::time::Duration,
+    sock_wait_timeout: std::time::Duration,
+    handoff_timeout: std::time::Duration,
+) -> Option<std::thread::JoinHandle<()>> {
+    match cmd_if_running {
+        Some(cmd) if write_ui_socket(sock, &format!("{cmd}\n")) => return None,
+        None if std::os::unix::net::UnixStream::connect(sock).is_ok() => return None,
+        _ => {}
+    }
+    let already_live = is_lock_busy(live_lock_path);
+    let start_guard = if already_live {
+        StartLock::Busy
+    } else {
+        try_lock_ui_start(start_lock_path)
+    };
+    let lock_guard = match start_guard {
+        StartLock::Acquired(f) => f,
+        StartLock::Busy => {
+            let msg = deliver_if_starting?.to_owned();
+            let sock = sock.to_path_buf();
+            return std::thread::Builder::new().name("lume-ui-wait".into()).spawn(move || {
+                let _ = wait_and_send_ui_socket(&sock, &msg, sock_wait_timeout);
+            }).ok();
+        }
+    };
+    // Re-check socket once after acquiring start_lock in case the resident came
+    // up just as we checked.
+    match cmd_if_running {
+        Some(cmd) if write_ui_socket(sock, &format!("{cmd}\n")) => return None,
+        None if std::os::unix::net::UnixStream::connect(sock).is_ok() => return None,
+        _ => {}
+    }
+    let (srun, prog, args_t, live_p) = (
+        srun.map(std::ffi::OsStr::to_owned),
+        program.to_owned(),
+        spawn_args.clone(),
+        live_lock_path.to_path_buf(),
+    );
+    match std::thread::Builder::new().name("lume-ui-scope".into()).spawn(move || {
+        let _lock = lock_guard;
+        let mut started_in_scope = false;
+        if let Some(srun_bin) = srun {
+            let prog_str = prog.to_string_lossy();
+            let mut all: Vec<std::ffi::OsString> = scope_prefix(UI_SLICE, &prog_str).into_iter().map(Into::into).collect();
+            all.extend(["setsid".into(), "-f".into(), "--".into(), prog.clone()]);
+            all.extend(args_t.iter().cloned());
+            started_in_scope = run_ui_scope_bounded(&srun_bin, &all, scope_timeout);
+            if !started_in_scope {
+                eprintln!("detached: no UI scope for {}, launching inline", program_basename(&prog_str));
+            }
+        }
+        if !started_in_scope {
+            spawn_direct_detached(&prog, &args_t);
+        }
+        // Hold start_lock briefly until the new resident grabs its own resident
+        // lock, closing the handoff gap without delaying the window itself.
+        if !handoff_timeout.is_zero() {
+            let dl = std::time::Instant::now() + handoff_timeout;
+            while !is_lock_busy(&live_p) && std::time::Instant::now() < dl {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }) {
+        Ok(h) => Some(h),
+        Err(err) => { eprintln!("detached: no thread for UI scope: {err}"); spawn_direct_detached(program, &spawn_args); None }
+    }
+}
+
 /// Starts a UI daemon in `lume-ui.slice` as a transient `.scope` (keeping the
 /// caller's session env and `oom_score_adj`), bounded to ~0.6 s off the caller
 /// thread with a per-daemon flock so repeated shortcuts during slow systemd
@@ -192,38 +352,34 @@ fn run_ui_scope_bounded(srun_bin: &std::ffi::OsStr, all: &[std::ffi::OsString], 
 pub fn spawn_ui_scope<I, S>(program: &std::ffi::OsStr, args: I) -> Option<std::thread::JoinHandle<()>>
 where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
     let prog_str = program.to_string_lossy();
-    let lock_path = runtime_dir().join(format!("lume-ui-start-{}.lock", program_basename(&prog_str)));
+    let lock_path = ui_start_lock_path(&prog_str);
+    let live_path = ui_instance_lock_path(&prog_str);
     let srun = has_user_manager().then_some(std::ffi::OsStr::new("systemd-run"));
-    spawn_ui_scope_using(srun, program, args.into_iter().map(|a| a.as_ref().to_owned()).collect(), &lock_path, UI_SCOPE_TIMEOUT)
+    spawn_ui_scope_using(srun, program, args.into_iter().map(|a| a.as_ref().to_owned()).collect(), &live_path, &lock_path, UI_SCOPE_TIMEOUT)
 }
 
 fn spawn_ui_scope_using(
     srun: Option<&std::ffi::OsStr>,
     program: &std::ffi::OsStr,
     args: Vec<std::ffi::OsString>,
-    lock_path: &std::path::Path,
+    live_lock_path: &std::path::Path,
+    start_lock_path: &std::path::Path,
     timeout: std::time::Duration,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let lock_guard = match try_lock_ui_start(lock_path) {
-        StartLock::Acquired(f) => f,
-        StartLock::Busy => return None,
-    };
-    let (srun, prog, args_t) = (srun.map(std::ffi::OsStr::to_owned), program.to_owned(), args.clone());
-    match std::thread::Builder::new().name("lume-ui-scope".into()).spawn(move || {
-        let _lock = lock_guard;
-        if let Some(srun_bin) = srun {
-            let prog_str = prog.to_string_lossy();
-            let mut all: Vec<std::ffi::OsString> = scope_prefix(UI_SLICE, &prog_str).into_iter().map(Into::into).collect();
-            all.extend(["setsid".into(), "-f".into(), "--".into(), prog.clone()]);
-            all.extend(args_t.iter().cloned());
-            if run_ui_scope_bounded(&srun_bin, &all, timeout) { return; }
-            eprintln!("detached: no UI scope for {}, launching inline", program_basename(&prog_str));
-        }
-        spawn_direct_detached(&prog, &args_t);
-    }) {
-        Ok(h) => Some(h),
-        Err(err) => { eprintln!("detached: no thread for UI scope: {err}"); spawn_direct_detached(program, &args); None }
-    }
+    let dummy_sock = start_lock_path.with_extension("nosock");
+    ensure_ui_daemon_using(
+        srun,
+        &dummy_sock,
+        program,
+        args,
+        None,
+        None,
+        live_lock_path,
+        start_lock_path,
+        timeout,
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+    )
 }
 
 pub fn launch_in_slice<I, S>(slice: &str, program: &str, args: I)
@@ -450,11 +606,12 @@ mod tests {
         ));
         let fail_srun = write_exe("srun-fail", "#!/bin/sh\necho 'Failed to connect to user scope bus' >&2\nexit 1\n");
         let script = r#"printf 'run path=%s oom=%s tty=%s\n' "$PATH" "$(cat /proc/self/oom_score_adj)" "$(awk '{print $7}' /proc/self/stat)" >> "$1""#;
-        let run_case = |srun: &PathBuf, out: &PathBuf, lock: &PathBuf| {
+        let run_case = |srun: &PathBuf, out: &PathBuf, live: &PathBuf, lock: &PathBuf| {
             let h = spawn_ui_scope_using(
                 Some(srun.as_os_str()),
                 std::ffi::OsStr::new("/bin/sh"),
                 vec!["-c".into(), script.into(), "_".into(), out.as_os_str().to_owned()],
+                live,
                 lock,
                 UI_SCOPE_TIMEOUT,
             );
@@ -468,10 +625,10 @@ mod tests {
             assert_eq!(body.lines().count(), 1, "expected exactly 1 launch, got:\n{body}");
             assert!(body.contains(&format!("path={path} ")) && body.contains(&format!("oom={} ", oom.trim())) && body.contains("tty=0"), "{body}");
         };
-        run_case(&ok_srun, &dir.join("ok.out"), &dir.join("ok.lock"));
+        run_case(&ok_srun, &dir.join("ok.out"), &dir.join("ok.live"), &dir.join("ok.lock"));
         let flags = std::fs::read_to_string(&flags_log).unwrap();
         assert!(flags.starts_with("--user --scope --slice=lume-ui.slice --collect --quiet --description=sh -- setsid -f -- /bin/sh"), "{flags}");
-        run_case(&fail_srun, &dir.join("fail.out"), &dir.join("fail.lock"));
+        run_case(&fail_srun, &dir.join("fail.out"), &dir.join("fail.live"), &dir.join("fail.lock"));
 
         // Hung systemd-run (simulating stopped/slow systemd): two taps during the
         // 600 ms window must kill the hung systemd-run and launch exactly once.
@@ -481,12 +638,14 @@ mod tests {
             hung_pid_f.display()
         ));
         let hung_out = dir.join("hung.out");
+        let hung_live = dir.join("hung.live");
         let hung_lock = dir.join("hung.lock");
         let t0 = std::time::Instant::now();
         let h1 = spawn_ui_scope_using(
             Some(hung_srun.as_os_str()),
             std::ffi::OsStr::new("/bin/sh"),
             vec!["-c".into(), script.into(), "_".into(), hung_out.as_os_str().to_owned()],
+            &hung_live,
             &hung_lock,
             UI_SCOPE_TIMEOUT,
         );
@@ -495,6 +654,7 @@ mod tests {
             Some(hung_srun.as_os_str()),
             std::ffi::OsStr::new("/bin/sh"),
             vec!["-c".into(), script.into(), "_".into(), hung_out.as_os_str().to_owned()],
+            &hung_live,
             &hung_lock,
             UI_SCOPE_TIMEOUT,
         );
@@ -513,6 +673,107 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         let body = std::fs::read_to_string(&hung_out).expect("hung fallback output missing");
         assert_eq!(body.lines().count(), 1, "expected exactly 1 launch on two taps, got:\n{body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resident_lock_blocks_second_copy_and_second_tap_waits_for_socket_with_timeout() {
+        let dir = std::env::temp_dir().join(format!("lume-ui-res-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.lock");
+        let start = dir.join("start.lock");
+        let sock = dir.join("ui.sock");
+        let spawn_mark = dir.join("spawned.log");
+
+        // 1. Resident acquires its lifetime lock before binding its control socket.
+        let resident_guard = acquire_ui_instance_lock_at(&live).expect("first resident acquires lock");
+        assert!(acquire_ui_instance_lock_at(&live).is_none(), "second resident must see Busy");
+
+        // Prewarm while resident holds the lock (socket not up yet): must NOT spawn.
+        let prewarm = ensure_ui_daemon_using(
+            None,
+            &sock,
+            std::ffi::OsStr::new("/bin/sh"),
+            vec!["-c".into(), "echo spawned >> \"$1\"".into(), "_".into(), spawn_mark.as_os_str().to_owned()],
+            None,
+            None,
+            &live,
+            &start,
+            UI_SCOPE_TIMEOUT,
+            Duration::from_millis(200),
+            Duration::ZERO,
+        );
+        assert!(prewarm.is_none());
+
+        // 2. Second tap arrives while resident holds lock but socket is not yet bound:
+        //    must NOT spawn a duplicate, and must wait and deliver "open\n" once bound.
+        let waiter = ensure_ui_daemon_using(
+            None,
+            &sock,
+            std::ffi::OsStr::new("/bin/sh"),
+            vec!["-c".into(), "echo spawned >> \"$1\"".into(), "_".into(), spawn_mark.as_os_str().to_owned()],
+            Some("toggle"),
+            Some("open\n"),
+            &live,
+            &start,
+            UI_SCOPE_TIMEOUT,
+            Duration::from_secs(2),
+            Duration::ZERO,
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut received = String::new();
+        stream.read_to_string(&mut received).unwrap();
+        waiter.expect("waiter thread").join().unwrap();
+        assert_eq!(received, "open\n");
+        assert!(!spawn_mark.exists(), "must never spawn a second copy while resident holds lock");
+
+        // 3. Fast path when socket is already up: synchronous delivery, no thread.
+        let fast = ensure_ui_daemon_using(
+            None,
+            &sock,
+            std::ffi::OsStr::new("/bin/sh"),
+            vec!["-c".into(), "echo spawned >> \"$1\"".into(), "_".into(), spawn_mark.as_os_str().to_owned()],
+            Some("toggle"),
+            Some("open\n"),
+            &live,
+            &start,
+            UI_SCOPE_TIMEOUT,
+            Duration::from_secs(2),
+            Duration::ZERO,
+        );
+        assert!(fast.is_none(), "fast path must deliver synchronously");
+        let (mut s2, _) = listener.accept().unwrap();
+        let mut recv2 = String::new();
+        s2.read_to_string(&mut recv2).unwrap();
+        assert_eq!(recv2, "toggle\n");
+
+        // 4. Missing socket while resident holds lock respects the bounded wait timeout.
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
+        let t0 = std::time::Instant::now();
+        let bounded = ensure_ui_daemon_using(
+            None,
+            &sock,
+            std::ffi::OsStr::new("/bin/sh"),
+            vec!["-c".into(), "echo spawned >> \"$1\"".into(), "_".into(), spawn_mark.as_os_str().to_owned()],
+            Some("toggle"),
+            Some("open\n"),
+            &live,
+            &start,
+            UI_SCOPE_TIMEOUT,
+            Duration::from_millis(120),
+            Duration::ZERO,
+        );
+        bounded.expect("bounded waiter").join().unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(100) && t0.elapsed() < Duration::from_secs(2));
+        assert!(!spawn_mark.exists());
+
+        // 5. Dropping the resident lock (exit/crash) frees it immediately.
+        drop(resident_guard);
+        assert!(acquire_ui_instance_lock_at(&live).is_some(), "lock must be free after resident exits");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

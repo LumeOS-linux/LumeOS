@@ -142,8 +142,28 @@ fn main() -> cosmic::iced::Result {
         }
         _ => {}
     }
+    let Some(_instance_lock) = lume_shell_core::detached::acquire_ui_instance_lock("lume-launcher-ui") else {
+        if arg == "--open" {
+            let _ = lume_shell_core::detached::wait_and_send_ui_socket(
+                std::path::Path::new(&backend::control_socket()),
+                "open\n",
+                std::time::Duration::from_secs(3),
+            );
+        } else {
+            eprintln!("[lume-launcher-ui] already running");
+        }
+        return Ok(());
+    };
     if backend::already_running() {
-        eprintln!("[lume-launcher-ui] already running");
+        if arg == "--open" {
+            let _ = lume_shell_core::detached::wait_and_send_ui_socket(
+                std::path::Path::new(&backend::control_socket()),
+                "open\n",
+                std::time::Duration::from_secs(1),
+            );
+        } else {
+            eprintln!("[lume-launcher-ui] already running");
+        }
         return Ok(());
     }
     // Disable 4x MSAA: every quad, rounded border, shadow, font glyph, and

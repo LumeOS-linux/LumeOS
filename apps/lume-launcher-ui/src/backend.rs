@@ -65,18 +65,24 @@ pub fn already_running() -> bool {
 
 /// `lume-launcher-ui toggle` and friends: one line to the daemon, or start it.
 pub fn client_command(cmd: &str) {
-    match StdUnixStream::connect(control_socket()) {
-        Ok(mut s) => {
-            let _ = s.write_all(format!("{cmd}\n").as_bytes());
+    let sock = control_socket();
+    if cmd == "toggle" || cmd == "open" {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(h) = lume_shell_core::detached::ensure_ui_daemon(
+                "lume-launcher-ui",
+                std::path::Path::new(&sock),
+                exe.as_os_str(),
+                ["--open"],
+                Some(cmd),
+                Some("open\n"),
+            )
+        {
+            let _ = h.join();
         }
-        Err(_) if cmd == "toggle" || cmd == "open" => {
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(h) = lume_shell_core::detached::spawn_ui_scope(exe.as_os_str(), ["--open"])
-            {
-                let _ = h.join();
-            }
-        }
-        Err(_) => {}
+        return;
+    }
+    if let Ok(mut s) = StdUnixStream::connect(&sock) {
+        let _ = s.write_all(format!("{cmd}\n").as_bytes());
     }
 }
 
