@@ -318,21 +318,56 @@ async fn watch_lid(tx: mpsc::UnboundedSender<Input>) {
     }
 }
 
+fn is_upower_absent(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner"
+        ),
+        other => {
+            let msg = other.to_string();
+            msg.contains("ServiceUnknown") || msg.contains("NameHasNoOwner")
+        }
+    }
+}
+
 async fn follow_lid(tx: &mpsc::UnboundedSender<Input>) -> zbus::Result<()> {
     let conn = zbus::Connection::system().await?;
     let proxy = zbus::Proxy::new(&conn, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower").await?;
-    if !proxy.get_property::<bool>("LidIsPresent").await.unwrap_or(true) {
-        // No lid: nothing will ever come. Stay parked, quietly.
-        std::future::pending::<()>().await;
-    }
-    let mut changes = proxy.receive_property_changed::<bool>("LidIsClosed").await;
     let mut owners = proxy.receive_owner_changed().await?;
-    let closed = proxy.get_property::<bool>("LidIsClosed").await?;
+    let closed = loop {
+        match proxy.get_property::<bool>("LidIsPresent").await {
+            Ok(false) => {
+                // No lid: nothing will ever come. Stay parked, quietly.
+                tx.closed().await;
+                return Ok(());
+            }
+            Ok(true) => match proxy.get_property::<bool>("LidIsClosed").await {
+                Ok(v) => break v,
+                Err(e) if is_upower_absent(&e) => {}
+                Err(e) => return Err(e),
+            },
+            Err(e) if is_upower_absent(&e) => {}
+            Err(e) => return Err(e),
+        }
+        // UPower is absent or non-activatable: park on NameOwnerChanged
+        // instead of burning a 60 s retry loop forever.
+        tokio::select! {
+            () = tx.closed() => return Ok(()),
+            owner = owners.next() => {
+                if owner.is_none() {
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let mut changes = proxy.receive_property_changed::<bool>("LidIsClosed").await;
     if tx.send(Input::Lid(closed)).is_err() {
         return Ok(());
     }
     loop {
         tokio::select! {
+            () = tx.closed() => return Ok(()),
             change = changes.next() => {
                 let Some(change) = change else { return Ok(()) };
                 if let Ok(closed) = change.get().await && tx.send(Input::Lid(closed)).is_err() {
@@ -525,5 +560,15 @@ mod tests {
         assert_eq!(decide(true, true, &desk, &Memory::default()), None);
         let stale = Memory { off_by_us: true, ..Default::default() };
         assert_eq!(decide(true, true, &desk, &stale), Some((Vec::new(), Memory::default())));
+    }
+
+    #[test]
+    fn missing_upower_errors_are_recognized_for_owner_wait() {
+        let service_unknown = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown("not activatable".into())));
+        let no_owner = zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner("no owner".into())));
+        let io_err = zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::other("bus reset")));
+        assert!(is_upower_absent(&service_unknown));
+        assert!(is_upower_absent(&no_owner));
+        assert!(!is_upower_absent(&io_err));
     }
 }
