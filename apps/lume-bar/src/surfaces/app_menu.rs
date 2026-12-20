@@ -139,7 +139,10 @@ impl AppMenu {
             match action {
                 MenuAction::NewWindow => {
                     if !class.is_empty() {
-                        let _ = tokio::process::Command::new("gtk-launch").arg(&class).spawn();
+                        let _ = tokio::process::Command::new("gtk-launch")
+                            .arg(&class)
+                            .env_remove("TOKIO_WORKER_THREADS")
+                            .spawn();
                     }
                 }
                 MenuAction::Window(act) => {

@@ -874,35 +874,8 @@ fn configure_tokio_workers() {
     }
 }
 
-struct BarExecutor(tokio::runtime::Runtime);
-
-impl cosmic::iced::Executor for BarExecutor {
-    fn new() -> Result<Self, std::io::Error> {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(TOKIO_WORKERS)
-            .thread_name("lume-bar-rt")
-            .enable_all()
-            .build()
-            .map(Self)
-    }
-
-    #[allow(clippy::let_underscore_future)]
-    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
-        let _ = self.0.spawn(future);
-    }
-
-    fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _guard = self.0.enter();
-        f()
-    }
-
-    fn block_on<T>(&self, future: impl std::future::Future<Output = T>) -> T {
-        self.0.block_on(future)
-    }
-}
-
 impl Application for Bar {
-    type Executor = BarExecutor;
+    type Executor = cosmic::executor::Default;
     type Flags = ();
     type Message = Message;
     const APP_ID: &'static str = "org.lumeos.Bar";
@@ -1186,6 +1159,7 @@ impl Application for Bar {
                             let home = std::env::var("HOME").unwrap_or_default();
                             let _ = tokio::process::Command::new(format!("{home}/.local/bin/lume-launcher-ui"))
                                 .arg("toggle")
+                                .env_remove("TOKIO_WORKER_THREADS")
                                 .stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
                                 .stderr(std::process::Stdio::null())
@@ -1227,6 +1201,7 @@ impl Application for Bar {
                         let local = format!("{home}/.local/bin/lume-launchpad");
                         let spawned = tokio::process::Command::new(&local)
                             .arg("toggle")
+                            .env_remove("TOKIO_WORKER_THREADS")
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
@@ -1234,6 +1209,7 @@ impl Application for Bar {
                         if spawned.is_err() {
                             let _ = tokio::process::Command::new("lume-launchpad")
                                 .arg("toggle")
+                                .env_remove("TOKIO_WORKER_THREADS")
                                 .stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
                                 .stderr(std::process::Stdio::null())
@@ -1687,13 +1663,5 @@ mod tests {
         assert!(MONITOR_PREWARM_AFTER >= Duration::from_secs(2));
         assert!(LAUNCHPAD_PREWARM_AFTER > MONITOR_PREWARM_AFTER);
         assert!(SETTINGS_PREWARM_AFTER > LAUNCHPAD_PREWARM_AFTER);
-    }
-
-    #[test]
-    fn bar_executor_uses_four_tokio_worker_threads() {
-        use cosmic::iced::Executor;
-        let exec = BarExecutor::new().expect("build 4-worker tokio runtime");
-        assert_eq!(exec.0.metrics().num_workers(), TOKIO_WORKERS);
-        assert_eq!(TOKIO_WORKERS, 4);
     }
 }

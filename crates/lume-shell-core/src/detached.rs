@@ -96,11 +96,9 @@ fn only_stdio(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Starts `program` in its own transient scope and returns at once: for what
-/// the bar launches and forgets (an app, `xdg-open`, a `wl-copy` that serves
-/// the clipboard). Wrapping the target in `setsid -f` inside the scope hands
-/// off the child into the scope's cgroup and lets `systemd-run` exit at once,
-/// preserving verbatim argv/env while holding zero OS threads for long-lived apps.
+/// Starts `program` in its own scope and returns at once: for what the bar
+/// launches and forgets (an app, `xdg-open`, a `wl-copy` that serves the
+/// clipboard). A thread waits for it; a failure goes to stderr (the journal).
 pub fn launch<I, S>(program: &str, args: I)
 where
     I: IntoIterator<Item = S>,
@@ -108,91 +106,29 @@ where
 {
     let program = program.to_string();
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            launch_async(program, args).await;
-        });
-        return;
-    }
     let spawned = std::thread::Builder::new().name("lume-launch".into()).spawn(move || {
-        launch_sync(&program, &args);
+        let done = if has_user_manager() {
+            let mut all: Vec<std::ffi::OsString> =
+                ["--user", "--scope", "--collect", "--quiet", "--", &program].iter().map(Into::into).collect();
+            all.extend(args.iter().cloned());
+            let done = launch_blocking("systemd-run".as_ref(), &all);
+            if scope_failed(&done) {
+                eprintln!("detached: no scope for {program}, launching it inside the bar's: {done:?}");
+                launch_blocking(program.as_ref(), &args)
+            } else {
+                done
+            }
+        } else {
+            launch_blocking(program.as_ref(), &args)
+        };
+        match done {
+            Ok(f) if f.status.success() => {}
+            other => eprintln!("detached: {program} {args:?}: {other:?}"),
+        }
     });
     if let Err(err) = spawned {
         eprintln!("detached: no thread to launch with: {err}");
     }
-}
-
-fn scoped_setsid_args(program: &str, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
-    let mut all: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 7);
-    all.extend(["--user", "--scope", "--collect", "--quiet", "--", "setsid", "-f"].iter().map(Into::into));
-    all.push(program.into());
-    all.extend(args.iter().cloned());
-    all
-}
-
-fn setsid_args(program: &str, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
-    let mut all: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 2);
-    all.push("-f".into());
-    all.push(program.into());
-    all.extend(args.iter().cloned());
-    all
-}
-
-fn launch_sync(program: &str, args: &[std::ffi::OsString]) {
-    let done = if has_user_manager() {
-        let all = scoped_setsid_args(program, args);
-        let done = launch_blocking("systemd-run".as_ref(), &all);
-        if scope_failed(&done) {
-            eprintln!("detached: no scope for {program}, falling back to setsid -f: {done:?}");
-            let fallback = setsid_args(program, args);
-            launch_blocking("setsid".as_ref(), &fallback)
-        } else {
-            done
-        }
-    } else {
-        let fallback = setsid_args(program, args);
-        launch_blocking("setsid".as_ref(), &fallback)
-    };
-    match done {
-        Ok(f) if f.status.success() => {}
-        other => eprintln!("detached: {program} {args:?}: {other:?}"),
-    }
-}
-
-async fn launch_async(program: String, args: Vec<std::ffi::OsString>) {
-    let done = if has_user_manager() {
-        let all = scoped_setsid_args(&program, &args);
-        let done = launch_command_async("systemd-run".as_ref(), &all).await;
-        if scope_failed(&done) {
-            eprintln!("detached: no scope for {program}, falling back to setsid -f: {done:?}");
-            let fallback = setsid_args(&program, &args);
-            launch_command_async("setsid".as_ref(), &fallback).await
-        } else {
-            done
-        }
-    } else {
-        let fallback = setsid_args(&program, &args);
-        launch_command_async("setsid".as_ref(), &fallback).await
-    };
-    match done {
-        Ok(f) if f.status.success() => {}
-        other => eprintln!("detached: {program} {args:?}: {other:?}"),
-    }
-}
-
-async fn launch_command_async(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<Finished> {
-    let err = anonymous()?;
-    let mut cmd = tokio::process::Command::new(program);
-    only_stdio(&mut cmd);
-    let status = cmd
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(err.try_clone()?)
-        .process_group(0)
-        .status()
-        .await?;
-    Ok(Finished { status, stdout: String::new(), stderr: read_back(err) })
 }
 
 fn launch_blocking(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<Finished> {
@@ -208,6 +144,7 @@ fn launch_blocking(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io
     }
     let status = cmd
         .args(args)
+        .env_remove("TOKIO_WORKER_THREADS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(err.try_clone()?)
@@ -230,6 +167,7 @@ async fn spawn(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finishe
     only_stdio(&mut cmd);
     let status = cmd
         .args(args)
+        .env_remove("TOKIO_WORKER_THREADS")
         .stdin(stdin)
         .stdout(out.try_clone()?)
         .stderr(err.try_clone()?)
@@ -377,44 +315,44 @@ mod tests {
         assert_ne!(done.stdout, std::fs::read_to_string("/proc/self/cgroup").unwrap());
     }
 
-    #[test]
-    fn launch_does_not_hold_a_thread_while_child_keeps_running() {
-        let pid_file = runtime_dir().join(format!("lume-launch-nothread-{}", std::process::id()));
-        let _ = std::fs::remove_file(&pid_file);
-        launch("sh", ["-c", "echo $$ > \"$1\"; exec sleep 10", "sh", pid_file.to_str().unwrap()]);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while (!pid_file.exists() || std::fs::metadata(&pid_file).is_ok_and(|m| m.len() == 0))
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(25));
+    #[tokio::test]
+    async fn does_not_leak_tokio_worker_threads() {
+        if std::env::var_os("LUME_DETACHED_ENV_TEST_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .env("TOKIO_WORKER_THREADS", "4")
+                .env("LUME_DETACHED_ENV_TEST_CHILD", "1")
+                .args(["--exact", "detached::tests::does_not_leak_tokio_worker_threads"])
+                .status()
+                .unwrap();
+            assert!(status.success(), "child env-leak test failed");
+            return;
         }
-        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
-        let _ = std::fs::remove_file(&pid_file);
-        assert!(
-            pid.trim().parse::<u32>().is_ok(),
-            "launched child must receive verbatim $$ and $1 without systemd expansion, got: {pid:?}"
-        );
+        assert_eq!(std::env::var("TOKIO_WORKER_THREADS").as_deref(), Ok("4"));
 
-        // Give the short-lived `lume-launch` thread a moment to exit after
-        // `systemd-run --no-block` / `setsid -f` returns, while `sleep 10` is still alive.
-        let wait_exit = std::time::Instant::now() + Duration::from_secs(2);
-        let mut launch_threads_alive = 1usize;
-        while std::time::Instant::now() < wait_exit {
-            launch_threads_alive = std::fs::read_dir("/proc/self/task")
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| {
-                    std::fs::read_to_string(e.path().join("comm"))
-                        .is_ok_and(|c| c.trim() == "lume-launch")
-                })
-                .count();
-            if launch_threads_alive == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
+        let done = run("sh", &["-c", "printf '%s' \"${TOKIO_WORKER_THREADS-unset}\""], b"")
+            .await
+            .unwrap();
+        assert!(done.status.success());
+        assert_eq!(done.stdout, "unset");
+
+        let mark = runtime_dir().join(format!("lume-launch-env-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        launch(
+            "sh",
+            [
+                "-c",
+                "printf '%s' \"${TOKIO_WORKER_THREADS-unset}\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"",
+                "sh",
+                mark.to_str().unwrap(),
+            ],
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !mark.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        end(&pid);
-        assert_eq!(launch_threads_alive, 0, "lume-launch thread must exit once child is handed off");
+        let got = std::fs::read_to_string(&mark).unwrap_or_default();
+        let _ = std::fs::remove_file(&mark);
+        assert_eq!(got, "unset", "launch must not leak TOKIO_WORKER_THREADS");
     }
 }

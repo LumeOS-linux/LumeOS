@@ -393,7 +393,12 @@ struct Daemon {
 
 fn spawn_daemon_process() -> std::io::Result<Child> {
     let mut daemon = Command::new(DAEMON_BIN);
-    daemon.arg("run").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    daemon
+        .arg("run")
+        .env_remove("TOKIO_WORKER_THREADS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     // Tied: a bar that died does not leave the screen dark.
     crate::tied::spawn(daemon)
 }

@@ -287,6 +287,7 @@ fn lock(settings: &Store) {
     let child = tokio::process::Command::new("sh")
         .args(["-c", r#"pidof hyprlock >/dev/null || exec "$@""#, "sh"])
         .args(&cmd)
+        .env_remove("TOKIO_WORKER_THREADS")
         .stdin(std::process::Stdio::null())
         .spawn();
     match child {
