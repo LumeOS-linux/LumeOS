@@ -3211,17 +3211,22 @@ impl App {
     }
 
     /// Scrolls so the keyboard cursor is in view.
-    fn reveal_cursor(&self) -> Task<Message> {
-        let tab = self.tab();
-        let Some(cursor) = tab.cursor else { return Task::none() };
+    fn reveal_cursor(&mut self) -> Task<Message> {
         let eff = self.effective_layout();
+        let content_w = self.content_w();
+        let cols = self.columns();
+        let tab = self.tab_mut();
+        let Some(cursor) = tab.cursor else { return Task::none() };
         let row = match tab.view {
             // The list's rows are its positions (view::rows places them).
             View::List => cursor,
-            View::Grid => tab.grid_row_starts(self.columns()).partition_point(|&s| s <= cursor).saturating_sub(1),
+            View::Grid => tab.grid_row_starts(cols).partition_point(|&s| s <= cursor).saturating_sub(1),
         };
-        match tab.scroll_for_row(row, &view::rows(tab, &eff, self.content_w())) {
-            Some(y) => view::scroll_task(tab, y),
+        match tab.scroll_for_row(row, &view::rows(tab, &eff, content_w)) {
+            Some(y) => {
+                tab.scroll_y = y;
+                view::scroll_task(tab, y)
+            }
             None => Task::none(),
         }
     }

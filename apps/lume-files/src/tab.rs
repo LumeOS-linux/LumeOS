@@ -584,6 +584,8 @@ pub struct Tab {
     pub live_gen: Arc<AtomicU64>,
     /// Paths whose thumbnail has already been requested in this `scan_gen`.
     pub thumbs_requested: HashSet<PathBuf>,
+    /// Whether any currently visible item can produce a visual thumbnail.
+    pub has_thumb_items: bool,
     /// Search bar state (`None` when closed).
     pub search: Option<Search>,
     /// Whether `items` currently hold flat multi-folder results (search results
@@ -657,6 +659,7 @@ impl Tab {
             scan_gen: 0,
             live_gen: Arc::new(AtomicU64::new(0)),
             thumbs_requested: HashSet::new(),
+            has_thumb_items: false,
             search: None,
             is_search_results: false,
             showing_search: false,
@@ -1107,6 +1110,7 @@ impl Tab {
         self.modified_full.clear();
         self.extra_dates.clear();
         self.visible.clear();
+        self.has_thumb_items = false;
         self.selected.clear();
         self.cursor = None;
         self.hovered = None;
@@ -1160,6 +1164,7 @@ impl Tab {
         self.modified_full.clear();
         self.extra_dates.clear();
         self.visible.clear();
+        self.has_thumb_items = false;
         self.selected.clear();
         self.cursor = None;
         self.hovered = None;
@@ -1828,6 +1833,10 @@ impl Tab {
             Vec::new()
         };
         self.visible = visible;
+        self.has_thumb_items = self
+            .visible
+            .iter()
+            .any(|&i| self.items.get(i).is_some_and(thumbs::watches_scroll));
         self.selected.clear();
         self.cursor = None;
         for pos in 0..self.visible.len() {

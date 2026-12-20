@@ -1133,7 +1133,9 @@ fn grid<'a>(
     let is_trash = !tab.is_starred() && tab.location.is_trash();
     let clock = std::time::Instant::now();
     let first_row = at.at(tab.scroll_y);
-    let on_screen = at.visible(tab.scroll_y, tab.viewport_h.max(1080.0));
+    let vh = tab.viewport_h.max(1080.0);
+    let pad = crate::marquee::ScrollFilter::band(vh);
+    let on_screen = at.visible((tab.scroll_y - pad).max(0.0), vh + 2.0 * pad);
     let starts = tab.grid_row_starts(columns);
     let mut heads = tab.groups.iter().peekable();
     let mut rows = widget::column::with_capacity(starts.len() + tab.groups.len());
@@ -1361,8 +1363,15 @@ pub fn items<'a>(
         scroll,
         marquee_enabled,
         !locked,
+        (tab.id, tab.scan_gen),
         tab.scroll_y,
+        tab.has_thumb_items,
         sticky_top,
+        |m| match *m {
+            Message::Scrolled(id, y, h) => Some((id, y, h)),
+            _ => None,
+        },
+        Message::Scrolled,
         Message::MarqueeStart,
         Message::MarqueeMove,
         Message::MarqueeAutoScroll,

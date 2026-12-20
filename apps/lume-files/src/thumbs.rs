@@ -96,6 +96,12 @@ fn existing_thumbnail_size(thumb: &ItemThumbnail) -> Option<u32> {
     }
 }
 
+/// Whether `item` needs viewport scroll updates for loading or framing its
+/// thumbnail.
+pub(crate) fn watches_scroll(item: &Item) -> bool {
+    matches!(item.thumbnail_opt, Some(ItemThumbnail::Image(..))) || is_thumbnail_capable(item)
+}
+
 fn is_thumbnail_capable(item: &Item) -> bool {
     if item.metadata.is_dir() || item.path_opt().is_none() {
         return false;
@@ -150,7 +156,10 @@ pub fn request_visible(
         View::List => (1, layout.list_icon),
         View::Grid => (view::grid_columns(layout, content_w), layout.grid_icon),
     };
-    let rows = view::rows(tab, layout, content_w).visible(tab.scroll_y, vh);
+    // Prefetch one scroll-throttle band above and below the viewport so
+    // thumbnails entering the screen between band updates are already queued.
+    let pad = crate::marquee::ScrollFilter::band(vh);
+    let rows = view::rows(tab, layout, content_w).visible((tab.scroll_y - pad).max(0.0), vh + 2.0 * pad);
     let len = tab.visible.len();
     let range = (rows.start * columns).min(len)..(rows.end * columns).min(len);
     if range.is_empty() {
