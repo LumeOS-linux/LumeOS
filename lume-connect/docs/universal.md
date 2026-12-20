@@ -141,12 +141,20 @@ follow the pointer past the edge, as on macOS:
    target (cancelled for its source; no window takes the focus for it).
    Coming back with the button still held resumes the desktop drag.
 2. **Daemon.** The button the desktop pressed is not pressed on the device
-   yet. If Lume Connect is installed, the daemon opens a one-time token on its
-   drag bridge (TCP, 127.0.0.1 only), maps a device port to it with
-   `adb reverse` and starts `com.lume.connect/.universal.DragActivity` (or,
-   failing that, the same activity in `com.lume.connect.dev`, "Lume Connect
-   (dev)": the module alone, `android/universal-dev`) with `am start` (the activity requires `android.permission.DUMP`: the shell
-   user can start it, apps cannot). The activity connects back, gets the
+   yet. If Lume Connect is installed **and signed with its release
+   certificate** (the SHA-256 of the certificate in its APK signature block,
+   v3.1, v3 or v2, read over adb, must match the expected one), the daemon
+   opens a one-time token on its drag bridge (TCP, 127.0.0.1 only), maps a
+   device port to it with `adb reverse` and starts
+   `com.lume.connect/.universal.DragActivity` with `am start` (the activity
+   requires `android.permission.DUMP`: the shell user can start it, apps
+   cannot). Whoever answers that start gets the token, so a package under
+   that name signed by anyone else is never started. The release
+   certificate is not built in yet (`LUME_UNIVERSAL_APK_CERT` gives it);
+   without it every drop goes to Download. "Lume Connect (dev)"
+   (`com.lume.connect.dev`, the module alone, `android/universal-dev`) is
+   only used on a test bench that opts in with
+   `LUME_UNIVERSAL_DEV_APK=<SHA-256 of its certificate>`. The activity connects back, gets the
    names, sizes and types (never the desktop paths), and says it is ready;
    only then does the button go down on the device, on that invisible
    activity, which starts a global Android drag of `content://` URIs of its

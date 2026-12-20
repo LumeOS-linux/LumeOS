@@ -36,12 +36,15 @@ use tracing::{info, warn};
 
 use crate::adb::adb;
 
-/// Lume Connect's drag activity, then the same in "Lume Connect (dev)" (the module
-/// alone, for testing beside an app signed with another key).
-pub const APK_ACTIVITIES: [&str; 2] = [
-    "com.lume.connect/com.lume.connect.universal.DragActivity",
-    "com.lume.connect.dev/com.lume.connect.universal.DragActivity",
-];
+/// Lume Connect, whose drag activity takes the files.
+pub const APK_PACKAGE: &str = "com.lume.connect";
+/// "Lume Connect (dev)": the module alone, for a test bench only.
+pub const DEV_APK_PACKAGE: &str = "com.lume.connect.dev";
+const DRAG_ACTIVITY: &str = "com.lume.connect.universal.DragActivity";
+/// SHA-256 of Lume Connect's release signing certificate. Unknown here yet:
+/// until it is set (or given in `LUME_UNIVERSAL_APK_CERT`), no app is used
+/// and drops go to Download.
+const RELEASE_CERT_SHA256: Option<&str> = None;
 /// Where files go when no app takes them.
 pub const DOWNLOADS: &str = "/sdcard/Download";
 /// A token the app has not claimed (no `hello`) is dropped after this.
@@ -310,6 +313,9 @@ struct Ttl {
 pub struct Bridge {
     port: u16,
     ttl: Ttl,
+    /// Packages that may take a drag, with the SHA-256 of the certificate
+    /// each must be signed with.
+    targets: Arc<Vec<(&'static str, String)>>,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     /// Device-side port of each serial's `adb reverse`.
     reverse: Arc<Mutex<HashMap<String, u16>>>,
@@ -319,14 +325,23 @@ impl Bridge {
     pub async fn start(
         events: mpsc::Sender<(String, String, ApkEvent)>,
     ) -> std::io::Result<Self> {
-        Self::start_with(
+        let targets = apk_targets(
+            std::env::var("LUME_UNIVERSAL_APK_CERT").ok().as_deref(),
+            std::env::var("LUME_UNIVERSAL_DEV_APK").ok().as_deref(),
+        );
+        if targets.is_empty() {
+            info!("no Lume Connect signing certificate known: drops go to Download");
+        }
+        let mut b = Self::start_with(
             events,
             Ttl {
                 unclaimed: UNCLAIMED_TTL,
                 max: SESSION_MAX,
             },
         )
-        .await
+        .await?;
+        b.targets = Arc::new(targets);
+        Ok(b)
     }
 
     async fn start_with(
@@ -338,6 +353,7 @@ impl Bridge {
         let bridge = Self {
             port,
             ttl,
+            targets: Arc::default(),
             sessions: Arc::default(),
             reverse: Arc::default(),
         };
@@ -417,9 +433,13 @@ impl Bridge {
     }
 
     /// `adb reverse` for `serial` (the same device port as before when it is
-    /// still free), then `am start` of the drag activity. `Ok(false)`: the app
-    /// is not there (or too old).
+    /// still free), then `am start` of the drag activity of the first target
+    /// installed and signed with its expected certificate. `Ok(false)`: no
+    /// such app (not there, too old, or signed by someone else).
     pub async fn launch(&self, serial: &str, token: &str) -> Result<bool, String> {
+        if self.targets.is_empty() {
+            return Ok(false);
+        }
         let known = self.reverse.lock().unwrap().get(serial).copied();
         let host = format!("tcp:{}", self.port);
         let mut device_port = None;
@@ -449,7 +469,21 @@ impl Bridge {
             .lock()
             .unwrap()
             .insert(serial.to_string(), device_port);
-        for activity in APK_ACTIVITIES {
+        for (package, cert) in self.targets.iter() {
+            // Whoever answers this start gets the token: only our own app may.
+            match package_cert(serial, package).await {
+                Ok(Some(got)) if got == *cert => {}
+                Ok(Some(got)) => {
+                    warn!(%serial, package, got, "not signed with the expected certificate: not used");
+                    continue;
+                }
+                Ok(None) => continue,
+                Err(why) => {
+                    warn!(%serial, package, why, "cannot read the package signature: not used");
+                    continue;
+                }
+            }
+            let activity = format!("{package}/{DRAG_ACTIVITY}");
             let cmd = format!(
                 "am start -W -f 0x10010000 -n {activity} --ei port {device_port} --es token {token}"
             );
@@ -461,7 +495,7 @@ impl Bridge {
             let text = String::from_utf8_lossy(&out.stdout).to_string()
                 + &String::from_utf8_lossy(&out.stderr);
             if am_started(&text) {
-                info!(%serial, activity, "drag activity started");
+                info!(%serial, %activity, "drag activity started");
                 return Ok(true);
             }
         }
@@ -588,6 +622,139 @@ async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> Result<Stri
     String::from_utf8(buf).map_err(|e| e.to_string())
 }
 
+/// The apps a drag may be handed to: Lume Connect when its certificate is
+/// known (`release`, or the built-in one), and "Lume Connect (dev)" only when
+/// a bench opts in by giving its certificate (`dev`, from
+/// `LUME_UNIVERSAL_DEV_APK`). A value that is not a SHA-256 is ignored.
+pub fn apk_targets(release: Option<&str>, dev: Option<&str>) -> Vec<(&'static str, String)> {
+    let sha = |v: &str| {
+        let v = v.trim().to_ascii_lowercase().replace(':', "");
+        (v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).then_some(v)
+    };
+    let mut out = Vec::new();
+    if let Some(c) = release.and_then(sha).or_else(|| RELEASE_CERT_SHA256.map(String::from)) {
+        out.push((APK_PACKAGE, c));
+    }
+    if let Some(c) = dev.and_then(sha) {
+        out.push((DEV_APK_PACKAGE, c));
+    }
+    out
+}
+
+/// The SHA-256 (hex) of the certificate `package` is signed with on the
+/// device, read from its APK's signature block (v3.1, v3 or v2: the one
+/// Android verified at install). `None`: not installed.
+pub async fn package_cert(serial: &str, package: &str) -> Result<Option<String>, String> {
+    let shell = |cmd: String| async move {
+        Command::new(adb())
+            .args(["-s", serial, "exec-out", &cmd])
+            .output()
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let out = shell(format!("pm path {}", sh_quote(package))).await?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(apk) = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("package:"))
+        .find(|p| p.ends_with("/base.apk"))
+    else {
+        return Ok(None);
+    };
+    let q = sh_quote(apk);
+    let tail = shell(format!("tail -c {EOCD_SEARCH} {q}")).await?.stdout;
+    let size = shell(format!("stat -c %s {q}")).await?.stdout;
+    let size: u64 = String::from_utf8_lossy(&size)
+        .trim()
+        .parse()
+        .map_err(|_| "no size")?;
+    let cd = central_dir_offset(&tail).ok_or("no zip end record")?;
+    if cd > size || cd < 32 {
+        return Err("bad central directory offset".into());
+    }
+    // The footer (block size, magic) sits right before the central directory.
+    let foot = shell(format!("tail -c +{} {q} | head -c 24", cd - 24 + 1)).await?.stdout;
+    let len = signing_block_len(&foot).ok_or("no APK signing block")?;
+    let start = cd.checked_sub(len + 8).ok_or("bad signing block")?;
+    let block = shell(format!("tail -c +{} {q} | head -c {}", start + 1, len + 8))
+        .await?
+        .stdout;
+    signer_cert_sha256(&block).map(Some)
+}
+
+/// The end-of-central-directory record is in the last 64 KiB + 22 bytes.
+const EOCD_SEARCH: usize = 65_557;
+/// A signing block larger than this is not ours.
+const MAX_SIGNING_BLOCK: u64 = 1 << 20;
+
+/// Offset of the central directory, from the tail of a zip file.
+pub fn central_dir_offset(tail: &[u8]) -> Option<u64> {
+    let at = (0..tail.len().checked_sub(21)?)
+        .rev()
+        .find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])?;
+    Some(u32::from_le_bytes(tail[at + 16..at + 20].try_into().ok()?) as u64)
+}
+
+/// Size of the signing block (without its first 8 bytes) from its 24-byte
+/// footer.
+pub fn signing_block_len(foot: &[u8]) -> Option<u64> {
+    if foot.len() != 24 || &foot[8..] != b"APK Sig Block 42" {
+        return None;
+    }
+    let len = u64::from_le_bytes(foot[..8].try_into().ok()?);
+    (24..=MAX_SIGNING_BLOCK).contains(&len).then_some(len)
+}
+
+/// The SHA-256 of the one signer's certificate in an APK signing block,
+/// from the newest scheme present.
+pub fn signer_cert_sha256(block: &[u8]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+        if b.len() < n {
+            return Err("truncated signing block".into());
+        }
+        let (h, t) = b.split_at(n);
+        *b = t;
+        Ok(h)
+    }
+    fn u32_prefixed<'a>(b: &mut &'a [u8]) -> Result<&'a [u8], String> {
+        let n = u32::from_le_bytes(take(b, 4)?.try_into().unwrap()) as usize;
+        take(b, n)
+    }
+    if block.len() < 32 {
+        return Err("short signing block".into());
+    }
+    // size (8) | pairs | size (8) | magic (16)
+    let mut pairs = &block[8..block.len() - 24];
+    let mut schemes = HashMap::new();
+    while !pairs.is_empty() {
+        let n = u64::from_le_bytes(take(&mut pairs, 8)?.try_into().unwrap());
+        let n = usize::try_from(n).map_err(|_| "bad pair")?;
+        let mut pair = take(&mut pairs, n)?;
+        let id = u32::from_le_bytes(take(&mut pair, 4)?.try_into().unwrap());
+        schemes.insert(id, pair);
+    }
+    // v3.1, v3, v2.
+    let value = [0x1b93_ad61u32, 0xf053_68c0, 0x7109_871a]
+        .iter()
+        .find_map(|id| schemes.get(id).copied())
+        .ok_or("no v2/v3 signature")?;
+    let mut v = value;
+    let mut signers = u32_prefixed(&mut v)?;
+    let mut signer = u32_prefixed(&mut signers)?;
+    if !signers.is_empty() {
+        return Err("more than one signer".into());
+    }
+    let mut signed = u32_prefixed(&mut signer)?;
+    let _digests = u32_prefixed(&mut signed)?;
+    let mut certs = u32_prefixed(&mut signed)?;
+    let cert = u32_prefixed(&mut certs)?;
+    if cert.is_empty() {
+        return Err("no certificate".into());
+    }
+    Ok(Sha256::digest(cert).iter().map(|x| format!("{x:02x}")).collect())
+}
+
 /// `am start` output: did the activity start?
 pub fn am_started(text: &str) -> bool {
     !text.contains("Error") && !text.contains("Exception") && text.contains("Starting")
@@ -649,6 +816,72 @@ mod tests {
         // Paths never reach the device app.
         let json = serde_json::to_string(&got[0]).unwrap();
         assert!(!json.contains("lume-drop"), "{json}");
+    }
+
+    #[test]
+    fn only_known_certificates_name_an_app() {
+        let a = "EA:46".repeat(16);
+        let a_hex = "ea46".repeat(16);
+        // Nothing known: no app at all (built-in release certificate unknown).
+        assert!(apk_targets(None, None).is_empty());
+        // The dev app only with the bench's opt-in, never as a fallback.
+        assert_eq!(apk_targets(None, Some(&a)), vec![(DEV_APK_PACKAGE, a_hex.clone())]);
+        assert_eq!(apk_targets(Some(&a), None), vec![(APK_PACKAGE, a_hex.clone())]);
+        assert!(apk_targets(Some("1"), Some("yes")).is_empty(), "not a SHA-256");
+    }
+
+    /// A zip with an APK signing block built by hand: the certificate of its
+    /// one signer is found, from the newest scheme present.
+    #[test]
+    fn the_signing_certificate_is_read_from_the_apk() {
+        fn pre(b: &[u8]) -> Vec<u8> {
+            let mut v = (b.len() as u32).to_le_bytes().to_vec();
+            v.extend_from_slice(b);
+            v
+        }
+        let scheme = |cert: &[u8], signers: usize| {
+            let signed = [pre(&pre(b"digest")), pre(&pre(cert))].concat();
+            let signer = [pre(&signed), pre(b"sigs"), pre(b"key")].concat();
+            pre(&vec![pre(&signer); signers].concat())
+        };
+        let pair = |id: u32, v: Vec<u8>| {
+            let mut p = ((v.len() + 4) as u64).to_le_bytes().to_vec();
+            p.extend_from_slice(&id.to_le_bytes());
+            p.extend_from_slice(&v);
+            p
+        };
+        let block_of = |pairs: Vec<u8>| {
+            let len = (pairs.len() + 24) as u64;
+            [len.to_le_bytes().to_vec(), pairs, len.to_le_bytes().to_vec(), b"APK Sig Block 42".to_vec()].concat()
+        };
+        let sha = |b: &[u8]| {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect::<String>()
+        };
+        let block = block_of([pair(0x7109_871a, scheme(b"old", 1)), pair(0xf053_68c0, scheme(b"new", 1))].concat());
+        assert_eq!(signer_cert_sha256(&block).unwrap(), sha(b"new"), "v3 wins over v2");
+        let v2 = block_of(pair(0x7109_871a, scheme(b"only", 1)));
+        assert_eq!(signer_cert_sha256(&v2).unwrap(), sha(b"only"));
+        assert!(signer_cert_sha256(&block_of(pair(0x7109_871a, scheme(b"x", 2)))).is_err(), "two signers");
+        assert!(signer_cert_sha256(&block_of(pair(0x42, scheme(b"x", 1)))).is_err(), "v1 only");
+        assert!(signer_cert_sha256(&block[..block.len() - 30]).is_err());
+
+        // Placed in a zip: the footer and the end record lead to it.
+        let entries = b"PK\x03\x04 some entries".to_vec();
+        let cd = b"PK\x01\x02 central".to_vec();
+        let cd_at = (entries.len() + v2.len()) as u32;
+        let mut eocd = vec![0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0];
+        eocd.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        eocd.extend_from_slice(&cd_at.to_le_bytes());
+        eocd.extend_from_slice(&[0, 0]);
+        let zip = [entries, v2.clone(), cd, eocd].concat();
+        let cd_off = central_dir_offset(&zip).unwrap();
+        assert_eq!(cd_off, cd_at as u64);
+        let foot = &zip[cd_off as usize - 24..cd_off as usize];
+        let len = signing_block_len(foot).unwrap();
+        let start = cd_off - len - 8;
+        assert_eq!(&zip[start as usize..cd_off as usize], &v2[..]);
+        assert!(signing_block_len(&[0u8; 24]).is_none());
     }
 
     #[test]
