@@ -766,24 +766,16 @@ async fn show_cursor(shared: &Arc<Mutex<SharedState>>, (x, y): (f64, f64), label
     st.push_overlays(items);
 }
 
-/// Sends input and traces it. `secret` hides typed text from the trace.
-async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], secret: bool) -> Result<(), String> {
+/// Sends input and traces it. Typed text never reaches the trace: a field that does not say it is
+/// a password (web apps, Electron, "show password") may still hold one.
+async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(), String> {
     let started = Instant::now();
     let outcome = dispatch_ops(shared, ops).await;
-    let shown: Vec<Value> = ops
-        .iter()
-        .map(|op| match op {
-            DiveInputOp::TypeText { text } if secret => {
-                json!({ "type": "type_text", "text": format!("[redacted, {} chars]", text.chars().count()) })
-            }
-            op => serde_json::to_value(op).unwrap_or_default(),
-        })
-        .collect();
     trace::emit(
         "input.sent",
         json!({
             "backend": outcome.as_ref().ok(),
-            "ops": shown,
+            "ops": trace::without_typing(&json!(ops)),
             "ms": started.elapsed().as_millis() as u64,
             "error": outcome.as_ref().err(),
         }),
@@ -820,7 +812,7 @@ async fn press(
             return Ok(());
         }
     }
-    send(shared, &[click_op(aimed.point, button, count)], false).await
+    send(shared, &[click_op(aimed.point, button, count)]).await
 }
 
 fn click_op((x, y): (f64, f64), button: DiveMouseButton, count: u8) -> DiveInputOp {
@@ -872,7 +864,7 @@ async fn type_into(
 
     let empty = client.read_text(element).await.is_some_and(|t| t.is_empty());
     let first = if replace && !empty { vec![select_all(), typing()] } else { vec![typing()] };
-    send(shared, &first, secret).await?;
+    send(shared, &first).await?;
     if secret {
         return Ok(());
     }
@@ -892,12 +884,9 @@ async fn type_into(
             break shown;
         }
         retried = true;
-        send(shared, &[select_all(), typing()], false).await?;
+        send(shared, &[select_all(), typing()]).await?;
     };
-    let error = shown.as_deref().filter(|s| !holds_text(s, text, replace)).map(|s| {
-        let s: String = s.chars().take(80).collect();
-        format!("\"{}\" shows \"{s}\" instead of the requested text; Enter was not pressed", element.name)
-    });
+    let error = shown.as_deref().filter(|s| !holds_text(s, text, replace)).map(|s| not_shown(&element.name, s));
     trace::emit(
         "text.checked",
         json!({
@@ -932,6 +921,19 @@ fn holds_text(shown: &str, wanted: &str, replaced: bool) -> bool {
 fn typed_line(submit: bool) -> String {
     if submit { "typed the text and pressed Enter".into() } else { "typed the text".into() }
 }
+
+/// The error when a field does not hold what was typed. What it shows is not repeated: it may be
+/// what was typed, or a secret of its own, and the error goes to the model and the trace.
+fn not_shown(field: &str, shown: &str) -> String {
+    format!(
+        "\"{field}\" does not show the requested text ({} characters there); Enter was not pressed",
+        shown.chars().count()
+    )
+}
+
+/// The address bar takes only addresses. The text is not repeated (R2-B7).
+const ADDRESS_BAR_ONLY: &str = "the address bar only takes the address of a site, like mercadolivre.com.br, \
+     and that text is not one. To search, use the search field of the site";
 
 /// The text field that got the keyboard after a click on something that is not one: the label of a
 /// field, or a point the visual specialist found.
@@ -1163,7 +1165,7 @@ async fn run_step(
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), false).await;
             let (x, y) = aimed.point;
-            send(shared, &[DiveInputOp::PointerMoveAbs { x, y }], false).await?;
+            send(shared, &[DiveInputOp::PointerMoveAbs { x, y }]).await?;
             Ok(format!("pointed at \"{name}\""))
         }
         Step::Scroll { at, reach, pace } => {
@@ -1186,10 +1188,7 @@ async fn run_step(
             if !at.is_empty() {
                 let aimed = resolve(shared, at, space).await?;
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
-                    return Err(format!(
-                        "the address bar only takes the address of a site, like mercadolivre.com.br, and \"{text}\" is not one. \
-                         To search, use the search field of the site"
-                    ));
+                    return Err(ADDRESS_BAR_ONLY.into());
                 }
                 show_cursor(shared, aimed.point, reason.unwrap_or("Typing"), true).await;
                 press(shared, &aimed, DiveMouseButton::Left, 1).await?;
@@ -1204,8 +1203,7 @@ async fn run_step(
             };
             let Some(element) = field else {
                 let ops = if *submit { vec![typing, enter] } else { vec![typing] };
-                // No field is known, so nothing says it is not a password.
-                send(shared, &ops, true).await?;
+                send(shared, &ops).await?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
                 // Announced as done, this was a search in a list of categories.
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
@@ -1213,12 +1211,12 @@ async fn run_step(
             ensure_focus(shared, &element).await?;
             type_into(shared, &element, text).await?;
             if *submit {
-                send(shared, &[enter], false).await?;
+                send(shared, &[enter]).await?;
             }
             Ok(typed_line(*submit))
         }
         Step::Keys { keys } => {
-            send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], false).await?;
+            send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }]).await?;
             Ok(format!("pressed {}", keys.join("+")))
         }
     }
@@ -1234,6 +1232,14 @@ mod tests {
             let Step::Click { at, count, .. } = parse_step(&raw).unwrap() else { panic!() };
             assert_eq!((at.element, count), (Some(3042), 1));
         }
+    }
+
+    #[test]
+    fn errors_never_repeat_what_was_typed() {
+        // R2-B7: they go to the model and to the trace
+        let err = not_shown("Senha", "hunter2-and-more");
+        assert!(!err.contains("hunter2") && err.contains("16 characters"), "{err}");
+        assert!(!ADDRESS_BAR_ONLY.contains('{'));
     }
 
     #[test]
