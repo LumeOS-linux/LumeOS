@@ -3,20 +3,41 @@
 //! `flatpak remote-ls --updates`, `fwupdmgr get-updates --json`), reboot-required
 //! detection, Snapper Btrfs snapshot detection, cache persistence under
 //! `${XDG_CACHE_HOME:-$HOME/.cache}/lumeos/update-status.json`, and Polkit
-//! (`pkexec`) invocation of `lume-update-helper`.
+//! (`pkexec`) invocation of the fixed system helper
+//! `/usr/lib/lumeos/lume-update-helper`.
 //!
-//! Safety invariants:
+//! Security & safety invariants:
 //! - `check_updates()` NEVER runs `pacman -Sy` or mutates the package database.
-//! - Applying updates delegates exclusively to `lume-update-helper --apply`
-//!   via `pkexec`, which enforces full system upgrades (`pacman -Syu`) and
-//!   never performs partial upgrades.
+//! - Privileged upgrades execute ONLY the fixed root-owned, non-writable path
+//!   `/usr/lib/lumeos/lume-update-helper` via `pkexec` (never env vars, `$HOME`,
+//!   `script_path`, or CWD).
+//! - Failed checks mark `check_incomplete = true` and preserve previous cached
+//!   items for the failed categories instead of falsely reporting "up to date".
+//! - User-level Flatpaks (`flatpak update --user -y`) run as the current user
+//!   outside `pkexec` after the privileged system upgrade completes.
 
 use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
+
+/// Fixed system path for the Polkit-authorized update helper (matches
+/// `data/polkit/org.lumeos.update.policy`).
+pub const PRIVILEGED_HELPER_PATH: &str = "/usr/lib/lumeos/lume-update-helper";
+/// Fixed log file written by the detached `lume-update.service` transient unit.
+pub const UPDATE_LOG_PATH: &str = "/var/log/lumeos/update.log";
+/// Transient systemd unit name launched by `lume-update-helper --apply`.
+pub const UPDATE_UNIT_NAME: &str = "lume-update.service";
+
+const CHECKUPDATES_TIMEOUT: Duration = Duration::from_secs(120);
+const FLATPAK_TIMEOUT: Duration = Duration::from_secs(60);
+const FWUPD_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UpdateCategory {
@@ -131,6 +152,10 @@ pub struct UpdateReport {
     pub firmware: Vec<UpdateItem>,
     pub reboot_required: bool,
     pub snapper_available: bool,
+    /// True when one or more update backends failed or were unavailable.
+    pub check_incomplete: bool,
+    /// Names of backends that failed during the last check (`"system"`, `"flatpak"`, `"firmware"`).
+    pub failed_backends: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -139,8 +164,10 @@ impl UpdateReport {
         self.lumeos.len() + self.system.len() + self.flatpak.len() + self.firmware.len()
     }
 
+    /// A system is only reported as up to date when a check succeeded completely
+    /// (`!check_incomplete`) and returned zero available updates.
     pub fn is_up_to_date(&self) -> bool {
-        self.has_checked() && self.total_count() == 0
+        self.has_checked() && !self.check_incomplete && self.total_count() == 0
     }
 
     pub fn has_checked(&self) -> bool {
@@ -157,6 +184,11 @@ impl UpdateReport {
         m.insert("firmware".into(), Value::Array(self.firmware.iter().map(UpdateItem::to_json).collect()));
         m.insert("reboot_required".into(), Value::Bool(self.reboot_required));
         m.insert("snapper_available".into(), Value::Bool(self.snapper_available));
+        m.insert("check_incomplete".into(), Value::Bool(self.check_incomplete));
+        m.insert(
+            "failed_backends".into(),
+            Value::Array(self.failed_backends.iter().cloned().map(Value::String).collect()),
+        );
         m.insert(
             "warnings".into(),
             Value::Array(self.warnings.iter().cloned().map(Value::String).collect()),
@@ -172,11 +204,17 @@ impl UpdateReport {
                 .map(|arr| arr.iter().filter_map(|item| UpdateItem::from_json(item, cat)).collect())
                 .unwrap_or_default()
         };
-        let warnings = obj
-            .get("warnings")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(|w| w.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
+        let parse_strings = |key: &str| -> Vec<String> {
+            obj.get(key)
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|w| w.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        };
+        let failed_backends = parse_strings("failed_backends");
+        let check_incomplete = obj
+            .get("check_incomplete")
+            .and_then(Value::as_bool)
+            .unwrap_or(!failed_backends.is_empty());
         Some(Self {
             checked_at: obj.get("checked_at").and_then(Value::as_str).unwrap_or("").to_string(),
             backend: obj.get("backend").and_then(Value::as_str).unwrap_or("unknown").to_string(),
@@ -186,7 +224,9 @@ impl UpdateReport {
             firmware: parse_items("firmware", UpdateCategory::Firmware),
             reboot_required: obj.get("reboot_required").and_then(Value::as_bool).unwrap_or(false),
             snapper_available: obj.get("snapper_available").and_then(Value::as_bool).unwrap_or(false),
-            warnings,
+            check_incomplete,
+            failed_backends,
+            warnings: parse_strings("warnings"),
         })
     }
 }
@@ -194,7 +234,14 @@ impl UpdateReport {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ApplyOptions {
     pub include_firmware: bool,
-    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotStatus {
+    pub pre: Option<String>,
+    pub post: Option<String>,
+    pub pre_failed: bool,
+    pub post_failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,7 +251,25 @@ pub struct ApplyResult {
     pub log: String,
     pub snapshot_pre: Option<String>,
     pub snapshot_post: Option<String>,
+    pub snapshot_pre_failed: bool,
+    pub snapshot_post_failed: bool,
     pub report: Option<UpdateReport>,
+}
+
+/// Preserves previously cached items for any backend listed in `fresh.failed_backends`
+/// so a transient check failure never wipes valid cached updates.
+pub fn preserve_failed_categories(prev: Option<&UpdateReport>, fresh: &mut UpdateReport) {
+    let Some(old) = prev else { return };
+    if fresh.failed_backends.iter().any(|b| b == "system") {
+        fresh.lumeos = old.lumeos.clone();
+        fresh.system = old.system.clone();
+    }
+    if fresh.failed_backends.iter().any(|b| b == "flatpak") {
+        fresh.flatpak = old.flatpak.clone();
+    }
+    if fresh.failed_backends.iter().any(|b| b == "firmware") {
+        fresh.firmware = old.firmware.clone();
+    }
 }
 
 /// Classifies an Arch/CachyOS package name into `LumeOS` (`lume-*` / `lumeos-*`)
@@ -264,7 +329,6 @@ pub fn parse_flatpak_updates(output: &str) -> Vec<UpdateItem> {
         if trimmed.is_empty() {
             continue;
         }
-        // Skip header line if flatpak was invoked without --columns suppression.
         if trimmed.starts_with("Application ID") || trimmed.starts_with("Application\t") {
             continue;
         }
@@ -387,33 +451,104 @@ fn strip_simple_tags(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Extracts `LUME_SNAPSHOT_PRE=<id>` and `LUME_SNAPSHOT_POST=<id>` markers
-/// emitted by `lume-update-helper`.
-pub fn parse_snapshot_markers(log: &str) -> (Option<String>, Option<String>) {
-    let mut pre = None;
-    let mut post = None;
+/// Extracts Snapper status markers emitted by `lume-update-helper`.
+pub fn parse_snapshot_markers(log: &str) -> SnapshotStatus {
+    let mut status = SnapshotStatus::default();
     for line in log.lines() {
         let trimmed = line.trim();
         if let Some(v) = trimmed.strip_prefix("LUME_SNAPSHOT_PRE=") {
             let v = v.trim();
             if !v.is_empty() {
-                pre = Some(v.to_string());
+                status.pre = Some(v.to_string());
             }
         } else if let Some(v) = trimmed.strip_prefix("LUME_SNAPSHOT_POST=") {
             let v = v.trim();
             if !v.is_empty() {
-                post = Some(v.to_string());
+                status.post = Some(v.to_string());
             }
+        } else if trimmed == "LUME_SNAPSHOT_PRE_FAILED=1" {
+            status.pre_failed = true;
+        } else if trimmed == "LUME_SNAPSHOT_POST_FAILED=1" {
+            status.post_failed = true;
         }
     }
-    (pre, post)
+    status
+}
+
+/// Extracts `LUME_UPDATE_RC=<code>` from the update log if present.
+pub fn parse_update_rc(log: &str) -> Option<i32> {
+    log.lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("LUME_UPDATE_RC=")?.trim().parse::<i32>().ok())
+}
+
+/// Translates a non-zero `ApplyResult` into a clear user-facing `(headline, explanation)`.
+pub fn classify_apply_failure(result: &ApplyResult) -> (String, String) {
+    if result.snapshot_pre_failed || result.exit_code == Some(20) {
+        return (
+            "Snapshot failed, nothing was changed".to_string(),
+            "Snapper could not create a pre-upgrade restore point, so the update was aborted before running pacman."
+                .to_string(),
+        );
+    }
+    if result.exit_code == Some(126) {
+        return (
+            "Authentication cancelled".to_string(),
+            "Administrator authentication was dismissed. No changes were made.".to_string(),
+        );
+    }
+    if result.exit_code == Some(127) {
+        return (
+            "Authentication failed".to_string(),
+            "Administrator authorization was not granted.".to_string(),
+        );
+    }
+
+    let lower = result.log.to_ascii_lowercase();
+    if result.log.contains("LUME_PACMAN_LOCKED=stale") {
+        return (
+            "Stale package database lock".to_string(),
+            "Found /var/lib/pacman/db.lck with no running pacman process. Inspect and remove it manually in a terminal before updating."
+                .to_string(),
+        );
+    }
+    if result.log.contains("LUME_PACMAN_LOCKED=active") || lower.contains("unable to lock database") {
+        return (
+            "Another package manager is running".to_string(),
+            "The package database is locked by another process. Wait for it to finish and try again."
+                .to_string(),
+        );
+    }
+    if lower.contains("conflicting packages")
+        || lower.contains("are in conflict")
+        || lower.contains("unresolvable package conflicts")
+        || lower.contains("could not satisfy dependencies")
+        || lower.contains("failed to prepare transaction")
+    {
+        return (
+            "Needs manual resolution in a terminal".to_string(),
+            "Pacman encountered a package conflict or dependency choice that cannot be resolved automatically. Run `sudo pacman -Syu` in a terminal."
+                .to_string(),
+        );
+    }
+
+    match result.exit_code {
+        Some(code) => (
+            "Update did not complete".to_string(),
+            format!("The update helper exited with status {code}. Open the log below for details."),
+        ),
+        None => (
+            "Update did not complete".to_string(),
+            "Could not run the privileged update helper. Open the log below for details.".to_string(),
+        ),
+    }
 }
 
 /// Detects whether a reboot is required:
 /// - Debian/Ubuntu: `/var/run/reboot-required` exists.
-/// - Arch/CachyOS: running kernel release (`uname -r` / `/proc/sys/kernel/osrelease`)
-///   no longer has a matching directory in `/usr/lib/modules` while at least one
-///   installed kernel modules directory is present.
+/// - Arch/CachyOS: running kernel release (`/proc/sys/kernel/osrelease`) no longer
+///   has a matching directory in `/usr/lib/modules` while at least one installed
+///   kernel modules directory is present.
 pub fn detect_reboot_required_with(uname_release: Option<&str>, modules_dir: &Path, debian_flag: &Path) -> bool {
     if debian_flag.exists() {
         return true;
@@ -427,7 +562,6 @@ pub fn detect_reboot_required_with(uname_release: Option<&str>, modules_dir: &Pa
     if modules_dir.join(rel).is_dir() {
         return false;
     }
-    // Only flag mismatch when another kernel modules directory is installed.
     std::fs::read_dir(modules_dir)
         .ok()
         .map(|rd| rd.flatten().any(|e| e.path().is_dir()))
@@ -443,22 +577,97 @@ pub fn detect_reboot_required() -> bool {
     )
 }
 
-/// Pure helper for Snapper availability detection.
+/// Pure helper for Snapper availability detection: requires `snapper` binary
+/// AND an explicit `root` config file, matching `snapper -c root`.
 pub fn detect_snapper_in(configs_dir: &Path, has_bin: bool) -> bool {
-    if !has_bin || !configs_dir.is_dir() {
-        return false;
-    }
-    if configs_dir.join("root").is_file() {
-        return true;
-    }
-    std::fs::read_dir(configs_dir)
-        .ok()
-        .map(|rd| rd.flatten().any(|e| e.path().is_file()))
-        .unwrap_or(false)
+    has_bin && configs_dir.join("root").is_file()
 }
 
 pub fn detect_snapper_available() -> bool {
     detect_snapper_in(Path::new("/etc/snapper/configs"), command_exists("snapper"))
+}
+
+/// Verifies that `path` is a regular file (not a symlink), owned by `expected_uid`,
+/// executable, and NOT writable by group or others (`!(mode & 0o022)`), and that
+/// its parent directory is likewise owned by `expected_uid` and non-writable by
+/// group or others.
+pub fn verify_privileged_helper_with_uid(path: &Path, expected_uid: u32) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Update helper {} is unavailable: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing symlink update helper: {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("Update helper is not a regular file: {}", path.display()));
+    }
+    if meta.uid() != expected_uid {
+        return Err(format!(
+            "Refusing update helper {} owned by uid {} (expected uid {expected_uid})",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o111) == 0 {
+        return Err(format!("Update helper {} is not executable", path.display()));
+    }
+    if (mode & 0o022) != 0 {
+        return Err(format!(
+            "Refusing group/world-writable update helper {} (mode {:04o})",
+            path.display(),
+            mode & 0o7777
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        let pmeta = std::fs::symlink_metadata(parent)
+            .map_err(|e| format!("Cannot stat helper directory {}: {e}", parent.display()))?;
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+            return Err(format!("Invalid helper directory: {}", parent.display()));
+        }
+        if pmeta.uid() != expected_uid {
+            return Err(format!(
+                "Refusing helper directory {} owned by uid {} (expected uid {expected_uid})",
+                parent.display(),
+                pmeta.uid()
+            ));
+        }
+        let pmode = pmeta.permissions().mode();
+        if (pmode & 0o022) != 0 {
+            return Err(format!(
+                "Refusing group/world-writable helper directory {} (mode {:04o})",
+                parent.display(),
+                pmode & 0o7777
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `/usr/lib/lumeos/lume-update-helper` is root-owned (uid 0),
+/// non-symlink, executable, and not group/world-writable.
+pub fn verify_privileged_helper(path: &Path) -> Result<(), String> {
+    verify_privileged_helper_with_uid(path, 0)
+}
+
+/// Returns `true` only when the fixed system helper `/usr/lib/lumeos/lume-update-helper`
+/// is installed with safe root ownership and permissions.
+pub fn privileged_helper_available() -> bool {
+    verify_privileged_helper(Path::new(PRIVILEGED_HELPER_PATH)).is_ok()
+}
+
+/// Returns `true` when the detached `lume-update.service` unit is currently active.
+pub fn is_update_unit_active() -> bool {
+    if !command_exists("systemctl") {
+        return false;
+    }
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", UPDATE_UNIT_NAME])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Cache file path: `${XDG_CACHE_HOME:-$HOME/.cache}/lumeos/update-status.json`.
@@ -502,7 +711,6 @@ pub fn format_utc_timestamp(unix_secs: u64) -> String {
     let minute = (rem % 3_600) / 60;
     let second = rem % 60;
 
-    // Howard Hinnant's civil_from_days algorithm.
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -536,7 +744,6 @@ pub fn parse_utc_timestamp(ts: &str) -> Option<u64> {
         return None;
     }
 
-    // Howard Hinnant's days_from_civil algorithm.
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
@@ -557,8 +764,7 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Human-friendly relative description of `checked_at` ("Just now", "5 min ago",
-/// "2 hours ago", or formatted UTC date/time).
+/// Human-friendly relative description of `checked_at`.
 pub fn format_checked_relative(checked_at: &str, now_unix: u64) -> String {
     let trimmed = checked_at.trim();
     if trimmed.is_empty() {
@@ -601,41 +807,12 @@ pub fn format_checked_relative(checked_at: &str, now_unix: u64) -> String {
 
 fn command_exists(bin: &str) -> bool {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path_var).any(|dir| is_executable(&dir.join(bin)))
-}
-
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
-}
-
-/// Picks the first existing executable helper path from `candidates`.
-pub fn resolve_helper_from(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates.iter().find(|p| is_executable(p)).cloned()
-}
-
-/// Resolves `lume-update-helper` in standard install locations and `script_path`.
-pub fn resolve_helper_path() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(explicit) = std::env::var("LUMEOS_UPDATE_HELPER")
-        && !explicit.is_empty()
-    {
-        candidates.push(PathBuf::from(explicit));
-    }
-    candidates.push(PathBuf::from("/usr/local/bin/lume-update-helper"));
-    candidates.push(PathBuf::from("/usr/bin/lume-update-helper"));
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        candidates.push(PathBuf::from(home).join(".local/bin/lume-update-helper"));
-    }
-    candidates.push(crate::shell_ipc::script_path("lume-update-helper"));
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("scripts/lume-update-helper"));
-    }
-    resolve_helper_from(&candidates)
+    std::env::split_paths(&path_var).any(|dir| {
+        let p = dir.join(bin);
+        std::fs::metadata(&p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    })
 }
 
 fn detect_backend() -> &'static str {
@@ -650,29 +827,96 @@ fn detect_backend() -> &'static str {
     }
 }
 
-/// Runs a read-only check for available updates across system packages,
-/// Flatpak applications, and firmware, then updates the on-disk cache.
+struct CmdOutput {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+fn run_command_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<CmdOutput, String> {
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {cmd}: {e}"))?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut r) = out_pipe {
+            let _ = r.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut r) = err_pipe {
+            let _ = r.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(CmdOutput {
+        code: status.and_then(|s| s.code()),
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+/// Runs a bounded, read-only check for available updates across system packages,
+/// Flatpak applications, and firmware, preserving previous cached items for any
+/// category whose backend fails.
 ///
 /// NEVER runs `pacman -Sy` or modifies system state.
 pub fn check_updates() -> UpdateReport {
+    let prev = load_cached_report();
     let backend = detect_backend().to_string();
     let mut warnings = Vec::new();
+    let mut failed_backends = Vec::new();
     let mut lumeos = Vec::new();
     let mut system = Vec::new();
 
     if backend == "pacman" {
         if command_exists("checkupdates") {
-            match Command::new("checkupdates").stdin(Stdio::null()).output() {
+            match run_command_with_timeout("checkupdates", &[], CHECKUPDATES_TIMEOUT) {
+                Ok(out) if out.timed_out => {
+                    failed_backends.push("system".to_string());
+                    warnings.push("checkupdates timed out after 120s.".to_string());
+                }
                 Ok(out) => {
-                    let code = out.status.code().unwrap_or(-1);
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    // checkupdates exits 0 when updates are available and 2 when up to date.
+                    let code = out.code.unwrap_or(-1);
                     if code == 0 {
-                        let (l, s) = parse_checkupdates(&stdout);
+                        let (l, s) = parse_checkupdates(&out.stdout);
                         lumeos = l;
                         system = s;
                     } else if code != 2 {
-                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        failed_backends.push("system".to_string());
+                        let err = out.stderr.trim();
                         warnings.push(if err.is_empty() {
                             format!("checkupdates exited with status {code}.")
                         } else {
@@ -680,9 +924,13 @@ pub fn check_updates() -> UpdateReport {
                         });
                     }
                 }
-                Err(e) => warnings.push(format!("Failed to run checkupdates: {e}")),
+                Err(e) => {
+                    failed_backends.push("system".to_string());
+                    warnings.push(e);
+                }
             }
         } else {
+            failed_backends.push("system".to_string());
             warnings.push(
                 "pacman-contrib (checkupdates) is not installed; system package updates could not be checked safely."
                     .to_string(),
@@ -692,48 +940,67 @@ pub fn check_updates() -> UpdateReport {
 
     let mut flatpak = Vec::new();
     if command_exists("flatpak") {
-        match Command::new("flatpak")
-            .args(["remote-ls", "--updates", "--columns=application,version,branch"])
-            .stdin(Stdio::null())
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                flatpak = parse_flatpak_updates(&String::from_utf8_lossy(&out.stdout));
+        match run_command_with_timeout(
+            "flatpak",
+            &["remote-ls", "--updates", "--columns=application,version,branch"],
+            FLATPAK_TIMEOUT,
+        ) {
+            Ok(out) if out.timed_out => {
+                failed_backends.push("flatpak".to_string());
+                warnings.push("Flatpak update check timed out after 60s.".to_string());
+            }
+            Ok(out) if out.code == Some(0) => {
+                flatpak = parse_flatpak_updates(&out.stdout);
             }
             Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                if !err.is_empty() && !err.contains("No remote refs found") {
-                    warnings.push(format!("Flatpak update check failed: {err}"));
+                let err = out.stderr.trim();
+                if !err.contains("No remote refs found") {
+                    failed_backends.push("flatpak".to_string());
+                    warnings.push(if err.is_empty() {
+                        format!("Flatpak update check exited with status {:?}.", out.code)
+                    } else {
+                        format!("Flatpak update check failed: {err}")
+                    });
                 }
             }
-            Err(e) => warnings.push(format!("Failed to run flatpak: {e}")),
+            Err(e) => {
+                failed_backends.push("flatpak".to_string());
+                warnings.push(e);
+            }
         }
     }
 
     let mut firmware = Vec::new();
     if command_exists("fwupdmgr") {
-        match Command::new("fwupdmgr")
-            .args(["get-updates", "--json"])
-            .stdin(Stdio::null())
-            .output()
-        {
+        match run_command_with_timeout("fwupdmgr", &["get-updates", "--json"], FWUPD_TIMEOUT) {
+            Ok(out) if out.timed_out => {
+                failed_backends.push("firmware".to_string());
+                warnings.push("Firmware update check timed out after 60s.".to_string());
+            }
             Ok(out) => {
-                let code = out.status.code().unwrap_or(-1);
-                // fwupdmgr exits 0 with updates, 2 when no updates are available.
+                let code = out.code.unwrap_or(-1);
                 if code == 0 {
-                    firmware = parse_fwupdmgr_json(&String::from_utf8_lossy(&out.stdout));
+                    firmware = parse_fwupdmgr_json(&out.stdout);
                 } else if code != 2 {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    if !err.is_empty() && !err.to_ascii_lowercase().contains("no updates") {
-                        warnings.push(format!("Firmware check note: {err}"));
+                    let err = out.stderr.trim();
+                    if !err.to_ascii_lowercase().contains("no updates") {
+                        failed_backends.push("firmware".to_string());
+                        warnings.push(if err.is_empty() {
+                            format!("Firmware check exited with status {code}.")
+                        } else {
+                            format!("Firmware check failed: {err}")
+                        });
                     }
                 }
             }
-            Err(e) => warnings.push(format!("Failed to run fwupdmgr: {e}")),
+            Err(e) => {
+                failed_backends.push("firmware".to_string());
+                warnings.push(e);
+            }
         }
     }
 
-    let report = UpdateReport {
+    let mut report = UpdateReport {
         checked_at: format_utc_timestamp(now_unix_secs()),
         backend,
         lumeos,
@@ -742,89 +1009,265 @@ pub fn check_updates() -> UpdateReport {
         firmware,
         reboot_required: detect_reboot_required(),
         snapper_available: detect_snapper_available(),
+        check_incomplete: !failed_backends.is_empty(),
+        failed_backends,
         warnings,
     };
+    preserve_failed_categories(prev.as_ref(), &mut report);
+
     if let Err(e) = save_cached_report(&report) {
         log::warn!("failed to write update cache: {e}");
     }
     report
 }
 
-/// Applies available updates by invoking `lume-update-helper --apply` via
-/// Polkit (`pkexec`), returning the combined log, any Snapper snapshot IDs,
-/// and a refreshed `UpdateReport` when successful.
-pub fn apply_updates(opts: ApplyOptions) -> ApplyResult {
-    let Some(helper) = resolve_helper_path() else {
+fn spawn_and_stream(
+    mut cmd: Command,
+    on_line: &mut impl FnMut(&str),
+) -> Result<(Option<i32>, String), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn command: {e}"))?;
+
+    let (tx, rx) = mpsc::channel::<String>();
+    let out_handle = child.stdout.take().map(|stdout| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    let err_handle = child.stderr.take().map(|stderr| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    drop(tx);
+
+    let mut combined = String::new();
+    for line in rx {
+        on_line(&line);
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&line);
+    }
+
+    if let Some(h) = out_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = err_handle {
+        let _ = h.join();
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for command: {e}"))?;
+    Ok((status.code(), combined))
+}
+
+/// Follows `/var/log/lumeos/update.log` line-by-line while `lume-update.service`
+/// runs detached under systemd, returning the accumulated log and parsed `LUME_UPDATE_RC`.
+pub fn follow_detached_update_log(
+    log_path: &Path,
+    on_line: &mut impl FnMut(&str),
+) -> (String, Option<i32>) {
+    let mut combined = String::new();
+    let mut offset: u64 = 0;
+    let mut idle_ticks = 0u32;
+
+    loop {
+        if let Ok(mut file) = File::open(log_path) {
+            if file.seek(SeekFrom::Start(offset)).is_ok() {
+                let mut reader = BufReader::new(file);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    offset += n as u64;
+                    let clean = line.trim_end_matches(['\r', '\n']);
+                    on_line(clean);
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(clean);
+                    line.clear();
+                }
+            }
+        }
+
+        if let Some(rc) = parse_update_rc(&combined) {
+            return (combined, Some(rc));
+        }
+
+        if !is_update_unit_active() {
+            idle_ticks += 1;
+            // Give the unit a brief moment to flush its final line before stopping.
+            if idle_ticks >= 6 {
+                let rc = parse_update_rc(&combined);
+                return (combined, rc);
+            }
+        } else {
+            idle_ticks = 0;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Updates user-installed Flatpak applications outside `pkexec` (as the current user).
+fn run_user_flatpak_update(on_line: &mut impl FnMut(&str)) -> (bool, String) {
+    if !command_exists("flatpak") {
+        return (true, String::new());
+    }
+    let Ok(remotes_out) = Command::new("flatpak")
+        .args(["remotes", "--user", "--columns=name"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return (true, String::new());
+    };
+    if !remotes_out.status.success() || String::from_utf8_lossy(&remotes_out.stdout).trim().is_empty() {
+        return (true, String::new());
+    }
+    on_line("Updating user Flatpak applications...");
+    let mut cmd = Command::new("flatpak");
+    cmd.args(["update", "--user", "-y"]);
+    match spawn_and_stream(cmd, on_line) {
+        Ok((code, log)) => (code == Some(0), log),
+        Err(e) => {
+            on_line(&e);
+            (false, e)
+        }
+    }
+}
+
+/// Applies updates via `pkexec /usr/lib/lumeos/lume-update-helper --apply`,
+/// streaming output line-by-line (including following the detached systemd unit
+/// log when active) and running user Flatpak updates afterwards.
+pub fn apply_updates_streaming(
+    opts: ApplyOptions,
+    mut on_line: impl FnMut(&str),
+) -> ApplyResult {
+    let helper = Path::new(PRIVILEGED_HELPER_PATH);
+    if let Err(err) = verify_privileged_helper(helper) {
+        on_line(&err);
         return ApplyResult {
             success: false,
             exit_code: None,
-            log: "Update helper script (lume-update-helper) was not found in /usr/local/bin, /usr/bin, or LumeOS scripts directory."
-                .to_string(),
+            log: err,
             snapshot_pre: None,
             snapshot_post: None,
+            snapshot_pre_failed: false,
+            snapshot_post_failed: false,
             report: None,
         };
-    };
-
-    let mut helper_args = vec!["--apply".to_string()];
-    if opts.include_firmware {
-        helper_args.push("--include-firmware".to_string());
     }
-    if opts.dry_run {
-        helper_args.push("--dry-run".to_string());
+
+    let mut helper_args = vec!["--apply"];
+    if opts.include_firmware {
+        helper_args.push("--include-firmware");
     }
 
     let is_root = unsafe { libc::geteuid() } == 0;
-    let mut cmd = if opts.dry_run || is_root {
-        let mut c = Command::new(&helper);
+    let cmd = if is_root {
+        let mut c = Command::new(helper);
         c.args(&helper_args);
         c
     } else {
         let mut c = Command::new("pkexec");
-        c.arg(&helper);
+        c.arg(helper);
         c.args(&helper_args);
         c
     };
 
-    match cmd.stdin(Stdio::null()).output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let mut combined = String::new();
-            if !stdout.is_empty() {
-                combined.push_str(&stdout);
-            }
-            if !stderr.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&stderr);
-            }
-            let (snapshot_pre, snapshot_post) = parse_snapshot_markers(&combined);
-            let success = out.status.success();
-            let report = if success && !opts.dry_run {
-                Some(check_updates())
-            } else {
-                None
+    let (mut exit_code, mut combined) = match spawn_and_stream(cmd, &mut on_line) {
+        Ok(res) => res,
+        Err(e) => {
+            on_line(&e);
+            return ApplyResult {
+                success: false,
+                exit_code: None,
+                log: e,
+                snapshot_pre: None,
+                snapshot_post: None,
+                snapshot_pre_failed: false,
+                snapshot_post_failed: false,
+                report: None,
             };
-            ApplyResult {
-                success,
-                exit_code: out.status.code(),
-                log: combined.trim().to_string(),
-                snapshot_pre,
-                snapshot_post,
-                report,
-            }
         }
-        Err(e) => ApplyResult {
-            success: false,
-            exit_code: None,
-            log: format!("Failed to launch update helper: {e}"),
-            snapshot_pre: None,
-            snapshot_post: None,
-            report: None,
-        },
+    };
+
+    if exit_code == Some(0)
+        && (combined.contains("LUME_UPDATE_DETACHED=1") || combined.contains("LUME_UPDATE_ALREADY_RUNNING=1"))
+    {
+        let (unit_log, unit_rc) = follow_detached_update_log(Path::new(UPDATE_LOG_PATH), &mut on_line);
+        if !unit_log.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&unit_log);
+        }
+        exit_code = unit_rc.or(Some(1));
     }
+
+    finalize_apply(exit_code, combined, &mut on_line)
+}
+
+/// Attaches to an already-running detached `lume-update.service` without re-invoking `pkexec`.
+pub fn attach_active_update_streaming(mut on_line: impl FnMut(&str)) -> ApplyResult {
+    let (log, rc) = follow_detached_update_log(Path::new(UPDATE_LOG_PATH), &mut on_line);
+    finalize_apply(rc, log, &mut on_line)
+}
+
+fn finalize_apply(
+    exit_code: Option<i32>,
+    mut combined: String,
+    on_line: &mut impl FnMut(&str),
+) -> ApplyResult {
+    let mut success = exit_code == Some(0);
+    if success {
+        let (fp_ok, fp_log) = run_user_flatpak_update(on_line);
+        if !fp_log.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&fp_log);
+        }
+        if !fp_ok {
+            success = false;
+        }
+    }
+
+    let snaps = parse_snapshot_markers(&combined);
+    let report = if success { Some(check_updates()) } else { None };
+    ApplyResult {
+        success,
+        exit_code,
+        log: combined.trim().to_string(),
+        snapshot_pre: snaps.pre,
+        snapshot_post: snaps.post,
+        snapshot_pre_failed: snaps.pre_failed || exit_code == Some(20),
+        snapshot_post_failed: snaps.post_failed,
+        report,
+    }
+}
+
+/// Non-streaming convenience wrapper over [`apply_updates_streaming`].
+pub fn apply_updates(opts: ApplyOptions) -> ApplyResult {
+    apply_updates_streaming(opts, |_| {})
 }
 
 /// Requests an orderly system restart via `systemctl reboot`.
@@ -967,17 +1410,12 @@ com.spotify.Client  1.2.50  stable
         let deb = d.join("reboot-required");
         std::fs::create_dir_all(mods.join("6.13.1-cachyos")).unwrap();
 
-        // Matching running kernel -> no reboot required.
         assert!(!detect_reboot_required_with(Some("6.13.1-cachyos"), &mods, &deb));
-
-        // Running kernel removed after upgrade -> reboot required.
         assert!(detect_reboot_required_with(Some("6.12.9-cachyos"), &mods, &deb));
 
-        // Debian flag present -> reboot required even if kernel matches.
         std::fs::write(&deb, "*** System restart required ***\n").unwrap();
         assert!(detect_reboot_required_with(Some("6.13.1-cachyos"), &mods, &deb));
 
-        // Empty modules dir (e.g. container) -> no false positive.
         let empty_mods = d.join("empty-mods");
         std::fs::create_dir_all(&empty_mods).unwrap();
         let no_deb = d.join("no-flag");
@@ -987,14 +1425,102 @@ com.spotify.Client  1.2.50  stable
     }
 
     #[test]
-    fn detects_snapper_configs() {
+    fn detects_snapper_requires_explicit_root_config() {
         let d = tmpdir("snapper");
         assert!(!detect_snapper_in(&d, false));
+        assert!(!detect_snapper_in(&d, true));
+        // Non-root config alone is NOT enough because helper invokes `snapper -c root`.
+        std::fs::write(d.join("home"), "SUBVOLUME=\"/home\"\n").unwrap();
         assert!(!detect_snapper_in(&d, true));
         std::fs::write(d.join("root"), "SUBVOLUME=\"/\"\n").unwrap();
         assert!(detect_snapper_in(&d, true));
         assert!(!detect_snapper_in(&d, false));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verifies_privileged_helper_ownership_mode_and_no_symlinks() {
+        let d = tmpdir("priv-helper");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let uid = std::fs::metadata(&d).unwrap().uid();
+        let helper = d.join("lume-update-helper");
+        std::fs::write(&helper, "#!/bin/sh\n").unwrap();
+
+        // Non-executable rejected.
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(verify_privileged_helper_with_uid(&helper, uid).is_err());
+
+        // Group-writable rejected.
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(verify_privileged_helper_with_uid(&helper, uid).is_err());
+
+        // World-writable rejected.
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(verify_privileged_helper_with_uid(&helper, uid).is_err());
+
+        // Safe 0755 with matching owner accepted.
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_privileged_helper_with_uid(&helper, uid).is_ok());
+
+        // Wrong owner rejected (unless test runs as uid 0, use uid + 1).
+        assert!(verify_privileged_helper_with_uid(&helper, uid.wrapping_add(1)).is_err());
+
+        // Symlink rejected even if target is 0755.
+        let link = d.join("link-helper");
+        std::os::unix::fs::symlink(&helper, &link).unwrap();
+        assert!(verify_privileged_helper_with_uid(&link, uid).is_err());
+
+        // Writable parent directory rejected.
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(verify_privileged_helper_with_uid(&helper, uid).is_err());
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn incomplete_check_never_reports_up_to_date_and_preserves_cache() {
+        let prev = UpdateReport {
+            checked_at: "2026-12-20T18:00:00Z".into(),
+            backend: "pacman".into(),
+            lumeos: vec![UpdateItem {
+                name: "lume-comp".into(),
+                current_version: "0.4.1-1".into(),
+                new_version: "0.4.2-1".into(),
+                category: UpdateCategory::LumeOS,
+                summary: String::new(),
+            }],
+            system: vec![UpdateItem {
+                name: "mesa".into(),
+                current_version: "24.3.3-1".into(),
+                new_version: "24.3.4-1".into(),
+                category: UpdateCategory::System,
+                summary: String::new(),
+            }],
+            flatpak: vec![UpdateItem {
+                name: "org.mozilla.firefox".into(),
+                current_version: String::new(),
+                new_version: "134.0.1".into(),
+                category: UpdateCategory::Flatpak,
+                summary: "Branch stable".into(),
+            }],
+            ..Default::default()
+        };
+
+        let mut fresh = UpdateReport {
+            checked_at: "2026-12-20T19:00:00Z".into(),
+            backend: "pacman".into(),
+            check_incomplete: true,
+            failed_backends: vec!["system".into()],
+            warnings: vec!["checkupdates failed".into()],
+            ..Default::default()
+        };
+        assert!(!fresh.is_up_to_date());
+        preserve_failed_categories(Some(&prev), &mut fresh);
+        assert_eq!(fresh.lumeos.len(), 1);
+        assert_eq!(fresh.system.len(), 1);
+        assert!(fresh.flatpak.is_empty());
+        assert!(!fresh.is_up_to_date());
     }
 
     #[test]
@@ -1034,6 +1560,8 @@ com.spotify.Client  1.2.50  stable
             }],
             reboot_required: true,
             snapper_available: true,
+            check_incomplete: true,
+            failed_backends: vec!["firmware".into()],
             warnings: vec!["example warning".into()],
         };
 
@@ -1065,25 +1593,61 @@ com.spotify.Client  1.2.50  stable
     }
 
     #[test]
-    fn parses_snapshot_markers() {
-        let log = "Creating pre snapshot...\nLUME_SNAPSHOT_PRE=42\nUpdating packages...\nLUME_SNAPSHOT_POST=43\nDone.\n";
-        assert_eq!(parse_snapshot_markers(log), (Some("42".into()), Some("43".into())));
-        assert_eq!(parse_snapshot_markers("no markers"), (None, None));
+    fn parses_snapshot_and_rc_markers() {
+        let log = "Creating pre snapshot...\nLUME_SNAPSHOT_PRE=42\nLUME_SNAPSHOT_POST_FAILED=1\nLUME_UPDATE_RC=0\n";
+        let s = parse_snapshot_markers(log);
+        assert_eq!(s.pre.as_deref(), Some("42"));
+        assert_eq!(s.post, None);
+        assert!(!s.pre_failed);
+        assert!(s.post_failed);
+        assert_eq!(parse_update_rc(log), Some(0));
+
+        let pre_fail = "LUME_SNAPSHOT_PRE_FAILED=1\nLUME_UPDATE_RC=20\n";
+        let s2 = parse_snapshot_markers(pre_fail);
+        assert!(s2.pre_failed);
+        assert_eq!(parse_update_rc(pre_fail), Some(20));
     }
 
     #[test]
-    fn resolves_first_executable_helper() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = tmpdir("helper");
-        let missing = d.join("missing");
-        let non_exec = d.join("non_exec");
-        let exec = d.join("lume-update-helper");
-        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
-        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fn classifies_apply_failure_reasons() {
+        let mk = |code: Option<i32>, log: &str, pre_failed: bool| ApplyResult {
+            success: false,
+            exit_code: code,
+            log: log.into(),
+            snapshot_pre: None,
+            snapshot_post: None,
+            snapshot_pre_failed: pre_failed,
+            snapshot_post_failed: false,
+            report: None,
+        };
 
-        let found = resolve_helper_from(&[missing, non_exec, exec.clone()]);
-        assert_eq!(found, Some(exec));
+        let (h, _) = classify_apply_failure(&mk(Some(20), "LUME_SNAPSHOT_PRE_FAILED=1", true));
+        assert_eq!(h, "Snapshot failed, nothing was changed");
+
+        let (h, _) = classify_apply_failure(&mk(Some(126), "", false));
+        assert_eq!(h, "Authentication cancelled");
+
+        let (h, _) = classify_apply_failure(&mk(Some(1), "error: unable to lock database", false));
+        assert_eq!(h, "Another package manager is running");
+
+        let (h, _) = classify_apply_failure(&mk(Some(1), "LUME_PACMAN_LOCKED=stale", false));
+        assert_eq!(h, "Stale package database lock");
+
+        let (h, _) = classify_apply_failure(&mk(Some(1), "error: unresolvable package conflicts detected", false));
+        assert_eq!(h, "Needs manual resolution in a terminal");
+    }
+
+    #[test]
+    fn follows_detached_log_file_until_rc() {
+        let d = tmpdir("detached-log");
+        let path = d.join("update.log");
+        std::fs::write(&path, "LUME_SNAPSHOT_PRE=10\nRunning pacman...\nLUME_SNAPSHOT_POST=11\nLUME_UPDATE_RC=0\n")
+            .unwrap();
+        let mut lines = Vec::new();
+        let (log, rc) = follow_detached_update_log(&path, &mut |l| lines.push(l.to_string()));
+        assert_eq!(rc, Some(0));
+        assert_eq!(lines.len(), 4);
+        assert!(log.contains("LUME_SNAPSHOT_POST=11"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
