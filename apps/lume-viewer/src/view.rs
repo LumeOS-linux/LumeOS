@@ -11,6 +11,21 @@ use lume_ui::symbol::{Symbol, sym, symbol};
 
 use crate::{App, Message, actions, props, stage};
 
+/// The strip's height: the unified toolbar's (Files, Settings), so the
+/// lights' first centre sits `lights::CENTRE` from the window's corner, as
+/// in every other LumeOS window.
+pub const STRIP_H: f32 = lume_ui::unified::STRIP_H;
+/// The lights' left edge, from the window's edge.
+const LIGHTS_X: f32 = lume_ui::lights::LEFT;
+/// Between the strip's groups.
+const ROW_GAP: f32 = 12.0;
+/// The room the lights keep at the strip's left end: the ‹ › capsule starts
+/// where the unified toolbar puts its `start` controls (`LIGHTS_W`).
+const LIGHTS_SLOT: f32 = lume_ui::unified::LIGHTS_W - LIGHTS_X - ROW_GAP;
+/// The strip's right end, from the window's edge, as the capsules are from
+/// its top and bottom plus the unified toolbar's extra (`END_PAD`).
+const END_X: f32 = (STRIP_H - lume_ui::glass::CAPSULE_H) / 2.0 + lume_ui::tokens::unified::END_EXTRA;
+
 /// Cohesive LumeOS color palette for the Image Viewer (matching lume-settings,
 /// lume-files, and lume-term).
 #[derive(Clone, Copy, Debug)]
@@ -337,12 +352,21 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
         zoom_pill,
         circle_pill_btn(sym::INFO_CIRCLE, 13.0, app.props.open, Message::Props(props::Message::Toggle), look),
         circle_pill_btn(sym::ELLIPSIS, 13.0, app.menu_open, Message::MenuToggle, look),
+        lume_ui::lights::window_menu_button(look.dark, Message::WindowMenu),
     ])
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let bar_row = widget::row::with_children(vec![nav, center.into(), end.into()])
-        .spacing(12)
+    // The window's frame, drawn here as Files, Settings and Terminal draw
+    // theirs (the compositor leaves `org.lumeos.*` windows to the app): the
+    // traffic lights at the left end, the window menu's `⌄` at the right.
+    let lights = widget::container(lume_ui::lights::view(app.lights, look.dark, Message::Lights))
+        .width(LIGHTS_SLOT)
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Center);
+
+    let bar_row = widget::row::with_children(vec![lights.into(), nav, center.into(), end.into()])
+        .spacing(ROW_GAP)
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .height(Length::Fill);
@@ -350,8 +374,8 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
     let bar = widget::mouse_area(
         widget::container(bar_row)
             .width(Length::Fill)
-            .height(lume_ui::tokens::HEADER_H)
-            .padding([0, 14])
+            .height(STRIP_H)
+            .padding(Padding { top: 0.0, right: END_X, bottom: 0.0, left: LIGHTS_X })
             .class(fill_color(look.header_bg, look.fg)),
     )
     .on_press(Message::Drag);
@@ -565,7 +589,7 @@ fn menu(app: &App, look: ViewerLook) -> Element<'_, Message> {
     let card = widget::mouse_area(card).on_press(Message::Nop);
     widget::mouse_area(
         widget::container(card)
-            .padding(Padding { top: lume_ui::tokens::HEADER_H + 6.0, right: 12.0, bottom: 0.0, left: 0.0 })
+            .padding(Padding { top: STRIP_H + 6.0, right: END_X + 20.0 + 6.0, bottom: 0.0, left: 0.0 })
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End),
@@ -597,5 +621,36 @@ pub fn view(app: &App) -> Element<'_, Message> {
         cosmic::iced::widget::Stack::with_children(vec![window, menu(app, look)]).into()
     } else {
         window
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lights_sit_where_every_lumeos_window_has_them() {
+        // The first light's centre, from the window's corner: x from the
+        // strip's left padding, y half the strip (the row centres them).
+        let first_centre_x = LIGHTS_X + lume_ui::lights::SIZE / 2.0;
+        assert_eq!(first_centre_x, lume_ui::lights::CENTRE);
+        assert_eq!(STRIP_H / 2.0, lume_ui::lights::CENTRE);
+    }
+
+    #[test]
+    fn lights_fit_their_slot_and_the_capsule_starts_after_them() {
+        let lights_w = 2.0 * lume_ui::lights::PITCH + lume_ui::lights::SIZE;
+        assert!(lights_w <= LIGHTS_SLOT, "the lights ({lights_w}) overflow their slot ({LIGHTS_SLOT})");
+        // The ‹ › capsule starts where the unified toolbar starts its controls.
+        assert_eq!(LIGHTS_X + LIGHTS_SLOT + ROW_GAP, lume_ui::unified::LIGHTS_W);
+        assert!(lume_ui::unified::LIGHTS_W >= lume_ui::unified::LIGHTS_END);
+    }
+
+    #[test]
+    fn right_end_matches_the_unified_toolbar() {
+        // A capsule is as far from the strip's right edge as from its top and
+        // bottom, plus the unified toolbar's extra: 14 at 52.
+        assert_eq!(END_X, 14.0);
+        assert!(STRIP_H >= lume_ui::glass::CAPSULE_H);
     }
 }

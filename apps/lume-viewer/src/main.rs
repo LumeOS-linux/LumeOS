@@ -120,6 +120,11 @@ pub enum Message {
     WindowSize(Size),
     Drag,
     Close,
+    /// The window's traffic lights (`lume_ui::lights`): the pointer over
+    /// them, the window's focus, a light pressed.
+    Lights(lume_ui::lights::Event),
+    /// The `⌄` at the strip's right end: the compositor's window menu.
+    WindowMenu,
     /// The shell's palette changed (light/dark, accent).
     Look(lume_ui::palette::Palette),
     Nop,
@@ -144,6 +149,8 @@ pub struct App {
     mtimes: watch::Mtimes,
     /// The shell's palette, live (`lume_ui::theme::subscription`).
     look: lume_ui::palette::Palette,
+    /// The traffic lights' state: the window's focus, the pointer on them.
+    lights: lume_ui::lights::State,
 }
 
 impl App {
@@ -297,7 +304,8 @@ impl App {
     fn percent(&self) -> f32 {
         let mut stage = self.window;
         if !self.fullscreen {
-            stage.height -= lume_ui::tokens::HEADER_H;
+            // The strip and its hairline.
+            stage.height -= view::STRIP_H + 1.0;
             if self.props.open {
                 stage.width -= props::PANE_WIDTH + 1.0;
             }
@@ -548,6 +556,7 @@ impl Application for App {
             props: props::State::default(),
             mtimes: watch::Mtimes::default(),
             look: lume_ui::palette::Palette::current(),
+            lights: lume_ui::lights::State::default(),
         };
         let task = match flags.path {
             Some(path) => app.open(path),
@@ -718,6 +727,13 @@ impl Application for App {
             Message::WindowSize(size) => self.window = size,
             Message::Drag => return self.core.drag(None),
             Message::Close => return self.close(),
+            Message::Lights(event) => match self.lights.update(event) {
+                Some(lume_ui::lights::Light::Close) => return self.close(),
+                Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
+                Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
+                None => {}
+            },
+            Message::WindowMenu => lume_ui::lights::window_menu(),
             Message::Look(look) => self.look = look,
             Message::Nop => {}
         }
@@ -738,6 +754,7 @@ impl Application for App {
         });
         let mut subs = vec![keys, actions::subscription(&self.actions), dbus::subscription().map(Message::Dbus),
             lume_ui::theme::subscription().map(Message::Look),
+            lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
         ];
         if let Some(dir) = self.nav.dir() {
             subs.push(watch::subscription(dir).map(|()| Message::FolderChanged));
