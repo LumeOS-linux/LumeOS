@@ -4130,3 +4130,108 @@ fn vfat_source_cleanup_removes_unchanged_source_after_inode_change_but_keeps_edi
     );
     assert!(s_stable.exists());
 }
+
+/// Regression test for `restored_inodes` ctime tracking: if a file created in
+/// the current batch is edited in place with the exact same byte size AND
+/// restored `mtime`, then replaced by another twin file in the same batch, and
+/// the user cancels, rollback must detect the ctime mismatch and PRESERVE the
+/// edited file instead of silently deleting it with `Ok`. Meanwhile an unedited
+/// intra-batch Replace still rolls back cleanly with `Ok`.
+#[test]
+fn restored_inodes_preserves_same_size_same_mtime_edit_in_intra_batch_replace() {
+    let root_dir = TempDir::new("restored-inodes-ctime");
+    let root = root_dir.path();
+    let src1 = root.join("src1");
+    let src2 = root.join("src2");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src1).unwrap();
+    fs::create_dir_all(&src2).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    fs::write(src1.join("twin.txt"), b"first--10!").unwrap();
+    fs::write(src2.join("twin.txt"), b"second-10!").unwrap();
+    fs::write(src2.join("stop.txt"), b"trigger-cancel").unwrap();
+    fs::write(dst.join("stop.txt"), b"existing-stop").unwrap();
+
+    // 1. Edited case: edit dst/twin.txt (same 10 bytes, same mtime) right before
+    //    src2/twin.txt replaces it, then cancel on dst/stop.txt.
+    let dst_twin = dst.join("twin.txt");
+    let dst_twin_cb = dst_twin.clone();
+    let ctrl_edit = Controller::default();
+    let res_edit = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl_edit.clone()).on_replace(move |op, _| {
+            let name = op.to.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let ans = if name == "twin.txt" {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                let orig_mtime = fs::metadata(&dst_twin_cb).unwrap().modified().unwrap();
+                {
+                    use std::io::Write;
+                    let mut f = fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&dst_twin_cb)
+                        .unwrap();
+                    f.write_all(b"EDITED-10!").unwrap();
+                    f.set_times(fs::FileTimes::new().set_modified(orig_mtime))
+                        .unwrap();
+                }
+                ReplaceResult::Replace(false)
+            } else {
+                ReplaceResult::Cancel
+            };
+            Box::pin(async move { ans })
+        });
+        ctx.recursive_copy_or_move(
+            vec![
+                (src1.join("twin.txt"), dst.join("twin.txt")),
+                (src2.join("twin.txt"), dst.join("twin.txt")),
+                (src2.join("stop.txt"), dst.join("stop.txt")),
+            ],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    assert!(
+        res_edit.is_err(),
+        "rollback must report failure instead of silently deleting edited twin.txt"
+    );
+    assert_eq!(
+        fs::read(&dst_twin).unwrap(),
+        b"EDITED-10!",
+        "in-place same-size + restored-mtime edit before intra-batch Replace must survive rollback"
+    );
+
+    // 2. Unedited control: identical intra-batch Replace + cancel with NO edit
+    //    must still roll back cleanly with Ok and zero leftovers.
+    let dst_clean = root.join("dst_clean");
+    fs::create_dir_all(&dst_clean).unwrap();
+    fs::write(dst_clean.join("stop.txt"), b"existing-stop").unwrap();
+    let ctrl_ok = Controller::default();
+    let res_ok = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl_ok.clone()).on_replace(|op, _| {
+            let name = op.to.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let ans = if name == "twin.txt" {
+                ReplaceResult::Replace(false)
+            } else {
+                ReplaceResult::Cancel
+            };
+            Box::pin(async move { ans })
+        });
+        ctx.recursive_copy_or_move(
+            vec![
+                (src1.join("twin.txt"), dst_clean.join("twin.txt")),
+                (src2.join("twin.txt"), dst_clean.join("twin.txt")),
+                (src2.join("stop.txt"), dst_clean.join("stop.txt")),
+            ],
+            CopyMethod::Copy,
+        )
+        .await
+    });
+    assert!(
+        res_ok.is_ok(),
+        "unedited intra-batch Replace must roll back cleanly: {:?}",
+        res_ok.err()
+    );
+    assert!(!dst_clean.join("twin.txt").exists());
+    assert!(leftover_temp_or_backup(&dst_clean).is_empty());
+}

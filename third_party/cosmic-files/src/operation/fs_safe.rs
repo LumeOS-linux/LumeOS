@@ -53,6 +53,13 @@ impl EntryId {
         self
     }
 
+    /// Returns a copy with `ctime` replaced (e.g. with the exact `ctime`
+    /// observed immediately after our own `restore_backup_to_dest` rename).
+    pub const fn with_ctime(mut self, ctime: Option<(i64, i64)>) -> Self {
+        self.ctime = ctime;
+        self
+    }
+
     /// Strict identity + content-metadata match (`dev`, `ino`, `file_type`,
     /// `size`, `mtime` with nanoseconds, and `ctime` when recorded on both).
     /// Prevents rollback or source cleanup from ever deleting a file that was

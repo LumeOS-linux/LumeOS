@@ -358,13 +358,15 @@ enum RollbackEntry {
         backup: PathBuf,
         new_id: Option<fs_safe::EntryId>,
         backup_id: Option<fs_safe::EntryId>,
+        /// `ctime` observed on `to` right BEFORE moving it into `backup`.
+        pre_backup_ctime: Option<(i64, i64)>,
         move_source: Option<PathBuf>,
     },
     /// An entry moved directly by rename (quick-rename or no-hardlink fallback).
     MovedDirect {
         from: PathBuf,
         to: PathBuf,
-        backup: Option<(PathBuf, Option<fs_safe::EntryId>)>,
+        backup: Option<(PathBuf, Option<fs_safe::EntryId>, Option<(i64, i64)>)>,
         new_id: Option<fs_safe::EntryId>,
     },
     /// A newly created destination directory, recorded in exact chronological
@@ -418,18 +420,20 @@ fn publish_staged_with_backup(
         ));
     }
 
+    let pre_backup_ctime = fs_safe::entry_id(to).and_then(|id| id.ctime);
     let backup = unique_backup_path(to);
     let backup_info = match fs_safe::rename_noreplace(to, &backup) {
         Ok(()) => Some((
             backup.clone(),
             fs_safe::entry_id(&backup).map(|id| id.without_ctime()),
+            pre_backup_ctime,
         )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
 
     if let Err(err) = fs_safe::rename_noreplace(staged, to) {
-        if let Some((ref bak, bak_id)) = backup_info {
+        if let Some((ref bak, bak_id, _)) = backup_info {
             let _ = match bak_id {
                 Some(id) => fs_safe::rename_noreplace_backup_if_matches(bak, to, id, false).map(|_| ()),
                 None => fs_safe::rename_noreplace(bak, to),
@@ -439,12 +443,13 @@ fn publish_staged_with_backup(
     }
 
     match backup_info {
-        Some((bak, backup_id)) => Ok((
+        Some((bak, backup_id, pre_backup_ctime)) => Ok((
             RollbackEntry::Replaced {
                 to: to.to_path_buf(),
                 backup: bak.clone(),
                 new_id,
                 backup_id,
+                pre_backup_ctime,
                 move_source,
             },
             Some(ReplaceBackup {
@@ -487,18 +492,20 @@ fn rename_direct_with_backup(
         ));
     }
 
+    let pre_backup_ctime = fs_safe::entry_id(to).and_then(|id| id.ctime);
     let backup = unique_backup_path(to);
     let backup_info = match fs_safe::rename_noreplace(to, &backup) {
         Ok(()) => Some((
             backup.clone(),
             fs_safe::entry_id(&backup).map(|id| id.without_ctime()),
+            pre_backup_ctime,
         )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
 
     if let Err(err) = fs_safe::rename_noreplace(from, to) {
-        if let Some((ref bak, bak_id)) = backup_info {
+        if let Some((ref bak, bak_id, _)) = backup_info {
             let _ = match bak_id {
                 Some(id) => fs_safe::rename_noreplace_backup_if_matches(bak, to, id, false).map(|_| ()),
                 None => fs_safe::rename_noreplace(bak, to),
@@ -507,7 +514,7 @@ fn rename_direct_with_backup(
         return Err(err);
     }
 
-    let backup_record = backup_info.as_ref().map(|(bak, bid)| ReplaceBackup {
+    let backup_record = backup_info.as_ref().map(|(bak, bid, _)| ReplaceBackup {
         path: bak.clone(),
         id: *bid,
     });
@@ -540,6 +547,39 @@ fn restore_backup_to_dest(
     }
 }
 
+/// Tracks exact `ctime` transitions for an inode we ourselves moved into a
+/// `.cosmic-bak-*` backup during an intra-batch Replace and just renamed back
+/// via `restore_backup_to_dest`. Instead of dropping `ctime` checking on the
+/// earlier entry, we verify both that `ctime` had not changed BEFORE the
+/// backup rename and that it still matches the `ctime` observed immediately
+/// AFTER the restore rename.
+#[derive(Clone, Copy)]
+struct RestoredInode {
+    pre_backup_ctime: Option<(i64, i64)>,
+    post_restore_ctime: Option<(i64, i64)>,
+}
+
+/// Adjusts `new_id` when `(dev, ino)` was just restored from an intra-batch
+/// backup. Returns `None` if an edit was already detected before the backup
+/// rename (`id.ctime != pre_backup_ctime`), refusing to delete/move the file.
+fn expected_id_after_restore(
+    new_id: Option<fs_safe::EntryId>,
+    restored_inodes: &HashMap<(u64, u64), RestoredInode>,
+) -> Option<Option<fs_safe::EntryId>> {
+    let Some(id) = new_id else {
+        return Some(None);
+    };
+    let Some(restored) = restored_inodes.get(&(id.dev, id.ino)) else {
+        return Some(Some(id));
+    };
+    if let (Some(orig), Some(pre_bak)) = (id.ctime, restored.pre_backup_ctime)
+        && orig != pre_bak
+    {
+        return None;
+    }
+    Some(Some(id.with_ctime(restored.post_restore_ctime)))
+}
+
 /// Rolls back all changes recorded before the point of no return in reverse
 /// order and returns descriptions (with paths) of every item that could not be
 /// cleanly restored so callers report an explicit error instead of silent `Ok`.
@@ -552,11 +592,7 @@ fn rollback_journal(
         controller.set_phase(ControllerPhase::RollingBack);
     }
     let mut failures = Vec::new();
-    // Inodes we ourselves just renamed back via `restore_backup_to_dest`
-    // (from an intra-batch Replace). That rename legitimately updates `ctime`
-    // on the inode, so an earlier entry for the same `(dev, ino)` still checks
-    // `(dev, ino, file_type, size, mtime)` strictly while ignoring `ctime`.
-    let mut restored_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut restored_inodes: HashMap<(u64, u64), RestoredInode> = HashMap::new();
     for entry in entries.drain(..).rev() {
         controller.bump_activity();
         match entry {
@@ -568,21 +604,19 @@ fn rollback_journal(
                 if !fs_safe::path_exists_no_follow(&to) {
                     continue;
                 }
-                let expected = new_id.map(|id| {
-                    if restored_inodes.contains(&(id.dev, id.ino)) {
-                        id.without_ctime()
-                    } else {
-                        id
+                let removed = match expected_id_after_restore(new_id, &restored_inodes) {
+                    None => false,
+                    Some(expected) => {
+                        if let Some(ref src) = move_source {
+                            fs_safe::unlink_duplicate_hard_link(src, &to, expected)
+                        } else if let Some(id) = expected {
+                            // Strict identity + content metadata match on user-visible
+                            // destination name: on doubt, do not delete and report.
+                            fs_safe::unlink_if_entry_id(&to, id)
+                        } else {
+                            false
+                        }
                     }
-                });
-                let removed = if let Some(ref src) = move_source {
-                    fs_safe::unlink_duplicate_hard_link(src, &to, expected)
-                } else if let Some(id) = expected {
-                    // Strict identity + content metadata match on user-visible
-                    // destination name: on doubt, do not delete and report.
-                    fs_safe::unlink_if_entry_id(&to, id)
-                } else {
-                    false
                 };
                 if !removed {
                     failures.push(format!("{} (could not remove new file)", to.display()));
@@ -593,33 +627,39 @@ fn rollback_journal(
                 backup,
                 new_id,
                 backup_id,
+                pre_backup_ctime,
                 move_source,
             } => {
-                let expected = new_id.map(|id| {
-                    if restored_inodes.contains(&(id.dev, id.ino)) {
-                        id.without_ctime()
-                    } else {
-                        id
-                    }
-                });
                 let to_cleared = if !fs_safe::path_exists_no_follow(&to) {
                     true
-                } else if let Some(ref src) = move_source {
-                    fs_safe::unlink_duplicate_hard_link(src, &to, expected)
-                } else if let Some(id) = expected {
-                    // Strict identity + content metadata match on user-visible
-                    // destination name: on doubt, keep it and report the backup.
-                    fs_safe::unlink_if_entry_id(&to, id)
                 } else {
-                    false
+                    match expected_id_after_restore(new_id, &restored_inodes) {
+                        None => false,
+                        Some(expected) => {
+                            if let Some(ref src) = move_source {
+                                fs_safe::unlink_duplicate_hard_link(src, &to, expected)
+                            } else if let Some(id) = expected {
+                                // Strict identity + content metadata match on user-visible
+                                // destination name: on doubt, keep it and report the backup.
+                                fs_safe::unlink_if_entry_id(&to, id)
+                            } else {
+                                false
+                            }
+                        }
+                    }
                 };
                 if to_cleared {
                     if restore_backup_to_dest(&backup, &to, backup_id, assume_unstable_inodes) {
+                        let cur = fs_safe::entry_id(&to);
+                        let info = RestoredInode {
+                            pre_backup_ctime,
+                            post_restore_ctime: cur.and_then(|c| c.ctime),
+                        };
                         if let Some(bid) = backup_id {
-                            restored_inodes.insert((bid.dev, bid.ino));
+                            restored_inodes.insert((bid.dev, bid.ino), info);
                         }
-                        if let Some(cur) = fs_safe::entry_id(&to) {
-                            restored_inodes.insert((cur.dev, cur.ino));
+                        if let Some(c) = cur {
+                            restored_inodes.insert((c.dev, c.ino), info);
                         }
                     } else {
                         failures.push(format!(
@@ -642,18 +682,13 @@ fn rollback_journal(
                 backup,
                 new_id,
             } => {
-                let expected = new_id.map(|id| {
-                    if restored_inodes.contains(&(id.dev, id.ino)) {
-                        id.without_ctime()
-                    } else {
-                        id
-                    }
-                });
                 // Strict identity + content metadata match on user-visible destination name.
-                let moved_back = match expected {
-                    Some(id) => fs_safe::rename_noreplace_if_entry_id(&to, &from, id)
-                        .unwrap_or(false),
-                    None => fs_safe::rename_noreplace(&to, &from).is_ok(),
+                let moved_back = match expected_id_after_restore(new_id, &restored_inodes) {
+                    None => false,
+                    Some(Some(id)) => {
+                        fs_safe::rename_noreplace_if_entry_id(&to, &from, id).unwrap_or(false)
+                    }
+                    Some(None) => fs_safe::rename_noreplace(&to, &from).is_ok(),
                 };
                 if moved_back || !fs_safe::path_exists_no_follow(&to) {
                     if !moved_back {
@@ -663,13 +698,18 @@ fn rollback_journal(
                             from.display()
                         ));
                     }
-                    if let Some((bak, bak_id)) = backup {
+                    if let Some((bak, bak_id, pre_backup_ctime)) = backup {
                         if restore_backup_to_dest(&bak, &to, bak_id, assume_unstable_inodes) {
+                            let cur = fs_safe::entry_id(&to);
+                            let info = RestoredInode {
+                                pre_backup_ctime,
+                                post_restore_ctime: cur.and_then(|c| c.ctime),
+                            };
                             if let Some(bid) = bak_id {
-                                restored_inodes.insert((bid.dev, bid.ino));
+                                restored_inodes.insert((bid.dev, bid.ino), info);
                             }
-                            if let Some(cur) = fs_safe::entry_id(&to) {
-                                restored_inodes.insert((cur.dev, cur.ino));
+                            if let Some(c) = cur {
+                                restored_inodes.insert((c.dev, c.ino), info);
                             }
                         } else {
                             failures.push(format!(
@@ -679,7 +719,7 @@ fn rollback_journal(
                             ));
                         }
                     }
-                } else if let Some((bak, _)) = backup {
+                } else if let Some((bak, _, _)) = backup {
                     failures.push(format!(
                         "{} (could not return to {}; previous file saved at {})",
                         to.display(),
