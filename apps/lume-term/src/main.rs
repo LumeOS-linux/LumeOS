@@ -18,6 +18,7 @@ mod menu;
 mod palettes;
 mod prefs;
 mod tab_dnd;
+mod trace;
 
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -1295,14 +1296,7 @@ impl App {
             } else {
                 widget::Space::new().width(Length::Fill).height(Length::Fill).into()
             };
-            let pane_body: Element<'_, Message> = if self.find {
-                iced::widget::Stack::with_children(vec![body, self.find_bar(chrome)])
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            } else {
-                body
-            };
+            let pane_body = layered(body, self.find.then(|| self.find_bar(chrome)));
             let drop_lit = self.tab_drop_hover == Some(tab_dnd::DropTarget::Pane(focused_pane));
             let wrapped: Element<'_, Message> = if drop_lit {
                 widget::container(pane_body)
@@ -1420,14 +1414,7 @@ impl App {
                     widget::Space::new().width(Length::Fill).height(Length::Fill).into()
                 };
 
-                let content: Element<'_, Message> = if find_active {
-                    iced::widget::Stack::with_children(vec![raw_term, self.find_bar(chrome)])
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into()
-                } else {
-                    raw_term
-                };
+                let content = layered(raw_term, find_active.then(|| self.find_bar(chrome)));
                 let content = tab_dnd::drop_zone(content, 3000 + pane_slot as u64, tab_dnd::DropTarget::Pane(pane));
 
                 pane_grid::Content::new(content).title_bar(title_bar)
@@ -1618,12 +1605,19 @@ impl Application for App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if trace::on() && matches!(message, Message::Frame | Message::MenuToggle | Message::MenuClose) {
+            let p = self.menu_anim.map(|a| a.value());
+            trace::mark(format_args!("update {} menu {} anim {p:?}", message_tag(&message), self.menu));
+        }
         let task = self.update_body(message);
         self.track_tab();
         task
     }
 
     fn view(&self) -> Element<'_, Message> {
+        if trace::on() && self.menu {
+            trace::mark(format_args!("view menu anim {:?}", self.menu_anim.map(|a| a.value())));
+        }
         let Some(tabs) = self.pane_model.active() else {
             return widget::Space::new().width(Length::Fill).height(Length::Fill).into();
         };
@@ -1668,29 +1662,17 @@ impl Application for App {
             })))
             .into();
 
-        if self.menu {
-            iced::widget::Stack::with_children(vec![root, self.menu_view(chrome)])
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            root
-        }
+        // Frames only while something animates, each asked for within the
+        // frame before (`paced`), not told after it was drawn.
+        lume_ui::pace::paced(layered(root, self.menu.then(|| self.menu_view(chrome))), self.animating(now), |_| {
+            Message::Frame
+        })
     }
 
     fn subscription(&self) -> Subscription<Message> {
         struct TermEvents;
         struct ConfigWatch;
-        // Frames only while something animates.
-        let pill_motion = self.lume.chrome_mode == ChromeMode::Tabs
-            && self.pane_model.panes.panes.len() == 1
-            && self.tab_motion.running(std::time::Instant::now());
-        let animating = self.prefs_anim.is_some()
-            || self.find_anim.is_some()
-            || self.menu_anim.is_some()
-            || pill_motion;
         Subscription::batch([
-            if animating { iced::window::frames().map(|_| Message::Frame) } else { Subscription::none() },
             lume_ui::theme::subscription().map(Message::Look),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
             event::listen_with(|event, status, _window| subscription_event_message(event, status)),
@@ -2120,6 +2102,15 @@ impl App {
         Task::none()
     }
 
+    /// Whether something in the window moves at `now`: the menu, the find
+    /// bar, the settings sheet or, with one pane, the tab pills.
+    fn animating(&self, now: std::time::Instant) -> bool {
+        let pill_motion = self.lume.chrome_mode == ChromeMode::Tabs
+            && self.pane_model.panes.panes.len() == 1
+            && self.tab_motion.running(now);
+        self.prefs_anim.is_some() || self.find_anim.is_some() || self.menu_anim.is_some() || pill_motion
+    }
+
     /// Tells the tab motion which tab is active now (only animates in Pill Tabs mode).
     fn track_tab(&mut self) {
         if self.lume.chrome_mode != ChromeMode::Tabs || self.pane_model.panes.panes.len() > 1 {
@@ -2159,6 +2150,30 @@ fn hairline_h<'a>(color: Color) -> Element<'a, Message> {
         .into()
 }
 
+fn message_tag(message: &Message) -> &'static str {
+    match message {
+        Message::Frame => "Frame",
+        Message::MenuToggle => "MenuToggle",
+        Message::MenuClose => "MenuClose",
+        _ => "other",
+    }
+}
+
+/// `base` with `top`, when there is one, as a layer above it (the `⋯` menu
+/// over the window, the find bar over a terminal).
+///
+/// Always a [`Stack`](iced::widget::Stack), with a top layer or not: the
+/// widget tree keeps its shape and only gains or loses the last layer.
+/// Swapping `base` for a stack of it would shift everything under it one
+/// level in the tree, so iced would drop and rebuild the state of all of it
+/// (every terminal, label and button) each time the layer comes and goes.
+pub(crate) fn layered<'a>(base: Element<'a, Message>, top: Option<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut layers = Vec::with_capacity(2);
+    layers.push(base);
+    layers.extend(top);
+    iced::widget::Stack::with_children(layers).width(Length::Fill).height(Length::Fill).into()
+}
+
 fn header_icon_btn<'a>(
     handle: widget::icon::Handle,
     active: bool,
@@ -2173,7 +2188,7 @@ fn header_icon_btn<'a>(
         s.border_radius = 7.0.into();
         s
     };
-    widget::button::custom(widget::icon::icon(handle).size(14))
+    let button = widget::button::custom(widget::icon::icon(handle).size(14))
         .width(26.0)
         .height(26.0)
         .padding(6.0)
@@ -2195,8 +2210,20 @@ fn header_icon_btn<'a>(
             }),
             pressed: Box::new(move |_, _| style(Some(chrome.ctl_hover), chrome.fg)),
         })
-        .on_press(on_press)
-        .into()
+        // Enter while focused and accessibility's Click: libcosmic ties both
+        // to on_press, which a pointer only gets on the release.
+        .on_press(on_press.clone());
+    // The pointer's press, as menus open (and as the bar's popovers do): on
+    // the release the menu would wait the whole click, ~0.1 s, to move. A
+    // stack hands each event to its top layer first; this one takes the
+    // press over the button, so the button never sees it and has nothing to
+    // publish on the release. Keys and accessibility actions go on to it.
+    // Without an interaction of its own, hover and cursor stay the button's.
+    iced::widget::Stack::with_children(vec![
+        button.into(),
+        widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).on_press(on_press).into(),
+    ])
+    .into()
 }
 
 fn pane_mini_btn<'a>(
@@ -2344,6 +2371,112 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// The `⋯` button alone, laid out and driven like a window drives it,
+    /// through the software renderer.
+    struct MoreButton {
+        renderer: cosmic::Renderer,
+        cache: cosmic::iced::runtime::user_interface::Cache,
+    }
+
+    impl MoreButton {
+        fn new() -> Self {
+            use cosmic::iced::core::renderer::Headless;
+            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+            let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+            Self { renderer, cache: Default::default() }
+        }
+
+        fn ui(&mut self) -> cosmic::iced::runtime::user_interface::UserInterface<'static, Message, cosmic::Theme, cosmic::Renderer> {
+            let chrome = lume::TermChrome::from_surface(Color::BLACK, Color::WHITE, 1.0, Color::from_rgb(0.0, 0.5, 1.0));
+            let button = header_icon_btn(lume::icons::more(), false, chrome, Message::MenuToggle);
+            cosmic::iced::runtime::user_interface::UserInterface::build(
+                button,
+                cosmic::iced::Size::new(26.0, 26.0),
+                std::mem::take(&mut self.cache),
+                &mut self.renderer,
+            )
+        }
+
+        fn send(&mut self, event: Event, cursor: cosmic::iced::mouse::Cursor) -> Vec<Message> {
+            let mut messages = Vec::new();
+            let mut ui = self.ui();
+            let _ = ui.update(&[event], cursor, &mut self.renderer, &mut cosmic::iced::core::clipboard::Null, &mut messages);
+            self.cache = ui.into_cache();
+            messages
+        }
+
+        fn focus(&mut self) {
+            use cosmic::iced::core::widget::operation::{self, Operation, Outcome};
+            let mut ui = self.ui();
+            let mut op: Box<dyn Operation<()>> = Box::new(operation::focusable::focus_next());
+            loop {
+                ui.operate(&self.renderer, op.as_mut());
+                match op.finish() {
+                    Outcome::Chain(next) => op = next,
+                    Outcome::None | Outcome::Some(()) => break,
+                }
+            }
+            self.cache = ui.into_cache();
+        }
+    }
+
+    fn toggles(messages: &[Message]) -> usize {
+        messages.iter().filter(|m| matches!(m, Message::MenuToggle)).count()
+    }
+
+    #[test]
+    fn more_button_opens_on_the_press_and_not_again_on_the_release() {
+        use cosmic::iced::mouse;
+        let mut b = MoreButton::new();
+        let over = mouse::Cursor::Available(cosmic::iced::Point::new(13.0, 13.0));
+        let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: cosmic::iced::Point::new(13.0, 13.0) }), over);
+        let pressed = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), over);
+        assert_eq!(toggles(&pressed), 1, "the press opens the menu: {pressed:?}");
+        let released = b.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), over);
+        assert_eq!(toggles(&released), 0, "the release of that click must not toggle it back: {released:?}");
+    }
+
+    #[test]
+    fn more_button_opens_on_a_touch() {
+        use cosmic::iced::{mouse, touch};
+        let mut b = MoreButton::new();
+        let at = cosmic::iced::Point::new(13.0, 13.0);
+        let over = mouse::Cursor::Available(at);
+        let id = touch::Finger(1);
+        let down = b.send(Event::Touch(touch::Event::FingerPressed { id, position: at }), over);
+        assert_eq!(toggles(&down), 1, "{down:?}");
+        let up = b.send(Event::Touch(touch::Event::FingerLifted { id, position: at }), over);
+        assert_eq!(toggles(&up), 0, "{up:?}");
+    }
+
+    #[test]
+    fn more_button_opens_on_enter_while_focused() {
+        use cosmic::iced::keyboard;
+        let mut b = MoreButton::new();
+        b.focus();
+        let enter = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(keyboard::key::Named::Enter),
+            modified_key: Key::Named(keyboard::key::Named::Enter),
+            physical_key: Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let messages = b.send(enter, cosmic::iced::mouse::Cursor::Unavailable);
+        assert_eq!(toggles(&messages), 1, "Enter on the focused ⋯ opens the menu: {messages:?}");
+    }
+
+    #[test]
+    fn more_button_press_elsewhere_does_nothing() {
+        use cosmic::iced::mouse;
+        let mut b = MoreButton::new();
+        let off = mouse::Cursor::Available(cosmic::iced::Point::new(40.0, 40.0));
+        let pressed = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), off);
+        let released = b.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), off);
+        assert_eq!(toggles(&pressed) + toggles(&released), 0);
+    }
 
     const OPEN_LINK_HELPER: &str = "LUME_TERM_TEST_OPEN_LINK_HELPER";
     const OPEN_LINK_LOG: &str = "LUME_TERM_TEST_OPEN_LINK_LOG";

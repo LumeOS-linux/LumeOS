@@ -524,3 +524,110 @@ fn icon_zoom() -> icon::Handle {
 fn icon_keyboard() -> icon::Handle {
     sym_svg(br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 9.5h.01M10 9.5h.01M14 9.5h.01M18 9.5h.01M7 14.5h10"/></svg>"##)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layered;
+    use cosmic::iced::advanced::layout::{self, Layout};
+    use cosmic::iced::advanced::renderer;
+    use cosmic::iced::advanced::widget::{Tree, Widget, tree};
+    use cosmic::iced::{Rectangle, Size, mouse};
+
+    /// A widget whose tree state is a number: it survives a diff only if
+    /// the tree keeps the widget's place.
+    struct Stateful;
+    struct Mark(u32);
+
+    impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Stateful {
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<Mark>()
+        }
+        fn state(&self) -> tree::State {
+            tree::State::new(Mark(0))
+        }
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+        fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut cosmic::Renderer,
+            _: &cosmic::Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    /// The window's content as `view` builds it: a container over a column
+    /// whose first child (the header, here) has state of its own.
+    fn content<'a>() -> Element<'a, Message> {
+        widget::container(widget::column::with_children(vec![
+            Element::new(Stateful),
+            widget::Space::new().width(Length::Fill).height(Length::Fill).into(),
+        ]))
+        .into()
+    }
+
+    fn marks(tree: &mut Tree, out: &mut Vec<u32>) {
+        if tree.tag == tree::Tag::of::<Mark>() {
+            out.push(tree.state.downcast_ref::<Mark>().0);
+        }
+        for child in &mut tree.children {
+            marks(child, out);
+        }
+    }
+
+    fn set_marks(tree: &mut Tree, value: u32) {
+        if tree.tag == tree::Tag::of::<Mark>() {
+            tree.state.downcast_mut::<Mark>().0 = value;
+        }
+        for child in &mut tree.children {
+            set_marks(child, value);
+        }
+    }
+
+    fn menu<'a>() -> Element<'a, Message> {
+        widget::container(lume_ui::text::body("Nova aba")).into()
+    }
+
+    #[test]
+    fn opening_and_closing_the_menu_keeps_the_window_state() {
+        let mut closed = layered(content(), None);
+        let mut tree = Tree::new(closed.as_widget());
+        set_marks(&mut tree, 7);
+
+        let mut open = layered(content(), Some(menu()));
+        tree.diff(open.as_widget_mut());
+        let mut seen = Vec::new();
+        marks(&mut tree, &mut seen);
+        assert_eq!(seen, vec![7], "the content's state must survive the menu opening");
+
+        closed = layered(content(), None);
+        tree.diff(closed.as_widget_mut());
+        seen.clear();
+        marks(&mut tree, &mut seen);
+        assert_eq!(seen, vec![7], "and the menu closing");
+    }
+
+    /// The shape `view` had: the content alone when closed, a stack of it and
+    /// the menu when open. Kept to show what the test above guards against.
+    #[test]
+    fn swapping_the_root_for_a_stack_drops_the_window_state() {
+        let closed = content();
+        let mut tree = Tree::new(closed.as_widget());
+        set_marks(&mut tree, 7);
+
+        let mut open: Element<'_, Message> = iced::widget::Stack::with_children(vec![content(), menu()]).into();
+        tree.diff(open.as_widget_mut());
+        let mut seen = Vec::new();
+        marks(&mut tree, &mut seen);
+        assert_eq!(seen, vec![0], "the old shape rebuilds the content's state");
+    }
+}
