@@ -124,6 +124,16 @@ struct ApkLink {
     dragging: bool,
 }
 
+impl ApkLink {
+    /// Nothing more for the app: it closes, and its token is revoked.
+    fn close(self, bridge: Option<&Bridge>) {
+        let _ = self.cmds.send(Cmd::Close);
+        if let Some(b) = bridge {
+            b.revoke(&self.token);
+        }
+    }
+}
+
 struct Dev {
     link: u8,
     serial: String,
@@ -457,11 +467,15 @@ impl Daemon {
                     Ok(true) => info!(%serial, "drag handed to Lume Connect on the device"),
                     Ok(false) => {
                         info!(%serial, "Lume Connect drag support not on the device: the drop goes to Download");
-                        d.apk = None;
+                        if let Some(a) = d.apk.take() {
+                            a.close(self.bridge.as_ref());
+                        }
                     }
                     Err(why) => {
                         warn!(%serial, why, "cannot start the drag on the device: the drop goes to Download");
-                        d.apk = None;
+                        if let Some(a) = d.apk.take() {
+                            a.close(self.bridge.as_ref());
+                        }
                     }
                 }
             }
@@ -530,7 +544,7 @@ impl Daemon {
             d.carry_paths.clear();
             d.carry_files.clear();
             if let Some(a) = d.apk.take() {
-                let _ = a.cmds.send(Cmd::Close);
+                a.close(self.bridge.as_ref());
             }
         }
     }
@@ -827,7 +841,9 @@ impl Daemon {
                                 warn!(serial = %d.serial, "the device did not end its drag in time");
                             }
                         }
-                        d.apk = None;
+                        if let Some(a) = d.apk.take() {
+                            a.close(self.bridge.as_ref());
+                        }
                         d.carry_files.clear();
                     }
                     Out::Drop { on_device } => {
@@ -839,7 +855,7 @@ impl Daemon {
                         }
                         // No app drag: the files go to Download.
                         if let Some(a) = d.apk.take() {
-                            let _ = a.cmds.send(Cmd::Close);
+                            a.close(self.bridge.as_ref());
                         }
                         let serial = d.serial.clone();
                         tokio::spawn(async move {

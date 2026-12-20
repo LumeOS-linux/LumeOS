@@ -16,10 +16,14 @@
 //! The bridge listens on 127.0.0.1 only, and answers only for a token it
 //! handed out to `am start` (which only the shell user can reach: the
 //! activity requires `android.permission.DUMP`). A token reads only its own
-//! files, and nothing else on the computer.
+//! files, and nothing else on the computer. The token never leaves the app
+//! (its drop URIs carry an id of its own), and it lives only as long as the
+//! app's control connection: the drag ending, a cancel, a failure or the app
+//! going away revoke it, and a read in progress stops.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,9 +44,11 @@ pub const APK_ACTIVITIES: [&str; 2] = [
 ];
 /// Where files go when no app takes them.
 pub const DOWNLOADS: &str = "/sdcard/Download";
-/// A token's files stay readable this long after the drag (an app may read a
-/// dropped file late).
-const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+/// A token the app has not claimed (no `hello`) is dropped after this.
+const UNCLAIMED_TTL: Duration = Duration::from_secs(20);
+/// A claimed token lives as long as the app's control connection (the app
+/// closes it once its copies are complete), and never longer than this.
+const SESSION_MAX: Duration = Duration::from_secs(10 * 60);
 /// The first line of a connection must come this soon.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LINE: usize = 4096;
@@ -277,8 +283,25 @@ pub enum ApkEvent {
 struct Session {
     serial: String,
     files: Arc<Vec<FileMeta>>,
+    /// `None` once the app has claimed the token.
     cmds: Option<mpsc::UnboundedReceiver<Cmd>>,
+    /// Opened, then claimed.
     at: Instant,
+    /// Set when the token is revoked: reads in progress stop.
+    gone: Arc<AtomicBool>,
+}
+
+impl Session {
+    fn live(&self, ttl: &Ttl) -> bool {
+        let limit = if self.cmds.is_some() { ttl.unclaimed } else { ttl.max };
+        self.at.elapsed() < limit
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ttl {
+    unclaimed: Duration,
+    max: Duration,
 }
 
 /// The TCP side of the device app's connections (one listener for every
@@ -286,6 +309,7 @@ struct Session {
 #[derive(Clone)]
 pub struct Bridge {
     port: u16,
+    ttl: Ttl,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     /// Device-side port of each serial's `adb reverse`.
     reverse: Arc<Mutex<HashMap<String, u16>>>,
@@ -295,10 +319,25 @@ impl Bridge {
     pub async fn start(
         events: mpsc::Sender<(String, String, ApkEvent)>,
     ) -> std::io::Result<Self> {
+        Self::start_with(
+            events,
+            Ttl {
+                unclaimed: UNCLAIMED_TTL,
+                max: SESSION_MAX,
+            },
+        )
+        .await
+    }
+
+    async fn start_with(
+        events: mpsc::Sender<(String, String, ApkEvent)>,
+        ttl: Ttl,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let bridge = Self {
             port,
+            ttl,
             sessions: Arc::default(),
             reverse: Arc::default(),
         };
@@ -330,7 +369,14 @@ impl Bridge {
         let token = new_token()?;
         let (tx, rx) = mpsc::unbounded_channel();
         let mut s = self.sessions.lock().unwrap();
-        s.retain(|_, v| v.at.elapsed() < SESSION_TTL);
+        let ttl = self.ttl;
+        s.retain(|_, v| {
+            let live = v.live(&ttl);
+            if !live {
+                v.gone.store(true, Ordering::Relaxed);
+            }
+            live
+        });
         s.insert(
             token.clone(),
             Session {
@@ -338,16 +384,27 @@ impl Bridge {
                 files: Arc::new(files),
                 cmds: Some(rx),
                 at: Instant::now(),
+                gone: Arc::default(),
             },
         );
         Ok((token, tx))
     }
 
+    /// Ends `token` now: no new read, and reads in progress stop.
+    pub fn revoke(&self, token: &str) {
+        if let Some(sess) = self.sessions.lock().unwrap().remove(token) {
+            sess.gone.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub fn forget_device(&self, serial: &str) {
-        self.sessions
-            .lock()
-            .unwrap()
-            .retain(|_, v| v.serial != serial);
+        self.sessions.lock().unwrap().retain(|_, v| {
+            let keep = v.serial != serial;
+            if !keep {
+                v.gone.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
         if let Some(port) = self.reverse.lock().unwrap().remove(serial) {
             let serial = serial.to_string();
             tokio::spawn(async move {
@@ -424,26 +481,41 @@ impl Bridge {
         let msg: FromApk = serde_json::from_str(&first).map_err(|e| e.to_string())?;
         match msg {
             FromApk::Get { token, index } => {
-                let file = {
+                let (file, gone) = {
                     let s = self.sessions.lock().unwrap();
-                    let sess = s.get(&token).ok_or("unknown token")?;
-                    sess.files.get(index).filter(|f| !f.dir).cloned()
-                }
-                .ok_or("no such file")?;
+                    let sess = s
+                        .get(&token)
+                        .filter(|v| v.live(&self.ttl))
+                        .ok_or("unknown token")?;
+                    let file = sess.files.get(index).filter(|f| !f.dir).cloned();
+                    (file.ok_or("no such file")?, sess.gone.clone())
+                };
                 let mut src = tokio::fs::File::open(&file.path)
                     .await
                     .map_err(|e| e.to_string())?;
-                tokio::io::copy(&mut src, &mut w)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    if gone.load(Ordering::Relaxed) {
+                        return Err("token revoked".into());
+                    }
+                    let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    w.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+                }
                 w.shutdown().await.map_err(|e| e.to_string())?;
                 Ok(())
             }
             FromApk::Hello { token } => {
                 let (serial, files, mut cmds) = {
                     let mut s = self.sessions.lock().unwrap();
-                    let sess = s.get_mut(&token).ok_or("unknown token")?;
+                    let sess = s
+                        .get_mut(&token)
+                        .filter(|v| v.live(&self.ttl))
+                        .ok_or("unknown token")?;
                     let cmds = sess.cmds.take().ok_or("token already used")?;
+                    sess.at = Instant::now();
                     (sess.serial.clone(), sess.files.clone(), cmds)
                 };
                 let list = serde_json::json!({ "t": "files", "files": &*files });
@@ -493,6 +565,8 @@ impl Bridge {
                         }
                     }
                 }
+                // The control connection is the token's life.
+                self.revoke(&token);
                 let _ = events.send(ev(ApkEvent::Gone)).await;
                 Ok(())
             }
@@ -636,6 +710,65 @@ mod tests {
         let (r2, mut w2) = s2.into_split();
         w2.write_all(format!("{{\"t\":\"hello\",\"token\":\"{token}\"}}\n").as_bytes()).await.unwrap();
         assert!(read_line(&mut BufReader::new(r2)).await.is_err());
+
+        // The control connection closing ends the token: its files are gone.
+        drop((r, w));
+        let (_, tok, e) = tokio::time::timeout(Duration::from_secs(2), erx.recv()).await.unwrap().unwrap();
+        assert!(tok == token && matches!(e, ApkEvent::Gone));
+        assert!(get(format!("{{\"t\":\"get\",\"token\":\"{token}\",\"index\":0}}\n")).await.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A token nobody claims expires; a claimed one lives until its maximum.
+    #[tokio::test]
+    async fn tokens_do_not_outlive_their_drag() {
+        let (etx, _erx) = mpsc::channel(8);
+        let ttl = Ttl {
+            unclaimed: Duration::from_millis(200),
+            max: Duration::from_millis(600),
+        };
+        let b = Bridge::start_with(etx, ttl).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("lume-ttl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let files = describe(&[dir.join("a.txt").display().to_string()]);
+        let port = b.port;
+        let get = |token: String| async move {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(format!("{{\"t\":\"get\",\"token\":\"{token}\",\"index\":0}}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out).await;
+            out
+        };
+        let (unclaimed, _c1) = b.open("SER", files.clone()).unwrap();
+        assert_eq!(get(unclaimed.clone()).await, b"x");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(get(unclaimed).await.is_empty(), "an unclaimed token expired");
+
+        let (claimed, _c2) = b.open("SER", files.clone()).unwrap();
+        let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (r, mut w) = s.into_split();
+        w.write_all(format!("{{\"t\":\"hello\",\"token\":\"{claimed}\"}}\n").as_bytes()).await.unwrap();
+        read_line(&mut BufReader::new(r)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(get(claimed.clone()).await, b"x", "claimed: still readable");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(get(claimed.clone()).await.is_empty(), "past the maximum");
+
+        // Revoking stops a read in progress.
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![7u8; 32 << 20]).unwrap();
+        let (tok, _c3) = b.open("SER", describe(&[big.display().to_string()])).unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(format!("{{\"t\":\"get\",\"token\":\"{tok}\",\"index\":0}}\n").as_bytes()).await.unwrap();
+        let mut first = vec![0u8; 4096];
+        s.read_exact(&mut first).await.unwrap();
+        b.revoke(&tok);
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut rest)).await.unwrap();
+        assert!(rest.len() + first.len() < 32 << 20, "the read stopped at {}", rest.len());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -152,8 +152,14 @@ follow the pointer past the edge, as on macOS:
    activity, which starts a global Android drag of `content://` URIs of its
    own provider. Its window then stops taking input, so the drag moves over
    the app below, and the release drops the files on whatever app takes
-   them. The provider serves a copy fetched in the background (seekable), or
-   streams from the computer until the copy is complete.
+   them. The provider serves the copies the app fetches in the background
+   (seekable; a read of one still coming waits for it). The drop URIs name
+   the drag by an id of the app's own, never by the bridge token.
+   The token lives as long as the app's control connection, which the app
+   closes once the copies are complete (or on a cancel, a failure, its 8 s
+   deadline); the daemon revokes it too when the drag is reset, cancelled or
+   saved in Download. An unclaimed token expires in 20 s, any token in 10 min,
+   and a revoked one stops the reads in progress.
 3. **No app took them**, or Lume Connect is not there, or the drag has a
    folder, or the button came up before the app was ready: they are saved in
    Download (the app through MediaStore; the daemon with `adb push`, never

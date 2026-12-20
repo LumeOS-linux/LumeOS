@@ -11,9 +11,10 @@ import android.util.Log
 import java.io.FileNotFoundException
 
 /**
- * The carried files, as `content://<app>.universal.files/<token>/<index>/<name>`.
- * Not exported: an app reads them only with the grant of the drop. A complete copy is
- * served as a file (seekable); one still coming is streamed from the computer.
+ * The carried files, as `content://<app>.universal.files/<id>/<index>/<name>` (`id` is the
+ * drag's own random id, never the bridge token). Not exported: an app reads them only with
+ * the grant of the drop. A complete copy is served as a file (seekable); one still coming
+ * is piped once it is complete.
  */
 class DropProvider : ContentProvider() {
     override fun onCreate() = true
@@ -58,7 +59,8 @@ class DropProvider : ContentProvider() {
         val (read, write) = ParcelFileDescriptor.createReliablePipe()
         Thread({
             runCatching {
-                carried.stream(f.index).use { input ->
+                val file = carried.await(f.index, FETCH_WAIT_S) ?: throw FileNotFoundException("copy failed")
+                file.inputStream().use { input ->
                     ParcelFileDescriptor.AutoCloseOutputStream(write).use { input.copyTo(it, 64 * 1024) }
                 }
             }.onFailure {

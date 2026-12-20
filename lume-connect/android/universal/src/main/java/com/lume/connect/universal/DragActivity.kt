@@ -74,6 +74,7 @@ class DragActivity : Activity() {
         if (dragging) root.cancelDragAndDrop()
         link?.close()
         dragging = false
+        ended = false
         ready = false
         focused = false
         waiting = false
@@ -133,8 +134,11 @@ class DragActivity : Activity() {
         main.postDelayed(giveUp, GIVE_UP_MS)
     }
 
+    /** The Android drag is over; the window stays only until the copies are done. */
+    private var ended = false
+
     private val giveUp = Runnable {
-        if (dragging || isFinishing) return@Runnable
+        if (dragging || ended || isFinishing) return@Runnable
         Log.w(TAG, "no drag after ${GIVE_UP_MS} ms: closing")
         link?.send(JSONObject().put("t", "failed").put("why", "timed out"))
         link?.close()
@@ -147,7 +151,7 @@ class DragActivity : Activity() {
         val auth = "$packageName.universal.files"
         val uris = c.files.map {
             Uri.Builder().scheme("content").authority(auth)
-                .appendPath(c.token).appendPath(it.index.toString()).appendPath(it.name).build()
+                .appendPath(c.id).appendPath(it.index.toString()).appendPath(it.name).build()
         }
         val mimes = c.files.map { it.mime }.distinct().toTypedArray()
         val clip = ClipData(ClipDescription(getString(R.string.universal_drag_label), mimes), ClipData.Item(uris[0]))
@@ -178,15 +182,23 @@ class DragActivity : Activity() {
             DragEvent.ACTION_DRAG_ENDED -> {
                 if (!dragging) return true
                 dragging = false
+                ended = true
                 val accepted = e.result
                 link?.send(JSONObject().put("t", "ended").put("accepted", accepted))
                 val c = carried
-                if (!accepted && c != null && !cancelling) {
-                    saveToDownloads(this, c) { names ->
+                when {
+                    // Its bridge token lives as long as this window (the link): it goes
+                    // once the copies are complete, not before.
+                    accepted && c != null -> Thread({
+                        c.awaitAll(FETCH_WAIT_S)
+                        main.post { finish() }
+                    }, "lume-universal-delivered").start()
+                    !accepted && c != null && !cancelling -> saveToDownloads(this, c) { names ->
                         link?.send(JSONObject().put("t", "saved").put("names", org.json.JSONArray(names)))
+                        main.post { finish() }
                     }
+                    else -> finish()
                 }
-                finish()
                 return true
             }
         }

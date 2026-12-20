@@ -19,16 +19,20 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 internal const val TAG = "LumeUniversal"
+/** How long a drop waits for the copies (the bridge closes once they are complete). */
+internal const val FETCH_WAIT_S = 600L
 
 /** One file of a carried drag, as lume-universal describes it (never its desktop path). */
 internal data class CarriedFile(val index: Int, val name: String, val size: Long, val mime: String)
 
 /**
  * The files of one drag: where to fetch them (the `adb reverse` port, the token) and
- * their copies in the cache, fetched as soon as the list arrives.
+ * their copies in the cache, fetched as soon as the list arrives. Its drop URIs name it
+ * by [id], a random id of this process: the token never leaves it.
  */
 internal class Carried(
-    val token: String,
+    val id: String,
+    private val token: String,
     val port: Int,
     val files: List<CarriedFile>,
     private val dir: File,
@@ -45,6 +49,12 @@ internal class Carried(
     fun await(index: Int, timeoutS: Long): File? {
         done[index]?.await(timeoutS, TimeUnit.SECONDS)
         return complete(index)
+    }
+
+    /** Waits for every copy (or its failure); false if [timeoutS] ran out first. */
+    fun awaitAll(timeoutS: Long): Boolean {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutS)
+        return done.values.all { it.await(maxOf(0, end - System.nanoTime()), TimeUnit.NANOSECONDS) }
     }
 
     /** Opens the bytes of `index` straight from the computer. */
@@ -77,15 +87,17 @@ internal class Carried(
     }
 
     companion object {
-        /** Drags of this process by token (the provider looks them up). */
+        /** Drags of this process by id (the provider looks them up). */
         val all = ConcurrentHashMap<String, Carried>()
+        private val random = java.security.SecureRandom()
 
         fun create(context: Context, token: String, port: Int, files: List<CarriedFile>): Carried {
             val root = File(context.cacheDir, "universal")
             // Older drags' copies go; their tokens are gone with the process anyway.
             root.listFiles()?.filter { it.name !in all.keys }?.forEach { it.deleteRecursively() }
-            val c = Carried(token, port, files, File(root, token))
-            all[token] = c
+            val id = ByteArray(16).also { random.nextBytes(it) }.joinToString("") { "%02x".format(it) }
+            val c = Carried(id, token, port, files, File(root, id))
+            all[id] = c
             return c
         }
 
@@ -114,8 +126,8 @@ internal fun saveToDownloads(context: Context, carried: Carried, done: (List<Str
                 val uri: Uri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: error("insert refused")
                 app.contentResolver.openOutputStream(uri)!!.use { out: OutputStream ->
-                    val file = carried.await(f.index, 600)
-                    (file?.inputStream() ?: carried.stream(f.index)).use { it.copyTo(out, 64 * 1024) }
+                    val file = carried.await(f.index, FETCH_WAIT_S) ?: error("copy of ${f.index} not there")
+                    file.inputStream().use { it.copyTo(out, 64 * 1024) }
                 }
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
