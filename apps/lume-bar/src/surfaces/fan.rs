@@ -129,6 +129,9 @@ impl Surface for Fan {
                         // Optimistic: keep the chosen row lit until the confirmation read lands.
                         self.fan.level = level.into();
                         self.fan_error.clear();
+                        // Wake the bar's system sampler immediately so the topbar
+                        // fan pill updates without waiting for the 10 s quiet tick.
+                        lume_shell_core::system::refresh();
                     }
                     Err(e) => self.fan_error = e,
                 }

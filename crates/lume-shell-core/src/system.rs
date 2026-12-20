@@ -17,7 +17,7 @@ use tokio::sync::{Notify, watch};
 use crate::hypr::publish;
 
 const DETAILED_INTERVAL: Duration = Duration::from_secs(2);
-const QUIET_INTERVAL: Duration = Duration::from_secs(30);
+const QUIET_INTERVAL: Duration = Duration::from_secs(10);
 
 const RUNTIME_FILES: [&[u8]; 3] = [
     b"clipsync-hub.json",
@@ -63,7 +63,9 @@ async fn wait_runtime_marker(fd: &AsyncFd<rustix::fd::OwnedFd>) -> bool {
         loop {
             match reader.next() {
                 Ok(event) => {
-                    if event.file_name().is_some_and(|n| is_runtime_marker(n.to_bytes())) {
+                    if event.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW)
+                        || event.file_name().is_some_and(|n| is_runtime_marker(n.to_bytes()))
+                    {
                         hit = true;
                     }
                 }
@@ -96,6 +98,13 @@ pub fn set_detailed_load(enabled: bool) {
     if enabled && !prev {
         wake().notify_one();
     }
+}
+
+/// Immediately wakes the system sampler so a user-initiated change (such as
+/// picking a new ThinkPad fan level) refreshes the bar pill without waiting
+/// for the next quiet-mode interval.
+pub fn refresh() {
+    wake().notify_one();
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -222,7 +231,7 @@ fn clipsync(rt: &str) -> bool {
 }
 
 /// Samples every 2 s when live CPU/GPU metrics (or screenrec/voice) are active,
-/// and every 30 s in quiet idle for RAM + fan while watching `$XDG_RUNTIME_DIR`
+/// and every 10 s in quiet idle for RAM + fan while watching `$XDG_RUNTIME_DIR`
 /// marker files (`clipsync-hub.json`, `screenrecord-toggle.pid`, `lume-voice.wav`)
 /// via `inotify` for zero-polling instant updates.
 pub fn spawn() -> watch::Receiver<State> {
@@ -298,9 +307,18 @@ mod tests {
 
     #[test]
     fn quiet_interval_stays_within_idle_budget_and_wakes_fast_when_detailed() {
-        assert_eq!(sample_interval(false, false), Duration::from_secs(30));
+        assert_eq!(sample_interval(false, false), Duration::from_secs(10));
         assert_eq!(sample_interval(true, false), Duration::from_secs(2));
         assert_eq!(sample_interval(false, true), Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn refresh_wakes_sampler_immediately() {
+        let notified = wake().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        refresh();
+        assert!(tokio::time::timeout(Duration::from_millis(100), notified).await.is_ok());
     }
 
     #[test]
