@@ -126,20 +126,30 @@ pub fn roomy() -> bool {
     *ROOMY
 }
 
-/// Starts the Launchpad hidden, detached. Nothing happens if it already runs.
-pub fn prewarm_launchpad() {
-    let installed = PathBuf::from(format!("{}/.local/bin/lume-launchpad", home()));
-    let bin = if installed.exists() { installed } else { PathBuf::from("lume-launchpad") };
-    crate::detached::launch(&bin.to_string_lossy(), [] as [&str; 0]);
+fn local_bin(name: &str) -> String {
+    let p = PathBuf::from(format!("{}/.local/bin/{name}", home()));
+    if p.exists() { p.to_string_lossy().into_owned() } else { name.to_string() }
 }
 
-/// The Settings app at `section` (lume-settings [SECTION]: opens it, or
-/// raises the running one there), detached. By its full path: the graphical
-/// session's PATH has no ~/.local/bin.
+fn toggle_ui(sock: &str, bin: &str) {
+    use std::io::Write;
+    let path = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join(sock);
+    if std::os::unix::net::UnixStream::connect(&path).and_then(|mut s| s.write_all(b"toggle\n")).is_err() {
+        crate::detached::launch_in_slice(crate::detached::UI_SLICE, &local_bin(bin), ["--open"]);
+    }
+}
+
+/// Starts the Launchpad hidden inside `lume-ui.slice`. Nothing happens if it already runs.
+pub fn prewarm_launchpad() {
+    crate::detached::launch_in_slice(crate::detached::UI_SLICE, &local_bin("lume-launchpad"), [] as [&str; 0]);
+}
+
+pub fn toggle_launchpad() { toggle_ui("lume-launchpad.sock", "lume-launchpad"); }
+pub fn toggle_launcher() { toggle_ui("lume-launcher-ui.sock", "lume-launcher-ui"); }
+
+/// The Settings app at `section` (`lume-settings [SECTION]`), detached in `lume-ui.slice`.
 pub fn open_settings(section: &str) {
-    let installed = PathBuf::from(format!("{}/.local/bin/lume-settings", home()));
-    let bin = if installed.exists() { installed } else { PathBuf::from("lume-settings") };
-    crate::detached::launch(&bin.to_string_lossy(), [section]);
+    crate::detached::launch_in_slice(crate::detached::UI_SLICE, &local_bin("lume-settings"), [section]);
 }
 
 /// `qs ipc call <target> <function> [args]` on the QML shell, detached.

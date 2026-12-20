@@ -1170,13 +1170,7 @@ impl Application for Bar {
                     return Task::batch([
                         boot,
                         run(async {
-                            let home = std::env::var("HOME").unwrap_or_default();
-                            let _ = tokio::process::Command::new(format!("{home}/.local/bin/lume-launcher-ui"))
-                                .arg("toggle")
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .spawn();
+                            lume_shell_core::shell::toggle_launcher();
                         }),
                     ]);
                 }
@@ -1210,22 +1204,7 @@ impl Application for Bar {
                 }
                 "pinch_4_in" | "pinch_4_out" => {
                     return run(async {
-                        let home = std::env::var("HOME").unwrap_or_default();
-                        let local = format!("{home}/.local/bin/lume-launchpad");
-                        let spawned = tokio::process::Command::new(&local)
-                            .arg("toggle")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn();
-                        if spawned.is_err() {
-                            let _ = tokio::process::Command::new("lume-launchpad")
-                                .arg("toggle")
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .spawn();
-                        }
+                        lume_shell_core::shell::toggle_launchpad();
                     });
                 }
                 _ => {}
@@ -1710,7 +1689,13 @@ fn launcher_socket_path() -> std::path::PathBuf {
 
 async fn notify_launcher_warm_at(path: &std::path::Path) {
     use tokio::io::AsyncWriteExt;
-    if let Ok(mut stream) = tokio::net::UnixStream::connect(path).await {
-        let _ = stream.write_all(b"warm\n").await;
+    for attempt in 0..6 {
+        if let Ok(mut stream) = tokio::net::UnixStream::connect(path).await {
+            let _ = stream.write_all(b"warm\n").await;
+            return;
+        }
+        if attempt < 5 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }

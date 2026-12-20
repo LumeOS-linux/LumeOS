@@ -50,9 +50,26 @@ fn read_back(mut file: File) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Default slice for user apps and tools: swap remains enabled under pressure.
+pub const APP_SLICE: &str = "app.slice";
+/// Slice for LumeOS shell UI daemons (`MemorySwapMax=0`).
+pub const UI_SLICE: &str = "lume-ui.slice";
+
 /// Whether the user's systemd is there to own a scope.
-fn has_user_manager() -> bool {
+pub fn has_user_manager() -> bool {
     runtime_dir().join("systemd/private").exists()
+}
+
+pub(crate) fn program_basename(program: &str) -> &str {
+    std::path::Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lume-app")
+}
+
+pub(crate) fn unit_description_arg(program: &str) -> String {
+    format!("--description={}", program_basename(program))
 }
 
 /// systemd-run gave up before running the command.
@@ -63,18 +80,25 @@ fn scope_failed(done: &io::Result<Finished>) -> bool {
     }
 }
 
-/// Runs `program` in its own transient scope, `input` on its stdin, and returns
-/// when IT ends, whatever it leaves running. Without a user systemd (or if the
-/// scope is refused) it runs as a plain child: the capture still works.
+/// Runs `program` in `app.slice`, `input` on its stdin, and returns when IT
+/// ends, whatever it leaves running. Without a user systemd (or if the scope
+/// is refused) it runs as a plain child: the capture still works.
 pub async fn run(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
+    run_in_slice(APP_SLICE, program, args, input).await
+}
+
+/// Runs `program` in `slice` (`APP_SLICE` or `UI_SLICE`) with `input` on stdin.
+pub async fn run_in_slice(slice: &str, program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
     if has_user_manager() {
-        let mut all = vec!["--user", "--scope", "--collect", "--quiet", "--", program];
+        let slice_arg = format!("--slice={slice}");
+        let desc_arg = unit_description_arg(program);
+        let mut all = vec!["--user", "--scope", &slice_arg, "--collect", "--quiet", &desc_arg, "--", program];
         all.extend_from_slice(args);
         let done = spawn("systemd-run", &all, input).await;
         if !scope_failed(&done) {
             return done;
         }
-        eprintln!("detached: no scope for {program}, running it inside the bar's: {done:?}");
+        eprintln!("detached: no scope for {}, running inline", program_basename(program));
     }
     spawn(program, args, input).await
 }
@@ -84,36 +108,68 @@ pub async fn run(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finis
 /// failed (a missing program): the child then aborts instead of an Err.
 const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 
-/// Only stdin, stdout and stderr cross the exec.
-fn only_stdio(cmd: &mut tokio::process::Command) {
-    // SAFETY: close_range(2) is async-signal-safe and allocates nothing; an
-    // old kernel without it leaves the CLOEXEC ones to the exec.
+/// Only stdin, stdout and stderr cross the exec, and the child gets its own
+/// session without a controlling terminal.
+fn detach_std(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.env_remove("TOKIO_WORKER_THREADS");
+    // SAFETY: close_range(2) and setsid(2) are async-signal-safe and allocate nothing.
     unsafe {
         cmd.pre_exec(|| {
             libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
+            let _ = libc::setsid();
             Ok(())
         });
     }
 }
 
-/// Starts `program` in its own scope and returns at once: for what the bar
-/// launches and forgets (an app, `xdg-open`, a `wl-copy` that serves the
-/// clipboard). A thread waits for it; a failure goes to stderr (the journal).
+/// Only stdin, stdout and stderr cross the exec, and the child gets its own
+/// session without a controlling terminal.
+fn only_stdio(cmd: &mut tokio::process::Command) {
+    cmd.env_remove("TOKIO_WORKER_THREADS");
+    // SAFETY: close_range(2) and setsid(2) are async-signal-safe and allocate nothing.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+/// Starts `program` detached in `app.slice` and returns at once.
 pub fn launch<I, S>(program: &str, args: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
+    launch_in_slice(APP_SLICE, program, args);
+}
+
+/// Starts `program` in its own transient scope under `slice` (`APP_SLICE` or
+/// `UI_SLICE`) and returns at once. A thread waits for it; failures log only
+/// the executable basename (never arguments).
+pub fn launch_in_slice<I, S>(slice: &str, program: &str, args: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let slice = slice.to_string();
     let program = program.to_string();
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
     let spawned = std::thread::Builder::new().name("lume-launch".into()).spawn(move || {
         let done = if has_user_manager() {
+            let slice_arg = format!("--slice={slice}");
+            let desc_arg = unit_description_arg(&program);
             let mut all: Vec<std::ffi::OsString> =
-                ["--user", "--scope", "--collect", "--quiet", "--", &program].iter().map(Into::into).collect();
+                ["--user", "--scope", &slice_arg, "--collect", "--quiet", &desc_arg, "--", &program]
+                    .iter()
+                    .map(Into::into)
+                    .collect();
             all.extend(args.iter().cloned());
             let done = launch_blocking("systemd-run".as_ref(), &all);
             if scope_failed(&done) {
-                eprintln!("detached: no scope for {program}, launching it inside the bar's: {done:?}");
+                eprintln!("detached: no scope for {}, launching inline", program_basename(&program));
                 launch_blocking(program.as_ref(), &args)
             } else {
                 done
@@ -123,7 +179,8 @@ where
         };
         match done {
             Ok(f) if f.status.success() => {}
-            other => eprintln!("detached: {program} {args:?}: {other:?}"),
+            Ok(f) => eprintln!("detached: {} exited with {}", program_basename(&program), f.status),
+            Err(err) => eprintln!("detached: {}: {err}", program_basename(&program)),
         }
     });
     if let Err(err) = spawned {
@@ -132,22 +189,14 @@ where
 }
 
 fn launch_blocking(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<Finished> {
-    use std::os::unix::process::CommandExt;
     let err = anonymous()?;
     let mut cmd = std::process::Command::new(program);
-    // SAFETY: as in `only_stdio`.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
-            Ok(())
-        });
-    }
+    detach_std(&mut cmd);
     let status = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(err.try_clone()?)
-        .process_group(0)
         .status()?;
     Ok(Finished { status, stdout: String::new(), stderr: read_back(err) })
 }
@@ -169,7 +218,7 @@ async fn spawn(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finishe
         .stdin(stdin)
         .stdout(out.try_clone()?)
         .stderr(err.try_clone()?)
-        .process_group(0)
+        .kill_on_drop(true)
         .status()
         .await?;
     Ok(Finished { status, stdout: read_back(out), stderr: read_back(err) })

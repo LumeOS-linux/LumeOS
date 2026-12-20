@@ -705,13 +705,7 @@ pub fn launchpad_app() -> App {
 /// Hyprland: a child of the bar's would end with the bar's service.
 pub async fn launch(app: &App) {
     if app.key == LAUNCHPAD_KEY {
-        let bin = std::env::var("HOME")
-            .ok()
-            .map(|h| std::path::PathBuf::from(h).join(".local/bin/lume-launchpad"))
-            .filter(|p| p.is_file())
-            .map(|p| format!("{} toggle", p.display()))
-            .unwrap_or_else(|| "lume-launchpad toggle".to_string());
-        hypr::dispatch(&format!("hl.dsp.exec_cmd({})", lua_str(&bin))).await;
+        crate::shell::toggle_launchpad();
         return;
     }
     let command = match &app.entry {

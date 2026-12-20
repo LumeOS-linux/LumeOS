@@ -1,0 +1,9 @@
+[Unit]
+Description=LumeOS Desktop Shell UI Slice
+Documentation=man:systemd.slice(5)
+
+[Slice]
+# Keep the desktop shell UI (bar, launcher, launcherd, launchpad, settings,
+# monitor) out of swap without root privileges. No MemoryMax cap: under memory
+# pressure, user apps in app.slice still swap normally.
+MemorySwapMax=0

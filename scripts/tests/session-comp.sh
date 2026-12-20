@@ -247,9 +247,9 @@ try:
             "polkit.log",
             "wallpaper.log",
             "idle.log",
+            "bar.log",
             "launcherd.log",
             "launcher-ui.log",
-            "bar.log",
             "cliphist-text.log",
             "cliphist-image.log",
         )
@@ -930,6 +930,76 @@ exit 0
     assert f"{gs_home}/dark.jpg" in swaybg_out, swaybg_out
     assert "BOOT_SCHEME=\n" in swaybg_out, f"internal _LUME_BOOT_COLOR_SCHEME leaked: {swaybg_out}"
     print("[OK] single batched gsettings call (spaces preserved, dark wallpaper selected, no env leak)")
+
+    # 9. lume-ui.slice scoping (stubbed systemd-run only — never touches host systemd):
+    #    9a) bar first, 3 UI daemons scoped, no SYSTEMD_BUS_TIMEOUT, portals wait for UI slice;
+    #    9b) early crash printing "Failed to ..." is NOT relaunched (marker-based);
+    #    9c) hung bar (50 ms cap) + failed launcherd fall back with PPid==inner.
+    ui_socks = []
+    ppid_of = lambda p: int(next(l.split()[1] for l in Path(f"/proc/{p}/status").read_text().splitlines() if l.startswith("PPid:")))
+
+    def setup_ui_slice(name: str, srun_body: str):
+        inner, env, rec, run = make_env(name, mode="stay")
+        fbin = work / name / "bin"
+        (run / "systemd").mkdir(parents=True, exist_ok=True)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(str(run / "systemd" / "private")); sock.listen(4); ui_socks.append(sock)
+        for tool_name, tag in (("dbus-update-activation-environment", "portal_dbus"), ("systemctl", "portal_sc")):
+            p = fbin / tool_name
+            p.write_text(f'#!/usr/bin/env bash\nprintf "%s %s\\n" "{tag}" "$*" >> "{rec}/events.log"\n')
+            p.chmod(0o755)
+        srun = fbin / "systemd-run"
+        srun.write_text(srun_body.replace("{rec}", str(rec))); srun.chmod(0o755)
+        return inner, env, rec, fbin
+
+    def wait_portal_reload(rec: Path):
+        dl = time.monotonic() + 3.0
+        while time.monotonic() < dl:
+            if (rec / "events.log").exists() and "portal_sc --user daemon-reload" in (rec / "events.log").read_text():
+                return
+            time.sleep(0.01)
+        raise AssertionError("portal daemon-reload never ran")
+
+    srun_ok = '#!/usr/bin/env bash\nopts=(); desc=""\nwhile (( $# > 0 )); do case "$1" in --description=*) desc="${1#--description=}"; opts+=("$1"); shift;; --) shift; break;; *) opts+=("$1"); shift;; esac; done\nprintf "timeout=%s opts=%s\\n" "${SYSTEMD_BUS_TIMEOUT:-}" "${opts[*]}" >> "{rec}/srun.log"\nprintf "ui_enter %s\\n" "$desc" >> "{rec}/events.log"\nexec "$@"\n'
+    inner, env, rec, fbin = setup_ui_slice("uislice_ok", srun_ok)
+    bar_p = fbin / "lume-bar"
+    bar_p.write_text(bar_p.read_text().replace("exec sleep 60", f'printf "sbt=%s\\n" "${{SYSTEMD_BUS_TIMEOUT:-}}" > "{rec}/bar.env"\nexec sleep 60'))
+    proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+    pids = wait_for_pids(rec / "pids.log", 8)
+    wait_portal_reload(rec)
+    srun_lines = (rec / "srun.log").read_text().splitlines()
+    assert len(srun_lines) == 3 and all("timeout= " in l and "--slice=lume-ui.slice" in l for l in srun_lines), srun_lines
+    assert srun_lines[0].endswith("--description=lume-bar"), srun_lines
+    assert (rec / "bar.env").read_text().strip() == "sbt=", "SYSTEMD_BUS_TIMEOUT leaked"
+    events = (rec / "events.log").read_text().splitlines()
+    ui_idx = [i for i, l in enumerate(events) if l.startswith("ui_enter ")]
+    portal_idx = [i for i, l in enumerate(events) if l.startswith("portal_")]
+    assert len(ui_idx) == 3 and portal_idx and max(ui_idx) < min(portal_idx), events
+    assert all(ppid_of(p) == proc.pid for p, _ in pids)
+    proc.send_signal(signal.SIGKILL); proc.wait(timeout=5); assert_all_dead(pids, "uislice_ok")
+
+    inner, env, rec, fbin = setup_ui_slice("uislice_crash", srun_ok)
+    (fbin / "lume-bar").write_text(f'#!/usr/bin/env bash\nprintf "bar\\n" >> "{rec}/bar_runs.log"\necho "Failed to connect" >&2\nexit 1\n')
+    (fbin / "lume-bar").chmod(0o755)
+    proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+    pids = wait_for_pids(rec / "pids.log", 7); wait_portal_reload(rec)
+    assert (rec / "bar_runs.log").read_text().splitlines() == ["bar"], "crashed bar relaunched"
+    proc.send_signal(signal.SIGTERM); _, err = proc.communicate(timeout=5); assert err == ""; assert_all_dead(pids, "uislice_crash")
+
+    srun_fb = '#!/usr/bin/env bash\ndesc=""\nwhile (( $# > 0 )); do case "$1" in --description=*) desc="${1#--description=}"; shift;; --) shift; break;; *) shift;; esac; done\ncase "$desc" in lume-bar) exec sleep 60;; lume-launcherd) exit 1;; *) exec "$@";; esac\n'
+    inner, env, rec, _ = setup_ui_slice("uislice_fb", srun_fb)
+    env["LUME_UI_SLICE_TICKS"] = "35"
+    t0 = time.monotonic()
+    proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+    dl = time.monotonic() + 3.0
+    while time.monotonic() < dl and not ((rec / "pids.log").exists() and " lume-launcherd " in (rec / "pids.log").read_text() and " lume-launcher-ui " in (rec / "pids.log").read_text()):
+        time.sleep(0.01)
+    assert time.monotonic() - t0 < 0.25, "hung bar held back others"
+    pids = wait_for_pids(rec / "pids.log", 8, timeout=4.0)
+    assert all(ppid_of(p) == proc.pid for p, _ in pids)
+    proc.send_signal(signal.SIGTERM); _, err = proc.communicate(timeout=5); assert err == ""; assert_all_dead(pids, "uislice_fb")
+    for s in ui_socks: s.close()
+    print("[OK] lume-ui.slice: scoped order, no timeout leak, portals after UI, crash no-relaunch, hang/fail fallback")
 
     print("ALL SESSION TESTS PASSED")
 finally:
