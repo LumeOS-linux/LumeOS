@@ -68,6 +68,9 @@ const MENU_W: f32 = 230.0;
 const GALLERY: Size = Size::new(440.0, 236.0);
 const NOTICE: Size = Size::new(440.0, 64.0);
 const NOTICE_FOR: Duration = Duration::from_secs(5);
+/// How long after the last screen came or went the screens are taken as
+/// they are.
+const OUTPUTS_SETTLE: Duration = Duration::from_millis(400);
 /// Under the icons' names, so that they read on any wallpaper.
 const LABEL_SHADOW: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.6);
 
@@ -86,6 +89,11 @@ fn tr(pt: &'static str, en: &'static str) -> &'static str {
 /// move is a message only while a button is held.
 static CURSOR: Mutex<Option<(window::Id, Point)>> = Mutex::new(None);
 static TRACKING: AtomicBool = AtomicBool::new(false);
+static MODIFIERS: Mutex<keyboard::Modifiers> = Mutex::new(keyboard::Modifiers::empty());
+
+fn modifiers() -> keyboard::Modifiers {
+    *MODIFIERS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn cursor_on(id: window::Id) -> Option<Point> {
     CURSOR.lock().unwrap_or_else(|e| e.into_inner()).filter(|(on, _)| *on == id).map(|(_, p)| p)
@@ -136,18 +144,18 @@ enum Message {
     Resized(window::Id, Size),
     Mouse(window::Id, mouse::Event, event::Status),
     Key(window::Id, keyboard::Key, keyboard::Modifiers, event::Status),
-    Modifiers(keyboard::Modifiers),
     FolderChanged,
     Scanned(Option<files::Listing>),
     Thumb(PathBuf, Option<SystemTime>, Option<Thumb>),
     Minute,
-    System(system::State),
+    System(widgets::Load),
     SettingsChanged,
     Palette(Palette),
     Menu(MenuAction),
     Add(Kind, Span),
     CloseGallery,
     NoticeOver(u64),
+    OutputsSettled(u64),
     NotOpened(window::Id, String, launch::Refusal),
     Noop,
 }
@@ -243,15 +251,19 @@ struct Desktop {
     scanned: bool,
     /// The filesystem the folder's names were last seen on.
     folder_device: Option<u64>,
+    /// The last listing can say which files are gone.
+    listing_sure: bool,
+    /// No screen has come or gone for a moment.
+    outputs_settled: bool,
+    outputs_seq: u64,
     store: Store,
     selected: BTreeSet<String>,
     press: Option<Press>,
     last_click: Option<(String, Instant)>,
     menu: Option<Menu>,
     gallery: Option<window::Id>,
-    modifiers: keyboard::Modifiers,
     now: chrono::DateTime<chrono::Local>,
-    system: system::State,
+    system: widgets::Load,
     notice: Option<(window::Id, String, u64)>,
     notice_seq: u64,
 }
@@ -282,15 +294,17 @@ impl Application for Desktop {
             asked: HashSet::new(),
             scanned: false,
             folder_device: None,
+            listing_sure: false,
+            outputs_settled: false,
+            outputs_seq: 0,
             store: Store::load(),
             selected: BTreeSet::new(),
             press: None,
             last_click: None,
             menu: None,
             gallery: None,
-            modifiers: keyboard::Modifiers::empty(),
             now: chrono::Local::now(),
-            system: system::State::default(),
+            system: widgets::Load::default(),
             notice: None,
             notice_seq: 0,
         };
@@ -299,7 +313,7 @@ impl Application for Desktop {
 
     fn subscription(&self) -> Subscription<Message> {
         let on = self.config.enabled;
-        let shown = |k: Kind| on && self.config.widgets && self.store.monitors.values().any(|m| m.widgets.iter().any(|w| w.kind == k));
+        let shown = |k: Kind| on && self.config.widgets && self.shown(k);
         Subscription::batch([
             event::listen_with(|event, status, id| match event {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Output(e, output))) => Some(Message::Output(e, output)),
@@ -319,7 +333,11 @@ impl Application for Desktop {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     Some(Message::Key(id, key, modifiers, status))
                 }
-                Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Message::Modifiers(m)),
+                Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                    // Kept here, not sent: a modifier pressed changes nothing shown.
+                    *MODIFIERS.lock().unwrap_or_else(|e| e.into_inner()) = m;
+                    None
+                }
                 _ => None,
             }),
             lume_ui::theme::subscription().map(Message::Palette),
@@ -360,12 +378,24 @@ impl Desktop {
         match message {
             Message::Output(event, output) => self.on_output(event, output),
             Message::LayerDone(id) => {
-                // The compositor closed it (its output went away): forget it, a new
-                // one comes with the output.
+                // The compositor closed it (its output went away): forget it and
+                // what was on it, a new one comes with the output.
                 for s in &mut self.screens {
                     if s.surface == Some(id) {
                         s.surface = None;
                         s.glass = None;
+                    }
+                }
+                self.forget_gone();
+                Task::none()
+            }
+            Message::OutputsSettled(seq) => {
+                if seq == self.outputs_seq {
+                    self.outputs_settled = true;
+                    self.keep_cells();
+                    // The listing may have come while they were not.
+                    if self.scanned {
+                        self.prune_icons();
                     }
                 }
                 Task::none()
@@ -379,10 +409,6 @@ impl Desktop {
             }
             Message::Mouse(id, event, status) => self.on_mouse(id, event, status),
             Message::Key(id, key, modifiers, status) => self.on_key(id, key, modifiers, status),
-            Message::Modifiers(m) => {
-                self.modifiers = m;
-                Task::none()
-            }
             Message::FolderChanged => self.rescan(),
             Message::Scanned(entries) => self.on_scanned(entries),
             Message::Thumb(path, modified, thumb) => {
@@ -418,10 +444,12 @@ impl Desktop {
             }
             Message::Menu(action) => self.on_menu(action),
             Message::Add(kind, span) => {
-                if let Some(i) = self.gallery.take().and_then(|id| self.screen_of(id)) {
-                    self.add_widget(i, kind, span);
+                let Some((id, i)) = self.gallery.take().and_then(|id| Some((id, self.screen_of(id)?))) else { return Task::none() };
+                if self.add_widget(i, kind, span) {
+                    Task::none()
+                } else {
+                    self.tell(id, tr("Não há lugar livre para esse widget", "There is no free place for this widget").to_string())
                 }
-                Task::none()
             }
             Message::CloseGallery => {
                 self.gallery = None;
@@ -482,16 +510,44 @@ impl Desktop {
                     }
                     !gone
                 });
-                if let Some(m) = &self.menu
-                    && self.screen_of(m.surface).is_none()
-                {
-                    self.menu = None;
-                }
-                return Task::batch(tasks);
+                self.forget_gone();
+                return Task::batch([Task::batch(tasks), self.outputs_changed()]);
             }
         }
         let first = !self.scanned && self.config.enabled && self.config.files;
-        Task::batch([self.sync_surfaces(), if first { self.rescan() } else { Task::none() }])
+        Task::batch([self.sync_surfaces(), if first { self.rescan() } else { Task::none() }, self.outputs_changed()])
+    }
+
+    /// Screens come one by one: which is the main one (where the files go) is
+    /// known only once they stop coming. Until then nothing is written for
+    /// the files, so that a second screen that arrives first is not given the
+    /// main one's icons.
+    fn outputs_changed(&mut self) -> Task<Message> {
+        self.outputs_settled = false;
+        self.outputs_seq += 1;
+        let seq = self.outputs_seq;
+        cosmic::task::future(async move {
+            tokio::time::sleep(OUTPUTS_SETTLE).await;
+            Message::OutputsSettled(seq)
+        })
+    }
+
+    /// What was on a surface that is gone goes with it: a press (and the
+    /// pointer tracking it kept on), the menu, the gallery, a notice.
+    fn forget_gone(&mut self) {
+        if self.press.as_ref().is_some_and(|p| self.screen_of(p.surface).is_none()) {
+            self.press = None;
+            TRACKING.store(false, Ordering::Relaxed);
+        }
+        if self.menu.as_ref().is_some_and(|m| self.screen_of(m.surface).is_none()) {
+            self.menu = None;
+        }
+        if self.gallery.is_some_and(|g| self.screen_of(g).is_none()) {
+            self.gallery = None;
+        }
+        if self.notice.as_ref().is_some_and(|(on, ..)| self.screen_of(*on).is_none()) {
+            self.notice = None;
+        }
     }
 
     /// One surface on every named screen while the desktop is on; none
@@ -538,6 +594,14 @@ impl Desktop {
         Task::batch(tasks)
     }
 
+    /// Whether a widget of `kind` is on a screen connected now (not one of
+    /// those kept for screens that are not).
+    fn shown(&self, kind: Kind) -> bool {
+        (0..self.screens.len()).filter(|i| self.screens[*i].surface.is_some()).any(|i| {
+            self.store.monitors.get(&self.key(i)).is_some_and(|m| m.widgets.iter().any(|w| w.kind == kind))
+        })
+    }
+
     fn screen_of(&self, surface: window::Id) -> Option<usize> {
         self.screens.iter().position(|s| s.surface == Some(surface))
     }
@@ -553,9 +617,18 @@ impl Desktop {
     }
 
     fn key(&self, i: usize) -> String {
-        let s = &self.screens[i];
-        let twins = self.screens.iter().enumerate().any(|(j, o)| j != i && o.make == s.make && o.model == s.model);
-        store::monitor_key(&s.make, &s.model, s.connector.as_deref().unwrap_or("?"), twins)
+        let screens: Vec<store::Seen<'_>> =
+            self.screens.iter().map(|s| store::Seen { make: &s.make, model: &s.model, connector: s.connector.as_deref() }).collect();
+        self.store.key_for(&screens, i)
+    }
+
+    /// Screen `i`'s kept state, to change, marked with its connector.
+    fn mon(&mut self, i: usize) -> &mut store::Monitor {
+        let key = self.key(i);
+        let connector = self.screens[i].connector.clone();
+        let m = self.store.monitor(&key);
+        m.connector = connector;
+        m
     }
 
     fn files_on(&self, i: usize) -> bool {
@@ -579,19 +652,35 @@ impl Desktop {
         Some((size, layout::arrange(size, &spans, &icons), placed))
     }
 
+    /// A file gone takes its place with it, when the listing can be trusted
+    /// to say so (see `on_scanned`) and the main screen is known.
+    fn prune_icons(&mut self) {
+        if !self.listing_sure || !self.outputs_settled {
+            return;
+        }
+        let Some(i) = self.primary() else { return };
+        let names: HashSet<String> = self.entries.iter().map(|e| e.name.clone()).collect();
+        let monitor = self.mon(i);
+        let before = monitor.icons.len();
+        monitor.icons.retain(|n, _| names.contains(n));
+        if monitor.icons.len() != before {
+            self.store.save();
+        }
+    }
+
     /// Gives every icon shown in a cell of its own choosing that cell for
     /// good, so that a new file never moves the others.
     fn keep_cells(&mut self) {
         let Some(i) = self.primary() else { return };
-        if !self.files_on(i) || !self.scanned {
+        if !self.files_on(i) || !self.scanned || !self.outputs_settled {
             return;
         }
         let Some((_, arr, _)) = self.arrangement(i) else { return };
-        let key = self.key(i);
-        let monitor = self.store.monitor(&key);
+        let names: Vec<String> = self.entries.iter().map(|e| e.name.clone()).collect();
+        let monitor = self.mon(i);
         let mut changed = false;
         for (idx, cell, _) in &arr.icons {
-            let name = &self.entries[*idx].name;
+            let name = &names[*idx];
             if !monitor.icons.contains_key(name) {
                 monitor.icons.insert(name.clone(), *cell);
                 changed = true;
@@ -638,23 +727,16 @@ impl Desktop {
         // (empty, or another filesystem under the mount point) is not an
         // emptied one.
         let same_folder = device.is_some() && (self.folder_device.is_none() || self.folder_device == device);
-        if same_folder && !self.entries.is_empty() {
+        self.listing_sure = same_folder && !self.entries.is_empty();
+        if self.listing_sure {
             self.folder_device = device;
         }
-        if same_folder
-            && !self.entries.is_empty()
-            && let Some(i) = self.primary()
-        {
-            let key = self.key(i);
-            let monitor = self.store.monitor(&key);
-            let before = monitor.icons.len();
-            monitor.icons.retain(|n, _| names.contains(n.as_str()));
-            if monitor.icons.len() != before {
-                self.store.save();
-            }
-        }
+        self.prune_icons();
         self.keep_cells();
+        let shown: HashSet<(&PathBuf, Option<SystemTime>)> = self.entries.iter().map(|e| (&e.path, e.modified)).collect();
         self.thumbs.retain(|p, _| self.entries.iter().any(|e| &e.path == p));
+        // What was asked of files gone or changed is forgotten with them.
+        self.asked.retain(|(p, m)| shown.contains(&(p, *m)));
         let mut tasks = Vec::new();
         for e in &self.entries {
             let fresh = self.thumbs.get(&e.path).is_some_and(|(m, _)| *m == e.modified);
@@ -728,14 +810,18 @@ impl Desktop {
     }
 
     fn left_press(&mut self, i: usize, id: window::Id, at: Point) -> Task<Message> {
-        let (ctrl, shift) = (self.modifiers.control(), self.modifiers.shift());
+        let (ctrl, shift) = (modifiers().control(), modifiers().shift());
         let grab = match self.hit(i, at) {
             Hit::Icon(name) => {
                 let again = self.last_click.take().is_some_and(|(n, t)| n == name && t.elapsed() < DOUBLE_CLICK);
                 if again && !ctrl && !shift {
                     return self.open_selected(id);
                 }
-                self.last_click = Some((name.clone(), Instant::now()));
+                // Only a plain click starts a double click: a Ctrl or Shift click
+                // followed by a plain one is two clicks.
+                if !ctrl && !shift {
+                    self.last_click = Some((name.clone(), Instant::now()));
+                }
                 if ctrl {
                     if !self.selected.remove(&name) {
                         self.selected.insert(name.clone());
@@ -788,10 +874,14 @@ impl Desktop {
         TRACKING.store(false, Ordering::Relaxed);
         let Some(press) = self.press.take() else { return };
         let Some(i) = self.screen_of(press.surface) else { return };
+        if press.moved {
+            // A drag is not the first click of a double click.
+            self.last_click = None;
+        }
         match &press.grab {
             Grab::Icon(name) if !press.moved => {
                 // A plain click on one of several selected keeps only it.
-                if !self.modifiers.control() && !self.modifiers.shift() {
+                if !modifiers().control() && !modifiers().shift() {
                     self.selected = BTreeSet::from([name.clone()]);
                 }
             }
@@ -802,7 +892,9 @@ impl Desktop {
     }
 
     /// The selection moved by whole cells; whoever was in a cell it lands
-    /// on goes to the next free one.
+    /// on goes to the next free one. A drop that would put two of them in
+    /// one cell (at an edge) or one under a widget is not done: they go
+    /// back.
     fn drop_icons(&mut self, i: usize, by: Vector) {
         let (dc, dr) = layout::cell_delta(by);
         if (dc, dr) == (0, 0) {
@@ -810,6 +902,7 @@ impl Desktop {
         }
         let Some((size, arr, _)) = self.arrangement(i) else { return };
         let cells = Cells::new(size);
+        let widgets: Vec<Rectangle> = arr.widgets.iter().map(|(_, r)| *r).collect();
         let mut moved = Vec::new();
         for (idx, cell, _) in &arr.icons {
             let name = &self.entries[*idx].name;
@@ -820,9 +913,12 @@ impl Desktop {
             }
         }
         let targets: HashSet<(u16, u16)> = moved.iter().map(|(_, c)| *c).collect();
-        let key = self.key(i);
+        let under_widget = targets.iter().any(|c| widgets.iter().any(|w| layout::overlaps(*w, cells.rect(c.0, c.1))));
+        if targets.len() != moved.len() || under_widget {
+            return;
+        }
         let selected = self.selected.clone();
-        let monitor = self.store.monitor(&key);
+        let monitor = self.mon(i);
         monitor.icons.retain(|n, c| selected.contains(n) || !targets.contains(c));
         for (name, cell) in moved {
             monitor.icons.insert(name, cell);
@@ -838,8 +934,7 @@ impl Desktop {
         if others.clone().any(|(_, r)| layout::overlaps(*r, rect)) {
             return;
         }
-        let key = self.key(i);
-        if let Some(w) = self.store.monitor(&key).widgets.iter_mut().find(|w| w.id == id) {
+        if let Some(w) = self.mon(i).widgets.iter_mut().find(|w| w.id == id) {
             w.spot = Spot::of(rect, size);
         }
         self.keep_cells();
@@ -901,7 +996,6 @@ impl Desktop {
     fn on_menu(&mut self, action: MenuAction) -> Task<Message> {
         let Some(menu) = self.menu.take() else { return Task::none() };
         let Some(i) = self.screen_of(menu.surface) else { return Task::none() };
-        let key = self.key(i);
         match action {
             MenuAction::Open => return self.open_selected(menu.surface),
             MenuAction::OpenFolder => {
@@ -910,21 +1004,35 @@ impl Desktop {
             }
             MenuAction::AddWidget => self.gallery = Some(menu.surface),
             MenuAction::Arrange => {
-                self.store.monitor(&key).icons.clear();
+                self.mon(i).icons.clear();
                 self.keep_cells();
                 self.store.save();
             }
             MenuAction::Remove(id) => {
-                self.store.monitor(&key).widgets.retain(|w| w.id != id);
+                self.mon(i).widgets.retain(|w| w.id != id);
                 self.keep_cells();
                 self.store.save();
             }
             MenuAction::Resize(id, span) => {
-                if let Some(size) = self.screens[i].size
-                    && let Some(w) = self.store.monitor(&key).widgets.iter_mut().find(|w| w.id == id)
-                {
-                    let rect = layout::fit(w.spot.rect(w.span.size(), size), size);
-                    let grown = layout::fit(Rectangle::new(rect.position(), span.size()), size);
+                let Some(size) = self.screens[i].size else { return Task::none() };
+                let shown = self.widget_rects(i);
+                let Some(rect) = shown.iter().find(|(w, _)| w.id == id).map(|(_, r)| *r) else { return Task::none() };
+                let others: Vec<Rectangle> = shown.iter().filter(|(w, _)| w.id != id).map(|(_, r)| *r).collect();
+                // It grows from where it is; if that covers another widget, into
+                // the nearest place that does not; if there is none, it stays.
+                let grown = layout::fit(Rectangle::new(rect.position(), span.size()), size);
+                let grown = if others.iter().any(|o| layout::overlaps(*o, grown)) {
+                    match layout::nearest_free(grown, size, &others) {
+                        Some(r) => r,
+                        None => {
+                            return self
+                                .tell(menu.surface, tr("Não há lugar para esse tamanho", "There is no room for this size").to_string());
+                        }
+                    }
+                } else {
+                    grown
+                };
+                if let Some(w) = self.mon(i).widgets.iter_mut().find(|w| w.id == id) {
                     w.span = span;
                     w.spot = Spot::of(grown, size);
                 }
@@ -936,9 +1044,10 @@ impl Desktop {
     }
 
     /// A new widget in the first place, from the top left, that covers
-    /// neither a widget nor an icon; failing that, neither a widget.
-    fn add_widget(&mut self, i: usize, kind: Kind, span: Span) {
-        let Some((size, arr, _)) = self.arrangement(i) else { return };
+    /// neither a widget nor an icon; failing that, neither a widget. False
+    /// when there is no such place (it is not added on top of another).
+    fn add_widget(&mut self, i: usize, kind: Kind, span: Span) -> bool {
+        let Some((size, arr, _)) = self.arrangement(i) else { return false };
         let item = span.size();
         let widgets: Vec<Rectangle> = arr.widgets.iter().map(|(_, r)| *r).collect();
         let icons: Vec<Rectangle> = arr.icons.iter().map(|(_, _, r)| *r).collect();
@@ -949,7 +1058,7 @@ impl Desktop {
             let roomy = Rectangle::new(Point::new(r.x - step, r.y - step), Size::new(r.width + 2.0 * step, r.height + 2.0 * step));
             !widgets.iter().any(|w| layout::overlaps(*w, roomy)) && !(avoid_icons && icons.iter().any(|c| layout::overlaps(*c, *r)))
         };
-        let mut spot = Spot { corner: layout::Corner::TopLeft, dx: 0, dy: 0 };
+        let mut spot = None;
         'search: for avoid_icons in [true, false] {
             let mut x = MARGIN;
             while x + item.width <= size.width - MARGIN {
@@ -957,7 +1066,7 @@ impl Desktop {
                 while y + item.height <= size.height - MARGIN {
                     let r = Rectangle::new(Point::new(x, y), item);
                     if fits(&r, avoid_icons) {
-                        spot = Spot::of(r, size);
+                        spot = Some(Spot::of(r, size));
                         break 'search;
                     }
                     y += step;
@@ -965,11 +1074,12 @@ impl Desktop {
                 x += step;
             }
         }
+        let Some(spot) = spot else { return false };
         let id = self.store.take_id();
-        let key = self.key(i);
-        self.store.monitor(&key).widgets.push(Placed { id, kind, span, spot });
+        self.mon(i).widgets.push(Placed { id, kind, span, spot });
         self.keep_cells();
         self.store.save();
+        true
     }
 
     fn on_key(&mut self, id: window::Id, key: keyboard::Key, modifiers: keyboard::Modifiers, status: event::Status) -> Task<Message> {
@@ -997,11 +1107,22 @@ impl Desktop {
 
     // --- Glass ----------------------------------------------------------
 
+    /// The widgets of screen `i` where they are shown, without placing the
+    /// icons (which the glass does not need).
+    fn widget_rects(&self, i: usize) -> Vec<(Placed, Rectangle)> {
+        let Some(size) = self.screens.get(i).and_then(|s| s.size) else { return Vec::new() };
+        if !self.config.widgets {
+            return Vec::new();
+        }
+        let Some(m) = self.store.monitors.get(&self.key(i)) else { return Vec::new() };
+        let spans: Vec<(Spot, Size)> = m.widgets.iter().map(|p| (p.spot, p.span.size())).collect();
+        m.widgets.iter().copied().zip(layout::place_widgets(size, &spans)).collect()
+    }
+
     /// The cards of screen `i`, where the glass goes.
     fn cards(&self, i: usize) -> Vec<Rectangle> {
-        let Some((_, arr, placed)) = self.arrangement(i) else { return Vec::new() };
         let surface = self.screens[i].surface;
-        let mut out: Vec<Rectangle> = arr.widgets.iter().map(|(idx, rect)| self.widget_rect(placed[*idx].id, *rect)).collect();
+        let mut out: Vec<Rectangle> = self.widget_rects(i).into_iter().map(|(w, rect)| self.widget_rect(w.id, rect)).collect();
         if let Some(m) = self.menu.as_ref().filter(|m| Some(m.surface) == surface) {
             out.push(m.rect);
         }
@@ -1355,17 +1476,52 @@ fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// The bar's load sampler, live while a system widget is shown.
+/// The bar's load sampler, live while a system widget is shown on a
+/// connected screen. A sample is a message only when a number shown changes.
 fn system_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(1, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         system::set_detailed_load(true);
         let mut rx = system::spawn();
+        let mut sent = None;
         loop {
-            let state = rx.borrow_and_update().clone();
-            if out.send(Message::System(state)).await.is_err() || rx.changed().await.is_err() {
+            let load = widgets::Load::of(&rx.borrow_and_update());
+            if sent != Some(load) {
+                sent = Some(load);
+                if out.send(Message::System(load)).await.is_err() {
+                    return;
+                }
+            }
+            if rx.changed().await.is_err() {
                 return;
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::futures::StreamExt;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn turning_the_files_off_lets_go_of_the_watch() {
+        let _one = files::tests::INOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("lume-desktop-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // SAFETY: no other test reads it.
+        unsafe { std::env::set_var("LUME_DESKTOP_DIR", &d) };
+        let before = files::tests::inotify_fds();
+        let mut stream = Box::pin(folder_stream());
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+        assert!(matches!(first, Ok(Some(Message::FolderChanged))));
+        assert_eq!(files::tests::inotify_fds(), before + 1, "watching");
+        // The subscription goes (the desktop or its files turned off).
+        drop(stream);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(files::tests::inotify_fds(), before, "the watch is still there after its subscription went");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

@@ -76,10 +76,25 @@ impl Kind {
     }
 }
 
+/// What the system widget shows of the sampler's state: nothing else in it
+/// (the fan, the recording, the clipboard sync) wakes the desktop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    pub cpu: u8,
+    pub mem: u8,
+    pub gpu: Option<u8>,
+}
+
+impl Load {
+    pub fn of(s: &system::State) -> Load {
+        Load { cpu: s.cpu, mem: s.mem, gpu: s.gpu }
+    }
+}
+
 /// What the widgets show now.
 pub struct Data<'a> {
     pub now: chrono::DateTime<Local>,
-    pub system: &'a system::State,
+    pub system: &'a Load,
     pub palette: Palette,
     pub pt: bool,
 }
@@ -315,6 +330,14 @@ mod tests {
         let feb = month_grid(NaiveDate::from_ymd_opt(2026, 2, 1).unwrap());
         assert_eq!(feb.len(), 4);
         assert_eq!(feb[3][6], Some(28));
+    }
+
+    #[test]
+    fn only_what_is_shown_tells_the_load_changed() {
+        let a = system::State { cpu: 12, mem: 40, gpu: Some(3), ..Default::default() };
+        let b = system::State { fan: Some("auto".into()), clipsync: true, screenrec: Some(1), voice: Some(2), transcribing: true, ..a.clone() };
+        assert_eq!(Load::of(&a), Load::of(&b));
+        assert_ne!(Load::of(&a), Load::of(&system::State { cpu: 13, ..a.clone() }));
     }
 
     #[test]

@@ -148,9 +148,7 @@ pub struct Arrangement {
 pub fn arrange(screen: Size, widgets: &[(Spot, Size)], icons: &[Option<(u16, u16)>]) -> Arrangement {
     let cells = Cells::new(screen);
     let mut out = Arrangement::default();
-    for (i, (spot, size)) in widgets.iter().enumerate() {
-        out.widgets.push((i, fit(spot.rect(*size, screen), screen)));
-    }
+    out.widgets = place_widgets(screen, widgets).into_iter().enumerate().collect();
     let covered = |cell: (u16, u16)| {
         let r = cells.rect(cell.0, cell.1);
         out.widgets.iter().any(|(_, w)| overlaps(*w, r))
@@ -173,6 +171,45 @@ pub fn arrange(screen: Size, widgets: &[(Spot, Size)], icons: &[Option<(u16, u16
     }
     out.icons.sort_by_key(|(i, ..)| *i);
     out
+}
+
+/// Where the widgets are shown: each at its spot, fitted inside the screen;
+/// one that then lands on an earlier one (the screen got smaller) is shown
+/// in the nearest place that is free, the spot kept as it is.
+pub fn place_widgets(screen: Size, widgets: &[(Spot, Size)]) -> Vec<Rectangle> {
+    let mut out: Vec<Rectangle> = Vec::with_capacity(widgets.len());
+    for (spot, size) in widgets {
+        let want = fit(spot.rect(*size, screen), screen);
+        let free = |r: &Rectangle| !out.iter().any(|o| overlaps(*o, *r));
+        let at = if free(&want) { want } else { nearest_free(want, screen, &out).unwrap_or(want) };
+        out.push(at);
+    }
+    out
+}
+
+/// The free place for `want`'s size nearest to it, on the grid, inside the
+/// margins, overlapping none of `taken`.
+pub fn nearest_free(want: Rectangle, screen: Size, taken: &[Rectangle]) -> Option<Rectangle> {
+    let max_x = screen.width - MARGIN - want.width;
+    let max_y = screen.height - MARGIN - want.height;
+    if max_x < MARGIN || max_y < MARGIN {
+        return None;
+    }
+    let steps = |len: f32| ((len - MARGIN) / GRID).floor() as i32;
+    let mut best: Option<(f32, Rectangle)> = None;
+    for gx in 0..=steps(max_x) {
+        for gy in 0..=steps(max_y) {
+            let r = Rectangle::new(Point::new(MARGIN + gx as f32 * GRID, MARGIN + gy as f32 * GRID), want.size());
+            if taken.iter().any(|t| overlaps(*t, r)) {
+                continue;
+            }
+            let d = (r.x - want.x).hypot(r.y - want.y);
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, r));
+            }
+        }
+    }
+    best.map(|(_, r)| r)
 }
 
 /// The rectangle between two points.
@@ -261,6 +298,23 @@ mod tests {
         for (_, _, r) in &a.icons {
             assert!(!overlaps(*r, widget), "{r:?} under {widget:?}");
         }
+    }
+
+    #[test]
+    fn widgets_on_a_smaller_screen_do_not_stack() {
+        // Two widgets side by side at the right of a 4K screen at scale 1.5;
+        // at 1280x800 both would be fitted to the same place.
+        let size = Size::new(340.0, 340.0);
+        let a = (Spot { corner: Corner::TopLeft, dx: 200, dy: 0 }, size);
+        let b = (Spot { corner: Corner::TopLeft, dx: 240, dy: 0 }, size);
+        let small = Size::new(1280.0, 800.0);
+        let shown = place_widgets(small, &[a, b]);
+        assert!(!overlaps(shown[0], shown[1]), "{shown:?}");
+        for r in &shown {
+            assert!(r.x >= MARGIN && r.x + r.width <= small.width - MARGIN && r.y >= MARGIN && r.y + r.height <= small.height - MARGIN);
+        }
+        // The first keeps the place it is fitted to.
+        assert_eq!(shown[0], fit(a.0.rect(size, small), small));
     }
 
     #[test]

@@ -30,6 +30,8 @@ pub struct Monitor {
     pub widgets: Vec<Placed>,
     /// File name to (column from the right, row from the top).
     pub icons: BTreeMap<String, (u16, u16)>,
+    /// The connector it was last seen on: which of two twins had it.
+    pub connector: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -48,11 +50,41 @@ pub fn monitor_key(make: &str, model: &str, connector: &str, twins: bool) -> Str
         let s = s.trim();
         if s.eq_ignore_ascii_case("unknown") { "" } else { s }
     }
-    let (make, model) = (known(make), known(model));
-    match (make.is_empty() && model.is_empty(), twins) {
+    let name = [known(make), known(model)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    match (name.is_empty(), twins) {
         (true, _) => format!("@{connector}"),
-        (false, false) => format!("{make} {model}"),
-        (false, true) => format!("{make} {model} @{connector}"),
+        (false, false) => name,
+        (false, true) => format!("{name} @{connector}"),
+    }
+}
+
+/// A connected screen, as its key is chosen.
+#[derive(Debug, Clone, Copy)]
+pub struct Seen<'a> {
+    pub make: &'a str,
+    pub model: &'a str,
+    pub connector: Option<&'a str>,
+}
+
+impl Store {
+    /// The key of screen `i` among the `screens` connected now. When a twin
+    /// is plugged in, the one of the two that had the plain key keeps it (the
+    /// one on the connector it was last seen on, or else the first of the
+    /// two), so that its things do not vanish.
+    pub fn key_for(&self, screens: &[Seen], i: usize) -> String {
+        let s = screens[i];
+        let twin = |o: &Seen| o.make == s.make && o.model == s.model;
+        let twins = screens.iter().enumerate().any(|(j, o)| j != i && twin(o));
+        let connector = s.connector.unwrap_or("?");
+        let own = monitor_key(s.make, s.model, connector, twins);
+        if !twins || self.monitors.contains_key(&own) {
+            return own;
+        }
+        let plain = monitor_key(s.make, s.model, connector, false);
+        let Some(m) = self.monitors.get(&plain) else { return own };
+        let on_its_connector = screens.iter().any(|o| twin(o) && o.connector.is_some() && o.connector == m.connector.as_deref());
+        let first = screens.iter().position(twin) == Some(i);
+        if m.connector.as_deref() == Some(connector) || (!on_its_connector && first) { plain } else { own }
     }
 }
 
@@ -83,11 +115,21 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        let raw = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         let tmp = path.with_extension(format!("json.{}", std::process::id()));
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(serde_json::to_string_pretty(self).map_err(std::io::Error::other)?.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path)
+        // One left by a crash of a process with the same id is ours to drop;
+        // anything else in its place (a link) is never written through.
+        let _ = std::fs::remove_file(&tmp);
+        let written = (|| {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(raw.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
 
     pub fn monitor(&mut self, key: &str) -> &mut Monitor {
@@ -111,6 +153,27 @@ mod tests {
         assert_eq!(monitor_key("Samsung", "U28E590", "DP-2", true), "Samsung U28E590 @DP-2");
         assert_eq!(monitor_key("", " ", "Virtual-1", false), "@Virtual-1");
         assert_eq!(monitor_key("Unknown", "Unknown", "Virtual-1", true), "@Virtual-1");
+        // Only one of the two known: no space left over.
+        assert_eq!(monitor_key("Unknown", "U28E590", "DP-1", false), "U28E590");
+        assert_eq!(monitor_key("Samsung", "", "DP-1", true), "Samsung @DP-1");
+    }
+
+    #[test]
+    fn a_twin_plugged_in_does_not_take_the_screens_things_away() {
+        let mut s = Store::default();
+        s.monitor("Dell P2419H").connector = Some("DP-2".into());
+        s.monitor("Dell P2419H").icons.insert("a".into(), (0, 0));
+        let one = |c: &'static str| Seen { make: "Dell", model: "P2419H", connector: Some(c) };
+        // Alone, it is the plain key.
+        assert_eq!(s.key_for(&[one("DP-2")], 0), "Dell P2419H");
+        // A twin comes: the one on DP-2 keeps the plain key, the new one gets its own.
+        let both = [one("DP-1"), one("DP-2")];
+        assert_eq!(s.key_for(&both, 1), "Dell P2419H");
+        assert_eq!(s.key_for(&both, 0), "Dell P2419H @DP-1");
+        // Moved to another port, with its twin: the first of the two keeps it.
+        let moved = [one("HDMI-A-1"), one("DP-3")];
+        assert_eq!(s.key_for(&moved, 0), "Dell P2419H");
+        assert_eq!(s.key_for(&moved, 1), "Dell P2419H @DP-3");
     }
 
     #[test]
