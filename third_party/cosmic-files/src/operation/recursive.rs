@@ -11,6 +11,7 @@ use compio::driver::op::AsyncifyFd;
 use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
 use futures::{FutureExt, StreamExt};
+use sha2::Digest as _;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -1179,7 +1180,7 @@ impl Context {
                     }
                 };
 
-                let mut initial_source_id = None;
+                let mut initial_source_check = None;
                 let kind = if file_type.is_dir() {
                     OpKind::Mkdir
                 } else if file_type.is_file() {
@@ -1188,7 +1189,8 @@ impl Context {
                         Method::Move { cross_device_copy } => OpKind::Move { cross_device_copy },
                     }
                 } else if file_type.is_symlink() {
-                    initial_source_id = fs_safe::entry_id(&from).map(|id| id.without_ctime());
+                    initial_source_check = fs_safe::entry_id(&from)
+                        .map(|id| fs_safe::SourceCheck::from_id(id.without_ctime()));
                     let target = match fs::read_link(&from) {
                         Ok(t) => t,
                         Err(err) => {
@@ -1214,7 +1216,7 @@ impl Context {
                         normal: Cell::new(false),
                         cleanup: Cell::new(false),
                     }),
-                    source_id: Rc::new(Cell::new(initial_source_id)),
+                    source_check: Rc::new(Cell::new(initial_source_check)),
                     is_cleanup: false,
                 };
                 if matches!(entry_method, Method::Move { .. })
@@ -1625,10 +1627,11 @@ pub struct Op {
     pub from: PathBuf,
     pub to: PathBuf,
     pub skipped: Rc<Skip>,
-    /// Source entry identity captured while reading/linking `from`, shared with
-    /// the paired `OpKind::Remove` cleanup op so source files edited during or
-    /// after copy are never silently deleted during cleanup.
-    source_id: Rc<Cell<Option<fs_safe::EntryId>>>,
+    /// Source entry identity (and optional vfat copy-time SHA-256 digest)
+    /// captured while reading/linking `from`, shared with the paired
+    /// `OpKind::Remove` cleanup op so source files edited during or after copy
+    /// are never silently deleted during cleanup.
+    source_check: Rc<Cell<Option<fs_safe::SourceCheck>>>,
     pub is_cleanup: bool,
 }
 
@@ -1645,7 +1648,7 @@ impl Op {
             //TODO: it is strange to have `to` here
             to: self.to.clone(),
             skipped: self.skipped.clone(),
-            source_id: self.source_id.clone(),
+            source_check: self.source_check.clone(),
             is_cleanup: true,
         })
     }
@@ -1695,7 +1698,7 @@ impl Op {
                 // destination already holds the exact file; leave `self.to`
                 // untouched and let the cleanup phase unlink `self.from`.
                 let src_id = fs_safe::entry_id(&self.from).map(|id| id.without_ctime());
-                self.source_id.set(src_id);
+                self.source_check.set(src_id.map(fs_safe::SourceCheck::from_id));
                 if replace_existing && fs_safe::is_safe_duplicate_hard_link(&self.from, &self.to) {
                     return Ok(OpResult::continue_with(None));
                 }
@@ -1823,11 +1826,13 @@ impl Op {
                         .into());
                     }
                 } else {
-                    let expected = self.source_id.get();
+                    let expected = self.source_check.get();
                     let rem = self.from.clone();
                     let assume_unstable = ctx.assume_unstable_inodes;
                     let removed = compio::runtime::spawn_blocking(move || match expected {
-                        Some(id) => fs_safe::unlink_source_if_matches(&rem, id, assume_unstable),
+                        Some(check) => {
+                            fs_safe::unlink_source_if_matches(&rem, check, assume_unstable)
+                        }
                         None => false,
                     })
                     .await
@@ -1999,6 +2004,25 @@ impl Op {
 
         let to_open_dev = file_entry_id(&to_file).map(|(id, _)| id.dev);
 
+        // Compute a streaming SHA-256 digest of `from` ONLY when moving out of
+        // a `vfat` source (where 2-second mtime resolution plus synthetic inode
+        // eviction can otherwise mask a same-size edit right after the copy).
+        // Non-vfat mounts and regular Copy operations pay zero hashing cost.
+        let need_source_hash = matches!(self.kind, OpKind::Move { .. })
+            && !self.skipped.cleanup.get()
+            && {
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    ctx.assume_unstable_inodes || fs_safe::fd_is_vfat(from_file.as_raw_fd())
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
+        let mut source_hasher = need_source_hash.then(sha2::Sha256::new);
+
         // Try O(1) server/filesystem CoW reflink first (`FICLONE` on Linux,
         // e.g. btrfs / xfs / bcachefs, including across btrfs subvolumes) so
         // chunked writeback never degrades a reflink into a regular copy.
@@ -2015,7 +2039,7 @@ impl Op {
                     false
                 }
             };
-            if !skip_gvfs && progress.total_bytes.is_none_or(|t| t > 0) {
+            if !skip_gvfs && !need_source_hash && progress.total_bytes.is_none_or(|t| t > 0) {
                 let reflink_pair = from_pre.map(|(id, _)| id.dev).zip(to_open_dev);
                 if reflink_pair.is_none_or(|pair| !ctx.no_reflink_devs.contains(&pair)) {
                     match try_reflink(&from_file, &to_file).await {
@@ -2126,6 +2150,10 @@ impl Op {
                         return Err(why).context("failed to read")?;
                     }
                 };
+
+                if let Some(hasher) = source_hasher.as_mut() {
+                    hasher.update(&buf_out[..count]);
+                }
 
                 let BufResult(result, buf_out_slice) =
                     to_file.write_all_at(buf_out.slice(..count), pos).await;
@@ -2486,17 +2514,27 @@ impl Op {
         // before cleanup are detected; multi-link files clear `ctime` because
         // unlinking a sibling hard link in the same batch legitimately updates `ctime`.
         let from_post = file_entry_id(&from_file);
+        let copied_at_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs() as i64);
+        let content_sha256: Option<[u8; 32]> = source_hasher.map(|h| h.finalize().into());
         let verified_src = match (from_pre, from_post) {
             (Some((pre_id, _)), Some((post_id, nlink))) if pre_id.same_exact_content(post_id) => {
-                Some(if nlink <= 1 {
+                let id = if nlink <= 1 {
                     post_id
                 } else {
                     post_id.without_ctime()
+                };
+                Some(fs_safe::SourceCheck {
+                    id,
+                    content_sha256,
+                    copied_at_sec,
                 })
             }
             _ => None,
         };
-        self.source_id.set(verified_src);
+        self.source_check.set(verified_src);
         _ = from_file.close().await;
 
         if let Some(metadata) = metadata.as_ref() {
@@ -2575,10 +2613,12 @@ impl Op {
         if res.is_ok() {
             let gio_post = fs_safe::entry_id(&self.from).map(|id| id.without_ctime());
             let kept = match (gio_pre, gio_post) {
-                (Some(a), Some(b)) if a.same_exact_content(b) => Some(b),
+                (Some(a), Some(b)) if a.same_exact_content(b) => {
+                    Some(fs_safe::SourceCheck::from_id(b))
+                }
                 _ => None,
             };
-            self.source_id.set(kept);
+            self.source_check.set(kept);
         }
         res
     }

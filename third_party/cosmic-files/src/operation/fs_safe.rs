@@ -94,8 +94,36 @@ impl EntryId {
 pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 pub const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
 
+/// FAT (`vfat`/`msdos`) stores mtime at 2-second granularity; any source file
+/// whose mtime falls within `[copied_at_sec - 2, +inf)` could have been
+/// replaced with the same size and mtime after our copy finished.
+pub const VFAT_MTIME_WINDOW_SECS: i64 = 2;
+
 pub const fn is_unstable_inode_magic(fs_magic: u64) -> bool {
     fs_magic == MSDOS_SUPER_MAGIC || fs_magic == EXFAT_SUPER_MAGIC
+}
+
+/// Source identity and optional content digest captured while reading `from`
+/// so post-copy move cleanup never deletes an edited source file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceCheck {
+    pub id: EntryId,
+    /// SHA-256 digest of the bytes read from `from`, populated ONLY when moving
+    /// from a `vfat` filesystem (zero cost on all other mounts and on Copy).
+    pub content_sha256: Option<[u8; 32]>,
+    /// Wall-clock Unix seconds when reading `from` finished, used to detect
+    /// `vfat`'s 2-second mtime quantization window.
+    pub copied_at_sec: Option<i64>,
+}
+
+impl SourceCheck {
+    pub const fn from_id(id: EntryId) -> Self {
+        Self {
+            id,
+            content_sha256: None,
+            copied_at_sec: None,
+        }
+    }
 }
 
 /// Validates a short ASCII alphanumeric extension body (1..=16 bytes, no dots)
@@ -143,18 +171,43 @@ pub fn is_own_backup_name(name: &std::ffi::OsStr) -> bool {
 
 /// Checks whether a source entry being cleaned up after a cross-device move
 /// still matches `expected`:
-/// - strictly by `(dev, ino, file_type, size, mtime, ctime?)` everywhere;
-/// - plus `(dev, file_type, size, mtime)` on `vfat`/`exfat` when the kernel
-///   evicted and reassigned synthetic inode numbers between copy and cleanup.
+/// - when the inode is UNCHANGED (`same_dev_ino`), always require strict
+///   `same_exact_content` (including `ctime` when recorded) so an in-place
+///   edit within FAT's 2-second mtime window is never deleted;
+/// - ONLY when the inode CHANGED on an unstable-inode filesystem (`vfat`/`exfat`)
+///   allow matching `(dev, file_type, size, mtime)` (with `vfat` additionally
+///   verifying the copy-time SHA-256 inside the 2-second window).
 pub const fn entry_matches_source(
     actual: EntryId,
     expected: EntryId,
     unstable_inode_fs: bool,
 ) -> bool {
-    if actual.same_exact_content(expected) {
-        return true;
+    if actual.same_dev_ino(expected) {
+        return actual.same_exact_content(expected);
     }
     unstable_inode_fs && actual.same_metadata_signature(expected)
+}
+
+/// Returns `true` when an inode-changed `vfat` regular source file falls inside
+/// (or after) the 2-second FAT mtime quantization window relative to the end of
+/// the copy and therefore must match the copy-time SHA-256 before unlinking.
+pub const fn vfat_needs_content_check(
+    actual: EntryId,
+    expected: EntryId,
+    copied_at_sec: Option<i64>,
+    is_vfat: bool,
+) -> bool {
+    if !is_vfat || actual.same_dev_ino(expected) {
+        return false;
+    }
+    #[cfg(unix)]
+    if actual.file_type != libc::S_IFREG {
+        return false;
+    }
+    match copied_at_sec {
+        Some(t) => actual.mtime_sec >= t.saturating_sub(VFAT_MTIME_WINDOW_SECS),
+        None => true,
+    }
 }
 
 /// Checks whether an operation-private backup entry still matches `expected`:
@@ -304,6 +357,77 @@ fn dirfd_has_unstable_inodes(dirfd: std::os::unix::io::RawFd) -> bool {
         let _ = dirfd;
         false
     }
+}
+
+/// Returns `true` when `fd` resides on a `vfat`/`msdos` filesystem (2-second
+/// mtime granularity). Returns `false` for `exfat` and all other mounts.
+#[cfg(unix)]
+pub fn fd_is_vfat(fd: std::os::unix::io::RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(fd, &mut stfs) } != 0 {
+            return false;
+        }
+        stfs.f_type as u64 == MSDOS_SUPER_MAGIC
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn verify_entry_sha256_at(
+    entry: &DirEntry,
+    expected_stat: EntryId,
+    expected_hash: [u8; 32],
+) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let fd = unsafe {
+        libc::openat(
+            entry.dirfd.as_raw_fd(),
+            entry.name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let Some((fd_id, _)) = entry_id_from_fd(owned.as_raw_fd()) else {
+        return false;
+    };
+    if !fd_id.same_dev_ino(expected_stat) || !fd_id.same_metadata_signature(expected_stat) {
+        return false;
+    }
+    let mut file = fs::File::from(owned);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > expected_stat.size {
+                    return false;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    if total != expected_stat.size {
+        return false;
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    digest == expected_hash
 }
 
 #[cfg(unix)]
@@ -477,13 +601,15 @@ pub fn unlink_if_entry_id(remove: &Path, expected: EntryId) -> bool {
 }
 
 /// Unlinks a moved source entry via its parent directory fd if it still
-/// matches `expected` strictly by `same_exact_content`, or — on
-/// unstable-inode filesystems (`vfat`/`exfat` via `fstatfs`, or when
-/// `assume_unstable_inodes` is set by tests) — by matching `(dev, file_type,
-/// size, mtime)` when synthetic inode numbers change after cache eviction.
+/// matches `expected`:
+/// - when the inode is unchanged, strictly by `same_exact_content` (including `ctime`);
+/// - when the inode changed on `vfat`/`exfat` (`fstatfs` or `assume_unstable_inodes`),
+///   by matching `(dev, file_type, size, mtime)`, and on `vfat` whenever `mtime`
+///   falls within 2 s before the copy finished (or after it), also verifying the
+///   content against the SHA-256 digest computed during the copy.
 pub fn unlink_source_if_matches(
     remove: &Path,
-    expected: EntryId,
+    expected: SourceCheck,
     assume_unstable_inodes: bool,
 ) -> bool {
     #[cfg(unix)]
@@ -501,8 +627,17 @@ pub fn unlink_source_if_matches(
         }
         let unstable =
             assume_unstable_inodes || dirfd_has_unstable_inodes(entry.dirfd.as_raw_fd());
-        if !entry_matches_source(st.id, expected, unstable) {
+        let is_vfat = assume_unstable_inodes || fd_is_vfat(entry.dirfd.as_raw_fd());
+        if !entry_matches_source(st.id, expected.id, unstable) {
             return false;
+        }
+        if vfat_needs_content_check(st.id, expected.id, expected.copied_at_sec, is_vfat) {
+            let Some(expected_hash) = expected.content_sha256 else {
+                return false;
+            };
+            if !verify_entry_sha256_at(&entry, st.id, expected_hash) {
+                return false;
+            }
         }
         unsafe { libc::unlinkat(entry.dirfd.as_raw_fd(), entry.name.as_ptr(), 0) == 0 }
     }
