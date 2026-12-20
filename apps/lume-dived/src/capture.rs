@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 /// Resolution of the capture shared by the voice model and the fast vision worker.
 pub const SHARED_CAPTURE_DIM: u32 = 1536;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CapturedFrame {
     pub mime_type: String,
     pub base64: String,
@@ -104,6 +104,19 @@ pub fn private_in<'a>(wm: &'a WmState, config: &DiveConfig, region: (i32, i32, i
             && win.y < y + h
             && y < win.y + win.height
     })
+}
+
+/// Whether a frame taken earlier (the cache keeps them up to 1.8 s) may still go to a model now:
+/// looking may have been turned off, or a private window opened over the region, since.
+pub fn still_shareable(wm: &WmState, config: &DiveConfig, frame: &CapturedFrame) -> Result<(), String> {
+    if !config.share_pictures {
+        return Err("looking at the screen is turned off in the HUD (Picture)".into());
+    }
+    let region = (frame.logical_x, frame.logical_y, frame.logical_width, frame.logical_height);
+    match private_in(wm, config, region) {
+        Some(w) => Err(format!("capture blocked: the private window '{}' is in the picture", w.app_id)),
+        None => Ok(()),
+    }
 }
 
 /// Captures either a specific window (by `WmWindow::id`) or the focused output as compact JPEG.
@@ -362,5 +375,24 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let refused = rt.block_on(capture_screen(&WmState::default(), &off, None, None));
         assert!(refused.unwrap_err().contains("turned off"));
+    }
+
+    #[test]
+    fn a_cached_frame_is_checked_again() {
+        // R2-B6b: a frame from the cache, after looking was turned off or a private window opened
+        let frame = CapturedFrame {
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            ..CapturedFrame::default()
+        };
+        let config = DiveConfig::default();
+        let mut wm = WmState::default();
+        assert!(still_shareable(&wm, &config, &frame).is_ok());
+        wm.windows.push(win("2", "org.keepassxc.KeePassXC", 0, (100, 100, 400, 300)));
+        assert!(still_shareable(&wm, &config, &frame).is_err());
+        let off = DiveConfig { share_pictures: false, ..DiveConfig::default() };
+        assert!(still_shareable(&WmState::default(), &off, &frame).unwrap_err().contains("turned off"));
     }
 }

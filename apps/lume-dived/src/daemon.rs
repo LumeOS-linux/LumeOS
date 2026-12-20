@@ -40,7 +40,7 @@ use crate::actions::{
     scene_now,
 };
 use crate::aim::VisionAimer;
-use crate::capture::{CapturedFrame, ScreenCache, capture_screen};
+use crate::capture::{CapturedFrame, ScreenCache, capture_screen, still_shareable};
 use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::input_fallback::execute_fallback_batch;
 use crate::eleven_realtime::{
@@ -580,6 +580,10 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             {
                 let _ = tts.send(true);
             }
+            if config.share_pictures != st.config.share_pictures {
+                let cache = st.screen_cache.clone();
+                tokio::spawn(async move { cache.invalidate().await });
+            }
             st.config = config.clone();
             let _ = st.config.save();
             if worker_changed {
@@ -768,7 +772,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             };
 
             let capture_res = match cached {
-                Some(frame) => Ok(frame),
+                // A frame from the cache is checked again against now (R2-B6b).
+                Some(frame) => still_shareable(&wm_state, &config, &frame).map(|()| frame),
                 None => {
                     let res = capture_screen(&wm_state, &config, window_id.as_deref(), max_dim).await;
                     if let Ok(ref frame) = res
@@ -1427,7 +1432,7 @@ async fn run_claude_skydive_loop(
                 st.wm_state.clone()
             };
             let fr = match cached {
-                Some(f) => Ok(f),
+                Some(f) => still_shareable(&wm_now, &config, &f).map(|()| f),
                 None => capture_screen(&wm_now, &config, None, Some(AIM_CAPTURE_DIM)).await,
             };
             (wm_now, fr)
@@ -1913,8 +1918,10 @@ pub(crate) async fn dispatch_ops(
 
 /// The window a batch is for, checked against the blocklist where it lands: a pointer op on a
 /// sensitive window, or keys while one has the focus, refuse the whole batch. The window under the
-/// first point wins; keys alone go to the focused one. lume-comp then refuses the batch if the
-/// pointer or the focus is somewhere else by the time it arrives.
+/// first point wins. Keys, pointer ops without a point (a button, a wheel, a click where the pointer
+/// is) and points on no known window (a popup past its parent's box) go to the focused window,
+/// and with none the batch is refused: `lume-comp` then refuses it if the pointer or the focus is
+/// somewhere else when it arrives. A batch never goes out without a window (R2-B6b).
 pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp]) -> Result<Option<String>, String> {
     let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|w| w.active).map(|w| w.id).collect();
     let shown = |w: &&lume_wm::WmWindow| !w.minimized && (shown_ws.is_empty() || shown_ws.contains(&w.workspace_id));
@@ -1933,7 +1940,10 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
                 keys = true;
                 continue;
             }
-            _ => continue,
+            DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } | DiveInputOp::PointerScroll { .. } => {
+                needs_focused |= target.is_none();
+                continue;
+            }
         };
         let inside = |w: &&lume_wm::WmWindow| {
             point.0 >= f64::from(w.x)
@@ -1951,13 +1961,14 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
                 .or_else(|| wm.windows.iter().filter(shown).find(inside));
         }
     }
-    if keys {
-        if let Some(w) = focused.filter(|w| blocked(w)) {
-            return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", w.app_id));
+    if keys || needs_focused {
+        let Some(win) = focused else {
+            return Err("refused: no focused window to send this input to".into());
+        };
+        if blocked(win) {
+            return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", win.app_id));
         }
-        if target.is_none() {
-            target = focused;
-        }
+    let mut needs_focused = false;
     }
     Ok(target.map(|w| w.id.clone()))
 }
@@ -1982,6 +1993,7 @@ async fn send_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, reply: &Daemo
     writer.write_all(line.as_bytes()).await?;
     writer.flush().await
 }
+            needs_focused |= target.is_none();
 
 async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &DaemonEvent) -> io::Result<()> {
     let mut line = serde_json::to_string(event).map_err(io::Error::other)?;
@@ -1991,6 +2003,7 @@ async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &Daemo
 }
 
 async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
+        target = target.or(Some(win));
     let (config, mic_gate, stop_rx, realtime) = {
         let mut st = shared.lock().await;
         st.status.elevenlabs_ready = resolve_elevenlabs_key().is_some();
@@ -2495,6 +2508,12 @@ mod tests {
         assert!(shared.lock().await.lease.is_none(), "the lease did not come back to life");
 
         // a lease taken before the stop is not given back after it
+        // a focused window, which keys need (R2-B6b)
+        st.wm_state = WmState {
+            windows: vec![window("1", "foot", (0, 0, 800, 600), true)],
+            focused_window: Some("1".into()),
+            ..WmState::default()
+        };
         let shared = acting(&sock);
         as_task(&shared, async {
             let gate = Arc::clone(&shared.lock().await.lease_gate);
@@ -2591,10 +2610,29 @@ mod tests {
         // the private window takes the focus between two steps: the keys are refused
         wm.focused_window = Some("20".into());
         assert!(input_target(&wm, &config, &typing).unwrap_err().contains("blocklist"));
-        // minimized or on another workspace it is not on screen
+        // minimized or on another workspace it is not on screen: the point is on no window, so the
+        // batch goes to the focused one (lume-comp refuses it if the pointer is elsewhere)
         wm.focused_window = Some("10".into());
         wm.windows[1].minimized = true;
-        assert_eq!(input_target(&wm, &config, &click(1200.0, 400.0)), Ok(None));
+        assert_eq!(input_target(&wm, &config, &click(1200.0, 400.0)), Ok(Some("10".into())));
+        // R2-B6b: a button, a wheel or a click where the pointer is never goes out without a window
+        let bare = [
+            vec![DiveInputOp::PointerButton { button: lume_wm::DiveMouseButton::Left, pressed: true }],
+            vec![DiveInputOp::PointerScroll { dx: 0.0, dy: 120.0 }],
+            vec![DiveInputOp::PointerClick { x: None, y: None, button: lume_wm::DiveMouseButton::Left, count: 1 }],
+        ];
+        for ops in &bare {
+            assert_eq!(input_target(&wm, &config, ops), Ok(Some("10".into())), "{ops:?}");
+        }
+        wm.windows[1].minimized = false;
+        wm.focused_window = Some("20".into());
+        for ops in &bare {
+            assert!(input_target(&wm, &config, ops).unwrap_err().contains("blocklist"), "{ops:?}");
+        }
+        wm.focused_window = None;
+        wm.windows.iter_mut().for_each(|w| w.focused = false);
+        assert!(input_target(&wm, &config, &bare[0]).unwrap_err().contains("no focused window"));
+        assert_eq!(input_target(&wm, &config, &[]), Ok(None));
     }
 
     #[test]
