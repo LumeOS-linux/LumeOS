@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""bench/portao <bar_bin> <comp_base_bin> <comp_new_bin> [options]
+
+Single release-gate command for a candidate compositor:
+  1. Runs `leak` on <comp_new_bin> (memory + GPU textures gate).
+  2. Runs alternating paired `compare` (-n 2 by default, target ~5 min VM time)
+     across all fluidity scenes comparing <comp_base_bin> vs <comp_new_bin>
+     with the same <bar_bin>.
+  3. Prints a single-screen summary and exits 0 (approved) or 1 (rejected).
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.common import run_benchmark_once
+from lib.leak import evaluate_leak
+from lib.stats import compare_runs
+
+
+def format_one_screen(
+    bar: Path,
+    comp_base: Path,
+    comp_new: Path,
+    leak_data: dict,
+    leak_ev: dict,
+    cmp_rep: dict | None,
+    elapsed_s: float,
+) -> str:
+    pt = {"better": "melhor", "same": "igual", "worse": "pior", "no_data": "sem dados"}
+    vm_meta = leak_data.get("vm_meta", {})
+    lines = [
+        "=== BENCH PORTAO ===",
+        f"Time: {leak_data.get('local_time', '?')} | VM CPUs: {vm_meta.get('vm_cpus', '?')} ({vm_meta.get('host_cpu_affinity', '?')}) | Elapsed: {elapsed_s:.0f}s",
+        f"Bar: {bar.name} | Base: {comp_base.name} | New: {comp_new.name}",
+    ]
+
+    ls = leak_ev["summary"]
+    leak_tag = "PASS" if leak_ev["passed"] else f"FAIL ({'; '.join(leak_ev['reasons'])})"
+    if ls["comp_vram_after_mb"] is not None:
+        gpu_txt = f"VRAM {ls['comp_vram_before_mb']:.1f}->{ls['comp_vram_after_mb']:.1f} MiB (budget {leak_ev['vram_budget_mb']:.1f})"
+    else:
+        gpu_txt = f"textures 50={ls['live_textures_at_50']} 100={ls['live_textures_at_100']} idle2s={ls['live_textures_after_idle_2s']} (virtio)"
+    lines.append(
+        f"LEAK: {leak_tag} | {gpu_txt} | comp RSS {ls['comp_rss_delta_mb']:+.1f} MiB | bar RSS {ls['bar_rss_delta_mb']:+.1f} MiB"
+    )
+
+    if cmp_rep is not None:
+        ov = cmp_rep["overall"]
+        lines.append(
+            f"COMPARE ({cmp_rep['repeats']} pairs): {ov} ({pt[ov]}) | panics base={cmp_rep['panics']['base']} new={cmp_rep['panics']['new']}"
+        )
+        lines.append(f"{'SCENE':16} {'VERDICT':18} {'KEY METRICS (base/new <=limit)'}")
+        for sc, info in cmp_rep["scenes"].items():
+            v = info["verdict"]
+            ms = {m["label"]: m for m in info.get("metrics", [])}
+            flagged = [m for m in info.get("metrics", []) if m["verdict"] != "same"]
+            if flagged:
+                detail = "; ".join(
+                    f"{m['label']} {m['base_median']:.1f}->{m['new_median']:.1f}{m['unit']} (lim {m['threshold']:.1f})"
+                    if m["verdict"] != "no_data"
+                    else f"{m['label']}=NO_DATA({m.get('reason', '?')})"
+                    for m in flagged
+                )
+            else:
+                parts = []
+                for k in ("late", "worst", "cpu/f", "lat", "fill"):
+                    if k in ms:
+                        m = ms[k]
+                        parts.append(f"{k}={m['base_median']:.1f}/{m['new_median']:.1f}(<={m['threshold']:.1f})")
+                detail = " ".join(parts)
+            lines.append(f"{sc:16} {v + ' (' + pt[v] + ')':18} {detail}")
+    else:
+        lines.append("COMPARE: skipped (leak gate failed; pass --full to run compare anyway)")
+
+    overall_ok = leak_ev["passed"] and (cmp_rep is not None and cmp_rep["passed"])
+    verdict_line = "PORTAO: APROVADO (exit 0)" if overall_ok else "PORTAO: REPROVADO (exit 1)"
+    lines.append(verdict_line)
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="bench/portao",
+        description="Single compositor gate: leak + alternating compare (~5 min VM target).",
+    )
+    ap.add_argument("bar", help="Path to lume-bar binary")
+    ap.add_argument("comp_base", help="Path to baseline lume-comp binary")
+    ap.add_argument("comp_new", help="Path to candidate lume-comp binary")
+    ap.add_argument("--launcher", default="", help="Optional path to lume-launcher-ui binary")
+    ap.add_argument("-n", "--repeats", type=int, default=2, help="Alternating compare pairs (default: 2, ~5 min total)")
+    ap.add_argument("--scenes", default="", help="Optional comma-separated subset of fluidity scenes")
+    ap.add_argument("--full", action="store_true", help="Run compare even if leak gate fails")
+    ap.add_argument("--out", default="", help="Write full JSON report to this path")
+    ap.add_argument("--json", action="store_true", help="Print JSON only on stdout")
+    args = ap.parse_args()
+
+    if args.repeats < 2:
+        print("portao: --repeats must be >= 2", file=sys.stderr)
+        return 2
+
+    bar = Path(args.bar).expanduser().resolve()
+    comp_base = Path(args.comp_base).expanduser().resolve()
+    comp_new = Path(args.comp_new).expanduser().resolve()
+    launcher = Path(args.launcher).expanduser().resolve() if args.launcher else None
+    scenes = [s.strip() for s in args.scenes.split(",") if s.strip()] if args.scenes else None
+
+    t0 = time.monotonic()
+
+    # 1. Leak gate on candidate compositor.
+    if not args.json:
+        print("[portao] running leak gate on candidate...", file=sys.stderr, flush=True)
+    leak_data = run_benchmark_once(bar, comp_new, launcher_bin=launcher, scenes=["leak"], label="bench/portao:leak")
+    leak_ev = evaluate_leak(leak_data["scenes"]["leak"]["leak_raw"], leak_data.get("outputs", []), panics=leak_data.get("panics"))
+
+    # 2. Alternating compare (AB, BA, ...) on fluidity scenes.
+    base_runs: list[dict] = []
+    new_runs: list[dict] = []
+    cmp_rep: dict | None = None
+    if leak_ev["passed"] or args.full:
+        for pair_idx in range(args.repeats):
+            order = ("base", "new") if pair_idx % 2 == 0 else ("new", "base")
+            for side in order:
+                if not args.json:
+                    print(f"[portao] pair {pair_idx + 1}/{args.repeats} ({side})...", file=sys.stderr, flush=True)
+                if side == "base":
+                    base_runs.append(
+                        run_benchmark_once(bar, comp_base, launcher_bin=launcher, scenes=scenes, label="bench/portao:base")
+                    )
+                else:
+                    new_runs.append(
+                        run_benchmark_once(bar, comp_new, launcher_bin=launcher, scenes=scenes, label="bench/portao:new")
+                    )
+        cmp_rep = compare_runs(base_runs, new_runs)
+
+    elapsed_s = round(time.monotonic() - t0, 1)
+    passed = bool(leak_ev["passed"] and cmp_rep is not None and cmp_rep["passed"])
+
+    payload = {
+        "schema_version": 1,
+        "passed": passed,
+        "elapsed_s": elapsed_s,
+        "local_time": leak_data.get("local_time"),
+        "vm_meta": leak_data.get("vm_meta"),
+        "binaries": {"bar": str(bar), "comp_base": str(comp_base), "comp_new": str(comp_new)},
+        "leak": leak_ev,
+        "compare": cmp_rep,
+        "base_runs": base_runs,
+        "new_runs": new_runs,
+    }
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, indent=2) + "\n")
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_one_screen(bar, comp_base, comp_new, leak_data, leak_ev, cmp_rep, elapsed_s))
+        if args.out:
+            print(f"Saved JSON: {args.out}")
+
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

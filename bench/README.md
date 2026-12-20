@@ -25,6 +25,18 @@ bench/leak <lume-bar-bin> <lume-comp-bin> [--out leak.json]
 
 Runs 100 tiling resizes with changing window content (checkpoints at 33/50/66/100), 30 minimize/restore cycles, 30 window open/close cycles, and 30 popover cycles, then waits 2.5 s idle with all test windows closed. Checks compositor-only VRAM (`drm-total-vram - drm-shared-vram <= 4 * screens_bytes + 40 MiB`) via `/proc/<pid>/fdinfo`, falling back to kernel `virtio_gpu_cmd_queue` live textures when the VM does not expose DRM VRAM counters (explicitly noted in the result), plus `VmRSS` for `lume-comp` and `lume-bar`. Exits `0` on pass, `1` on leak/growth.
 
+### Single compositor release gate (`bench/portao`)
+
+```bash
+bench/portao <lume-bar-bin> <comp-base-bin> <comp-new-bin> [-n 2] [--out portao.json]
+```
+
+Runs `leak` on `<comp-new-bin>` plus alternating paired `compare` (`-n 2` by default, ~5 min VM target) across all fluidity scenes, prints a single-screen summary with VM time/CPUs and limits, and exits `0` (approved) or `1` (rejected).
+
+### Shared VM guard (`bench/vm-guard.sh` & `bancada/vm.sh`)
+
+Before and after every VM visit, `vm-guard.sh` checks `/tmp >= 800 MB` free (refusing in `pre` and listing top consumers without deleting other fronts' files), verifies `~/.local/bin/lume-comp` is ELF matching `lume-comp.antes`, restores `motion.json`/`outputs.ron` from `~/.local/share/lume-bancada/ref/` if modified/empty, cleans leftover `/tmp/t-*/*.antes`, ensures the graphical session is alive, and names any script that left the VM dirty.
+
 ## 2. Compare two versions (`bench/compare`)
 
 ```bash
