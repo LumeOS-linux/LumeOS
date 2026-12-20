@@ -73,6 +73,13 @@ pub trait Renderer {
         1.0
     }
 
+    /// lume: the [`Transformation`] from the window's logical pixels that
+    /// what is drawn now goes through: every [`Renderer::start_transformation`]
+    /// in force (the identity with none, and on renderers without them).
+    fn transformation(&self) -> Transformation {
+        Transformation::IDENTITY
+    }
+
     /// lume: draws `f` with every alpha multiplied by `opacity`, to fade a
     /// whole group of widgets in or out.
     fn with_opacity(&mut self, opacity: f32, f: impl FnOnce(&mut Self)) {

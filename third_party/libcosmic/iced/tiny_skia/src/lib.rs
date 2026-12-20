@@ -216,6 +216,10 @@ impl core::Renderer for Renderer {
         self.layers.pop_transformation();
     }
 
+    fn transformation(&self) -> Transformation {
+        self.layers.transformation()
+    }
+
     fn fill_quad(
         &mut self,
         quad: renderer::Quad,

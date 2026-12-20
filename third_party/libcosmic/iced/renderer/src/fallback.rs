@@ -83,6 +83,10 @@ where
         delegate!(self, renderer, renderer.opacity())
     }
 
+    fn transformation(&self) -> Transformation {
+        delegate!(self, renderer, renderer.transformation())
+    }
+
     fn start_motion(&mut self, moving: bool) {
         delegate!(self, renderer, renderer.start_motion(moving));
     }
