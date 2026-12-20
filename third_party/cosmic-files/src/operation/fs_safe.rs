@@ -228,19 +228,27 @@ pub const fn entry_matches_backup(
 
 /// Reads the entry identity and metadata signature of `path` without following symlinks.
 pub fn entry_id(path: &Path) -> Option<EntryId> {
+    entry_id_and_nlink(path).map(|(id, _)| id)
+}
+
+/// Reads `(EntryId, nlink)` of `path` without following symlinks.
+pub fn entry_id_and_nlink(path: &Path) -> Option<(EntryId, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let meta = fs::symlink_metadata(path).ok()?;
-        Some(EntryId {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            file_type: meta.mode() & libc::S_IFMT,
-            size: meta.size(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime: Some((meta.ctime(), meta.ctime_nsec())),
-        })
+        Some((
+            EntryId {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                file_type: meta.mode() & libc::S_IFMT,
+                size: meta.size(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: Some((meta.ctime(), meta.ctime_nsec())),
+            },
+            meta.nlink(),
+        ))
     }
     #[cfg(not(unix))]
     {

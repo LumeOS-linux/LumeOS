@@ -561,6 +561,40 @@ struct RestoredInode {
     post_restore_ctime: Option<(i64, i64)>,
 }
 
+/// Records `ctime` transitions for an inode restored from a `.cosmic-bak-*`
+/// backup during rollback. When `nlink > 1`, another hard link to the same
+/// inode may be renamed or unlinked later during the same rollback (updating
+/// the shared inode's `ctime`), so `ctime` tracking is cleared while strict
+/// `(dev, ino, file_type, size, mtime)` verification stays enforced.
+fn record_restored_inode(
+    restored_inodes: &mut HashMap<(u64, u64), RestoredInode>,
+    to: &Path,
+    backup_id: Option<fs_safe::EntryId>,
+    pre_backup_ctime: Option<(i64, i64)>,
+) {
+    let cur = fs_safe::entry_id_and_nlink(to);
+    let info = match cur {
+        Some((_, nlink)) if nlink > 1 => RestoredInode {
+            pre_backup_ctime: None,
+            post_restore_ctime: None,
+        },
+        Some((c, _)) => RestoredInode {
+            pre_backup_ctime,
+            post_restore_ctime: c.ctime,
+        },
+        None => RestoredInode {
+            pre_backup_ctime,
+            post_restore_ctime: None,
+        },
+    };
+    if let Some(bid) = backup_id {
+        restored_inodes.insert((bid.dev, bid.ino), info);
+    }
+    if let Some((c, _)) = cur {
+        restored_inodes.insert((c.dev, c.ino), info);
+    }
+}
+
 /// Adjusts `new_id` when `(dev, ino)` was just restored from an intra-batch
 /// backup. Returns `None` if an edit was already detected before the backup
 /// rename (`id.ctime != pre_backup_ctime`), refusing to delete/move the file.
@@ -652,17 +686,12 @@ fn rollback_journal(
                 };
                 if to_cleared {
                     if restore_backup_to_dest(&backup, &to, backup_id, assume_unstable_inodes) {
-                        let cur = fs_safe::entry_id(&to);
-                        let info = RestoredInode {
+                        record_restored_inode(
+                            &mut restored_inodes,
+                            &to,
+                            backup_id,
                             pre_backup_ctime,
-                            post_restore_ctime: cur.and_then(|c| c.ctime),
-                        };
-                        if let Some(bid) = backup_id {
-                            restored_inodes.insert((bid.dev, bid.ino), info);
-                        }
-                        if let Some(c) = cur {
-                            restored_inodes.insert((c.dev, c.ino), info);
-                        }
+                        );
                     } else {
                         failures.push(format!(
                             "{} (previous file saved at {})",
@@ -702,17 +731,12 @@ fn rollback_journal(
                     }
                     if let Some((bak, bak_id, pre_backup_ctime)) = backup {
                         if restore_backup_to_dest(&bak, &to, bak_id, assume_unstable_inodes) {
-                            let cur = fs_safe::entry_id(&to);
-                            let info = RestoredInode {
+                            record_restored_inode(
+                                &mut restored_inodes,
+                                &to,
+                                bak_id,
                                 pre_backup_ctime,
-                                post_restore_ctime: cur.and_then(|c| c.ctime),
-                            };
-                            if let Some(bid) = bak_id {
-                                restored_inodes.insert((bid.dev, bid.ino), info);
-                            }
-                            if let Some(c) = cur {
-                                restored_inodes.insert((c.dev, c.ino), info);
-                            }
+                            );
                         } else {
                             failures.push(format!(
                                 "{} (previous file saved at {})",

@@ -4621,3 +4621,77 @@ fn vfat_randomized_400_rounds_same_size_2s_window_edits_zero_loss() {
         let _ = fs::remove_dir_all(&d_root);
     }
 }
+
+/// Regression test for Defect 3 (`restored_inodes` with `nlink > 1`):
+/// two hard links to the same inode moved individually in one batch, both
+/// subsequently replaced by twin files in the same batch, then cancelled.
+/// Unwinding the second hard link updates the shared inode's `ctime`;
+/// `restored_inodes` must not record `ctime` when `nlink > 1` so unwinding
+/// the first hard link succeeds cleanly with zero leftovers (even across a
+/// coarse clock tick on kernel 6.8 and multigrain ctime on kernel 7.3.9).
+#[test]
+fn cancel_after_replacing_two_moved_hard_links_restores_both_cleanly() {
+    let root_dir = TempDir::new("hardlink-restore-cancel");
+    let root = root_dir.path();
+    let src_a = root.join("src_a");
+    let src_b = root.join("src_b");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src_a).unwrap();
+    fs::create_dir_all(&src_b).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    let h1 = src_a.join("link1.txt");
+    let h2 = src_a.join("link2.txt");
+    fs::write(&h1, b"shared-hardlink-content").unwrap();
+    fs::hard_link(&h1, &h2).unwrap();
+
+    // Padding files between the moved hard links and the intra-batch replaces
+    // ensure rollback spends enough time between restoring the backups and
+    // moving `link2` back to cross even a 4 ms coarse ctime tick on kernel 6.8.
+    let mut paths = vec![h1.clone(), h2.clone()];
+    for i in 0..80usize {
+        let p = src_a.join(format!("pad_{i:02}.txt"));
+        fs::write(&p, format!("pad-{i}")).unwrap();
+        paths.push(p);
+    }
+
+    let b1 = src_b.join("link1.txt");
+    let b2 = src_b.join("link2.txt");
+    let b_stop = src_b.join("stop.txt");
+    fs::write(&b1, b"replacement-1").unwrap();
+    fs::write(&b2, b"replacement-2").unwrap();
+    fs::write(&b_stop, b"trigger-cancel").unwrap();
+    fs::write(dst.join("stop.txt"), b"existing-stop").unwrap();
+    paths.push(b1.clone());
+    paths.push(b2.clone());
+    paths.push(b_stop.clone());
+
+    let (res, _) = run_operation(
+        Operation::Move {
+            paths,
+            to: dst.clone(),
+            cross_device_copy: false,
+        },
+        |_from, to, _count| {
+            let name = to.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "stop.txt" {
+                ReplaceResult::Cancel
+            } else {
+                ReplaceResult::Replace(false)
+            }
+        },
+    );
+    assert!(
+        res.is_ok(),
+        "cancelling after replacing two moved hard links must restore cleanly, got {:?}",
+        res.as_ref().err()
+    );
+    assert_eq!(fs::read(&h1).unwrap(), b"shared-hardlink-content");
+    assert_eq!(fs::read(&h2).unwrap(), b"shared-hardlink-content");
+    assert_eq!(fs::metadata(&h1).unwrap().ino(), fs::metadata(&h2).unwrap().ino());
+    assert_eq!(fs::read(&b1).unwrap(), b"replacement-1");
+    assert_eq!(fs::read(&b2).unwrap(), b"replacement-2");
+    assert!(!dst.join("link1.txt").exists(), "link1 must not remain in dst after cancel");
+    assert!(!dst.join("link2.txt").exists(), "link2 must not remain in dst after cancel");
+    assert!(leftover_temp_or_backup(&dst).is_empty());
+}
