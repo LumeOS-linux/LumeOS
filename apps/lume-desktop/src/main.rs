@@ -19,6 +19,7 @@
 //! a screen, the system widget's sampler runs only while there is one.
 //! Off (`desktop_enabled`, the default), it has no surface at all.
 
+mod entry;
 mod files;
 mod launch;
 mod layout;
@@ -137,7 +138,7 @@ enum Message {
     Key(window::Id, keyboard::Key, keyboard::Modifiers, event::Status),
     Modifiers(keyboard::Modifiers),
     FolderChanged,
-    Scanned(Vec<Entry>),
+    Scanned(Option<files::Listing>),
     Thumb(PathBuf, Option<SystemTime>, Option<Thumb>),
     Minute,
     System(system::State),
@@ -147,7 +148,7 @@ enum Message {
     Add(Kind, Span),
     CloseGallery,
     NoticeOver(u64),
-    NotOpened(window::Id, String),
+    NotOpened(window::Id, String, launch::Refusal),
     Noop,
 }
 
@@ -240,6 +241,8 @@ struct Desktop {
     thumbs: HashMap<PathBuf, (Option<SystemTime>, Thumb)>,
     asked: HashSet<(PathBuf, Option<SystemTime>)>,
     scanned: bool,
+    /// The filesystem the folder's names were last seen on.
+    folder_device: Option<u64>,
     store: Store,
     selected: BTreeSet<String>,
     press: Option<Press>,
@@ -278,6 +281,7 @@ impl Application for Desktop {
             thumbs: HashMap::new(),
             asked: HashSet::new(),
             scanned: false,
+            folder_device: None,
             store: Store::load(),
             selected: BTreeSet::new(),
             press: None,
@@ -429,8 +433,8 @@ impl Desktop {
                 }
                 Task::none()
             }
-            Message::NotOpened(on, name) => {
-                let text = format!("{} “{}”", tr("Nenhum app abre", "No app opens"), name);
+            Message::NotOpened(on, name, why) => {
+                let text = refusal_text(why, &name);
                 self.tell(on, text)
             }
             Message::Noop => Task::none(),
@@ -614,19 +618,27 @@ impl Desktop {
     fn rescan(&mut self) -> Task<Message> {
         let dir = self.dir.clone();
         cosmic::task::future(async move {
-            let entries = tokio::task::spawn_blocking(move || files::scan(&dir)).await.unwrap_or_default();
-            Message::Scanned(entries)
+            let listing = tokio::task::spawn_blocking(move || files::list(&dir)).await.ok().flatten();
+            Message::Scanned(listing)
         })
     }
 
-    fn on_scanned(&mut self, entries: Vec<Entry>) -> Task<Message> {
+    fn on_scanned(&mut self, listing: Option<files::Listing>) -> Task<Message> {
+        let (entries, device) = listing.map_or((Vec::new(), None), |l| (l.entries, Some(l.device)));
         self.entries = entries;
         self.scanned = true;
         let names: HashSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
         self.selected.retain(|n| names.contains(n.as_str()));
         // A file gone takes its place with it, but only when the folder is
-        // there: an unmounted folder is not an empty one.
-        if self.dir.is_dir()
+        // there and is the one the names were seen in: an unmounted folder
+        // (empty, or another filesystem under the mount point) is not an
+        // emptied one.
+        let same_folder = device.is_some() && (self.folder_device.is_none() || self.folder_device == device);
+        if same_folder && !self.entries.is_empty() {
+            self.folder_device = device;
+        }
+        if same_folder
+            && !self.entries.is_empty()
             && let Some(i) = self.primary()
         {
             let key = self.key(i);
@@ -654,37 +666,12 @@ impl Desktop {
         Task::batch(tasks)
     }
 
+    /// Opens the selection. What each click does is decided off the UI
+    /// thread, from the files as they are now, not from the listing.
     fn open_selected(&mut self, on: window::Id) -> Task<Message> {
-        let chosen: Vec<Entry> = self.entries.iter().filter(|e| self.selected.contains(&e.name)).cloned().collect();
-        let mut tasks = Vec::new();
-        for e in chosen {
-            match e.action() {
-                launch::Action::Refuse(why) => {
-                    let text = match why {
-                        launch::Refusal::Untrusted => format!(
-                            "{} “{}”",
-                            tr("Lançador não confiável, não foi aberto:", "Untrusted launcher, not opened:"),
-                            e.name
-                        ),
-                        launch::Refusal::Program => format!(
-                            "{} “{}”",
-                            tr("Programas não abrem com um clique:", "Programs do not open with a click:"),
-                            e.name
-                        ),
-                        launch::Refusal::Empty => format!("{} “{}”", tr("Nada a abrir em", "Nothing to open in"), e.name),
-                    };
-                    tasks.push(self.tell(on, text));
-                }
-                action => {
-                    let name = e.name.clone();
-                    tasks.push(cosmic::task::future(async move {
-                        let opened = tokio::task::spawn_blocking(move || launch::perform(action)).await.unwrap_or(false);
-                        if opened { Message::Noop } else { Message::NotOpened(on, name) }
-                    }))
-                }
-            }
-        }
-        Task::batch(tasks)
+        let chosen: Vec<(String, PathBuf)> =
+            self.entries.iter().filter(|e| self.selected.contains(&e.name)).map(|e| (e.label.clone(), e.path.clone())).collect();
+        Task::batch(chosen.into_iter().map(|(name, path)| open_task(on, name, path)))
     }
 
     fn tell(&mut self, on: window::Id, text: String) -> Task<Message> {
@@ -914,11 +901,8 @@ impl Desktop {
         match action {
             MenuAction::Open => return self.open_selected(menu.surface),
             MenuAction::OpenFolder => {
-                let dir = self.dir.clone();
-                return cosmic::task::future(async move {
-                    let _ = tokio::task::spawn_blocking(move || launch::perform(launch::Action::Open(dir))).await;
-                    Message::Noop
-                });
+                let name = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                return open_task(menu.surface, name, self.dir.clone());
             }
             MenuAction::AddWidget => self.gallery = Some(menu.surface),
             MenuAction::Arrange => {
@@ -1248,6 +1232,34 @@ impl Desktop {
             GALLERY.width,
         )
     }
+}
+
+/// Opens `path` off the UI thread; a refusal comes back as a notice.
+fn open_task(on: window::Id, name: String, path: PathBuf) -> Task<Message> {
+    cosmic::task::future(async move {
+        let result = tokio::task::spawn_blocking(move || launch::open(&path)).await.unwrap_or(Err(launch::Refusal::Gone));
+        match result {
+            Ok(()) => Message::Noop,
+            Err(why) => Message::NotOpened(on, name, why),
+        }
+    })
+}
+
+/// What a notice says when nothing was opened.
+fn refusal_text(why: launch::Refusal, name: &str) -> String {
+    use launch::Refusal as R;
+    let (pt, en) = match why {
+        R::Untrusted => ("Lançador não confiável, não foi aberto:", "Untrusted launcher, not opened:"),
+        R::Program => ("Programas não abrem com um clique:", "Programs do not open with a click:"),
+        R::Empty => ("Nada a abrir em", "Nothing to open in"),
+        R::Invalid => ("Lançador com comando inválido:", "Launcher with an invalid command:"),
+        R::Missing => ("O programa não está instalado:", "The program is not installed:"),
+        R::NoTerminal => ("Precisa de um terminal, e não há:", "Needs a terminal, and there is none:"),
+        R::Special => ("Não é um arquivo comum:", "Not a regular file:"),
+        R::Gone => ("Não existe mais:", "No longer there:"),
+        R::NoApp => ("Nenhum app abre", "No app opens"),
+    };
+    format!("{} “{}”", tr(pt, en), name)
 }
 
 /// The part of a cell that is the icon and its name, for the selection

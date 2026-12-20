@@ -8,14 +8,12 @@
 
 use std::ffi::OsStr;
 use std::mem::MaybeUninit;
-use std::num::NonZeroU16;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use cosmic::widget::{icon, image, svg};
-use cosmic_files::config::IconSizes;
 use cosmic_files::item::{ItemMetadata, ItemThumbnail};
 use cosmic_files::mime_app::Mime;
 use cosmic_files::thumbnailer::thumbnailer;
@@ -23,7 +21,7 @@ use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Semaphore;
 
-use crate::launch::{self, DesktopFile};
+use crate::launch;
 
 /// The icons' nominal size, logical px.
 pub const ICON: u16 = 64;
@@ -32,7 +30,8 @@ const THUMB_PX: u32 = 128;
 
 #[derive(Debug, Clone)]
 pub struct Entry {
-    /// The file's name: what positions and the selection are kept by.
+    /// The file's name: what positions and the selection are kept by (a name
+    /// that is not UTF-8 is kept as its lossy text; its path is exact).
     pub name: String,
     /// What is shown under the icon.
     pub label: String,
@@ -41,17 +40,12 @@ pub struct Entry {
     pub icon: icon::Handle,
     pub metadata: ItemMetadata,
     pub modified: Option<SystemTime>,
-    /// A `.desktop` file's contents.
-    pub desktop: Option<DesktopFile>,
-    /// For a launcher: whether it may run.
+    /// For a launcher: whether it may run. Only for how it is shown: what a
+    /// click does is decided again, from the file, when it is opened.
     pub trusted: bool,
 }
 
 impl Entry {
-    pub fn action(&self) -> launch::Action {
-        launch::decide(&self.path, self.mime.essence_str(), self.desktop.as_ref(), self.trusted)
-    }
-
     /// Whether a thumbnail may exist for it.
     pub fn wants_thumbnail(&self) -> bool {
         let kind = self.mime.type_().as_str();
@@ -59,41 +53,120 @@ impl Entry {
     }
 }
 
-/// The folder's visible entries, sorted as Files sorts them.
-pub fn scan(dir: &Path) -> Vec<Entry> {
-    let percent = (u32::from(ICON) * 100 / u32::from(cosmic_files::config::ICON_SIZE_GRID)) as u16;
-    let sizes = IconSizes { list: NonZeroU16::new(100).unwrap(), grid: NonZeroU16::new(percent.max(1)).unwrap() };
-    cosmic_files::scan::scan_path(&dir.to_path_buf(), sizes)
-        .into_iter()
-        .filter(|item| !item.hidden)
-        .filter_map(|item| {
-            let path = item.path_opt()?.clone();
-            let modified = item.file_metadata().and_then(|m| m.modified().ok());
-            let is_launcher = item.mime == "application/x-desktop" || path.extension().is_some_and(|e| e == "desktop");
-            let desktop = is_launcher
-                .then(|| std::fs::read_to_string(&path).ok().map(|t| launch::parse_desktop(&t)))
-                .flatten();
-            let trusted = is_launcher && launch::trusted_path(&path);
-            let (label, icon) = if is_launcher && !trusted {
+/// A launcher's own icon: a file, or a name in the icon theme (as Files
+/// shows it).
+fn launcher_icon(name: &str) -> icon::Handle {
+    let p = Path::new(name);
+    if p.is_absolute() && p.is_file() {
+        icon::from_path(p.to_path_buf())
+    } else {
+        icon::from_name(name).prefer_svg(true).size(ICON).handle()
+    }
+}
+
+/// `.hidden`: names Files and Nautilus leave out, one per line.
+fn hidden_list(dir: &Path) -> Vec<String> {
+    let Ok(meta) = std::fs::symlink_metadata(dir.join(".hidden")) else { return Vec::new() };
+    if !meta.file_type().is_file() || meta.len() > launch::DESKTOP_MAX {
+        return Vec::new();
+    }
+    std::fs::read_to_string(dir.join(".hidden"))
+        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// One entry of the folder, looked at without blocking and without reading
+/// more than a file's first bytes: a link is followed only to see what it
+/// points at, and only a regular file is opened.
+fn entry_of(dir: &Path, name: &OsStr) -> Option<Entry> {
+    let path = dir.join(name);
+    let own = std::fs::symlink_metadata(&path).ok()?;
+    let target = if own.file_type().is_symlink() { std::fs::metadata(&path).ok() } else { Some(own.clone()) };
+    let text = name.to_string_lossy().into_owned();
+    // A newline or another control character in a name is shown, not obeyed.
+    let mut label: String = text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
+    let mut trusted = false;
+    let (mime, icon, meta) = match &target {
+        Some(m) if m.is_dir() => {
+            let mime: Mime = "inode/directory".parse().expect("a mime type");
+            (mime, cosmic_files::item::folder_icon(&path, ICON), m.clone())
+        }
+        Some(m) if m.file_type().is_file() && launch::launcher_name(name) => {
+            let mime: Mime = "application/x-desktop".parse().expect("a mime type");
+            let generic = cosmic_files::mime_icon::mime_icon(mime.clone(), ICON);
+            let icon = match launch::read_launcher(&path) {
+                Ok((d, true)) if !d.hidden => {
+                    trusted = true;
+                    if let Some(n) = d.name.filter(|n| !n.trim().is_empty()) {
+                        label = n.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
+                    }
+                    d.icon.as_deref().filter(|i| !i.is_empty()).map_or(generic, launcher_icon)
+                }
                 // An untrusted launcher shows what it is, not what it says it is.
-                let generic = cosmic_files::mime_icon::mime_icon(item.mime.clone(), ICON);
-                (item.name.clone(), generic)
-            } else {
-                (item.display_name.clone(), item.icon_handle_grid.clone())
+                _ => generic,
             };
-            Some(Entry {
-                name: item.name.clone(),
-                label,
-                path,
-                mime: item.mime.clone(),
-                icon,
-                metadata: item.metadata.clone(),
-                modified,
-                desktop,
-                trusted,
-            })
-        })
-        .collect()
+            (mime, icon, m.clone())
+        }
+        Some(m) if m.file_type().is_file() => {
+            let file = launch::open_regular(&path)?;
+            let now = file.metadata().ok()?;
+            let head = launch::head(&file);
+            let mime = launch::mime_of(name, &head, &now);
+            (mime.clone(), cosmic_files::mime_icon::mime_icon(mime, ICON), now)
+        }
+        Some(m) => {
+            let mime = launch::special_mime(m);
+            (mime.clone(), cosmic_files::mime_icon::mime_icon(mime, ICON), m.clone())
+        }
+        // A link to nothing: shown, so that it can be seen and removed.
+        None => {
+            let mime: Mime = "inode/symlink".parse().expect("a mime type");
+            (mime.clone(), cosmic_files::mime_icon::mime_icon(mime, ICON), own.clone())
+        }
+    };
+    Some(Entry {
+        name: text,
+        label,
+        path,
+        mime,
+        icon,
+        modified: meta.modified().ok(),
+        metadata: ItemMetadata::Path { metadata: meta, children_opt: None },
+        trusted,
+    })
+}
+
+/// What the folder showed, and the filesystem it is on.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub device: u64,
+}
+
+pub fn list(dir: &Path) -> Option<Listing> {
+    use std::os::unix::fs::MetadataExt;
+    let device = std::fs::metadata(dir).ok().filter(|m| m.is_dir())?.dev();
+    Some(Listing { entries: scan(dir)?, device })
+}
+
+/// The folder's visible entries, sorted as Files sorts them (folders first,
+/// then by name in the user's language). `None` when the folder cannot be
+/// read, which is not the same as empty.
+pub fn scan(dir: &Path) -> Option<Vec<Entry>> {
+    let read = std::fs::read_dir(dir).ok()?;
+    let hidden = hidden_list(dir);
+    let mut out: Vec<Entry> = read
+        .filter_map(Result::ok)
+        .map(|e| e.file_name())
+        .filter(|n| !n.as_bytes().starts_with(b".") && !hidden.iter().any(|h| h.as_bytes() == n.as_bytes()))
+        .filter_map(|n| entry_of(dir, &n))
+        .collect();
+    out.sort_by(|a, b| match (a.metadata.is_dir(), b.metadata.is_dir()) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => cosmic_files::localize::LANGUAGE_SORTER.compare(&a.label, &b.label).then_with(|| a.name.cmp(&b.name)),
+    });
+    Some(out)
 }
 
 #[derive(Debug, Clone)]
@@ -247,21 +320,50 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("nota.txt"), "oi").unwrap();
         std::fs::write(d.join(".oculto"), "").unwrap();
+        std::fs::write(d.join("escondido.txt"), "").unwrap();
+        std::fs::write(d.join(".hidden"), "escondido.txt\n").unwrap();
         let app = "[Desktop Entry]\nType=Application\nName=Documento.pdf\nExec=sh -c true\n";
         std::fs::write(d.join("baixado.desktop"), app).unwrap();
         std::fs::write(d.join("meu.desktop"), app).unwrap();
         std::fs::set_permissions(d.join("meu.desktop"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(d.join("baixado.desktop"), std::fs::Permissions::from_mode(0o644)).unwrap();
-        let entries = scan(&d);
+        let entries = scan(&d).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert!(!names.contains(&".oculto"), "{names:?}");
+        assert!(!names.contains(&".oculto") && !names.contains(&"escondido.txt"), "{names:?}");
         let by = |n: &str| entries.iter().find(|e| e.name == n).unwrap();
         // The download shows its file name, not the name it claims.
         assert_eq!(by("baixado.desktop").label, "baixado.desktop");
         assert!(!by("baixado.desktop").trusted);
-        assert!(matches!(by("baixado.desktop").action(), launch::Action::Refuse(launch::Refusal::Untrusted)));
         assert!(by("meu.desktop").trusted);
-        assert!(matches!(by("meu.desktop").action(), launch::Action::Run(..)));
+        assert_eq!(by("meu.desktop").label, "Documento.pdf");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_listing_never_blocks_nor_reads_without_end() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = temp("odd");
+        std::fs::create_dir_all(&d).unwrap();
+        // Links to a device and to a FIFO named like launchers, a FIFO, a
+        // link to nothing, a name that is not UTF-8, a folder named like a
+        // launcher: all listed, none read.
+        std::os::unix::fs::symlink("/dev/zero", d.join("zero.desktop")).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, &d.join("canal"), rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(d.join("canal"), d.join("canal.desktop")).unwrap();
+        std::os::unix::fs::symlink(d.join("nada"), d.join("quebrado")).unwrap();
+        std::fs::write(d.join(OsStr::from_bytes(b"latin\xe1.txt")), "x").unwrap();
+        std::fs::create_dir(d.join("pasta.desktop")).unwrap();
+        let entries = scan(&d).unwrap();
+        let mime = |n: &str| entries.iter().find(|e| e.name == n).map(|e| e.mime.essence_str().to_string());
+        assert_eq!(mime("zero.desktop").as_deref(), Some("inode/chardevice"));
+        assert_eq!(mime("canal").as_deref(), Some("inode/fifo"));
+        assert_eq!(mime("canal.desktop").as_deref(), Some("inode/fifo"));
+        assert_eq!(mime("quebrado").as_deref(), Some("inode/symlink"));
+        assert_eq!(mime("pasta.desktop").as_deref(), Some("inode/directory"));
+        assert!(entries.iter().any(|e| e.path.as_os_str().as_bytes().ends_with(b"latin\xe1.txt")));
+        assert_eq!(entries[0].name, "pasta.desktop", "folders first");
+        // A folder that cannot be read is not an empty one.
+        assert!(scan(&d.join("nao-existe")).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 
