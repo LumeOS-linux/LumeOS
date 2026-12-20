@@ -9,6 +9,15 @@ use std::sync::{Arc, Weak};
 
 pub type Image = graphics::image::Buffer;
 
+/// Which shared atlas holds a raster entry (when it does not own its own bind group).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pool {
+    /// Small long-lived icons and vectors.
+    Icons,
+    /// Transient medium-sized thumbnails (Overview, Alt+Tab, Dock peek).
+    Thumbs,
+}
+
 /// Entry in cache corresponding to an image handle
 #[derive(Debug)]
 pub enum Memory {
@@ -17,6 +26,7 @@ pub enum Memory {
     /// Storage entry
     Device {
         entry: atlas::Entry,
+        pool: Pool,
         bind_group: Option<Arc<wgpu::BindGroup>>,
         allocation: Option<Weak<image::Memory>>,
     },
@@ -92,9 +102,40 @@ impl Cache {
         self.map.contains_key(&handle.id())
     }
 
+    pub fn evict(
+        &mut self,
+        id: image::Id,
+        icons: &mut Atlas,
+        thumbs: &mut Atlas,
+    ) -> Option<Arc<wgpu::BindGroup>> {
+        let entry = self.map.remove(&id)?;
+
+        log::debug!("Evicting image allocation: {id:?}");
+
+        if let Memory::Device {
+            entry,
+            pool,
+            mut bind_group,
+            ..
+        } = entry.memory
+        {
+            if let Some(bind_group) = bind_group.take() {
+                return Some(bind_group);
+            }
+
+            match pool {
+                Pool::Icons => icons.remove(&entry),
+                Pool::Thumbs => thumbs.remove(&entry),
+            }
+        }
+
+        None
+    }
+
     pub fn trim(
         &mut self,
-        atlas: &mut Atlas,
+        icons: &mut Atlas,
+        thumbs: &mut Atlas,
         now: Stamp,
         on_drop: impl Fn(Arc<wgpu::BindGroup>),
     ) {
@@ -114,13 +155,19 @@ impl Cache {
                 log::debug!("Dropping image allocation: {id:?}");
 
                 if let Memory::Device {
-                    entry, bind_group, ..
+                    entry,
+                    pool,
+                    bind_group,
+                    ..
                 } = &mut entry.memory
                 {
                     if let Some(bind_group) = bind_group.take() {
                         on_drop(bind_group);
                     } else {
-                        atlas.remove(entry);
+                        match pool {
+                            Pool::Icons => icons.remove(entry),
+                            Pool::Thumbs => thumbs.remove(entry),
+                        }
                     }
                 }
             }

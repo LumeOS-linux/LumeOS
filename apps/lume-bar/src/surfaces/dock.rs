@@ -33,6 +33,7 @@ use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, Layer};
 use cosmic::iced::platform_specific::shell::commands::motion;
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::widget::{image, pin, stack, svg};
 use cosmic::iced::{Border, Color, ContentFit, Event, Length, Point, Rectangle, Shadow, Size, Vector, touch};
 use cosmic::widget::{self, container, mouse_area, text};
@@ -845,6 +846,59 @@ impl Dock {
         Some(after(dwell, Msg::Dwell(wait, output)))
     }
 
+    fn retain_thumbs(
+        &mut self,
+        mut keep: impl FnMut(&String, &(Instant, Option<image::Handle>)) -> bool,
+    ) -> Task<Msg> {
+        let mut evicted = Vec::new();
+        self.thumbs.retain(|addr, entry| {
+            if keep(addr, entry) {
+                true
+            } else {
+                if let Some(h) = &entry.1 {
+                    evicted.push(h.id());
+                }
+                false
+            }
+        });
+        image_cache::evict(evicted)
+    }
+
+    fn drain_thumbs(&mut self) -> Task<Msg> {
+        let evicted: Vec<image_cache::Id> = self.thumbs.drain().filter_map(|(_, (_, h))| h.map(|h| h.id())).collect();
+        image_cache::evict(evicted)
+    }
+
+    fn schedule_thumb_evict(&mut self) -> Task<Msg> {
+        if self.thumbs.is_empty() {
+            return Task::none();
+        }
+        self.thumb_evict_gen = self.thumb_evict_gen.wrapping_add(1);
+        let evict_gen = self.thumb_evict_gen;
+        after(THUMB_TTL + Duration::from_secs(1), Msg::EvictThumbs(evict_gen))
+    }
+
+    /// Evicts expired thumbnails even while the dock stays visible, sparing only
+    /// windows belonging to a currently open peek card.
+    fn evict_expired_thumbs(&mut self) -> Task<Msg> {
+        let active: Vec<String> = self
+            .up
+            .as_ref()
+            .and_then(|u| u.peek.as_ref().map(|(key, _)| key.as_str()))
+            .and_then(|key| self.app(key))
+            .map(|app| app.windows.iter().map(|w| w.address.clone()).collect())
+            .unwrap_or_default();
+        let evict = self.retain_thumbs(|addr, (at, _)| {
+            at.elapsed() < THUMB_TTL || active.iter().any(|a| a == addr)
+        });
+        let reschedule = if self.thumbs.keys().any(|addr| !active.iter().any(|a| a == addr)) {
+            self.schedule_thumb_evict()
+        } else {
+            Task::none()
+        };
+        Task::batch([evict, reschedule])
+    }
+
     fn bring_up(&mut self, output: String, cx: &OverlayCx<'_, '_>) -> Task<Msg> {
         self.dwell = None;
         self.epoch += 1;
@@ -861,16 +915,16 @@ impl Dock {
         let mut slide = Glide::still(0.0);
         slide.go(1.0, if cx.shared.animations { SHOW_MS } else { 0 }, ease::out_quint);
         self.ups += 1;
-        self.thumbs.retain(|_, (at, _)| at.elapsed() < THUMB_TTL);
+        let evict = self.retain_thumbs(|_, (at, _)| at.elapsed() < THUMB_TTL);
         self.up = Some(Up::new(output, slide));
         if self.index_at.is_some_and(|t| t.elapsed() < INDEX_AGE) {
-            return icons;
+            return Task::batch([evict, icons]);
         }
         self.index_at = Some(Instant::now());
         let installed = cosmic::task::future(async move {
             Msg::Installed(Arc::new(tokio::task::spawn_blocking(Index::load).await.unwrap_or_default()))
         });
-        Task::batch([icons, installed])
+        Task::batch([evict, icons, installed])
     }
 
     fn hide(&mut self, animations: bool) -> Task<Msg> {
@@ -1293,10 +1347,10 @@ impl Overlay for Dock {
         // Keep `lume-dock-targets.tsv` fresh even while auto-hidden so Genie minimize
         // always aims at each running app's exact Dock icon X/Y.
         let dragging = self.up.as_ref().is_some_and(|u| u.press.is_some());
-        let icons_task = if !dragging {
+        let (evict_task, icons_task) = if !dragging {
             let st = &cx.shared.sv.hypr;
-            self.thumbs.retain(|addr, _| st.clients.iter().any(|c| c.address == *addr));
-            if self.up.is_none() {
+            let evict = self.retain_thumbs(|addr, _| st.clients.iter().any(|c| c.address == *addr));
+            let icons = if self.up.is_none() {
                 if self.favorites.is_empty() && self.apps.is_empty() {
                     self.favorites = core::favorites();
                 }
@@ -1309,11 +1363,12 @@ impl Overlay for Dock {
                 }
             } else {
                 self.rebuild(st)
-            }
+            };
+            (evict, icons)
         } else {
-            Task::none()
+            (Task::none(), Task::none())
         };
-        Task::batch([vis_task, barrier_task, icons_task])
+        Task::batch([vis_task, barrier_task, evict_task, icons_task])
     }
 
     fn subscription(&self) -> cosmic::iced::Subscription<Msg> {
@@ -1423,6 +1478,7 @@ impl Overlay for Dock {
                         up.peek_hover = None;
                         up.peek_closing = None;
                         up.peek_anim = Glide::still(0.0);
+                        return self.schedule_thumb_evict();
                     } else {
                         up.peek_closing = Some(close_tok);
                         up.peek_anim.go(0.0, PEEK_OUT_MS, ease::in_out_cubic);
@@ -1436,6 +1492,7 @@ impl Overlay for Dock {
                     up.peek_hover = None;
                     up.peek_closing = None;
                     up.peek_anim = Glide::still(0.0);
+                    return self.schedule_thumb_evict();
                 }
             }
             Msg::Linger(wait) => {
@@ -1450,17 +1507,13 @@ impl Overlay for Dock {
             Msg::Hidden(epoch) => {
                 if epoch == self.epoch {
                     self.up = None;
-                    self.thumbs.retain(|_, (at, _)| at.elapsed() < THUMB_TTL);
-                    if !self.thumbs.is_empty() {
-                        self.thumb_evict_gen = self.thumb_evict_gen.wrapping_add(1);
-                        let evict_gen = self.thumb_evict_gen;
-                        return after(THUMB_TTL + Duration::from_secs(1), Msg::EvictThumbs(evict_gen));
-                    }
+                    let evict = self.retain_thumbs(|_, (at, _)| at.elapsed() < THUMB_TTL);
+                    return Task::batch([evict, self.schedule_thumb_evict()]);
                 }
             }
             Msg::EvictThumbs(evict_gen) => {
-                if evict_gen == self.thumb_evict_gen && self.up.is_none() {
-                    self.thumbs.retain(|_, (at, _)| at.elapsed() < THUMB_TTL);
+                if evict_gen == self.thumb_evict_gen {
+                    return self.evict_expired_thumbs();
                 }
             }
             Msg::Check(epoch) => {
@@ -1516,12 +1569,15 @@ impl Overlay for Dock {
             Msg::CapturedOne(ups, address, frame) if ups == self.ups && self.up.is_some() => {
                 let handle = frame
                     .map(|f| image::Handle::from_rgba(f.width, f.height, Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone())));
-                self.thumbs.insert(address, (Instant::now(), handle));
+                if let Some((_, Some(old))) = self.thumbs.insert(address, (Instant::now(), handle)) {
+                    return image_cache::evict([old.id()]);
+                }
             }
             Msg::Rest(..) | Msg::CapturedOne(..) => {}
             Msg::Press => {
                 let Some(up) = self.up.as_ref().filter(|u| !u.hiding) else { return Task::none() };
                 let menu = up.menu.is_some();
+                let had_peek = up.peek.is_some();
                 let press = self.under(up).zip(up.pointer.map(|p| self.axis_coord(&up.output, p)));
                 let wait = self.wait();
                 if let Some(up) = self.up.as_mut() {
@@ -1532,6 +1588,7 @@ impl Overlay for Dock {
                     // The press that closes a menu does only that.
                     up.press = press.filter(|_| !menu);
                 }
+                let evict_sched = if had_peek { self.schedule_thumb_evict() } else { Task::none() };
                 // Beside the dock too, the pointer is off it as of now, and
                 // no leave will say so before it moves.
                 let off = self.up.as_ref().is_some_and(|u| {
@@ -1540,8 +1597,9 @@ impl Overlay for Dock {
                 if let Some(up) = self.up.as_mut().filter(|_| off) {
                     up.magnify = false;
                     up.linger = Some(wait);
-                    return after(LINGER, Msg::Linger(wait));
+                    return Task::batch([evict_sched, after(LINGER, Msg::Linger(wait))]);
                 }
+                return evict_sched;
             }
             Msg::Release => {
                 let Some(up) = self.up.as_mut() else { return Task::none() };
@@ -1714,7 +1772,8 @@ impl Overlay for Dock {
                     self.up = None;
                     self.dwell = None;
                     self.auto_hiding = false;
-                    return self.sync_edge_barrier();
+                    let evict = self.drain_thumbs();
+                    return Task::batch([evict, self.sync_edge_barrier()]);
                 }
                 self.refresh_monitors();
                 if let (Some(prev_pos), Some(up_out)) = (prev_up_pos, self.up.as_ref().map(|u| u.output.clone()))
@@ -1723,9 +1782,11 @@ impl Overlay for Dock {
                 {
                     Self::reset_up_transient(up);
                 }
-                if (self.cfg.preview_size - prev.preview_size).abs() > 0.5 {
-                    self.thumbs.clear();
-                }
+                let evict_task = if (self.cfg.preview_size - prev.preview_size).abs() > 0.5 {
+                    self.drain_thumbs()
+                } else {
+                    Task::none()
+                };
                 let placement_changed = self.cfg.display_mode != prev.display_mode
                     || self.cfg.specific_display != prev.specific_display
                     || self.cfg.primary_position != prev.primary_position
@@ -1744,7 +1805,7 @@ impl Overlay for Dock {
                     }
                     Task::none()
                 };
-                return Task::batch([vis_task, barrier_task, icons_task]);
+                return Task::batch([evict_task, vis_task, barrier_task, icons_task]);
             }
         }
         Task::none()
@@ -2891,5 +2952,39 @@ mod tests {
         spans.dedup();
         assert!(spans.len() <= 3, "{spans:?}");
         assert_eq!(glass_span(0.0, 63.0), (0.0, 64.0));
+    }
+
+    #[test]
+    fn evict_thumbs_runs_while_dock_is_visible_and_spares_active_peek() {
+        let mut dock = Dock::default();
+        let make_app = |key: &str, addr: &str| core::App {
+            key: key.into(),
+            class: key.into(),
+            name: key.into(),
+            entry: None,
+            windows: vec![hypr::Client { address: addr.into(), class: key.into(), mapped: true, ..Default::default() }],
+            pinned: false,
+        };
+        dock.apps = vec![make_app("a", "0x1"), make_app("b", "0x2")];
+        let mut up = Up::new("DP-1".into(), Glide::still(1.0));
+        up.peek = Some(("a".into(), 100.0));
+        dock.up = Some(up);
+
+        let expired = Instant::now() - THUMB_TTL - Duration::from_secs(2);
+        dock.thumbs.insert("0x1".into(), (expired, Some(image::Handle::from_rgba(4, 4, vec![0; 64]))));
+        dock.thumbs.insert("0x2".into(), (expired, Some(image::Handle::from_rgba(4, 4, vec![0; 64]))));
+
+        // While dock is visible with peek open on app "a": "0x2" is evicted, "0x1" is spared.
+        let _ = dock.evict_expired_thumbs();
+        assert!(dock.thumbs.contains_key("0x1"), "active peek window thumbnail must be spared");
+        assert!(!dock.thumbs.contains_key("0x2"), "closed peek thumbnail must be evicted while dock stays visible");
+
+        // Once peek closes, scheduling bumps thumb_evict_gen and eviction clears the rest.
+        let prev_gen = dock.thumb_evict_gen;
+        dock.up.as_mut().unwrap().peek = None;
+        let _ = dock.schedule_thumb_evict();
+        assert_ne!(dock.thumb_evict_gen, prev_gen);
+        let _ = dock.evict_expired_thumbs();
+        assert!(dock.thumbs.is_empty(), "all expired thumbnails must clear while dock stays visible");
     }
 }

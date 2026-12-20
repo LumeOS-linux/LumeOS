@@ -44,6 +44,7 @@ use cosmic::iced::{
     Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Point, Rectangle, Shadow, Size,
     Subscription, Vector, event, mouse, window,
 };
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::widget::{self, container, image, mouse_area, svg, text};
 use lume_shell_core::shot::{self, Action, Config, OutputInfo, Rect, Report, Session, TakeRequest, Target};
 use lume_shell_core::{icons, notifications};
@@ -550,25 +551,30 @@ impl Selector {
     }
     fn open(&mut self, action: Action, cx: &OverlayCx<'_, '_>) -> Task<Msg> {
         // A new shot right during the last one's flash finishes closing first.
-        if self.session.as_ref().is_some_and(|s| s.closing.is_some()) {
-            self.finish_close();
+        let prev_evict = if self.session.as_ref().is_some_and(|s| s.closing.is_some()) {
+            self.finish_close()
         } else if self.starting || self.session.is_some() {
             // Second press while active or starting cancels, like every toggle.
             return self.cancel();
-        }
+        } else {
+            Task::none()
+        };
 
         if action == Action::Ocr && !shot::has_tesseract() {
             let cfg = self.config.clone();
-            return run(async move {
-                shot::report(
-                    &Report::Error(
-                        "Text needs tesseract: pacman -S tesseract tesseract-data-por tesseract-data-eng".to_string(),
-                    ),
-                    &cfg,
-                    false,
-                )
-                .await;
-            });
+            return Task::batch([
+                prev_evict,
+                run(async move {
+                    shot::report(
+                        &Report::Error(
+                            "Text needs tesseract: pacman -S tesseract tesseract-data-por tesseract-data-eng".to_string(),
+                        ),
+                        &cfg,
+                        false,
+                    )
+                    .await;
+                }),
+            ]);
         }
 
         // Hide any on-screen screenshot toast before freezing so it is not captured.
@@ -587,36 +593,42 @@ impl Selector {
         self.start_action = action;
         let window_padding = self.config.window_padding;
 
-        cosmic::task::future(async move {
+        let freeze = cosmic::task::future(async move {
             if hid_toast {
                 tokio::time::sleep(TOAST_UNMAP_DELAY).await;
             }
             Msg::Frozen(serial, shot::freeze(window_padding).await)
-        })
+        });
+        Task::batch([prev_evict, freeze])
     }
 
     fn cancel(&mut self) -> Task<Msg> {
         self.starting = false;
         self.serial = self.serial.wrapping_add(1);
         notifications::send(notifications::Command::HoldShotToasts(false));
-        let dir = self.session.take().and_then(|s| s.owns_dir.then_some(s.dir));
-        match dir {
-            Some(d) => run(async move {
+        let Some(s) = self.session.take() else { return Task::none() };
+        let ids: Vec<image_cache::Id> = s.frames.iter().map(|f| f.handle.id()).collect();
+        let cleanup = if s.owns_dir {
+            let d = s.dir;
+            run(async move {
                 let _ = tokio::task::spawn_blocking(move || shot::cleanup_dir(&d)).await;
-            }),
-            None => Task::none(),
-        }
+            })
+        } else {
+            Task::none()
+        };
+        Task::batch([cleanup, image_cache::evict(ids)])
     }
 
-    fn finish_close(&mut self) {
-        if let Some(s) = self.session.take()
-            && s.owns_dir
-        {
+    fn finish_close(&mut self) -> Task<Msg> {
+        let Some(s) = self.session.take() else { return Task::none() };
+        let ids: Vec<image_cache::Id> = s.frames.iter().map(|f| f.handle.id()).collect();
+        if s.owns_dir {
             let dir = s.dir;
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || shot::cleanup_dir(&dir)).await;
             });
         }
+        image_cache::evict(ids)
     }
 
     fn take(&mut self, output: &str, rect: Rect, k: f32, tag: String, action: Action, animations: bool) -> Task<Msg> {
@@ -661,8 +673,7 @@ impl Selector {
                 Msg::FinishClose(serial)
             })
         } else {
-            self.finish_close();
-            Task::none()
+            self.finish_close()
         };
 
         Task::batch([take_task, close_task])
@@ -1267,7 +1278,7 @@ impl Overlay for Selector {
             }
             Msg::FinishClose(serial) => {
                 if self.session.as_ref().is_some_and(|s| s.serial == serial) {
-                    self.finish_close();
+                    return self.finish_close();
                 }
             }
             Msg::Watchdog(serial) => {

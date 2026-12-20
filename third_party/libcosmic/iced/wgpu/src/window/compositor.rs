@@ -291,7 +291,7 @@ impl Compositor {
                     ),
                     required_features,
                     required_limits: required_limits.clone(),
-                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    memory_hints: crate::device_memory_hints(),
                     trace: wgpu::Trace::Off,
                     experimental_features: wgpu::ExperimentalFeatures::disabled(
                     ),
@@ -540,5 +540,117 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
     ) -> Vec<u8> {
         renderer.screenshot(viewport, background_color)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn large_allocations_cannot_pin_general_blocks() {
+        const FOUR_MIB: u64 = 4 * 1024 * 1024;
+
+        let hints = crate::device_memory_hints();
+        match &hints {
+            wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size,
+            } => {
+                assert!(
+                    suballocated_device_memory_block_size.end <= FOUR_MIB,
+                    "suballocated device block size must stay <= 4 MiB so large \
+                     captures and multi-layer atlases use dedicated blocks: {:?}",
+                    suballocated_device_memory_block_size
+                );
+            }
+            other => panic!(
+                "expected MemoryHints::Manual capped at 4 MiB, got {other:?}"
+            ),
+        }
+
+        // If a Vulkan adapter with allocator reports is present, verify end-to-end
+        // that dropping 48 MiB + 14.1 MiB textures returns reserved memory even
+        // when a tiny persistent texture is allocated right after them.
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: wgpu::InstanceFlags::empty(),
+            ..Default::default()
+        });
+        let adapter = futures::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            },
+        ))
+        .ok()
+        .or_else(|| {
+            futures::executor::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    force_fallback_adapter: true,
+                    compatible_surface: None,
+                },
+            ))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, _queue)) = futures::executor::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("memory_hints_test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: hints,
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            }),
+        ) else {
+            return;
+        };
+        let Some(_) = device.generate_allocator_report() else {
+            return;
+        };
+
+        let mk_tex = |w: u32, h: u32, layers: u32| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("test"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+
+        let _warm = (
+            mk_tex(1024, 1024, 1),
+            mk_tex(1024, 1024, 1),
+            mk_tex(1024, 1024, 1),
+        );
+        let base_reserved =
+            device.generate_allocator_report().unwrap().total_reserved_bytes;
+
+        let cap4k = mk_tex(2048, 2048, 3);
+        let cap2 = mk_tex(1920, 1920, 1);
+        let _tiny = mk_tex(64, 64, 1);
+
+        drop((cap4k, cap2));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        let after_reserved =
+            device.generate_allocator_report().unwrap().total_reserved_bytes;
+        assert!(
+            after_reserved <= base_reserved + 4 * 1024 * 1024,
+            "reserved VRAM did not return after dropping capture textures: \
+             base={base_reserved} after={after_reserved}"
+        );
     }
 }
