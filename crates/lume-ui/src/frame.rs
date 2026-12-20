@@ -10,6 +10,11 @@
 //! hairline. The panel keeps the opacity Settings gives it (the compositor's
 //! glass is behind it), and its shadow is the one it had.
 //!
+//! As the compositor draws a window's line over the window, the frame is
+//! drawn over what the card holds, in a layer of its own: a row or a fade
+//! that reaches the card's edge does not cover it. The panel stops where the
+//! line starts, so the line alone makes the card's outer edge.
+//!
 //! The lines are quads on the pixel grid (`snap`), so they are one physical
 //! pixel at any scale, whatever the card's position or a translation. The
 //! shadow goes in a quad of its own: the shader snaps a quad by the corner of
@@ -31,15 +36,15 @@ pub fn physical_px(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 { 1.0 / scale } else { 1.0 }
 }
 
-/// Where the frame's two quads go, in logical pixels.
+/// Where the frame's quads go, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameGeometry {
-    /// The card itself: the panel, under the line.
+    /// The card itself: the line.
     pub outer: Rectangle,
     pub outer_radius: f32,
     /// The line's width: see [`FrameGeometry::new`].
     pub line_width: f32,
-    /// One physical pixel in from the card: the rim.
+    /// One physical pixel in from the card: the rim, and the panel.
     pub inner: Rectangle,
     pub inner_radius: f32,
     pub rim_width: f32,
@@ -79,27 +84,15 @@ impl FrameGeometry {
     }
 }
 
-/// Draws a card's shadow, its panel (`background`, with the opacity it
-/// has), and its frame on top, under what the card holds.
-pub fn draw_frame<R: renderer::Renderer>(
-    renderer: &mut R,
-    bounds: Rectangle,
-    scale: f32,
-    background: Color,
-    radius: f32,
-    colors: FrameColors,
-    shadow: Shadow,
-) {
-    if bounds.width <= 0.0 || bounds.height <= 0.0 {
-        return;
-    }
-    let g = FrameGeometry::new(bounds, radius, scale, renderer.opacity() < 1.0);
+/// Draws a card's shadow and its panel (`background`, with the opacity it
+/// has), under what the card holds.
+pub fn draw_panel<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, background: Color, shadow: Shadow) {
     if shadow.color.a > 0.0 {
         // Where the old card was, as it was (not on the grid): it is drawn
         // only outside the quad, so nothing of it is seen in the card.
         renderer.fill_quad(
             renderer::Quad {
-                bounds,
+                bounds: g.outer,
                 border: Border { radius: g.outer_radius.into(), ..Border::default() },
                 shadow,
                 snap: false,
@@ -107,26 +100,45 @@ pub fn draw_frame<R: renderer::Renderer>(
             Background::Color(Color::TRANSPARENT),
         );
     }
-    renderer.fill_quad(
-        renderer::Quad {
-            bounds: g.outer,
-            border: Border { radius: g.outer_radius.into(), width: g.line_width, color: colors.outer },
-            shadow: Shadow::default(),
-            snap: true,
-        },
-        Background::Color(background),
-    );
     if g.inner.width > 0.0 && g.inner.height > 0.0 {
         renderer.fill_quad(
             renderer::Quad {
                 bounds: g.inner,
-                border: Border { radius: g.inner_radius.into(), width: g.rim_width, color: colors.inner },
+                border: Border { radius: g.inner_radius.into(), ..Border::default() },
+                shadow: Shadow::default(),
+                snap: true,
+            },
+            Background::Color(background),
+        );
+    }
+}
+
+/// Draws a card's frame, over what it holds.
+pub fn draw_lines<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, colors: FrameColors) {
+    // Its own layer, after the card's: a layer is drawn over the ones before
+    // it, whatever they hold. A pixel of room for the snapping.
+    renderer.with_layer(g.outer.expand(1.0), |renderer| {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: g.outer,
+                border: Border { radius: g.outer_radius.into(), width: g.line_width, color: colors.outer },
                 shadow: Shadow::default(),
                 snap: true,
             },
             Background::Color(Color::TRANSPARENT),
         );
-    }
+        if g.inner.width > 0.0 && g.inner.height > 0.0 {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: g.inner,
+                    border: Border { radius: g.inner_radius.into(), width: g.rim_width, color: colors.inner },
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                Background::Color(Color::TRANSPARENT),
+            );
+        }
+    });
 }
 
 /// A card: `content` (a container that lays it out and clips it) over its
@@ -233,18 +245,15 @@ impl<Message, Theme, R: renderer::Renderer> Widget<Message, Theme, R> for Framed
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        if bounds.intersects(viewport) {
-            draw_frame(
-                renderer,
-                bounds,
-                style.scale_factor as f32,
-                self.background,
-                self.radius,
-                self.colors,
-                self.shadow,
-            );
+        let shown = bounds.width > 0.0 && bounds.height > 0.0 && bounds.intersects(viewport);
+        let g = FrameGeometry::new(bounds, self.radius, style.scale_factor as f32, renderer.opacity() < 1.0);
+        if shown {
+            draw_panel(renderer, &g, self.background, self.shadow);
         }
         self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+        if shown {
+            draw_lines(renderer, &g, self.colors);
+        }
     }
 
     fn overlay<'b>(
@@ -292,15 +301,32 @@ mod tests {
 
     /// Records the quads, with the opacity in force as the wgpu renderer
     /// applies it.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Drawn {
+        Quad(renderer::Quad, Background),
+        Layer(Rectangle),
+        LayerEnd,
+    }
+
     #[derive(Default)]
     struct Recorder {
-        quads: Vec<(renderer::Quad, Background)>,
+        drawn: Vec<Drawn>,
         opacity: Vec<f32>,
     }
 
+    impl Recorder {
+        fn quads(&self) -> Vec<(renderer::Quad, Background)> {
+            self.drawn.iter().filter_map(|d| if let Drawn::Quad(q, b) = d { Some((*q, *b)) } else { None }).collect()
+        }
+    }
+
     impl renderer::Renderer for Recorder {
-        fn start_layer(&mut self, _bounds: Rectangle) {}
-        fn end_layer(&mut self) {}
+        fn start_layer(&mut self, bounds: Rectangle) {
+            self.drawn.push(Drawn::Layer(bounds));
+        }
+        fn end_layer(&mut self) {
+            self.drawn.push(Drawn::LayerEnd);
+        }
         fn start_transformation(&mut self, _transformation: cosmic::iced::Transformation) {}
         fn end_transformation(&mut self) {}
         fn start_opacity(&mut self, opacity: f32) {
@@ -313,10 +339,10 @@ mod tests {
             self.opacity.last().copied().unwrap_or(1.0)
         }
         fn fill_quad(&mut self, quad: renderer::Quad, background: impl Into<Background>) {
-            self.quads.push((quad, background.into()));
+            self.drawn.push(Drawn::Quad(quad, background.into()));
         }
         fn reset(&mut self, _new_bounds: Rectangle) {
-            self.quads.clear();
+            self.drawn.clear();
         }
         fn allocate_image(
             &mut self,
@@ -404,54 +430,98 @@ mod tests {
         }
     }
 
+    /// What a card holds: one quad over all of it.
+    struct Filler;
+
+    const FILL: Color = Color::from_rgb(1.0, 0.0, 0.0);
+
+    impl Widget<(), (), Recorder> for Filler {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+        fn layout(&mut self, _tree: &mut Tree, _renderer: &Recorder, limits: &layout::Limits) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+        fn draw(
+            &self,
+            _tree: &Tree,
+            renderer: &mut Recorder,
+            _theme: &(),
+            _style: &renderer::Style,
+            layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+            use renderer::Renderer as _;
+            renderer.fill_quad(renderer::Quad { bounds: layout.bounds(), ..renderer::Quad::default() }, FILL);
+        }
+    }
+
+    /// Draws a card of `size` at the origin with `Filler` in it, at `scale`
+    /// and `opacity`.
+    fn draw_card(size: Size, scale: f32, opacity: f32, bg: Color, colors: FrameColors, shadow: Shadow) -> Recorder {
+        use renderer::Renderer as _;
+        let mut card: cosmic::iced::Element<'_, (), (), Recorder> = Framed::new(cosmic::iced::Element::new(Filler), bg, 22.0, colors, shadow).into();
+        let mut r = Recorder::default();
+        let mut tree = Tree::new(&card);
+        let node = card.as_widget_mut().layout(&mut tree, &r, &layout::Limits::new(Size::ZERO, size));
+        let style = renderer::Style { scale_factor: scale as f64, ..renderer::Style::default() };
+        let viewport = Rectangle::new([0.0, 0.0].into(), size);
+        r.start_opacity(opacity);
+        card.as_widget().draw(&tree, &mut r, &(), &style, Layout::new(&node), mouse::Cursor::Unavailable, &viewport);
+        r.end_opacity();
+        r
+    }
+
     #[test]
-    fn the_frame_draws_inside_the_card_with_its_shadow_unchanged() {
-        let card = Rectangle::new([24.0, 8.0].into(), [320.0, 400.0].into());
+    fn the_frame_is_over_what_the_card_holds_and_the_shadow_is_unchanged() {
+        let size = Size::new(320.0, 400.0);
+        let card = Rectangle::new([0.0, 0.0].into(), size);
         let bg = Color::from_rgba(0.965, 0.973, 0.988, 0.78);
         let colors = FrameColors::new(false, bg);
         let shadow =
             Shadow { color: Color::from_rgba(0.05, 0.08, 0.14, 0.24), offset: Vector::new(0.0, 10.0), blur_radius: 24.0 };
         for scale in SCALES {
-            let mut r = Recorder::default();
-            draw_frame(&mut r, card, scale, bg, 22.0, colors, shadow);
-            assert_eq!(r.quads.len(), 3);
+            let px = 1.0 / scale;
+            let r = draw_card(size, scale, 1.0, bg, colors, shadow);
+            let d = &r.drawn;
+            assert_eq!(d.len(), 7, "{d:?}");
             // The shadow, where the card was, as it was, and nothing else.
-            let (q, b) = &r.quads[0];
+            let Drawn::Quad(q, b) = &d[0] else { panic!("{d:?}") };
             assert_eq!((q.bounds, q.shadow, q.border.width, q.snap), (card, shadow, 0.0, false));
             assert_eq!(*b, Background::Color(Color::TRANSPARENT));
-            // The panel, with its opacity, in the line.
-            let (q, b) = &r.quads[1];
-            assert_eq!((q.bounds, q.shadow, q.border.color, q.snap), (card, Shadow::default(), colors.outer, true));
+            // The panel, with its opacity, inside the line.
+            let Drawn::Quad(q, b) = &d[1] else { panic!("{d:?}") };
+            assert_eq!((q.bounds, q.border.width, q.shadow, q.snap), (card.shrink(px), 0.0, Shadow::default(), true));
             assert_eq!(*b, Background::Color(bg));
-            // The rim, inside it.
-            let (q, b) = &r.quads[2];
-            assert_eq!((q.shadow, q.border.color, q.snap), (Shadow::default(), colors.inner, true));
-            assert!(card.contains(q.bounds.position()));
-            assert!(q.bounds.x + q.bounds.width < card.x + card.width);
-            assert!(q.bounds.y + q.bounds.height < card.y + card.height);
+            // What the card holds.
+            assert!(matches!(&d[2], Drawn::Quad(_, Background::Color(c)) if *c == FILL));
+            // The frame over it, in a layer of its own.
+            assert!(matches!(&d[3], Drawn::Layer(l) if l.contains(card.position()) && l.width > card.width));
+            let Drawn::Quad(q, b) = &d[4] else { panic!("{d:?}") };
+            assert_eq!((q.bounds, q.border.color, q.snap), (card, colors.outer, true));
+            assert!((q.border.width * scale - 1.5).abs() < 1e-4);
             assert_eq!(*b, Background::Color(Color::TRANSPARENT));
+            let Drawn::Quad(q, b) = &d[5] else { panic!("{d:?}") };
+            assert_eq!((q.bounds, q.border.color, q.snap), (card.shrink(px), colors.inner, true));
+            assert!((q.border.width * scale - 1.0).abs() < 1e-4);
+            assert_eq!(*b, Background::Color(Color::TRANSPARENT));
+            assert_eq!(d[6], Drawn::LayerEnd);
         }
         // A card without a shadow draws none.
-        let mut r = Recorder::default();
-        draw_frame(&mut r, card, 1.0, bg, 22.0, colors, Shadow::default());
-        assert_eq!(r.quads.len(), 2);
+        let r = draw_card(size, 1.0, 1.0, bg, colors, Shadow::default());
+        assert_eq!(r.quads().len(), 4);
     }
 
     #[test]
     fn faded_by_the_app_the_line_keeps_to_its_pixel() {
-        use renderer::Renderer as _;
-        let card = Rectangle::new([0.0, 0.0].into(), [268.0, 200.0].into());
+        let size = Size::new(268.0, 200.0);
         let bg = Color::from_rgba(0.125, 0.141, 0.180, 0.94);
         let colors = FrameColors::new(true, bg);
         for scale in SCALES {
-            let mut r = Recorder::default();
-            draw_frame(&mut r, card, scale, bg, 14.0, colors, Shadow::default());
-            assert!((r.quads[0].0.border.width * scale - 1.5).abs() < 1e-4);
-            let mut r = Recorder::default();
-            r.start_opacity(0.4);
-            draw_frame(&mut r, card, scale, bg, 14.0, colors, Shadow::default());
-            r.end_opacity();
-            assert!((r.quads[0].0.border.width * scale - 1.0).abs() < 1e-4);
+            let line = |r: &Recorder| r.quads().iter().find(|(q, _)| q.border.color == colors.outer).unwrap().0.border.width;
+            assert!((line(&draw_card(size, scale, 1.0, bg, colors, Shadow::default())) * scale - 1.5).abs() < 1e-4);
+            assert!((line(&draw_card(size, scale, 0.4, bg, colors, Shadow::default())) * scale - 1.0).abs() < 1e-4);
         }
     }
 
