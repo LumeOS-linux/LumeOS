@@ -68,6 +68,10 @@ pub struct Settings {
 
     /// Whether the application should act as a daemon
     pub(crate) is_daemon: bool,
+
+    /// lume: whether to load the driver of the graphics card while the application starts,
+    /// if it has a main window. Not for one that ends by [`std::process::exit`].
+    pub(crate) load_driver_ahead: bool,
 }
 
 impl Settings {
@@ -112,6 +116,7 @@ impl Default for Settings {
             transparent: true,
             exit_on_close: true,
             is_daemon: true,
+            load_driver_ahead: true,
         }
     }
 }
