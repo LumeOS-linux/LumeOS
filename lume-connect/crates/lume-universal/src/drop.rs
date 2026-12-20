@@ -41,10 +41,10 @@ pub const APK_PACKAGE: &str = "com.lume.connect";
 /// "Lume Connect (dev)": the module alone, for a test bench only.
 pub const DEV_APK_PACKAGE: &str = "com.lume.connect.dev";
 const DRAG_ACTIVITY: &str = "com.lume.connect.universal.DragActivity";
-/// SHA-256 of Lume Connect's release signing certificate. Unknown here yet:
-/// until it is set (or given in `LUME_UNIVERSAL_APK_CERT`), no app is used
-/// and drops go to Download.
-const RELEASE_CERT_SHA256: Option<&str> = None;
+/// SHA-256 of Lume Connect's release signing certificate
+/// (`CN=Gabriel Rieger, O=gfr08, C=BR`). `LUME_UNIVERSAL_APK_CERT` overrides it.
+const RELEASE_CERT_SHA256: Option<&str> =
+    Some("b470469d0c02a261bd7ee701fdbcbeb524c337e1ccaa3ab76c3d5e314c41cd47");
 /// Where files go when no app takes them.
 pub const DOWNLOADS: &str = "/sdcard/Download";
 /// A token the app has not claimed (no `hello`) is dropped after this.
@@ -1090,12 +1090,14 @@ mod tests {
     fn only_known_certificates_name_an_app() {
         let a = "EA:46".repeat(16);
         let a_hex = "ea46".repeat(16);
-        // Nothing known: no app at all (built-in release certificate unknown).
-        assert!(apk_targets(None, None).is_empty());
-        // The dev app only with the bench's opt-in, never as a fallback.
-        assert_eq!(apk_targets(None, Some(&a)), vec![(DEV_APK_PACKAGE, a_hex.clone())]);
+        let built_in = (APK_PACKAGE, RELEASE_CERT_SHA256.unwrap().to_string());
+        // Nothing given: Lume Connect with its built-in release certificate.
+        assert_eq!(apk_targets(None, None), vec![built_in.clone()]);
+        // The dev app only with the bench's opt-in, never as a fallback, after Lume Connect.
+        assert_eq!(apk_targets(None, Some(&a)), vec![built_in.clone(), (DEV_APK_PACKAGE, a_hex.clone())]);
+        // A given release certificate wins over the built-in one.
         assert_eq!(apk_targets(Some(&a), None), vec![(APK_PACKAGE, a_hex.clone())]);
-        assert!(apk_targets(Some("1"), Some("yes")).is_empty(), "not a SHA-256");
+        assert_eq!(apk_targets(Some("1"), Some("yes")), vec![built_in], "not a SHA-256: ignored");
     }
 
     fn pre(b: &[u8]) -> Vec<u8> {
