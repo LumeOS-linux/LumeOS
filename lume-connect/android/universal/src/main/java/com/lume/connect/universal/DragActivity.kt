@@ -182,7 +182,8 @@ class DragActivity : Activity() {
 
     private fun startDrag() {
         val c = carried ?: return
-        if (dragging || !ready) return
+        // A cancel may come before the press it races with: the press then starts nothing.
+        if (dragging || !ready || cancelling || isFinishing) return
         val auth = "$packageName.universal.files"
         val uris = c.files.map {
             Uri.Builder().scheme("content").authority(auth)

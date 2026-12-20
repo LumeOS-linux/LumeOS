@@ -120,8 +120,55 @@ enum Internal {
 struct ApkLink {
     token: String,
     cmds: mpsc::UnboundedSender<Cmd>,
+    /// The button went down on it: from then on it may be dragging before
+    /// it says so.
+    pressed: bool,
     /// Its Android drag is on: the drop is its to handle.
     dragging: bool,
+    /// Dropped while it was pressed but not yet dragging: whether the drop
+    /// is its or goes to Download waits for its word (or this deadline).
+    pending: Option<(Instant, Vec<FileMeta>)>,
+}
+
+/// How long a drop waits for the app to say whether it is dragging.
+const PENDING_DROP_WAIT: Duration = Duration::from_secs(2);
+
+/// Where a drop goes.
+#[derive(Debug, PartialEq)]
+enum DropRoute {
+    /// The app's Android drag takes it.
+    App,
+    /// The app had the button but has not said it drags: wait for it.
+    Wait,
+    /// No app drag: `adb push` to Download.
+    Download,
+}
+
+fn drop_route(apk: Option<&ApkLink>, on_device: bool) -> DropRoute {
+    match apk {
+        Some(a) if on_device && a.dragging => DropRoute::App,
+        Some(a) if on_device && a.pressed => DropRoute::Wait,
+        _ => DropRoute::Download,
+    }
+}
+
+/// A cancel must reach the app (and be answered) before the button comes up
+/// once the button went down on it, dragging or about to.
+fn must_cancel(apk: Option<&ApkLink>) -> bool {
+    apk.is_some_and(|a| a.pressed)
+}
+
+fn save_in_download(serial: &str, files: Vec<FileMeta>) {
+    if files.is_empty() {
+        return;
+    }
+    let serial = serial.to_string();
+    tokio::spawn(async move {
+        match dropping::save_to_downloads(&serial, &files).await {
+            Ok(names) => info!(%serial, ?names, "saved in Download"),
+            Err(why) => warn!(%serial, why, "could not save in Download"),
+        }
+    });
 }
 
 impl ApkLink {
@@ -242,6 +289,9 @@ impl Daemon {
             }
             if let Some(s) = &d.starting {
                 take(s.ready_at);
+            }
+            if let Some((t, _)) = d.apk.as_ref().and_then(|a| a.pending.as_ref()) {
+                take(*t);
             }
         }
         best
@@ -524,7 +574,9 @@ impl Daemon {
             d.apk = Some(ApkLink {
                 token: token.clone(),
                 cmds,
+                pressed: false,
                 dragging: false,
+                pending: None,
             });
         }
         let (tx, serial) = (self.tx.clone(), serial.to_string());
@@ -545,7 +597,11 @@ impl Daemon {
         if let Some(d) = self.devs.get_mut(serial) {
             d.carry_paths.clear();
             d.carry_files.clear();
-            if let Some(a) = d.apk.take() {
+            if let Some(mut a) = d.apk.take() {
+                // A drop still waiting for the app's word is not lost.
+                if let Some((_, files)) = a.pending.take() {
+                    save_in_download(serial, files);
+                }
                 a.close(self.bridge.as_ref());
             }
         }
@@ -567,19 +623,31 @@ impl Daemon {
                     return;
                 }
                 info!(%serial, "the device app is ready: the button goes down there");
+                a.pressed = true;
                 let outs = d.ctl.as_mut().map(|c| c.carry_press(now)).unwrap_or_default();
                 self.apply(serial, outs).await;
             }
             ApkEvent::Dragging => {
                 a.dragging = true;
+                // Dropped meanwhile: the release reaches its drag, which takes it.
+                a.pending = None;
                 info!(%serial, "the device is dragging the files");
             }
-            ApkEvent::Failed(why) => warn!(%serial, why, "the device could not drag the files"),
+            ApkEvent::Failed(why) => {
+                warn!(%serial, why, "the device could not drag the files");
+                if let Some((_, files)) = a.pending.take() {
+                    save_in_download(serial, files);
+                }
+            }
             ApkEvent::Ended { accepted } => {
                 info!(%serial, accepted, "drag ended on the device");
                 d.apk = None;
             }
-            ApkEvent::Gone => d.apk = None,
+            ApkEvent::Gone => {
+                if let Some((_, files)) = d.apk.take().and_then(|mut a| a.pending.take()) {
+                    save_in_download(serial, files);
+                }
+            }
         }
     }
 
@@ -745,6 +813,21 @@ impl Daemon {
                 self.ensure_comp().await;
             }
         }
+        // The app never said whether it drags: the drop goes to Download.
+        for d in self.devs.values_mut() {
+            let late = d
+                .apk
+                .as_ref()
+                .and_then(|a| a.pending.as_ref())
+                .is_some_and(|(t, _)| Instant::now() >= *t);
+            if late && let Some(mut a) = d.apk.take() {
+                warn!(serial = %d.serial, "the device app did not start its drag: the drop goes to Download");
+                if let Some((_, files)) = a.pending.take() {
+                    save_in_download(&d.serial, files);
+                }
+                a.close(self.bridge.as_ref());
+            }
+        }
         let serials: Vec<String> = self.devs.keys().cloned().collect();
         for s in serials {
             if self
@@ -834,8 +917,10 @@ impl Daemon {
                     Out::Return { frac } => to_comp.push(ToComp::Return { link: d.link, frac }),
                     Out::CancelCarry => {
                         // The button comes up right after this: the device must
-                        // have ended its drag, or the files drop under the pointer.
-                        if let Some(a) = d.apk.as_ref().filter(|a| a.dragging) {
+                        // have ended its drag (or never start it), or the files
+                        // drop under the pointer. Once the button went down on
+                        // the app it may be dragging before it has said so.
+                        if let Some(a) = d.apk.as_ref().filter(|a| must_cancel(Some(a))) {
                             let (done, wait) = tokio::sync::oneshot::channel();
                             if a.cmds.send(Cmd::Cancel(done)).is_ok()
                                 && tokio::time::timeout(CANCEL_WAIT, wait).await.is_err()
@@ -849,23 +934,24 @@ impl Daemon {
                         d.carry_files.clear();
                     }
                     Out::Drop { on_device } => {
-                        let dragging = d.apk.as_ref().is_some_and(|a| a.dragging);
                         let files = std::mem::take(&mut d.carry_files);
-                        if on_device && dragging {
-                            info!(serial = %d.serial, "dropped on the device");
-                            continue;
-                        }
-                        // No app drag: the files go to Download.
-                        if let Some(a) = d.apk.take() {
-                            a.close(self.bridge.as_ref());
-                        }
-                        let serial = d.serial.clone();
-                        tokio::spawn(async move {
-                            match dropping::save_to_downloads(&serial, &files).await {
-                                Ok(names) => info!(%serial, ?names, "saved in Download"),
-                                Err(why) => warn!(%serial, why, "could not save in Download"),
+                        match drop_route(d.apk.as_ref(), on_device) {
+                            DropRoute::App => {
+                                info!(serial = %d.serial, "dropped on the device");
                             }
-                        });
+                            DropRoute::Wait => {
+                                info!(serial = %d.serial, "dropped while the device app starts its drag: waiting for it");
+                                if let Some(a) = d.apk.as_mut() {
+                                    a.pending = Some((Instant::now() + PENDING_DROP_WAIT, files));
+                                }
+                            }
+                            DropRoute::Download => {
+                                if let Some(a) = d.apk.take() {
+                                    a.close(self.bridge.as_ref());
+                                }
+                                save_in_download(&d.serial, files);
+                            }
+                        }
                     }
                 }
             }
@@ -946,6 +1032,30 @@ mod tests {
         let mut b = Vec::new();
         m.encode(&mut b);
         s.write_all(&b).await.unwrap();
+    }
+
+    #[test]
+    fn a_drop_goes_where_the_app_stands() {
+        let link = |pressed, dragging| ApkLink {
+            token: "t".into(),
+            cmds: mpsc::unbounded_channel().0,
+            pressed,
+            dragging,
+            pending: None,
+        };
+        // Nothing on the device, or the button never reached the app.
+        assert_eq!(drop_route(None, true), DropRoute::Download);
+        assert_eq!(drop_route(Some(&link(false, false)), true), DropRoute::Download);
+        // The app has the button but has not said it drags: no push beside it.
+        assert_eq!(drop_route(Some(&link(true, false)), true), DropRoute::Wait);
+        assert_eq!(drop_route(Some(&link(true, true)), true), DropRoute::App);
+        // Released on the desktop side (back with the button): never the app's.
+        assert_eq!(drop_route(Some(&link(true, true)), false), DropRoute::Download);
+        // A cancel reaches the app as soon as it has the button.
+        assert!(!must_cancel(None));
+        assert!(!must_cancel(Some(&link(false, false))));
+        assert!(must_cancel(Some(&link(true, false))));
+        assert!(must_cancel(Some(&link(true, true))));
     }
 
     #[test]

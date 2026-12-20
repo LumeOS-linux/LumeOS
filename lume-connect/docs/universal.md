@@ -184,9 +184,14 @@ follow the pointer past the edge, as on macOS:
    over an existing name, then a media scan and a notification from the
    shell).
 4. **Going back to the desktop** with the button held, Ctrl+Alt+Esc, a lock:
-   the daemon has the app end its drag (`cancelDragAndDrop`, answered within
+   once the button went down on the app (it may be dragging before it says
+   so), the daemon has it end its drag (`cancelDragAndDrop`, answered within
    400 ms) before the button comes up on the device, so nothing is dropped
-   where the pointer happened to be.
+   where the pointer happened to be; a press that arrives after the cancel
+   starts nothing. A drop in that same window (button down on the app, no
+   `dragging` yet) waits up to 2 s for the app: `dragging` makes it the
+   app's, `failed`, the app going or the deadline send it to Download, never
+   both.
 
 `LUME_UNIVERSAL_APK=0` skips the app (everything goes to Download).
 `LUME_UNIVERSAL_EXTRA_SERIALS` admits non-USB serials such as an emulator on
