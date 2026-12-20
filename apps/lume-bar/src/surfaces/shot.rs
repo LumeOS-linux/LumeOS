@@ -14,7 +14,9 @@
 //!   flashshot's editor;
 //! - ocr: slurp, grim, then the script's `ocr` (grey, enlarged, tesseract
 //!   por+eng), the text copied;
-//! - color: hyprpicker, then ColorPicker.qml's copy and its x-lume-color toast.
+//! - color: slurp -p picks a point, grim reads that one pixel (hyprpicker
+//!   only where slurp or grim is missing), then ColorPicker.qml's copy and
+//!   its x-lume-color toast.
 //!
 //! The shortcut again while a selector is up cancels it, as every toggle; an
 //! open editor does not stand in the way of another capture. Each runs out of
@@ -320,19 +322,35 @@ async fn capture(run: &Run, serial: u64) {
             .await;
         }
         Act::Color => {
-            // Do not pass `-q`: in hyprpicker 0.4.8, Debug::log(NONE, ...) returns
-            // early when `quiet` is set, silencing the hex colour itself.
-            let out = match outcome(detached::run("hyprpicker", &["-f", "hex", "-b"], b"").await, run.ended.load(Ordering::SeqCst)) {
+            // No Hyprland needed: slurp's point, one logical pixel from grim
+            // at scale 1 as PPM, its last three bytes in hex. hyprpicker
+            // (without `-q`: in 0.4.8 it silences the colour itself) only
+            // where slurp or grim is missing.
+            let script = r#"if command -v slurp >/dev/null 2>&1 && command -v grim >/dev/null 2>&1; then
+                    p=$(slurp -p) || exit $?
+                    grim -g "$p" -s 1 -t ppm - | tail -c 3 | od -An -tx1 | tr -d ' \n' | sed 's/^/#/'
+                elif command -v hyprpicker >/dev/null 2>&1; then
+                    exec hyprpicker -f hex -b
+                else
+                    echo "needs slurp and grim" >&2
+                    exit 127
+                fi"#;
+            let out = match outcome(detached::run("sh", &["-c", script, "sh"], b"").await, run.ended.load(Ordering::SeqCst)) {
                 Outcome::Done(out) => out,
-                // Its code for Esc is not a documented one: said, not shown.
-                other => {
-                    eprintln!("shot: {act:?}: no colour, {other:?}");
+                Outcome::Failed(why) => {
+                    eprintln!("shot: {act:?}: no colour, {why}");
+                    let body = escape(&why.chars().take(300).collect::<String>());
+                    notify(&["-a", "Color Picker", "-u", "critical", "-t", PREVIEW_TIMEOUT, "--", "Color Picker failed", &body]).await;
+                    return;
+                }
+                Outcome::Cancelled => {
+                    eprintln!("shot: {act:?}: cancelled");
                     return;
                 }
             };
             // Validated before it goes anywhere (ColorPicker.qml).
             let Some(hex) = parse_hex(&out) else {
-                eprintln!("shot: {act:?}: hyprpicker gave {out:?}, not a colour");
+                eprintln!("shot: {act:?}: the picker gave {out:?}, not a colour");
                 return;
             };
             let body = if copy_text(&hex).await { "Copied" } else { "Not copied" };
@@ -403,7 +421,7 @@ async fn notify(args: &[&str]) {
     }
 }
 
-/// Extracts the `#RRGGBB` colour from `hyprpicker` stdout, ignoring any
+/// Extracts the `#RRGGBB` colour from the picker's stdout, ignoring any
 /// `[WARN]`/`[ERR]` log lines hyprpicker also writes to stdout when not `-q`.
 fn parse_hex(out: &str) -> Option<String> {
     out.lines().rev().find_map(|line| {

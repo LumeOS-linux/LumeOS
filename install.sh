@@ -51,6 +51,8 @@ BINARIES=(
   lume-calc
   lume-cosmic-theme
   lume-greeter
+  lume-lock
+  lume-idle
 )
 
 OPTIONAL_BINARIES=(
@@ -1102,6 +1104,20 @@ install_scripts() {
     if [[ -f "${ASSETS_ROOT}/data/polkit/org.lumeos.update.policy" ]]; then
       install -Dm644 -o root -g root "${ASSETS_ROOT}/data/polkit/org.lumeos.update.policy" /usr/share/polkit-1/actions/org.lumeos.update.policy
       ok "polkit policy: /usr/share/polkit-1/actions/org.lumeos.update.policy"
+    fi
+  fi
+
+  # PAM service of the screen locker. Root installs add it (an existing file
+  # is the admin's and stays); without it lume-lock falls back to
+  # /etc/pam.d/swaylock, then /etc/pam.d/login.
+  if [[ -f "${ASSETS_ROOT}/packaging/pam/lume-lock" ]]; then
+    if [[ -e /etc/pam.d/lume-lock ]]; then
+      :
+    elif [[ $EUID -eq 0 ]]; then
+      install -Dm644 -o root -g root "${ASSETS_ROOT}/packaging/pam/lume-lock" /etc/pam.d/lume-lock
+      ok "PAM service: /etc/pam.d/lume-lock"
+    else
+      warn "lume-lock: /etc/pam.d/lume-lock missing (falls back to swaylock/login); add it with: sudo install -Dm644 ${ASSETS_ROOT}/packaging/pam/lume-lock /etc/pam.d/lume-lock"
     fi
   fi
 

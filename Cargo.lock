@@ -5715,6 +5715,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-idle"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "libc",
+ "log",
+ "lume-settings-core",
+ "tokio",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "lume-launcher"
 version = "0.1.0"
 dependencies = [
@@ -5749,6 +5764,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "lume-lock"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "image",
+ "libc",
+ "libcosmic",
+ "log",
+ "lume-ui",
+ "serde_json",
+ "tokio",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -5818,6 +5848,7 @@ dependencies = [
  "lume-wm",
  "serde_json",
  "tokio",
+ "toml_edit 0.22.27",
  "zbus 5.19.0",
 ]
 
@@ -5889,6 +5920,7 @@ dependencies = [
  "kamadak-exif",
  "libcosmic",
  "log",
+ "lume-settings-core",
  "lume-ui",
  "notify",
  "tokio",

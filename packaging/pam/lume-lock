@@ -1,0 +1,5 @@
+#%PAM-1.0
+# LumeOS screen locker (lume-lock). Same policy as swaylock/hyprlock:
+# the password of the user who owns the session, through login's stack.
+# Without this file lume-lock falls back to /etc/pam.d/swaylock, then login.
+auth include login

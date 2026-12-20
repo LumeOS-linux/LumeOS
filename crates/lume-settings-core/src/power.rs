@@ -1,7 +1,7 @@
 //! Settings → Power: the battery (from /sys), the power profile
 //! (powerprofilesctl), the lid action (logind), the lid state, and the idle
-//! timeouts mirrored to hypridle.conf (the port of the QML shell's
-//! scripts/hypridle-sync.sh).
+//! timeouts written to `~/.config/lumeos/idle.toml` for lume-idle (and still
+//! mirrored to hypridle.conf while a Hyprland session runs hypridle).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -312,9 +312,27 @@ pub fn hypridle_conf_path() -> PathBuf {
     PathBuf::from(base).join("hypr/hypridle.conf")
 }
 
+/// The idle daemons Settings knows; any one of them applies the timeouts.
+pub const IDLE_DAEMONS: [&str; 3] = ["lume-idle", "hypridle", "swayidle"];
+
+/// Whether an idle daemon runs.
+pub fn idle_daemon_running() -> bool {
+    IDLE_DAEMONS.iter().any(|d| process_running(d))
+}
+
+/// Writes `idle` to `~/.config/lumeos/idle.toml`, which lume-idle reloads
+/// on its own. A Hyprland session's hypridle still gets hypridle.conf.
+pub fn sync_idle(idle: Idle) -> std::io::Result<()> {
+    crate::idle::write_timeouts(idle)?;
+    if process_running("hypridle") {
+        sync_hypridle(idle)?;
+    }
+    Ok(())
+}
+
 /// Mirrors `idle` to hypridle.conf and restarts hypridle when it runs (or
 /// its user service when enabled).
-pub fn sync_idle(idle: Idle) -> std::io::Result<()> {
+pub fn sync_hypridle(idle: Idle) -> std::io::Result<()> {
     let script = crate::shell_ipc::script_path("idle-suspend.sh");
     let block = idle_block(idle, battery_dir().is_some(), &script.to_string_lossy());
     let path = hypridle_conf_path();

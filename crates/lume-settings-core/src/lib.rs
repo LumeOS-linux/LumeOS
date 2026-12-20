@@ -11,6 +11,7 @@ pub mod decorations;
 pub mod devices;
 pub mod hypr_input;
 pub mod hypr_studio;
+pub mod idle;
 pub mod keybinds;
 pub mod multitasking;
 pub mod network;

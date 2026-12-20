@@ -62,7 +62,9 @@ struct PamConv {
     appdata_ptr: *mut c_void,
 }
 
-#[link(name = "pam")]
+// The runtime soname, verbatim: links where only libpam.so.0 is installed
+// (no -dev package with the libpam.so symlink, like the build machines).
+#[link(name = "libpam.so.0", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn pam_start(
         service_name: *const c_char,

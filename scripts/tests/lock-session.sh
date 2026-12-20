@@ -221,7 +221,7 @@ if (( rc != 0 )); then
 else
     fail "priority: --check should fail when no locker installed"
 fi
-assert_contains "priority: missing locker recommends swaylock" "$err_out" "swaylock (recommended)"
+assert_contains "priority: missing locker recommends lume-lock" "$err_out" "Install lume-lock (LumeOS)"
 
 rc=0
 run_isolated "$T2/bin" "$T2/home" "$T2/run" "" --now >/dev/null 2>&1 || rc=$?
@@ -260,6 +260,12 @@ assert_contains "gtklock with --background passes wallpaper" "$out" "--backgroun
 
 out=$(run_isolated "$T3/bin-gtk-plain" "$T3/home" "$T3/run" "" --dry-run)
 assert_not_contains "gtklock without --background omits --background" "$out" "--background"
+
+mkdir -p "$T3/bin-lume"
+make_fake_bin "$T3/bin-lume" lume-lock 'if [[ "${1:-}" == "--help" ]]; then printf "  --ready-fd <FD>\n  --wallpaper, -w <PATH>\n"; exit 0; fi; exit 0'
+out=$(run_isolated "$T3/bin-lume" "$T3/home" "$T3/run" "" --dry-run)
+assert_contains "lume-lock gets the desktop wallpaper" "$out" "--wallpaper $T3/home/wall.png"
+assert_not_contains "lume-lock never gets blur flags" "$out" "--effect-"
 
 # ---------------------------------------------------------------------------
 # 4. A2: hyprlock config resolution, zero-blur fallback generation, and --check

@@ -6,7 +6,6 @@
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -284,25 +283,13 @@ fn set_wallpaper(app: &App) -> Task<crate::Message> {
     })
 }
 
+/// Sets the wallpaper the way Settings does (swaybg on lume-comp, the
+/// Hyprland script only inside Hyprland), keeping the current fit mode.
 fn run_wallpaper_script(path: &Path) -> Result<(), String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME is not set".to_string())?;
-    let script = home.join(".config/hypr/scripts/wallpaper.sh");
+    use lume_settings_core::wallpapers;
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    // No mode argument: the script keeps the current wallpaper mode.
-    let output = Command::new(&script)
-        .arg("save")
-        .arg(&abs)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{}: {e}", script.display()))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(if stderr.is_empty() { format!("exited with {}", output.status) } else { stderr })
-    }
+    let mode = wallpapers::read_status().mode;
+    wallpapers::save_wallpaper(&abs.to_string_lossy(), mode)
 }
 
 fn trash_current(app: &mut App) -> Task<crate::Message> {

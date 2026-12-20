@@ -2,7 +2,6 @@
 //! the monochrome LumeOS star emblem): About This System, System Settings, Task
 //! Manager, Sleep, Hibernate, Restart, Shut Down, Lock Screen, and Log Out.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
@@ -127,14 +126,10 @@ fn build_rows(can_hibernate: bool) -> Vec<Row> {
     rows
 }
 
-fn lock_script() -> String {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
-        .join(".config/hypr/scripts/lock.sh")
-        .to_string_lossy()
-        .into_owned()
-}
+/// Locks through lume-lock-session (the session's locker, confirmed via
+/// ext-session-lock-v1); without it, logind's Lock, which lume-idle follows.
+const LOCK_CMD: &str =
+    "command -v lume-lock-session >/dev/null 2>&1 && exec lume-lock-session --now --detach; exec loginctl lock-session";
 
 impl SystemMenu {
     fn usable(&self, i: usize) -> bool {
@@ -173,10 +168,7 @@ impl SystemMenu {
                 SysAction::Settings => shell::open_settings(""),
                 SysAction::TaskManager => {}
                 SysAction::Power(act) => power::act(act).await,
-                SysAction::LockScreen => {
-                    let script = lock_script().replace('\\', "\\\\").replace('\'', "\\'");
-                    hypr::dispatch(&format!("hl.dsp.exec_cmd('{script}')")).await;
-                }
+                SysAction::LockScreen => lume_shell_core::detached::launch("sh", ["-c", LOCK_CMD]),
                 SysAction::LogOut => {
                     hypr::dispatch("hl.dsp.exit()").await;
                 }

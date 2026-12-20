@@ -478,7 +478,16 @@ if [[ "$COMP_MODE" == "hyprland" ]]; then
   check_opt_cmd hypridle      "hypridle"       "automatic idle lock/suspend disabled"
 else
   check_opt_cmd swaybg        "swaybg"         "wallpaper daemon for lume-comp"
-  check_opt_cmd swayidle      "swayidle"       "automatic idle lock/suspend daemon"
+  if _li="$(find_bin_path lume-idle)"; then
+    item_ok "lume-idle" "$_li"
+  else
+    check_opt_cmd swayidle      "swayidle"       "automatic idle lock/suspend daemon (lume-idle not installed)"
+  fi
+  if [[ -f /etc/pam.d/lume-lock ]]; then
+    item_ok "lume-lock PAM" "/etc/pam.d/lume-lock"
+  elif find_bin_path lume-lock >/dev/null 2>&1; then
+    item_warn "lume-lock PAM" "/etc/pam.d/lume-lock missing: unlocking uses swaylock's or login's PAM service"
+  fi
   check_opt_cmd greetd        "greetd"         "login manager for lume-greeter"
 fi
 
@@ -487,7 +496,7 @@ if lock_helper="$(find_bin_path lume-lock-session)"; then
   if "$lock_helper" --check >/dev/null 2>&1; then
     item_ok "screen locker" "${lock_helper} (backend available)"
   else
-    item_warn "screen locker" "${lock_helper} found, but no locker backend available (install swaylock, hyprlock, or gtklock)"
+    item_warn "screen locker" "${lock_helper} found, but no locker backend available (install lume-lock, swaylock, hyprlock, or gtklock)"
   fi
 else
   LOCKER_FOUND=""

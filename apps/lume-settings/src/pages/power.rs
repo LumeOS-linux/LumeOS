@@ -1,8 +1,8 @@
 //! Power (PowerPage.qml): the battery, the power profile, the idle
-//! timeouts (settings.json, mirrored to hypridle.conf), Always Active, and
-//! what the lid does.
+//! timeouts (settings.json, written to ~/.config/lumeos/idle.toml for
+//! lume-idle), Always Active, and what the lid does.
 //!
-//! The profile, the lid action and whether hypridle runs are read once per
+//! The profile, the lid action and whether an idle daemon runs are read once per
 //! visit; the battery, from /sys with no process, every 8 s while the page
 //! is on screen (the QML's refresh timer).
 
@@ -25,10 +25,10 @@ pub struct Page {
     profile: String,
     lid_action: String,
     lid_closed: bool,
-    hypridle: bool,
+    idle_daemon: bool,
     read: bool,
     /// Bumped on every timeout change: only the last one, 500 ms after,
-    /// rewrites hypridle.conf (a held stepper button repeats).
+    /// rewrites idle.toml (a held stepper button repeats).
     sync_gen: u64,
 }
 
@@ -38,7 +38,7 @@ pub struct State {
     profile: String,
     lid_action: String,
     lid_closed: bool,
-    hypridle: bool,
+    idle_daemon: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -63,7 +63,7 @@ fn read() -> Task<Msg> {
             profile: power::profile(),
             lid_action: power::lid_action(),
             lid_closed: power::lid_closed(),
-            hypridle: power::process_running("hypridle"),
+            idle_daemon: power::idle_daemon_running(),
         })
         .await;
         match s {
@@ -95,7 +95,7 @@ impl Page {
             profile: "balanced".into(),
             lid_action: "suspend".into(),
             lid_closed: false,
-            hypridle: true,
+            idle_daemon: true,
             read: false,
             sync_gen: 0,
         };
@@ -117,7 +117,7 @@ impl Page {
                 self.profile = s.profile;
                 self.lid_action = s.lid_action;
                 self.lid_closed = s.lid_closed;
-                self.hypridle = s.hypridle;
+                self.idle_daemon = s.idle_daemon;
                 self.read = true;
             }
             Msg::Tick => {
@@ -156,7 +156,7 @@ impl Page {
                 let idle = Idle::from_store(&ctx.store);
                 return background(move || {
                     if let Err(e) = power::sync_idle(idle) {
-                        log::warn!("hypridle.conf: {e}");
+                        log::warn!("idle.toml: {e}");
                     }
                 });
             }
@@ -408,12 +408,12 @@ impl Page {
                 .into()
         };
         let mut idle_rows: Vec<Element<'a, Msg>> = Vec::new();
-        if self.read && !self.hypridle {
+        if self.read && !self.idle_daemon {
             let danger = look.palette.danger;
             let warning = widget::row::with_children(vec![
                 glyph("exclamationmark_triangle_fill", 14.0, danger),
                 text::<Msg>(
-                    "hypridle is not running. Install it (sudo pacman -S hypridle) and start it to apply idle timeouts.",
+                    "lume-idle is not running, so these timeouts do nothing yet. It starts with the LumeOS session (lume-session-comp).",
                     11.0,
                     danger,
                     Weight::Normal,
