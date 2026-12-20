@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="universal_drag_label">Files from the computer</string>
+    <plurals name="universal_files">
+        <item quantity="one">%d file</item>
+        <item quantity="other">%d files</item>
+    </plurals>
+    <string name="universal_saved_one">%s saved in Downloads</string>
+    <plurals name="universal_saved_many">
+        <item quantity="one">%d file saved in Downloads</item>
+        <item quantity="other">%d files saved in Downloads</item>
+    </plurals>
+    <string name="universal_save_failed">Could not save the files from the computer</string>
+</resources>

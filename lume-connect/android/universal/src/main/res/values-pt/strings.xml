@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="universal_drag_label">Arquivos do computador</string>
+    <plurals name="universal_files">
+        <item quantity="one">%d arquivo</item>
+        <item quantity="other">%d arquivos</item>
+    </plurals>
+    <string name="universal_saved_one">%s salvo em Downloads</string>
+    <plurals name="universal_saved_many">
+        <item quantity="one">%d arquivo salvo em Downloads</item>
+        <item quantity="other">%d arquivos salvos em Downloads</item>
+    </plurals>
+    <string name="universal_save_failed">Não deu para salvar os arquivos do computador</string>
+</resources>
