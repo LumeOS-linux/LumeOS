@@ -498,9 +498,11 @@ impl Daemon {
         ctl.carry(button);
         info!(%serial, files = files.len(), "carrying files to the device");
         d.carry_files = files.clone();
-        // Folders cannot be dragged as content: they go to Download.
+        // Folders cannot be dragged as content, and the app copies a drag
+        // only up to a size: those go to Download.
         let apk = std::env::var("LUME_UNIVERSAL_APK").map_or(true, |v| v != "0");
-        if !apk || files.iter().any(|f| f.dir) {
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        if !apk || files.iter().any(|f| f.dir) || total > dropping::APK_MAX_TOTAL {
             return;
         }
         if self.bridge.is_none() {

@@ -22,7 +22,7 @@
 //! going away revoke it, and a read in progress stops.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -56,42 +56,121 @@ const SESSION_MAX: Duration = Duration::from_secs(10 * 60);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LINE: usize = 4096;
 
+/// A file larger than this (or a folder holding more) is not carried.
+pub const MAX_FILE: u64 = 4 << 30;
+/// One drag carries at most this much; what comes after is left out.
+pub const MAX_TOTAL: u64 = 8 << 30;
+/// A folder with more entries than this (at any depth) is not carried.
+pub const MAX_FOLDER_ENTRIES: usize = 2000;
+/// The device app copies a drag of at most this much; larger ones go to
+/// Download with `adb push`.
+pub const APK_MAX_TOTAL: u64 = 1 << 30;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FileMeta {
     #[serde(skip)]
     pub path: PathBuf,
     pub name: String,
+    /// Bytes (a folder: the sum of its files).
     pub size: u64,
     pub mime: String,
     #[serde(skip)]
     pub dir: bool,
+    /// Device and inode when described: the file served must still be this one.
+    #[serde(skip)]
+    pub id: (u64, u64),
 }
 
-/// What the carried paths are; missing ones and anything but regular files
-/// and folders are left out.
+/// What the carried paths are. Only absolute paths of regular files and
+/// folders are kept, never through a symlink of their own, never under
+/// `/proc`, `/sys` or `/dev`, within [`MAX_FILE`] each and [`MAX_TOTAL`] in
+/// all; a folder only if nothing inside is a symlink or a special file and it
+/// has at most [`MAX_FOLDER_ENTRIES`] entries.
 pub fn describe(paths: &[String]) -> Vec<FileMeta> {
-    paths
-        .iter()
-        .filter_map(|p| {
-            let path = PathBuf::from(p);
-            let meta = std::fs::metadata(&path).ok()?;
-            if !meta.is_file() && !meta.is_dir() {
+    let mut total = 0u64;
+    let mut out = Vec::new();
+    for p in paths {
+        let Some(f) = carriable(Path::new(p)) else {
+            warn!(path = %p, "not carried: not a plain file or folder, or too large");
+            continue;
+        };
+        if total + f.size > MAX_TOTAL {
+            warn!(path = %p, "not carried: the drag is too large");
+            continue;
+        }
+        total += f.size;
+        out.push(f);
+    }
+    out
+}
+
+fn carriable(path: &Path) -> Option<FileMeta> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    // The path itself is never followed: a symlink is not carried.
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let kind = meta.file_type();
+    if !kind.is_file() && !kind.is_dir() {
+        return None;
+    }
+    // Where it really is: a link among its parents may lead into /proc.
+    let real = path.canonicalize().ok()?;
+    if ["/proc", "/sys", "/dev"].iter().any(|d| real.starts_with(d)) {
+        return None;
+    }
+    let name = safe_name(path.file_name()?.to_str()?);
+    let size = if kind.is_dir() {
+        folder_size(path)?
+    } else {
+        meta.len()
+    };
+    if size > MAX_FILE {
+        return None;
+    }
+    Some(FileMeta {
+        mime: if kind.is_dir() {
+            "inode/directory".into()
+        } else {
+            mime_of(&name).into()
+        },
+        size,
+        dir: kind.is_dir(),
+        id: (meta.dev(), meta.ino()),
+        path: path.to_path_buf(),
+        name,
+    })
+}
+
+/// The bytes a folder holds, if it may be pushed as is: only regular files
+/// and folders inside (`adb push` would follow a symlink), at most
+/// [`MAX_FOLDER_ENTRIES`] entries and [`MAX_FILE`] bytes.
+fn folder_size(root: &Path) -> Option<u64> {
+    let (mut entries, mut size) = (0usize, 0u64);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).ok()? {
+            let e = e.ok()?;
+            entries += 1;
+            if entries > MAX_FOLDER_ENTRIES {
                 return None;
             }
-            let name = safe_name(path.file_name()?.to_str()?);
-            Some(FileMeta {
-                mime: if meta.is_dir() {
-                    "inode/directory".into()
-                } else {
-                    mime_of(&name).into()
-                },
-                size: if meta.is_file() { meta.len() } else { 0 },
-                dir: meta.is_dir(),
-                path,
-                name,
-            })
-        })
-        .collect()
+            let meta = std::fs::symlink_metadata(e.path()).ok()?;
+            let kind = meta.file_type();
+            if kind.is_dir() {
+                stack.push(e.path());
+            } else if kind.is_file() {
+                size += meta.len();
+                if size > MAX_FILE {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(size)
 }
 
 /// A name the device can store as is: no path separators, no control
@@ -524,9 +603,17 @@ impl Bridge {
                     let file = sess.files.get(index).filter(|f| !f.dir).cloned();
                     (file.ok_or("no such file")?, sess.gone.clone())
                 };
-                let mut src = tokio::fs::File::open(&file.path)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                // The file described, still: not one put in its place since
+                // (a symlink, a rename), and no more than its size then.
+                let src = std::fs::File::open(&file.path).map_err(|e| e.to_string())?;
+                let meta = src.metadata().map_err(|e| e.to_string())?;
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if !meta.file_type().is_file() || (meta.dev(), meta.ino()) != file.id {
+                        return Err("the file changed since the drag".into());
+                    }
+                }
+                let mut src = tokio::fs::File::from_std(src).take(file.size);
                 let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     if gone.load(Ordering::Relaxed) {
@@ -882,6 +969,94 @@ mod tests {
         let start = cd_off - len - 8;
         assert_eq!(&zip[start as usize..cd_off as usize], &v2[..]);
         assert!(signing_block_len(&[0u8; 24]).is_none());
+    }
+
+    #[test]
+    fn only_plain_files_and_folders_within_limits_are_carried() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("lume-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ok/sub")).unwrap();
+        std::fs::write(dir.join("ok/sub/a.txt"), b"abc").unwrap();
+        std::fs::write(dir.join("f.txt"), b"12").unwrap();
+        symlink(dir.join("f.txt"), dir.join("link.txt")).unwrap();
+        std::fs::create_dir_all(dir.join("leaky")).unwrap();
+        symlink("/etc", dir.join("leaky/etc")).unwrap();
+        symlink("/proc/self", dir.join("proclink")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(dir.join("fifo")).status().unwrap().success());
+        std::fs::create_dir_all(dir.join("piped")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(dir.join("piped/p")).status().unwrap().success());
+        let names = |paths: &[String]| describe(paths).into_iter().map(|f| f.name).collect::<Vec<_>>();
+        let p = |s: &str| dir.join(s).display().to_string();
+
+        assert_eq!(names(&[p("f.txt"), p("ok")]), ["f.txt", "ok"]);
+        let ok = describe(&[p("ok")]);
+        assert_eq!((ok[0].size, ok[0].dir), (3, true), "a folder's size is its files'");
+        for bad in [
+            "f.txt".to_string(),                        // relative
+            format!("{}/ok/../f.txt", dir.display()),    // ..
+            p("link.txt"),                               // a symlink itself
+            p("leaky"),                                  // a symlink inside a folder
+            p("fifo"),                                   // special file
+            p("piped"),                                  // special file inside
+            "/proc/self/environ".into(),
+            format!("{}/proclink/environ", dir.display()), // into /proc through a link
+            "/sys/kernel/mm/transparent_hugepage/enabled".into(),
+            "/dev/null".into(),
+        ] {
+            assert!(describe(&[bad.clone()]).is_empty(), "{bad} was carried");
+        }
+
+        // Sizes: one file over the cap; the drag stops adding at the total.
+        let sparse = |n: &str, len: u64| {
+            std::fs::File::create(dir.join(n)).unwrap().set_len(len).unwrap();
+            p(n)
+        };
+        assert!(describe(&[sparse("huge", MAX_FILE + 1)]).is_empty());
+        let three = 3 << 30;
+        let got = describe(&[sparse("a", three), sparse("b", three), sparse("c", three), p("f.txt")]);
+        assert_eq!(got.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a", "b", "f.txt"]);
+
+        // Entries: a folder with too many is left out.
+        std::fs::create_dir_all(dir.join("many")).unwrap();
+        for i in 0..=MAX_FOLDER_ENTRIES {
+            std::fs::write(dir.join(format!("many/{i}")), b"").unwrap();
+        }
+        assert!(describe(&[p("many")]).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The bridge serves the file described, no more than its size then, and
+    /// nothing once another file has taken its path.
+    #[tokio::test]
+    async fn the_bridge_serves_the_file_that_was_dragged() {
+        let (etx, _erx) = mpsc::channel(8);
+        let b = Bridge::start(etx).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("lume-same-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"1234").unwrap();
+        std::fs::write(dir.join("secret"), b"secret").unwrap();
+        let files = describe(&[dir.join("a.txt").display().to_string()]);
+        let (token, _cmds) = b.open("SER", files).unwrap();
+        let port = b.port;
+        let get = |token: String| async move {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(format!("{{\"t\":\"get\",\"token\":\"{token}\",\"index\":0}}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out).await;
+            out
+        };
+        // Grown since: only what there was.
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(dir.join("a.txt")).unwrap().write_all(b"5678").unwrap();
+        assert_eq!(get(token.clone()).await, b"1234");
+        // Replaced by a link to another file: nothing.
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("a.txt")).unwrap();
+        assert!(get(token).await.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

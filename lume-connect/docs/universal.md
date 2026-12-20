@@ -171,8 +171,15 @@ follow the pointer past the edge, as on macOS:
    The copies (`cacheDir/universal/<id>`) go when the drag ends: at once if it
    was cancelled, failed, expired or saved in Download (fetching stops, half
    copies are deleted), two minutes after a drop an app took.
+   Only absolute paths of regular files and folders are carried: never a
+   symlink itself, nothing under `/proc`, `/sys` or `/dev` (also through a
+   link among the parents), at most 4 GiB per file and 8 GiB per drag; a
+   folder only if nothing inside is a symlink or a special file and it has
+   at most 2000 entries (`adb push` would follow a link). The bridge serves
+   the file described (same device and inode, a regular file) and no more
+   than its size then. The app keeps its copies under fixed names.
 3. **No app took them**, or Lume Connect is not there, or the drag has a
-   folder, or the button came up before the app was ready: they are saved in
+   folder or more than 1 GiB, or the button came up before the app was ready: they are saved in
    Download (the app through MediaStore; the daemon with `adb push`, never
    over an existing name, then a media scan and a notification from the
    shell).

@@ -43,7 +43,8 @@ internal class Carried(
     /** The connection of the file being fetched (closed by [release]). */
     @Volatile private var fetching: Socket? = null
 
-    fun cached(index: Int): File = File(File(dir, index.toString()), files[index].name)
+    /** A fixed name: the name from the computer is only shown (provider, MediaStore). */
+    fun cached(index: Int): File = File(dir, "$index.bin")
 
     /** The complete copy of `index`, or null while it is still coming (or failed). */
     fun complete(index: Int): File? = cached(index).takeIf { ok[index] == true && !released }
