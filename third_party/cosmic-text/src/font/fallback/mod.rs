@@ -181,6 +181,17 @@ pub struct MonospaceFallbackInfo {
     id: fontdb::ID,
 }
 
+/// Unicode Private Use Areas (BMP PUA, Plane 15, Plane 16).
+/// Codepoints here are font-specific (e.g. SF Symbols in SF Pro) and must
+/// never trigger a system-wide fallback scan across unrelated fonts.
+#[inline]
+pub(crate) fn is_private_use(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
+}
+
 #[derive(Debug)]
 pub struct FontFallbackIter<'a> {
     font_system: &'a mut FontSystem,
@@ -193,6 +204,7 @@ pub struct FontFallbackIter<'a> {
     common_i: usize,
     other_i: usize,
     end: bool,
+    yielded: bool,
     ideal_weight: fontdb::Weight,
 }
 
@@ -220,6 +232,7 @@ impl<'a> FontFallbackIter<'a> {
             common_i: 0,
             other_i: 0,
             end: false,
+            yielded: false,
             ideal_weight,
         }
     }
@@ -276,14 +289,32 @@ impl<'a> FontFallbackIter<'a> {
             .is_some_and(|face| face.families.iter().any(|(name, _)| name == family_name))
     }
 
-    fn default_font_match_key(&self) -> Option<&FontMatchKey> {
-        let default_family = self.default_families[self.default_i - 1];
-        let default_family_name = self.font_system.db().family_name(default_family);
-
+    /// Best match for `family_name`: exact or variable weight first, then the
+    /// closest weight with matching style (e.g. static weight-400 fallback
+    /// fonts such as DejaVu Sans when shaping Medium/Semibold text), then any
+    /// remaining face of that family.
+    fn match_family_key(&self, family_name: &str) -> Option<&FontMatchKey> {
         self.font_match_keys
             .iter()
             .filter(|m_key| m_key.font_weight_diff == 0 || m_key.variable_weight_match)
-            .find(|m_key| self.face_contains_family(m_key.id, default_family_name))
+            .find(|m_key| self.face_contains_family(m_key.id, family_name))
+            .or_else(|| {
+                self.font_match_keys
+                    .iter()
+                    .filter(|m_key| m_key.font_style_diff == 0)
+                    .find(|m_key| self.face_contains_family(m_key.id, family_name))
+            })
+            .or_else(|| {
+                self.font_match_keys
+                    .iter()
+                    .find(|m_key| self.face_contains_family(m_key.id, family_name))
+            })
+    }
+
+    fn default_font_match_key(&self) -> Option<&FontMatchKey> {
+        let default_family = self.default_families[self.default_i - 1];
+        let default_family_name = self.font_system.db().family_name(default_family);
+        self.match_family_key(default_family_name)
     }
 
     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {
@@ -304,7 +335,11 @@ impl<'a> FontFallbackIter<'a> {
 
         'DEF_FAM: while self.default_i < self.default_families.len() {
             self.default_i += 1;
-            let is_mono = self.default_families[self.default_i - 1] == &Family::Monospace;
+            // Without `monospace_fallback`, `Font::unicode_codepoints()` is
+            // always empty, so ranking every monospace face in `db` would map
+            // every installed monospace font for zero benefit.
+            let is_mono = cfg!(feature = "monospace_fallback")
+                && self.default_families[self.default_i - 1] == &Family::Monospace;
             let default_font_match_key = self.default_font_match_key().copied();
             let word_chars_count = self.word.chars().count();
 
@@ -431,11 +466,9 @@ impl<'a> FontFallbackIter<'a> {
             while self.script_i.1 < script_families.len() {
                 let script_family = script_families[self.script_i.1];
                 self.script_i.1 += 1;
-                for m_key in font_match_keys_iter(false) {
-                    if self.face_contains_family(m_key.id, script_family) {
-                        if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
-                            return Some(font);
-                        }
+                if let Some(id) = self.match_family_key(script_family).map(|k| k.id) {
+                    if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                        return Some(font);
                     }
                 }
                 log::debug!(
@@ -454,14 +487,22 @@ impl<'a> FontFallbackIter<'a> {
         while self.common_i < common_families.len() {
             let common_family = common_families[self.common_i];
             self.common_i += 1;
-            for m_key in font_match_keys_iter(false) {
-                if self.face_contains_family(m_key.id, common_family) {
-                    if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
-                        return Some(font);
-                    }
+            if let Some(id) = self.match_family_key(common_family).map(|k| k.id) {
+                if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                    return Some(font);
                 }
             }
             log::debug!("failed to find family '{common_family}'");
+        }
+
+        // Never scan every font on the system for Private Use Area codepoints
+        // once a primary font has been yielded.
+        if self.yielded
+            && !self.word.is_empty()
+            && self.word.chars().all(is_private_use)
+        {
+            self.end = true;
+            return None;
         }
 
         //TODO: do we need to do this?
@@ -491,6 +532,9 @@ impl Iterator for FontFallbackIter<'_> {
         let mut fallbacks = mem::take(&mut self.font_system.fallbacks);
         let item = self.next_item(&fallbacks);
         mem::swap(&mut fallbacks, &mut self.font_system.fallbacks);
+        if item.is_some() {
+            self.yielded = true;
+        }
         item
     }
 }

@@ -367,6 +367,11 @@ impl FontSystem {
         &self.db
     }
 
+    /// Number of font faces opened and cached by this [`FontSystem`].
+    pub fn loaded_font_count(&self) -> usize {
+        self.font_cache.len()
+    }
+
     /// Get a mutable reference to the database.
     pub fn db_mut(&mut self) -> &mut fontdb::Database {
         self.font_matches_cache.clear();

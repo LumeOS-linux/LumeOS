@@ -325,6 +325,17 @@ fn shape_run(
 
     //TODO: improve performance!
     while !missing.is_empty() {
+        // Private Use Area codepoints belong exclusively to the requested font
+        // (e.g. SF Symbols in SF Pro) and must never trigger a fallback scan
+        // across unrelated system fonts.
+        if missing.iter().all(|&i| {
+            line[i..]
+                .chars()
+                .next()
+                .is_some_and(crate::fallback::is_private_use)
+        }) {
+            break;
+        }
         let Some(font) = font_iter.next() else {
             break;
         };
