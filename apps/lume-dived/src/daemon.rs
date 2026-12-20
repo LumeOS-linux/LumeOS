@@ -879,7 +879,6 @@ async fn execute_mcp_open(
         url.as_deref(),
         &args,
         &config_snapshot,
-        &crate::open::application_dirs(),
         &command_exists,
     ) {
         Ok(launch) => launch,

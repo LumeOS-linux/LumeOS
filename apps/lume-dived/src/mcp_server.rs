@@ -214,12 +214,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "app": {
                         "type": "string",
-                        "description": "Optional app name or executable (e.g. 'chrome', 'firefox', 'lume-term', 'lume-files'). If omitted with url, uses the default browser."
-                    },
-                    "args": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional arguments passed to the app."
+                        "description": "Optional app: a Lume app (lume-files, lume-term, lume-edit, lume-calc, lume-viewer, lume-player, lume-settings), a browser (chrome, firefox, chromium, brave) or an alias the user saved. Nothing else opens. If omitted with url, uses the default browser."
                     }
                 }
             }
@@ -362,16 +357,8 @@ async fn call_tool(sock: &Path, name: &str, args: Value) -> Result<Value, String
         "dive_open" => {
             let url = args.get("url").and_then(Value::as_str).map(String::from);
             let app = args.get("app").and_then(Value::as_str).map(String::from);
-            let extra_args: Vec<String> = args
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
+            // The model gives no arguments: the app gets only an address (B1).
+            let extra_args: Vec<String> = Vec::new();
             if url.is_none() && app.is_none() {
                 return Err("dive_open requires at least 'url' or 'app'".to_string());
             }
