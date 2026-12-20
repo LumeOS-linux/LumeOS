@@ -423,6 +423,14 @@ fn resolve_new_window_exe(
 /// own session so closing either window never affects the other and leaves no
 /// zombie child behind.
 fn spawn_new_window(targets: &[target::Target], layout: Option<Layout>) -> Result<(), String> {
+    spawn_new_window_with_token(targets, layout, None)
+}
+
+fn spawn_new_window_with_token(
+    targets: &[target::Target],
+    layout: Option<Layout>,
+    activation_token: Option<&str>,
+) -> Result<(), String> {
     let current = std::env::current_exe().ok();
     let path_env = std::env::var_os("PATH");
     let home = dirs::home_dir();
@@ -436,6 +444,9 @@ fn spawn_new_window(targets: &[target::Target], layout: Option<Layout>) -> Resul
     }
     for target in targets {
         cmd.arg(target.to_arg());
+    }
+    if let Some(tok) = activation_token.filter(|s| !s.is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", tok);
     }
     cosmic_files::spawn_detached::spawn_detached(&mut cmd)
         .map_err(|err| format!("Failed to open new window: {err}"))
@@ -684,7 +695,37 @@ enum CloseAction {
     CloseNow,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DbusClosePolicy {
+    /// Open the requested targets in this window and cancel any WaitForFinish close.
+    OpenHereAndCancelClose,
+    /// Window is cancelling to exit: forward the request to a fresh `--new-window`.
+    SpawnNewWindow,
+}
+
+fn dbus_policy_for_close_mode(mode: CloseMode) -> DbusClosePolicy {
+    match mode {
+        CloseMode::None | CloseMode::WaitForFinish => DbusClosePolicy::OpenHereAndCancelClose,
+        CloseMode::CancellingToClose => DbusClosePolicy::SpawnNewWindow,
+    }
+}
+
+fn dbus_event_targets(event: dbus::Event) -> (Vec<target::Target>, Option<String>) {
+    match event {
+        dbus::Event::Open { targets, activation_token } => (targets, Some(activation_token)),
+        dbus::Event::ShowFolders { paths, startup_id }
+        | dbus::Event::ShowItems { paths, startup_id }
+        | dbus::Event::ShowItemProperties { paths, startup_id } => (
+            paths.into_iter().map(target::Target::Path).collect(),
+            Some(startup_id),
+        ),
+    }
+}
+
 /// Evaluates whether finishing an operation should now close the window.
+/// In BOTH `WaitForFinish` and `CancellingToClose`, a real operation error
+/// (including incomplete rollback or cleanup failure) aborts the deferred close
+/// so the window stays open and the user sees the persistent error banner.
 fn on_op_finished_close_action(
     mode: &mut CloseMode,
     has_remaining_ops: bool,
@@ -692,7 +733,7 @@ fn on_op_finished_close_action(
 ) -> CloseAction {
     match *mode {
         CloseMode::None => CloseAction::KeepOpen,
-        CloseMode::WaitForFinish => {
+        CloseMode::WaitForFinish | CloseMode::CancellingToClose => {
             if errored {
                 *mode = CloseMode::None;
                 CloseAction::KeepOpen
@@ -703,32 +744,32 @@ fn on_op_finished_close_action(
                 CloseAction::KeepOpen
             }
         }
-        CloseMode::CancellingToClose => {
-            if !has_remaining_ops {
-                *mode = CloseMode::None;
-                CloseAction::CloseNow
-            } else {
-                CloseAction::KeepOpen
-            }
-        }
     }
 }
 
-/// Duration with zero progress before offering an explicit "Close Anyway"
-/// button while waiting for operations to finish or unwind. Never auto-exits.
+/// Duration with zero progress/activity before offering an explicit "Close
+/// Anyway" button during normal transfer. Never auto-exits.
 const CLOSE_STALL_THRESHOLD: Duration = Duration::from_secs(6);
+/// Longer zero-activity ceiling while an operation is flushing/syncing to slow
+/// removable media, rolling back, or finishing source cleanup. Never auto-exits.
+const CLOSE_STALL_SLOW_THRESHOLD: Duration = Duration::from_secs(60);
+/// Maximum wait on close to let queued `gsettings`/`gio` writes finish (0 ns
+/// fast path when no writes are pending).
+const CLOSE_SETTINGS_FLUSH_TIMEOUT: Duration = Duration::from_millis(300);
+
+type ProgressSignature = Vec<(u64, u32, u64, u8)>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CloseStallTracker {
     /// Generation counter so stale timer callbacks are ignored.
     generation: u64,
-    /// Last instant at which any blocking operation made progress (or waiting began).
+    /// Last instant at which any blocking operation made progress/activity (or waiting began).
     last_activity: Option<Instant>,
-    /// Snapshot of `(op_id, progress_bits)` at `last_activity`.
-    last_signature: Vec<(u64, u32)>,
+    /// Snapshot of `(op_id, progress_bits, activity, phase)` at `last_activity`.
+    last_signature: ProgressSignature,
     /// Whether a single stall-check timer for `generation` is currently scheduled.
     timer_armed: bool,
-    /// True once `CLOSE_STALL_THRESHOLD` elapsed with zero progress; cleared if progress resumes.
+    /// True once the active stall threshold elapsed with zero activity; cleared if activity resumes.
     stalled: bool,
 }
 
@@ -748,7 +789,7 @@ impl CloseStallTracker {
         self.stalled = false;
     }
 
-    fn start(&mut self, now: Instant, signature: Vec<(u64, u32)>) -> u64 {
+    fn start(&mut self, now: Instant, signature: ProgressSignature) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.last_activity = Some(now);
         self.last_signature = signature;
@@ -757,7 +798,7 @@ impl CloseStallTracker {
         self.generation
     }
 
-    fn note_activity(&mut self, now: Instant, signature: Vec<(u64, u32)>) -> Option<u64> {
+    fn note_activity(&mut self, now: Instant, signature: ProgressSignature) -> Option<u64> {
         self.last_activity = Some(now);
         self.last_signature = signature;
         let was_stalled = self.stalled;
@@ -775,7 +816,7 @@ impl CloseStallTracker {
         &mut self,
         generation: u64,
         now: Instant,
-        signature: Vec<(u64, u32)>,
+        signature: ProgressSignature,
         waiting_on_user: bool,
         threshold: Duration,
     ) -> StallCheck {
@@ -785,7 +826,8 @@ impl CloseStallTracker {
         self.timer_armed = false;
 
         // While waiting on an interactive prompt (Replace/Auth) or whenever any
-        // blocking op's exact progress value changed, I/O is not stalled.
+        // blocking op's progress, activity counter, or phase changed, I/O is
+        // actively moving and not stalled.
         if waiting_on_user || signature != self.last_signature {
             self.last_activity = Some(now);
             self.last_signature = signature;
@@ -1346,6 +1388,7 @@ impl App {
                     if let Some(ch) = &mut self.chooser {
                         ch.finish_cancel();
                     }
+                    gsettings::flush_pending_writes(CLOSE_SETTINGS_FLUSH_TIMEOUT);
                     return iced::exit();
                 }
                 return self.handle_popup_closed(id);
@@ -1390,12 +1433,13 @@ impl App {
                 }
                 let sig = self.ops.close_blocking_progress_signature();
                 let waiting_on_user = self.ops.has_blocking_prompt();
+                let threshold = self.close_stall_threshold();
                 match self.close_stall.on_timer(
                     generation,
                     Instant::now(),
                     sig,
                     waiting_on_user,
-                    CLOSE_STALL_THRESHOLD,
+                    threshold,
                 ) {
                     StallCheck::Ignore => {}
                     StallCheck::Rearm { generation, delay } => {
@@ -2428,6 +2472,7 @@ impl App {
                 let op_activity = matches!(
                     event,
                     ops::Event::Progress(..)
+                        | ops::Event::Activity(..)
                         | ops::Event::ReplacePrompt(..)
                         | ops::Event::ReplaceAnswer(..)
                 );
@@ -2450,9 +2495,10 @@ impl App {
                         Task::none()
                     } else {
                         let sig = self.ops.close_blocking_progress_signature();
+                        let threshold = self.close_stall_threshold();
                         self.close_stall
                             .note_activity(Instant::now(), sig)
-                            .map(|g| schedule_close_stall_check(g, CLOSE_STALL_THRESHOLD))
+                            .map(|g| schedule_close_stall_check(g, threshold))
                             .unwrap_or_else(Task::none)
                     };
                     self.sync_close_notice();
@@ -2464,10 +2510,11 @@ impl App {
                 }
                 if op_activity && self.close_mode != CloseMode::None {
                     let sig = self.ops.close_blocking_progress_signature();
+                    let threshold = self.close_stall_threshold();
                     let stall_task = self
                         .close_stall
                         .note_activity(Instant::now(), sig)
-                        .map(|g| schedule_close_stall_check(g, CLOSE_STALL_THRESHOLD))
+                        .map(|g| schedule_close_stall_check(g, threshold))
                         .unwrap_or_else(Task::none);
                     self.sync_close_notice();
                     return Task::batch([task, stall_task]);
@@ -2475,6 +2522,24 @@ impl App {
                 return task;
             }
             Message::Dbus(event) => {
+                match dbus_policy_for_close_mode(self.close_mode) {
+                    DbusClosePolicy::SpawnNewWindow => {
+                        let (targets, token) = dbus_event_targets(event);
+                        if let Err(err) = spawn_new_window_with_token(
+                            &targets,
+                            self.explicit_layout,
+                            token.as_deref(),
+                        ) {
+                            log::warn!("{err}");
+                        }
+                        return Task::none();
+                    }
+                    DbusClosePolicy::OpenHereAndCancelClose => {
+                        if self.close_mode != CloseMode::None {
+                            self.reset_close_state();
+                        }
+                    }
+                }
                 let placeholder = std::mem::take(&mut self.placeholder_tab)
                     && self.tabs.len() == 1
                     && !self.tabs[0].can_back()
@@ -2859,9 +2924,18 @@ impl App {
     }
 
     fn close_window(&self) -> Task<Message> {
+        gsettings::flush_pending_writes(CLOSE_SETTINGS_FLUSH_TIMEOUT);
         match self.core.main_window_id() {
             Some(id) => window::close(id).chain(iced::exit()),
             None => iced::exit(),
+        }
+    }
+
+    fn close_stall_threshold(&self) -> Duration {
+        if self.ops.has_slow_phase_operation() {
+            CLOSE_STALL_SLOW_THRESHOLD
+        } else {
+            CLOSE_STALL_THRESHOLD
         }
     }
 
@@ -2886,7 +2960,7 @@ impl App {
         let sig = self.ops.close_blocking_progress_signature();
         let generation = self.close_stall.start(Instant::now(), sig);
         self.sync_close_notice();
-        schedule_close_stall_check(generation, CLOSE_STALL_THRESHOLD)
+        schedule_close_stall_check(generation, self.close_stall_threshold())
     }
 
     /// Handles a user-initiated close request (window close button, WM close,
@@ -4969,20 +5043,53 @@ mod args_tests {
         assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::KeepOpen);
         assert_eq!(mode, CloseMode::None);
 
-        // CancellingToClose: closes as soon as all cancelled ops finish, even if one reported an error.
+        // CancellingToClose: closes when cancelled ops finish cleanly without error.
+        mode = CloseMode::CancellingToClose;
+        assert_eq!(on_op_finished_close_action(&mut mode, true, false), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::CancellingToClose);
+        assert_eq!(on_op_finished_close_action(&mut mode, false, false), CloseAction::CloseNow);
+        assert_eq!(mode, CloseMode::None);
+
+        // Defect 2: CancellingToClose MUST abort closing and stay open if rollback
+        // or cleanup reported a real error (never close over the error message).
+        mode = CloseMode::CancellingToClose;
+        assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
         mode = CloseMode::CancellingToClose;
         assert_eq!(on_op_finished_close_action(&mut mode, true, true), CloseAction::KeepOpen);
-        assert_eq!(mode, CloseMode::CancellingToClose);
-        assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::CloseNow);
         assert_eq!(mode, CloseMode::None);
+    }
+
+    #[test]
+    fn dbus_open_during_deferred_close_cancels_wait_or_spawns_new_window() {
+        assert_eq!(
+            dbus_policy_for_close_mode(CloseMode::None),
+            DbusClosePolicy::OpenHereAndCancelClose
+        );
+        assert_eq!(
+            dbus_policy_for_close_mode(CloseMode::WaitForFinish),
+            DbusClosePolicy::OpenHereAndCancelClose
+        );
+        assert_eq!(
+            dbus_policy_for_close_mode(CloseMode::CancellingToClose),
+            DbusClosePolicy::SpawnNewWindow
+        );
+
+        let (targets, tok) = dbus_event_targets(dbus::Event::Open {
+            targets: vec![target::Target::Path(PathBuf::from("/tmp/folder"))],
+            activation_token: "tok-123".into(),
+        });
+        assert_eq!(targets, vec![target::Target::Path(PathBuf::from("/tmp/folder"))]);
+        assert_eq!(tok.as_deref(), Some("tok-123"));
     }
 
     #[test]
     fn close_stall_tracker_detects_zero_progress_without_auto_exit_and_resets_on_activity() {
         let mut tracker = CloseStallTracker::default();
         let threshold = Duration::from_secs(6);
+        let slow_threshold = Duration::from_secs(60);
         let t0 = Instant::now();
-        let sig0 = vec![(1, 0.25_f32.to_bits())];
+        let sig0 = vec![(1, 0.25_f32.to_bits(), 0, 0)];
 
         let g1 = tracker.start(t0, sig0.clone());
         assert!(!tracker.stalled);
@@ -4995,7 +5102,7 @@ mod args_tests {
         assert!(!tracker.stalled);
 
         // Progress event mid-window updates activity without spawning extra timers.
-        let sig1 = vec![(1, 0.30_f32.to_bits())];
+        let sig1 = vec![(1, 0.30_f32.to_bits(), 1, 0)];
         assert_eq!(tracker.note_activity(t0 + Duration::from_secs(4), sig1.clone()), None);
 
         // First timer fires at t0 + 6s: only 2s elapsed since activity -> rearm for remaining 4s.
@@ -5006,33 +5113,44 @@ mod args_tests {
         assert_eq!(delay, Duration::from_secs(4));
         assert!(!tracker.stalled);
 
-        // Tiny silent progress (< UI repaint threshold) detected via signature -> rearm full window.
-        let sig2 = vec![(1, 0.3001_f32.to_bits())];
-        let check = tracker.on_timer(g2, t0 + Duration::from_secs(10), sig2.clone(), false, threshold);
+        // Defect 1: Activity bump (e.g. file synced or rollback step) keeps stall off
+        // even when the progress bar float does not move at all.
+        let sig2 = vec![(1, 0.30_f32.to_bits(), 2, 1)];
+        let check = tracker.on_timer(g2, t0 + Duration::from_secs(10), sig2.clone(), false, slow_threshold);
         let StallCheck::Rearm { generation: g3, delay } = check else {
-            panic!("expected Rearm on signature change, got {check:?}");
+            panic!("expected Rearm on activity/phase change, got {check:?}");
         };
-        assert_eq!(delay, threshold);
+        assert_eq!(delay, slow_threshold);
+        assert!(!tracker.stalled);
+
+        // Defect 1: During Syncing/RollingBack, 25 s with zero activity (e.g. single
+        // 200 MB file fsync on 10 MB/s USB stick) does NOT trigger stall yet; rearms
+        // for the remaining 35 s of the 60 s window.
+        let check = tracker.on_timer(g3, t0 + Duration::from_secs(35), sig2.clone(), false, slow_threshold);
+        let StallCheck::Rearm { generation: g4, delay } = check else {
+            panic!("expected Rearm at 25 s < 60 s slow threshold, got {check:?}");
+        };
+        assert_eq!(delay, Duration::from_secs(35));
         assert!(!tracker.stalled);
 
         // Waiting on an interactive Replace/Auth prompt is not an I/O stall.
-        let check = tracker.on_timer(g3, t0 + Duration::from_secs(16), sig2.clone(), true, threshold);
-        let StallCheck::Rearm { generation: g4, delay } = check else {
+        let check = tracker.on_timer(g4, t0 + Duration::from_secs(70), sig2.clone(), true, slow_threshold);
+        let StallCheck::Rearm { generation: g5, delay } = check else {
             panic!("expected Rearm while waiting on user prompt, got {check:?}");
         };
-        assert_eq!(delay, threshold);
+        assert_eq!(delay, slow_threshold);
         assert!(!tracker.stalled);
 
-        // Full threshold with zero progress and no prompt -> Stalled (exposes Close Anyway, never auto-exits).
-        let check = tracker.on_timer(g4, t0 + Duration::from_secs(22), sig2.clone(), false, threshold);
+        // Full 60 s threshold with zero activity and no prompt -> Stalled (exposes Close Anyway, never auto-exits).
+        let check = tracker.on_timer(g5, t0 + Duration::from_secs(130), sig2.clone(), false, slow_threshold);
         assert_eq!(check, StallCheck::Stalled);
         assert!(tracker.stalled);
         assert!(!tracker.timer_armed);
 
-        // Resuming progress clears stalled state and arms a fresh timer.
-        let sig3 = vec![(1, 0.35_f32.to_bits())];
-        let g5 = tracker
-            .note_activity(t0 + Duration::from_secs(25), sig3)
+        // Resuming activity clears stalled state and arms a fresh timer.
+        let sig3 = vec![(1, 0.35_f32.to_bits(), 3, 0)];
+        let g6 = tracker
+            .note_activity(t0 + Duration::from_secs(135), sig3)
             .expect("must re-arm timer after recovering from stall");
         assert!(!tracker.stalled);
         assert!(tracker.timer_armed);
@@ -5040,7 +5158,7 @@ mod args_tests {
         // Reset invalidates any in-flight timer.
         tracker.reset();
         assert_eq!(
-            tracker.on_timer(g5, t0 + Duration::from_secs(35), vec![], false, threshold),
+            tracker.on_timer(g6, t0 + Duration::from_secs(145), vec![], false, threshold),
             StallCheck::Ignore
         );
     }

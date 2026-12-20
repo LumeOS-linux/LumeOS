@@ -8,7 +8,8 @@
 
 use std::any::TypeId;
 use std::process::{Command, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc};
@@ -266,6 +267,70 @@ struct GioWrite {
     rest: Vec<String>,
 }
 
+struct QueueTrack {
+    in_flight: AtomicUsize,
+    done: (Mutex<()>, Condvar),
+}
+
+impl QueueTrack {
+    const fn new() -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            done: (Mutex::new(()), Condvar::new()),
+        }
+    }
+
+    fn begin(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn finish(&self) {
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self.done.0.lock().unwrap();
+            self.done.1.notify_all();
+        }
+    }
+
+    fn wait_until(&self, deadline: Instant) {
+        if self.in_flight.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self.done.0.lock().unwrap();
+        while self.in_flight.load(Ordering::Acquire) > 0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (g, res) = self.done.1.wait_timeout(guard, rem).unwrap();
+            guard = g;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+static GSETTINGS_TRACK: QueueTrack = QueueTrack::new();
+static GIO_TRACK: QueueTrack = QueueTrack::new();
+
+/// Waits up to `timeout` for any in-flight `gsettings` / `gio` writes to
+/// complete before process exit. Returns immediately with zero locks or
+/// syscalls when both queues are idle.
+pub fn flush_pending_writes(timeout: Duration) {
+    if GSETTINGS_TRACK.in_flight.load(Ordering::Acquire) == 0
+        && GIO_TRACK.in_flight.load(Ordering::Acquire) == 0
+    {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    // Drain `gsettings` first so a hung `gio` write on a network folder cannot
+    // starve fast global GSettings writes out of the shared timeout budget.
+    GSETTINGS_TRACK.wait_until(deadline);
+    GIO_TRACK.wait_until(deadline);
+}
+
 /// Serializes `gsettings set` writes inside this process in strict FIFO order
 /// on its own lazily spawned worker thread (zero threads at startup, zero
 /// wakeups when idle), isolated from `gio set` so a stalled GVfs/network folder
@@ -286,11 +351,15 @@ fn enqueue_gsettings(job: GSettingsWrite) {
                     if !status.is_ok_and(|s| s.success()) {
                         log::warn!("gsettings set {schema} {key} {value} failed");
                     }
+                    GSETTINGS_TRACK.finish();
                 }
             });
         tx
     });
-    let _ = tx.send(job);
+    GSETTINGS_TRACK.begin();
+    if tx.send(job).is_err() {
+        GSETTINGS_TRACK.finish();
+    }
 }
 
 /// Serializes `gio set` per-folder metadata writes on a separate lazily
@@ -315,11 +384,15 @@ fn enqueue_gio(job: GioWrite) {
                     if !ok {
                         log::warn!("gio set {} {rest:?} failed", dir.display());
                     }
+                    GIO_TRACK.finish();
                 }
             });
         tx
     });
-    let _ = tx.send(job);
+    GIO_TRACK.begin();
+    if tx.send(job).is_err() {
+        GIO_TRACK.finish();
+    }
 }
 
 /// Writes one key in the background (dconf's writer does the rest).
@@ -920,5 +993,76 @@ mod tests {
             gio_still_blocked,
             "expected fake gio to still be blocked while gsettings finished (elapsed={elapsed:?})"
         );
+    }
+
+    const FLUSH_HELPER_DIR: &str = "LUME_TEST_FLUSH_QUEUE_DIR";
+
+    #[test]
+    fn flush_queue_test_helper() {
+        let Ok(dir) = std::env::var(FLUSH_HELPER_DIR) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        for level in 0..4u8 {
+            set_list_zoom(level % 3);
+        }
+        set_folder_sort(dir, "size", true);
+        flush_pending_writes(Duration::from_millis(300));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_pending_writes_drains_queued_writes_and_is_instant_when_idle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Idle fast path must return immediately without blocking.
+        let t_idle = Instant::now();
+        flush_pending_writes(Duration::from_millis(300));
+        assert!(
+            t_idle.elapsed() < Duration::from_millis(20),
+            "idle flush_pending_writes took {:?}",
+            t_idle.elapsed()
+        );
+
+        let dir = std::env::temp_dir().join(format!("lume-flush-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gs_log = dir.join("gs.log");
+        let gio_log = dir.join("gio.log");
+
+        let fake_gs = dir.join("gsettings");
+        std::fs::write(
+            &fake_gs,
+            format!("#!/bin/sh\nsleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gs_log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gs, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_gio = dir.join("gio");
+        std::fs::write(
+            &fake_gio,
+            format!("#!/bin/sh\nsleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gio_log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gio, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = format!("{}:/usr/bin:/bin", dir.display());
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new(&exe)
+            .args(["--exact", "gsettings::tests::flush_queue_test_helper"])
+            .env(FLUSH_HELPER_DIR, &dir)
+            .env("PATH", &path_env)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let gs_lines = std::fs::read_to_string(&gs_log).unwrap_or_default().lines().count();
+        let gio_lines = std::fs::read_to_string(&gio_log).unwrap_or_default().lines().count();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(gs_lines, 4, "expected all 4 queued gsettings writes to drain before exit");
+        assert_eq!(gio_lines, 2, "expected both queued gio folder-sort writes to drain before exit");
     }
 }

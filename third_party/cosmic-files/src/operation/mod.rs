@@ -18,7 +18,7 @@ use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
 
-pub use self::controller::{Controller, ControllerState};
+pub use self::controller::{Controller, ControllerPhase, ControllerState};
 pub mod controller;
 
 pub use notifiers::*;
@@ -494,13 +494,26 @@ impl std::fmt::Display for OperationError {
 }
 
 impl Operation {
+    /// Progress line for UI display, honoring slow/finishing phases
+    /// (`Syncing`, `RollingBack`, `Finishing` -> `"Finishing…"`).
+    pub fn pending_text_for(&self, ratio: f32, controller: &Controller) -> String {
+        if controller.is_slow_phase() {
+            return "Finishing…".to_string();
+        }
+        self.pending_text(ratio, controller.state())
+    }
+
     pub fn pending_text(&self, ratio: f32, state: ControllerState) -> String {
+        if state == ControllerState::Finishing {
+            return "Finishing…".to_string();
+        }
         let percent = (ratio * 100.0) as i32;
         let progress = || match state {
             ControllerState::Running => fl!("progress", percent = percent),
             ControllerState::Paused => fl!("progress-paused", percent = percent),
             ControllerState::Cancelled => fl!("progress-cancelled", percent = percent),
             ControllerState::Failed => fl!("progress-failed", percent = percent),
+            ControllerState::Finishing => "Finishing…".to_string(),
         };
         match self {
             Self::Compress { paths, to, .. } => fl!(

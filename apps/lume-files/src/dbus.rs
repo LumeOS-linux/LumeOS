@@ -466,11 +466,14 @@ fn run_dbus_thread(
             Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
                 // Unblock main() as soon as single-instance ownership is settled;
                 // FileManager1's object path is already registered above, so
-                // queueing for its bus name right after keeps its round-trip off
-                // the window-creation path without missing D-Bus activation calls.
+                // updating our flags without `DoNotQueue` and queueing for
+                // FileManager1 right after keeps extra round-trips off the
+                // startup path while keeping this window in the D-Bus queue if
+                // another window later takes ownership via `ReplaceExisting`.
                 let _ = ready_tx.send(Ok(Some(rx)));
+                let owns_app = request_name_coop(&dbus, APP_BUS_NAME, false).await;
                 let owns_fm = request_name_coop(&dbus, FILE_MANAGER_BUS_NAME, false).await;
-                serve_until_exit(conn, dbus, cmd_rx, true, owns_fm, None, None).await;
+                serve_until_exit(conn, dbus, cmd_rx, owns_app, owns_fm, None, None).await;
             }
             Ok(RequestNameReply::Exists | RequestNameReply::InQueue) => {
                 match forward_open(&conn, &open_paths, &activation_token).await {
@@ -1190,5 +1193,36 @@ mod tests {
 
         drop(win_b.stdin.take());
         let _ = win_b.wait();
+
+        // 7. Defect 5: A window launched via ForwardOrOpen (with a path) that
+        //    becomes owner must stay in the D-Bus queue after being replaced by
+        //    another window, reclaiming `org.lumeos.Files` when that window closes.
+        let out_p1 = bus.dir.join("p1.out");
+        let out_p2 = bus.dir.join("p2.out");
+        let mut win_p1 = spawn_helper("/tmp", false, None, &out_p1);
+        let pid_p1 = win_p1.id();
+        assert!(wait_until(Duration::from_secs(5), &mut || {
+            owner_pid(APP_BUS_NAME) == Some(pid_p1)
+                && owner_pid(FILE_MANAGER_BUS_NAME) == Some(pid_p1)
+        }));
+        let mut win_p2 = spawn_helper("/usr", true, None, &out_p2);
+        let pid_p2 = win_p2.id();
+        assert!(wait_for_text(&out_p2, "role=owner", Duration::from_secs(5)).contains("role=owner"));
+        writeln!(win_p2.stdin.as_mut().unwrap(), "focus").unwrap();
+        win_p2.stdin.as_mut().unwrap().flush().unwrap();
+        assert!(wait_until(Duration::from_secs(5), &mut || {
+            owner_pid(APP_BUS_NAME) == Some(pid_p2)
+        }));
+        drop(win_p2.stdin.take());
+        let _ = win_p2.wait();
+        assert!(
+            wait_until(Duration::from_secs(5), &mut || {
+                owner_pid(APP_BUS_NAME) == Some(pid_p1)
+            }),
+            "Defect 5: ForwardOrOpen window dropped off org.lumeos.Files queue after being replaced (owner={:?})",
+            owner_pid(APP_BUS_NAME)
+        );
+        drop(win_p1.stdin.take());
+        let _ = win_p1.wait();
     }
 }

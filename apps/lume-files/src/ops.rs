@@ -168,6 +168,8 @@ pub enum AuthField {
 #[derive(Clone, Debug)]
 pub enum Event {
     Progress(u64, f32),
+    /// Non-visual forward activity (e.g. synced file, rollback step, removed entry).
+    Activity(u64),
     Complete(u64, OperationSelection),
     Error(u64, String),
     Cancel(u64),
@@ -303,6 +305,32 @@ impl Ops {
         self.close_blocking_count() > 0
     }
 
+    /// Returns `true` when at least one close-blocking operation is running and
+    /// every active close-blocking operation has entered the non-cancellable
+    /// finishing phase (e.g. post-commit source cleanup).
+    pub fn all_close_blocking_finishing(&self) -> bool {
+        let mut any = false;
+        for op in self.pending.values() {
+            if is_close_blocking_op(&op.operation) {
+                any = true;
+                if !op.controller.is_finishing() {
+                    return false;
+                }
+            }
+        }
+        any
+    }
+
+    pub fn has_slow_phase_operation(&self) -> bool {
+        self.pending
+            .values()
+            .any(|op| is_close_blocking_op(&op.operation) && op.controller.is_slow_phase())
+    }
+
+    pub fn is_cancelling_to_close(&self) -> bool {
+        matches!(self.close_notice, CloseNotice::Cancelling { .. })
+    }
+
     pub fn front_is_close_while_busy(&self) -> bool {
         matches!(self.dialogs.front(), Some(Dialog::CloseWhileBusy))
     }
@@ -322,14 +350,22 @@ impl Ops {
             .any(|d| matches!(d, Dialog::Replace(_) | Dialog::NetworkAuth { .. }))
     }
 
-    /// Exact progress fingerprint `(op_id, progress_bits)` of every active
-    /// close-blocking operation, used to detect any forward progress even
-    /// smaller than the UI progress-bar repaint threshold.
-    pub fn close_blocking_progress_signature(&self) -> Vec<(u64, u32)> {
+    /// Exact progress & activity fingerprint `(op_id, progress_bits, activity, phase)`
+    /// of every active close-blocking operation, detecting forward work during
+    /// disk `sync`, rollback, cleanup, and directory deletion even when the
+    /// coarse progress bar is static.
+    pub fn close_blocking_progress_signature(&self) -> Vec<(u64, u32, u64, u8)> {
         self.pending
             .iter()
             .filter(|(_, op)| is_close_blocking_op(&op.operation))
-            .map(|(&id, op)| (id, op.controller.progress().to_bits()))
+            .map(|(&id, op)| {
+                (
+                    id,
+                    op.controller.progress().to_bits(),
+                    op.controller.activity(),
+                    op.controller.phase().into(),
+                )
+            })
             .collect()
     }
 
@@ -423,19 +459,21 @@ impl Ops {
     }
 
     pub fn open_permanently_delete(&mut self, paths: Box<[PathBuf]>) {
-        if !paths.is_empty() {
+        if !paths.is_empty() && !self.is_cancelling_to_close() {
             self.dialogs.push_back(Dialog::PermanentlyDelete { paths });
         }
     }
 
     pub fn open_delete_trash(&mut self, items: Vec<TrashItem>) {
-        if !items.is_empty() {
+        if !items.is_empty() && !self.is_cancelling_to_close() {
             self.dialogs.push_back(Dialog::DeleteTrash { items });
         }
     }
 
     pub fn open_empty_trash(&mut self) {
-        self.dialogs.push_back(Dialog::EmptyTrash);
+        if !self.is_cancelling_to_close() {
+            self.dialogs.push_back(Dialog::EmptyTrash);
+        }
     }
 
     /// Opens the modal Properties dialog, replacing any previous Properties
@@ -493,9 +531,23 @@ impl Ops {
         })
     }
 
+    /// Shows an error banner that stays visible until dismissed by the user
+    /// (used when an operation error aborts a deferred close so the user can
+    /// always read why the window stayed open and where backups live).
+    pub fn show_persistent_error(&mut self, text: String) {
+        let id = self.next_error_id;
+        self.next_error_id += 1;
+        self.errors.push((id, text));
+        self.sync_reveal(None);
+    }
+
     /// Dispatches `operation` to the compio thread and streams progress,
     /// conflict prompts, and completion back to the UI.
+    /// Refuses starting new operations once the window is in `Cancelling` mode.
     pub fn start(&mut self, operation: Operation) -> Task<Message> {
+        if self.is_cancelling_to_close() {
+            return Task::none();
+        }
         let id = self.next_op_id;
         self.next_op_id += 1;
 
@@ -543,6 +595,9 @@ impl Ops {
             // `cosmic_files` 1.12 updates progress atomically on `Controller` rather than
             // emitting a channel message; sample it only while this operation is active.
             let mut last_progress = -1.0_f32;
+            let mut last_phase = ctrl_stream.phase();
+            let mut last_activity = ctrl_stream.activity();
+            let mut activity_ticks: u8 = 0;
             let mut backend_open = true;
             let tick = tokio::time::sleep(PROGRESS_SAMPLE);
             tokio::pin!(tick);
@@ -593,9 +648,21 @@ impl Ops {
                     }
                     () = &mut tick, if show_progress => {
                         let progress = ctrl_stream.progress();
-                        if (progress - last_progress).abs() >= 0.005 {
+                        let phase = ctrl_stream.phase();
+                        let activity = ctrl_stream.activity();
+                        if (progress - last_progress).abs() >= 0.005 || phase != last_phase {
                             last_progress = progress;
+                            last_phase = phase;
+                            last_activity = activity;
+                            activity_ticks = 0;
                             let _ = out_tx.send(Message::Op(Event::Progress(id, progress))).await;
+                        } else if activity != last_activity {
+                            activity_ticks = activity_ticks.saturating_add(1);
+                            if activity_ticks >= 5 {
+                                last_activity = activity;
+                                activity_ticks = 0;
+                                let _ = out_tx.send(Message::Op(Event::Activity(id))).await;
+                            }
                         }
                         tick.as_mut().reset(tokio::time::Instant::now() + PROGRESS_SAMPLE);
                     }
@@ -613,6 +680,9 @@ impl Ops {
         template: PathBuf,
         dir: PathBuf,
     ) -> Option<(PathBuf, Task<Message>)> {
+        if self.is_cancelling_to_close() {
+            return None;
+        }
         let file_name = template.file_name()?;
         let direct = dir.join(file_name);
         let dest = unique_template_path(&dir, &template)?;
@@ -640,6 +710,9 @@ impl Ops {
     /// Copies each `(from, to)` to exactly `to` (a name of the caller's,
     /// as a template's or a duplicate's), shown as `operation`.
     pub fn copy_as(&mut self, pairs: Vec<(PathBuf, PathBuf)>, operation: Operation) -> Task<Message> {
+        if self.is_cancelling_to_close() {
+            return Task::none();
+        }
         let id = self.next_op_id;
         self.next_op_id += 1;
 
@@ -708,6 +781,9 @@ impl Ops {
                 }
 
                 let mut last_progress = -1.0_f32;
+                let mut last_phase = ctrl_stream.phase();
+                let mut last_activity = ctrl_stream.activity();
+                let mut activity_ticks: u8 = 0;
                 let tick = tokio::time::sleep(PROGRESS_SAMPLE);
                 tokio::pin!(tick);
 
@@ -725,9 +801,21 @@ impl Ops {
                         }
                         () = &mut tick => {
                             let progress = ctrl_stream.progress();
-                            if (progress - last_progress).abs() >= 0.005 {
+                            let phase = ctrl_stream.phase();
+                            let activity = ctrl_stream.activity();
+                            if (progress - last_progress).abs() >= 0.005 || phase != last_phase {
                                 last_progress = progress;
+                                last_phase = phase;
+                                last_activity = activity;
+                                activity_ticks = 0;
                                 let _ = out_tx.send(Message::Op(Event::Progress(id, progress))).await;
+                            } else if activity != last_activity {
+                                activity_ticks = activity_ticks.saturating_add(1);
+                                if activity_ticks >= 5 {
+                                    last_activity = activity;
+                                    activity_ticks = 0;
+                                    let _ = out_tx.send(Message::Op(Event::Activity(id))).await;
+                                }
                             }
                             tick.as_mut().reset(tokio::time::Instant::now() + PROGRESS_SAMPLE);
                         }
@@ -748,6 +836,7 @@ impl Ops {
                     op.progress = progress.clamp(0.0, 1.0);
                 }
             }
+            Event::Activity(_) => {}
             Event::Complete(id, selection) => {
                 if let Some(op) = self.pending.remove(&id) {
                     let ghost = op.operation.show_progress_notification().then(|| op.operation.completed_text());
@@ -765,7 +854,14 @@ impl Ops {
                     let affected = affected_by(&op.operation, &OperationSelection::default());
                     let errored = !op.controller.is_cancelled();
                     let task = if errored {
-                        self.show_error(err)
+                        if self.close_notice != CloseNotice::None {
+                            // Error aborted a deferred close: never auto-dismiss so
+                            // the user can read it even if they stepped away.
+                            self.show_persistent_error(err);
+                            Task::none()
+                        } else {
+                            self.show_error(err)
+                        }
                     } else {
                         Task::none()
                     };
@@ -951,17 +1047,20 @@ impl Ops {
             if !op.operation.show_progress_notification() {
                 continue;
             }
-            let text = op.operation.pending_text(op.progress, op.controller.state());
-            let top = widget::row::with_capacity(2)
+            let finishing = op.controller.is_finishing();
+            let text = op.operation.pending_text_for(op.progress, &op.controller);
+            let mut top = widget::row::with_capacity(2)
                 .push(lume_ui::text::subheadline(text).width(Length::Fill))
-                .push(
+                .spacing(8)
+                .align_y(Alignment::Center);
+            if !finishing {
+                top = top.push(
                     widget::button::custom(widget::icon::from_name("window-close-symbolic").size(14))
                         .padding(4)
                         .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_CTL))
                         .on_press(Message::Op(Event::Cancel(id))),
-                )
-                .spacing(8)
-                .align_y(Alignment::Center);
+                );
+            }
             let bar = cosmic::iced::widget::progress_bar(0.0..=1.0, op.progress).girth(4.0);
             rows.push(widget::column::with_capacity(2).push(top).push(bar).spacing(4).into());
         }
@@ -1007,9 +1106,14 @@ impl Ops {
                     stalled
                 }
                 CloseNotice::Cancelling { stalled } => {
+                    let label = if self.all_close_blocking_finishing() {
+                        "Finishing…"
+                    } else {
+                        "Cancelling and restoring files…"
+                    };
                     let notice = widget::row::with_capacity(1)
                         .push(
-                            lume_ui::text::subheadline("Cancelling and restoring files…")
+                            lume_ui::text::subheadline(label)
                                 .class(cosmic::style::Text::Custom(lume_ui::dim))
                                 .width(Length::Fill),
                         )
@@ -1233,15 +1337,28 @@ impl Ops {
                     .pending
                     .values()
                     .filter(|op| is_close_blocking_op(&op.operation))
-                    .map(|op| op.operation.pending_text(op.progress, op.controller.state()))
+                    .map(|op| op.operation.pending_text_for(op.progress, &op.controller))
                     .collect();
+                let all_finishing = self.all_close_blocking_finishing();
                 let count = summaries.len();
-                let title = if count <= 1 {
+                let title = if all_finishing {
+                    if count <= 1 {
+                        "Finishing File Operation"
+                    } else {
+                        "Finishing File Operations"
+                    }
+                } else if count <= 1 {
                     "File Operation in Progress"
                 } else {
                     "File Operations in Progress"
                 };
-                let body = if count <= 1 {
+                let body = if all_finishing {
+                    if count <= 1 {
+                        "This operation is finishing up and can no longer be cancelled. Wait for it to finish before closing?"
+                    } else {
+                        "These operations are finishing up and can no longer be cancelled. Wait for them to finish before closing?"
+                    }
+                } else if count <= 1 {
                     "Closing now will cancel the running operation. Wait for it to finish before closing, or cancel and close now?"
                 } else {
                     "Closing now will cancel the running operations. Wait for them to finish before closing, or cancel and close now?"
@@ -1285,16 +1402,19 @@ impl Ops {
                             }))),
                     );
                 }
-                let actions = widget::row::with_capacity(4)
+                let mut actions = widget::row::with_capacity(4)
                     .push(
                         widget::button::standard("Cancel")
                             .on_press(Message::ClosePromptDismiss),
                     )
-                    .push(widget::space::horizontal())
-                    .push(
+                    .push(widget::space::horizontal());
+                if !all_finishing {
+                    actions = actions.push(
                         widget::button::destructive("Cancel & Close")
                             .on_press(Message::CloseCancelAndExit),
-                    )
+                    );
+                }
+                actions = actions
                     .push(
                         widget::button::suggested("Close When Finished")
                             .on_press(Message::CloseWaitForFinish),
@@ -1794,15 +1914,38 @@ mod finder_names {
 
         assert_eq!(ops.visible_rows(), (1, 0));
         let sig0 = ops.close_blocking_progress_signature();
-        assert_eq!(sig0, vec![(7, 0.0_f32.to_bits())]);
+        assert_eq!(sig0, vec![(7, 0.0_f32.to_bits(), 0, 0)]);
 
         // Tiny progress increment (< 0.005 UI bar delta) still changes signature.
         ctrl.set_progress(0.0001);
         let sig1 = ops.close_blocking_progress_signature();
         assert_ne!(sig0, sig1);
 
+        // Controller activity bump (e.g. synced file or rollback step) changes
+        // signature even while the progress bar is completely static.
+        ctrl.bump_activity();
+        let sig2 = ops.close_blocking_progress_signature();
+        assert_ne!(sig1, sig2);
+
+        // Slow phases (Syncing / RollingBack) enable the 60 s stall threshold
+        // and display "Finishing…".
+        assert!(!ops.has_slow_phase_operation());
+        ctrl.set_phase(cosmic_files::operation::ControllerPhase::Syncing);
+        assert!(ops.has_slow_phase_operation());
+        assert_eq!(
+            ops.pending.get(&7).unwrap().operation.pending_text_for(0.99, &ctrl),
+            "Finishing…"
+        );
+
         ops.set_close_notice(CloseNotice::Cancelling { stalled: false });
         assert_eq!(ops.visible_rows(), (1, 1));
+
+        // Defect 4: while cancelling to close, starting new operations is refused.
+        let _ = ops.start(Operation::Copy {
+            paths: vec![PathBuf::from("/tmp/new_src")],
+            to: PathBuf::from("/tmp/new_dst"),
+        });
+        assert_eq!(ops.pending.len(), 1, "new op must be refused during CancellingToClose");
 
         ops.set_close_notice(CloseNotice::Cancelling { stalled: true });
         assert_eq!(ops.visible_rows(), (1, 2));
@@ -1813,9 +1956,45 @@ mod finder_names {
         ops.set_close_notice(CloseNotice::WaitForFinish { stalled: true });
         assert_eq!(ops.visible_rows(), (1, 2));
 
-        // Once no close-blocking ops remain, notice rows drop to zero.
-        let _ = ops.update(Event::Complete(7, OperationSelection::default()));
-        assert_eq!(ops.visible_rows(), (0, 0));
+        // Defect 2: a real error aborting a deferred close produces a persistent
+        // error banner (Task::none — no 6 s auto-dismiss timer).
+        let (err_task, done) = ops.update(Event::Error(7, "rollback incomplete".into()));
+        assert!(done.unwrap().errored);
+        assert_eq!(ops.errors.len(), 1);
+        assert_eq!(ops.errors[0].1, "rollback incomplete");
+        assert_eq!(err_task.units(), 0, "error aborting deferred close must not auto-expire");
         assert!(ops.close_blocking_progress_signature().is_empty());
+    }
+
+    #[test]
+    fn finishing_phase_reports_finishing_text_ignores_cancel_and_tracks_all_finishing() {
+        let mut ops = Ops::new();
+        let ctrl1 = Controller::default();
+        let ctrl2 = Controller::default();
+        let op1 = Operation::Move {
+            paths: vec![PathBuf::from("/tmp/src/a")],
+            to: PathBuf::from("/tmp/dst"),
+            cross_device_copy: false,
+        };
+        let op2 = Operation::Copy {
+            paths: vec![PathBuf::from("/tmp/src/b")],
+            to: PathBuf::from("/tmp/dst"),
+        };
+        ops.pending.insert(1, PendingOp { operation: op1.clone(), controller: ctrl1.clone(), progress: 0.55 });
+        ops.pending.insert(2, PendingOp { operation: op2, controller: ctrl2.clone(), progress: 0.20 });
+
+        assert!(!ops.all_close_blocking_finishing());
+
+        ctrl1.set_finishing();
+        ctrl1.cancel();
+        ctrl1.pause();
+        assert!(ctrl1.is_finishing());
+        assert!(!ctrl1.is_cancelled());
+        assert!(!ctrl1.is_paused());
+        assert_eq!(op1.pending_text(0.55, ctrl1.state()), "Finishing…");
+        assert!(!ops.all_close_blocking_finishing());
+
+        ctrl2.set_finishing();
+        assert!(ops.all_close_blocking_finishing());
     }
 }
