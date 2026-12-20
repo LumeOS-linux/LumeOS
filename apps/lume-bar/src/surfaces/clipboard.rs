@@ -399,7 +399,7 @@ impl Clipboard {
             Msg::Activate(i) => {
                 let row = i.unwrap_or(self.selected);
                 if let Some(it) = self.filtered_item(row) {
-                    spawn_detached("printf %s \"$1\" | cliphist decode | wl-copy", &it.raw);
+                    lume_shell_core::detached::launch_with_input("sh", ["-c", "cliphist decode | wl-copy"], it.raw.as_bytes());
                     cx.close();
                 }
             }
@@ -1286,23 +1286,12 @@ fn list_task() -> Task<Msg> {
     })
 }
 
-/// Deletes the entry whose raw line goes in on stdin, then reloads.
+/// Deletes the entry whose raw line goes in on stdin (never argv), then reloads.
 fn delete_task(raw: String) -> Task<Msg> {
     cosmic::task::future(async move {
-        let _ = tokio::process::Command::new("sh")
-            .args(["-c", "printf %s \"$1\" | cliphist delete", "sh", &raw])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        let _ = lume_shell_core::detached::run("cliphist", &["delete"], raw.as_bytes()).await;
         Msg::Refresh
     })
-}
-
-/// `sh -c <script> sh <arg>`, detached: wl-copy must outlive the popup, and
-/// a restart of the bar.
-fn spawn_detached(script: &str, arg: &str) {
-    lume_shell_core::detached::launch("sh", ["-c", script, "sh", arg]);
 }
 
 fn hairline<'a>(look: &Look, inset: f32) -> Element<'a, Msg> {

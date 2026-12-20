@@ -636,9 +636,9 @@ fn type_text(s: &str) {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("wtype").is_file()));
     // Out of the bar's cgroup: the wl-copy outlives a restart of the bar.
     if has_wtype {
-        lume_shell_core::detached::launch("wtype", ["--", s]);
+        lume_shell_core::detached::launch_with_input("wtype", ["-"], s.as_bytes());
     } else {
-        lume_shell_core::detached::launch("sh", ["-c", "printf %s \"$1\" | wl-copy", "sh", s]);
+        lume_shell_core::detached::copy_text(s);
     }
 }
 

@@ -18,6 +18,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use futures_util::StreamExt;
 use lume_settings_core::store::{self, Store};
 use crate::file_watch;
 use serde_json::Value;
@@ -26,6 +27,8 @@ use tokio::sync::{mpsc, watch};
 use crate::hypr::publish;
 
 const KEY: &str = "always_active";
+const SCREENSAVER: &str = "org.freedesktop.ScreenSaver";
+const SCREENSAVER_PATH: &str = "/org/freedesktop/ScreenSaver";
 
 /// Serializes in-process writes so concurrent calls do not collide on
 /// `store::write_atomic`'s per-PID temporary file.
@@ -85,17 +88,40 @@ pub fn spawn() -> watch::Receiver<State> {
 struct Locks {
     /// logind's inhibitor: released when this fd closes.
     _logind: Option<zbus::zvariant::OwnedFd>,
-    /// The session connection that asked, and hypridle's cookie.
-    screensaver: Option<(zbus::Connection, u32)>,
+    /// Session bus kept while active to watch `NameOwnerChanged` and release.
+    session: Option<zbus::Connection>,
+    /// Unique bus owner of `org.freedesktop.ScreenSaver` we inhibited, and its cookie.
+    screensaver: Option<(String, u32)>,
+}
+
+async fn inhibit_screensaver(conn: &zbus::Connection, owner: &str) -> Option<u32> {
+    conn.call_method(
+        Some(owner),
+        SCREENSAVER_PATH,
+        Some(SCREENSAVER),
+        "Inhibit",
+        &("lumeos", "Always Active"),
+    )
+    .await
+    .and_then(|reply| reply.body().deserialize::<u32>())
+    .inspect_err(|e| log::warn!("caffeine: screensaver inhibit: {e}"))
+    .ok()
+}
+
+async fn uninhibit_screensaver(conn: &zbus::Connection, owner: &str, cookie: u32) {
+    let _ = conn
+        .call_method(Some(owner), SCREENSAVER_PATH, Some(SCREENSAVER), "UnInhibit", &(cookie,))
+        .await
+        .inspect_err(|e| log::warn!("caffeine: screensaver uninhibit: {e}"));
+}
+
+async fn current_screensaver_owner(conn: &zbus::Connection) -> Option<String> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    let name: zbus::names::BusName<'_> = SCREENSAVER.try_into().ok()?;
+    dbus.get_name_owner(name).await.ok().map(|owner| owner.to_string())
 }
 
 impl Locks {
-    async fn take() -> Locks {
-        let system = zbus::Connection::system().await.inspect_err(|e| log::warn!("caffeine: system bus: {e}")).ok();
-        let session = zbus::Connection::session().await.inspect_err(|e| log::warn!("caffeine: session bus: {e}")).ok();
-        Locks::take_on(system.as_ref(), session).await
-    }
-
     /// The locks from logind on `system` and the screensaver on `session`.
     async fn take_on(system: Option<&zbus::Connection>, session: Option<zbus::Connection>) -> Locks {
         let logind = match system {
@@ -113,63 +139,111 @@ impl Locks {
                 .ok(),
             None => None,
         };
-        let screensaver = match session {
-            Some(conn) => conn
-                .call_method(
-                    Some("org.freedesktop.ScreenSaver"),
-                    "/org/freedesktop/ScreenSaver",
-                    Some("org.freedesktop.ScreenSaver"),
-                    "Inhibit",
-                    &("lumeos", "Always Active"),
-                )
-                .await
-                .and_then(|reply| reply.body().deserialize::<u32>())
-                .inspect_err(|e| log::warn!("caffeine: screensaver inhibit: {e}"))
-                .ok()
-                .map(|cookie| (conn, cookie)),
-            None => None,
+        let mut locks = Locks { _logind: logind, session, screensaver: None };
+        if let Some(conn) = locks.session.as_ref()
+            && let Some(owner) = current_screensaver_owner(conn).await
+        {
+            locks.sync_screensaver_owner(Some(&owner)).await;
+        }
+        locks
+    }
+
+    /// Reconciles the ScreenSaver inhibitor against the current unique bus owner:
+    /// never asks the same owner twice, drops the stale cookie when an owner leaves,
+    /// and re-inhibits when a new owner (e.g. delayed or restarted hypridle) arrives.
+    async fn sync_screensaver_owner(&mut self, new_owner: Option<&str>) {
+        let Some(owner) = new_owner.filter(|s| !s.is_empty()) else {
+            self.screensaver = None;
+            return;
         };
-        Locks { _logind: logind, screensaver }
+        if self.screensaver.as_ref().is_some_and(|(cur, _)| cur == owner) {
+            return;
+        }
+        let Some(conn) = self.session.clone() else { return };
+        if let Some((old_owner, old_cookie)) = self.screensaver.take() {
+            uninhibit_screensaver(&conn, &old_owner, old_cookie).await;
+        }
+        if let Some(cookie) = inhibit_screensaver(&conn, owner).await {
+            self.screensaver = Some((owner.to_string(), cookie));
+        }
     }
 
     async fn release(self) {
-        if let Some((conn, cookie)) = &self.screensaver {
-            let _ = conn
-                .call_method(
-                    Some("org.freedesktop.ScreenSaver"),
-                    "/org/freedesktop/ScreenSaver",
-                    Some("org.freedesktop.ScreenSaver"),
-                    "UnInhibit",
-                    &(*cookie,),
-                )
-                .await
-                .inspect_err(|e| log::warn!("caffeine: screensaver uninhibit: {e}"));
+        if let (Some(conn), Some((owner, cookie))) = (&self.session, &self.screensaver) {
+            uninhibit_screensaver(conn, owner, *cookie).await;
         }
         // logind's fd closes as `self` drops.
     }
 }
 
 /// Holds the locks while `active` is on; lets go when it turns off or the
-/// service ends.
-async fn hold_while_active(mut active: watch::Receiver<bool>) {
-    let mut held: Option<Locks> = None;
+/// service ends. Watches `NameOwnerChanged` for `org.freedesktop.ScreenSaver`
+/// while active so a delayed or restarted `hypridle` is inhibited without timers.
+async fn hold_while_active(active: watch::Receiver<bool>) {
+    hold_while_active_with(active, || async {
+        let system = zbus::Connection::system().await.inspect_err(|e| log::warn!("caffeine: system bus: {e}")).ok();
+        let session = zbus::Connection::session().await.inspect_err(|e| log::warn!("caffeine: session bus: {e}")).ok();
+        (system, session)
+    })
+    .await;
+}
+
+async fn hold_while_active_with<F, Fut>(mut active: watch::Receiver<bool>, mut connect_buses: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = (Option<zbus::Connection>, Option<zbus::Connection>)>,
+{
     loop {
-        let on = *active.borrow_and_update();
-        match (on, held.is_some()) {
-            (true, false) => held = Some(Locks::take().await),
-            (false, true) => {
-                if let Some(locks) = held.take() {
-                    locks.release().await;
+        while !*active.borrow_and_update() {
+            if active.changed().await.is_err() {
+                return;
+            }
+        }
+        let (system, session) = connect_buses().await;
+        // Subscribe before probing the current owner so an owner arriving right
+        // after GetNameOwner cannot be missed.
+        let mut owners = match session.as_ref() {
+            Some(conn) => match zbus::fdo::DBusProxy::new(conn).await {
+                Ok(dbus) => dbus.receive_name_owner_changed_with_args(&[(0, SCREENSAVER)]).await.ok(),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let mut locks = Locks::take_on(system.as_ref(), session).await;
+
+        let channel_closed = loop {
+            if !*active.borrow_and_update() {
+                break false;
+            }
+            tokio::select! {
+                res = active.changed() => {
+                    if res.is_err() {
+                        break true;
+                    }
+                }
+                ev = async {
+                    match owners.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(sig) = ev else {
+                        owners = None;
+                        continue;
+                    };
+                    if let Ok(args) = sig.args() {
+                        let owner = args.new_owner().as_ref().map(|o| o.to_string());
+                        locks.sync_screensaver_owner(owner.as_deref()).await;
+                    }
                 }
             }
-            _ => {}
-        }
-        if active.changed().await.is_err() {
-            break;
-        }
-    }
-    if let Some(locks) = held.take() {
+        };
+
+        drop(owners);
         locks.release().await;
+        if channel_closed {
+            return;
+        }
     }
 }
 
@@ -315,6 +389,82 @@ mod tests {
             }
         };
         assert_eq!(closed, 0, "logind fd closed");
+    }
+
+    #[tokio::test]
+    async fn re_inhibits_screensaver_when_owner_appears_and_restarts_without_duplicating() {
+        let Some(bus) = private_bus() else { return };
+        let addr = bus.1.clone();
+        let (active_tx, active_rx) = watch::channel(true);
+        let task = tokio::spawn(hold_while_active_with(active_rx, move || {
+            let addr = addr.clone();
+            async move { (None, Some(connect(&addr).await)) }
+        }));
+        let wait_len = |seen: &Arc<Mutex<Seen>>, want: usize| {
+            let seen = seen.clone();
+            async move {
+                let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while seen.lock().unwrap().screensaver.len() < want && std::time::Instant::now() < dl {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+                seen.lock().unwrap().screensaver.clone()
+            }
+        };
+
+        // Let hold_while_active subscribe before any ScreenSaver owner exists.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // 1. First owner appears after caffeine is already active -> exactly 1 Inhibit.
+        let seen1 = Arc::new(Mutex::new(Seen::default()));
+        let ss1 = zbus::connection::Builder::address(bus.1.as_str())
+            .unwrap()
+            .name(SCREENSAVER)
+            .unwrap()
+            .serve_at(SCREENSAVER_PATH, FakeScreenSaver { seen: seen1.clone() })
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(wait_len(&seen1, 1).await, vec!["inhibit lumeos Always Active"]);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(seen1.lock().unwrap().screensaver.len(), 1, "must not inhibit same owner twice");
+
+        // 2. Owner drops and a new owner takes the name (restarted hypridle) -> exactly 1 Inhibit on new owner.
+        drop(ss1);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let seen2 = Arc::new(Mutex::new(Seen::default()));
+        let ss2 = zbus::connection::Builder::address(bus.1.as_str())
+            .unwrap()
+            .name(SCREENSAVER)
+            .unwrap()
+            .serve_at(SCREENSAVER_PATH, FakeScreenSaver { seen: seen2.clone() })
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(wait_len(&seen2, 1).await, vec!["inhibit lumeos Always Active"]);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(seen2.lock().unwrap().screensaver.len(), 1, "must not duplicate on new owner");
+
+        // 3. Always Active turns off -> UnInhibit sent; a later owner gets 0 Inhibits.
+        active_tx.send_replace(false);
+        assert_eq!(wait_len(&seen2, 2).await, vec!["inhibit lumeos Always Active", "uninhibit 7"]);
+        drop(ss2);
+        let seen3 = Arc::new(Mutex::new(Seen::default()));
+        let _ss3 = zbus::connection::Builder::address(bus.1.as_str())
+            .unwrap()
+            .name(SCREENSAVER)
+            .unwrap()
+            .serve_at(SCREENSAVER_PATH, FakeScreenSaver { seen: seen3.clone() })
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(seen3.lock().unwrap().screensaver.is_empty(), "must not inhibit while inactive");
+
+        drop(active_tx);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
     }
 
     fn tmpdir(tag: &str) -> std::path::PathBuf {

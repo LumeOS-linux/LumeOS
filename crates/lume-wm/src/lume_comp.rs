@@ -130,6 +130,100 @@ pub fn snapshot_blocking_at(path: &Path) -> io::Result<WmState> {
     }
 }
 
+/// Outcome of delegating a command to `lume-comp` via `WmAction::Exec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecOutcome { Executed, NotExecuted, Uncertain }
+impl ExecOutcome {
+    pub fn handled(self) -> bool { !matches!(self, Self::NotExecuted) }
+}
+
+/// POSIX single-quote `arg` for `/bin/sh -c` (`'` -> `'\''`); `None` on NUL.
+pub fn shell_quote_arg(arg: &str) -> Option<String> {
+    if arg.bytes().any(|b| b == 0) { return None; }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for (i, part) in arg.split('\'').enumerate() {
+        if i > 0 { out.push_str("'\\''"); }
+        out.push_str(part);
+    }
+    out.push('\'');
+    Some(out)
+}
+
+/// Formats `exec 'program' 'arg'...` (or `command --` if leading `-`) for `/bin/sh -c`.
+pub fn shell_command<I, S>(program: &str, args: I) -> Option<String>
+where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
+    if program.is_empty() { return None; }
+    let mut cmd = format!("{}{}", if program.starts_with('-') { "command -- " } else { "exec " }, shell_quote_arg(program)?);
+    for arg in args { cmd.push(' '); cmd.push_str(&shell_quote_arg(arg.as_ref().to_str()?)?); }
+    Some(cmd)
+}
+
+fn read_exec_reply(stream: StdUnixStream) -> ExecOutcome {
+    let _ = stream.set_nonblocking(false); let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let mut line = String::new();
+    match StdBufReader::new(stream).read_line(&mut line) {
+        Ok(n) if n > 0 => match serde_json::from_str::<WmResponse>(line.trim()) {
+            Ok(resp) if resp.ok => ExecOutcome::Executed,
+            Ok(_) => ExecOutcome::NotExecuted,
+            Err(_) => ExecOutcome::Uncertain,
+        },
+        _ => ExecOutcome::Uncertain,
+    }
+}
+
+fn exec_payload(cmd: &str) -> Option<String> {
+    if cmd.trim().is_empty() { return None; }
+    let mut s = serde_json::to_string(&WmRequest::Action { action: WmAction::Exec { cmd: cmd.to_string() } }).ok()?;
+    s.push('\n');
+    Some(s)
+}
+
+/// Sends `WmAction::Exec { cmd }` to `path`, never logging `cmd`.
+pub fn try_exec_at(path: &Path, cmd: &str) -> ExecOutcome {
+    let Some(payload) = exec_payload(cmd) else { return ExecOutcome::NotExecuted; };
+    let Ok(mut s) = StdUnixStream::connect(path) else { return ExecOutcome::NotExecuted; };
+    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+    if s.write_all(payload.as_bytes()).is_err() || s.flush().is_err() { return ExecOutcome::NotExecuted; }
+    read_exec_reply(s)
+}
+
+/// Delegates `program` + `args` to `lume-comp` via `WmAction::Exec` when active.
+pub fn try_exec_command<I, S>(program: &str, args: I) -> ExecOutcome
+where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
+    if crate::detect_compositor() != crate::CompositorKind::LumeComp { return ExecOutcome::NotExecuted; }
+    let Some(cmd) = shell_command(program, args) else { return ExecOutcome::NotExecuted; };
+    try_exec_at(&socket_path(), &cmd)
+}
+
+/// Writes `WmAction::Exec` non-blocking right away (before UI hide) and reads reply / runs `fallback` off-thread.
+pub fn spawn_exec_command<I, S>(program: &str, args: I, fallback: impl FnOnce() + Send + 'static)
+where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
+    let sent = if crate::detect_compositor() == crate::CompositorKind::LumeComp
+        && let Some(payload) = shell_command(program, args).and_then(|c| exec_payload(&c))
+        && let Ok(mut s) = StdUnixStream::connect(socket_path())
+    {
+        let _ = s.set_nonblocking(true);
+        match s.write(payload.as_bytes()) {
+            Ok(n) if n == payload.len() => Some((s, None)),
+            Ok(n) => Some((s, Some((payload, n)))),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some((s, Some((payload, 0)))),
+            Err(_) => None,
+        }
+    } else { None };
+    std::thread::spawn(move || {
+        let out = match sent {
+            Some((s, None)) => read_exec_reply(s),
+            Some((mut s, Some((p, off)))) => {
+                let _ = s.set_nonblocking(false); let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+                if s.write_all(&p.as_bytes()[off..]).is_ok() { read_exec_reply(s) } else { ExecOutcome::NotExecuted }
+            }
+            None => ExecOutcome::NotExecuted,
+        };
+        if !out.handled() { fallback(); }
+    });
+}
+
 /// Sends a [`WmAction`] to the default `lume-comp` socket.
 pub async fn send_action(action: WmAction) -> io::Result<()> {
     send_action_at(&socket_path(), action).await
@@ -566,5 +660,37 @@ mod tests {
         drop(gesture_rx);
         srv.abort();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn shell_command_roundtrips_special_chars_through_sh() {
+        let cases = ["plain", "two words", "it's 'quoted'", "$HOME $(echo nope) `id`", "line1\nline2", "café çãé — ação", ""];
+        assert!(shell_quote_arg("bad\0nul").is_none());
+        let mut argv = vec!["-c", r#"for a in "$@"; do printf '%s\0' "$a"; done"#, "_"];
+        argv.extend_from_slice(&cases);
+        let cmd = shell_command("/bin/sh", argv).unwrap();
+        let out = std::process::Command::new("/bin/sh").args(["-c", &cmd]).output().unwrap();
+        let mut got: Vec<&str> = out.stdout.split(|&b| b == 0).map(|b| std::str::from_utf8(b).unwrap()).collect();
+        assert!(out.status.success() && got.pop() == Some("") && got == cases, "{out:?}");
+    }
+
+    #[test]
+    fn try_exec_at_never_drops_or_duplicates_on_socket_errors() {
+        assert_eq!(try_exec_at(&temp_sock("missing"), "exec 'true'"), ExecOutcome::NotExecuted);
+        let sock = temp_sock("exec-cases");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            for reply in [Some(r#"{"ok":false,"error":"spawn failed"}"#), Some(r#"{"ok":true}"#), None] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let _ = StdBufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+                if let Some(body) = reply { let _ = writeln!(s, "{body}"); }
+            }
+        });
+        assert_eq!(try_exec_at(&sock, "exec 'true'"), ExecOutcome::NotExecuted);
+        assert_eq!(try_exec_at(&sock, "exec 'true'"), ExecOutcome::Executed);
+        assert_eq!(try_exec_at(&sock, "exec 'true'"), ExecOutcome::Uncertain);
+        srv.join().unwrap(); let _ = std::fs::remove_file(&sock);
     }
 }

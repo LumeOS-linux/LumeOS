@@ -136,9 +136,9 @@ pub fn card_height(n: &Notification) -> f32 {
     card_inner_height(n) + CLOSE_OVERHANG
 }
 
-/// Runs `wl-copy -- <text>` detached so the clipboard owner outlives the click.
+/// Copies `text` to the Wayland clipboard in `app.slice` via `memfd_create` stdin.
 pub fn copy_text(text: &str) {
-    spawn_detached("wl-copy", ["--", text]);
+    lume_shell_core::detached::copy_text(text);
 }
 
 /// Launches `program` in a detached session with null stdio, without waiting for it.

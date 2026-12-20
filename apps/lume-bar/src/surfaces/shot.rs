@@ -387,7 +387,7 @@ fn png_size(path: &str) -> Option<(u32, u32)> {
 }
 
 async fn copy_text(text: &str) -> bool {
-    match outcome(detached::run("wl-copy", &[], text.as_bytes()).await, false) {
+    match outcome(detached::run("wl-copy", &["--type", "text/plain;charset=utf-8"], text.as_bytes()).await, false) {
         Outcome::Done(_) => true,
         other => {
             eprintln!("shot: wl-copy: {other:?}");

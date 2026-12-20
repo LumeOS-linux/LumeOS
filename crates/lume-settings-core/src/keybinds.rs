@@ -134,8 +134,10 @@ pub fn read() -> Vec<BindGroup> {
 
 /// Opens `~/.config/hypr/config/keybinds.lua` with `xdg-open`, as the QML does.
 pub fn open_in_editor() -> std::io::Result<()> {
+    let p = path();
+    if lume_wm::lume_comp::try_exec_command("xdg-open", [p.as_os_str()]).handled() { return Ok(()); }
     let status = Command::new("xdg-open")
-        .arg(path())
+        .arg(p)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

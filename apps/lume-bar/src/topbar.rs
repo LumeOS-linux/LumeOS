@@ -2332,8 +2332,12 @@ pub(crate) async fn monitor_send(cmd: &'static str, fallback: &'static str) {
 pub(crate) async fn monitor_launch(word: &'static str) {
     let local = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/lume-monitor"));
     let bin = local.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("lume-monitor"));
-    // Out of the bar's cgroup: the Monitor stays when the bar restarts.
-    lume_shell_core::detached::launch(&bin.to_string_lossy(), [word]);
+    // Out of the bar's cgroup, inside lume-ui.slice: stays when the bar restarts.
+    lume_shell_core::detached::launch_in_slice(
+        lume_shell_core::detached::UI_SLICE,
+        &bin.to_string_lossy(),
+        [word],
+    );
 }
 
 /// Extends a target's hit area vertically to the full bar height (`0..BAR_H`)

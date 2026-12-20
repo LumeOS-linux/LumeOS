@@ -3356,21 +3356,7 @@ fn parse_factor(b: &[u8], i: &mut usize) -> Option<f64> {
 }
 
 fn copy_clipboard(text: &str) {
-    let s = text.to_string();
-    std::thread::spawn(move || {
-        use std::io::Write;
-        if let Ok(mut child) = std::process::Command::new("wl-copy")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(s.as_bytes());
-            }
-            let _ = child.wait();
-        }
-    });
+    lume_shell_core::detached::copy_text(text);
 }
 
 fn kind_label(r: &Row) -> &'static str {
@@ -3415,18 +3401,10 @@ fn compute_top_margin(screen_h: f64) -> i32 {
     (ideal_top.min(max_top) - BLEED_TOP as f64) as i32
 }
 
-/// Starts `args` on its own. `setsid -f` itself ends at once, and is waited for:
-/// a child never reaped stays a zombie for as long as this process, the session.
 fn spawn(args: &[&str]) {
-    let mut cmd = std::process::Command::new("setsid");
-    cmd.arg("-f")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    std::thread::spawn(move || {
-        let _ = cmd.status();
-    });
+    if let Some((program, rest)) = args.split_first() {
+        lume_shell_core::detached::launch(program, rest);
+    }
 }
 
 fn dispatch_wm_action_async(lume_action: lume_wm::WmAction, hypr_args: String) {

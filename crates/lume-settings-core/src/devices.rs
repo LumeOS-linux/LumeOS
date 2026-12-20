@@ -237,10 +237,35 @@ pub fn send_test_clip() -> Result<String, String> {
 
 fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), String> {
     // wl-copy forks a long-lived background daemon that serves the selection and
-    // inherits stderr; piping stderr + wait_with_output() would block until the
-    // next clipboard copy replaces it.
-    let capture_stderr =
-        Path::new(program).file_name().and_then(|s| s.to_str()) != Some("wl-copy");
+    // inherits stderr; pass stdin via memfd_create in app.slice with null stderr.
+    let capture_stderr = Path::new(program).file_name().and_then(|s| s.to_str()) != Some("wl-copy");
+    if !capture_stderr {
+        use std::io::Seek;
+        use std::os::unix::io::FromRawFd;
+        // SAFETY: memfd_create(2) returns a new owned fd (MFD_CLOEXEC) or -1.
+        let fd = unsafe { libc::memfd_create(c"lume-clip".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 { return Err(format!("{program}: {}", std::io::Error::last_os_error())); }
+        let mut stdin = unsafe { std::fs::File::from_raw_fd(fd) };
+        stdin.write_all(data).and_then(|()| stdin.rewind()).map_err(|e| format!("{program}: {e}"))?;
+        let scoped = std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| PathBuf::from(d).join("systemd/private").exists())
+            && std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("systemd-run").is_file()));
+        let status = if scoped {
+            Command::new("systemd-run")
+                .args(["--user", "--scope", "--slice=app.slice", "--collect", "--quiet", "--description=wl-copy", "--", program])
+                .args(args).stdin(Stdio::from(stdin.try_clone().map_err(|e| format!("{program}: {e}"))?))
+                .stdout(Stdio::null()).stderr(Stdio::null()).status()
+                .ok().filter(|s| s.success())
+        } else { None };
+        let status = match status {
+            Some(s) => s,
+            None => {
+                let _ = stdin.rewind();
+                Command::new(program).args(args).stdin(Stdio::from(stdin)).stdout(Stdio::null()).stderr(Stdio::null())
+                    .status().map_err(|e| format!("{program}: {e}"))?
+            }
+        };
+        return if status.success() { Ok(()) } else { Err(format!("{program} exited with {status}")) };
+    }
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -285,7 +310,7 @@ pub fn copy_token_to_clipboard() -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("lume-connect token file is empty".into());
     }
-    pipe_to_command("wl-copy", &[], trimmed.as_bytes())
+    pipe_to_command("wl-copy", &["--type", "text/plain;charset=utf-8"], trimmed.as_bytes())
 }
 
 pub fn open_syncthing_ui() -> Result<(), String> {
@@ -1080,6 +1105,7 @@ fn spawn_reaped(program: &str, args: &[&str]) -> Result<u32, String> {
 }
 
 fn spawn_xdg_open(target: &str) -> Result<(), String> {
+    if lume_wm::lume_comp::try_exec_command("xdg-open", [target]).handled() { return Ok(()); }
     spawn_reaped("xdg-open", &[target]).map(|_| ())
 }
 

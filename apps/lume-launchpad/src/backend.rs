@@ -119,15 +119,10 @@ pub fn client_command(cmd: &str) {
             let _ = s.write_all(format!("{cmd}\n").as_bytes());
         }
         Err(_) if cmd == "toggle" || cmd == "open" => {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new("setsid")
-                    .arg("-f")
-                    .arg(exe)
-                    .arg("--open")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(h) = lume_shell_core::detached::spawn_ui_scope(exe.as_os_str(), ["--open"])
+            {
+                let _ = h.join();
             }
         }
         Err(_) => {}
@@ -225,19 +220,8 @@ pub fn worker() -> impl Stream<Item = Message> {
 fn start_launcherd() {
     let home = std::env::var("HOME").unwrap_or_default();
     let local_bin = format!("{home}/.local/bin/lume-launcherd");
-    let bin = if std::path::Path::new(&local_bin).exists() {
-        local_bin
-    } else {
-        "lume-launcherd".to_string()
-    };
-    let _ = std::process::Command::new("setsid")
-        .arg("-f")
-        .arg(bin)
-        .arg("serve")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let bin = if std::path::Path::new(&local_bin).exists() { local_bin } else { "lume-launcherd".to_string() };
+    lume_shell_core::detached::launch_in_slice(lume_shell_core::detached::UI_SLICE, &bin, ["serve"]);
 }
 
 /// Queries Hyprland's IPC socket for a JSON response (`j/monitors`, etc.).
