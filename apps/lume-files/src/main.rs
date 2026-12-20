@@ -77,6 +77,27 @@ use crate::viewprefs::{Column, SortBy, ViewPrefs};
 /// Two clicks on the same item this close make a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
+/// Opt-in view rebuild counter (`LUME_FILES_PROFILE=/path`): appends one
+/// `<unix_ms> view` line per `App::view()` call; zero cost when unset.
+fn profile_mark_view() {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(file) = LOG.get_or_init(|| {
+        let path = std::env::var("LUME_FILES_PROFILE").ok().filter(|p| !p.is_empty())?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    }) else {
+        return;
+    };
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+    if let Ok(mut f) = file.lock() {
+        let _ = writeln!(f, "{ms:.3} view");
+    }
+}
+
 /// How `lume-files` was launched on the command line.
 enum CliMode {
     Normal {
@@ -399,9 +420,6 @@ pub enum Message {
     StarToggle(Vec<PathBuf>),
     StarToggleSelected,
     Starred(starred::Event),
-    Hover(usize),
-    HoverExit(usize),
-    HoverClear,
     Open,
     OpenInNewTab,
     ToggleHidden,
@@ -683,8 +701,6 @@ impl App {
                 self.menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
-                self.tab_mut().hovered = None;
-                self.tab_mut().motion.hover_clear();
                 self.bookmark_menu = Some(places::BookmarkMenu {
                     path,
                     label,
@@ -1046,8 +1062,6 @@ impl App {
                     self.menu = None;
                 } else {
                     self.tab_mut().rename = None;
-                    self.tab_mut().hovered = None;
-                    self.tab_mut().motion.hover_clear();
                     self.path_edit = None;
                     self.menu = Some(menu::ContextMenu::new(menu::Kind::View, Point::ORIGIN));
                 }
@@ -1324,7 +1338,6 @@ impl App {
             }
             Message::TabActivate(i) => {
                 if i < self.tabs.len() {
-                    self.tab_mut().hovered = None;
                     self.active = i;
                     self.menu = None;
                     self.bookmark_menu = None;
@@ -1733,8 +1746,6 @@ impl App {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
-                self.tab_mut().hovered = None;
-                self.tab_mut().motion.hover_clear();
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
@@ -1745,8 +1756,6 @@ impl App {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
-                self.tab_mut().hovered = None;
-                self.tab_mut().motion.hover_clear();
                 self.menu = Some(menu::ContextMenu::new(menu::Kind::Empty, point.unwrap_or_default()));
                 // Its New Document submenu lists the templates as they are now.
                 return cosmic::task::future(async move {
@@ -1773,8 +1782,6 @@ impl App {
             Message::FolderMenuReady(menu_gen, templates) => {
                 if menu_gen == self.folder_menu_gen {
                     self.templates = templates;
-                    self.tab_mut().hovered = None;
-                    self.tab_mut().motion.hover_clear();
                     self.menu = Some(menu::ContextMenu::new(menu::Kind::Folder, Point::ORIGIN));
                 }
             }
@@ -2091,29 +2098,6 @@ impl App {
                     tasks.push(self.rescan_starred_tabs());
                 }
                 return Task::batch(tasks);
-            }
-            Message::Hover(pos) => {
-                if self.popup_open() {
-                    let tab = self.tab_mut();
-                    tab.hovered = None;
-                    tab.motion.hover_clear();
-                    return Task::none();
-                }
-                let tab = self.tab_mut();
-                tab.hovered = Some(pos);
-                tab.motion.hover(pos, true);
-            }
-            Message::HoverExit(pos) => {
-                let tab = self.tab_mut();
-                if tab.hovered == Some(pos) {
-                    tab.hovered = None;
-                }
-                tab.motion.hover(pos, false);
-            }
-            Message::HoverClear => {
-                let tab = self.tab_mut();
-                tab.hovered = None;
-                tab.motion.hover_clear();
             }
             Message::Watch(event) => match event {
                 watch::Event::Ready(handle) => {
@@ -3211,17 +3195,22 @@ impl App {
     }
 
     /// Scrolls so the keyboard cursor is in view.
-    fn reveal_cursor(&self) -> Task<Message> {
-        let tab = self.tab();
-        let Some(cursor) = tab.cursor else { return Task::none() };
+    fn reveal_cursor(&mut self) -> Task<Message> {
         let eff = self.effective_layout();
+        let content_w = self.content_w();
+        let cols = self.columns();
+        let tab = self.tab_mut();
+        let Some(cursor) = tab.cursor else { return Task::none() };
         let row = match tab.view {
             // The list's rows are its positions (view::rows places them).
             View::List => cursor,
-            View::Grid => tab.grid_row_starts(self.columns()).partition_point(|&s| s <= cursor).saturating_sub(1),
+            View::Grid => tab.grid_row_starts(cols).partition_point(|&s| s <= cursor).saturating_sub(1),
         };
-        match tab.scroll_for_row(row, &view::rows(tab, &eff, self.content_w())) {
-            Some(y) => view::scroll_task(tab, y),
+        match tab.scroll_for_row(row, &view::rows(tab, &eff, content_w)) {
+            Some(y) => {
+                tab.scroll_y = y;
+                view::scroll_task(tab, y)
+            }
             None => Task::none(),
         }
     }
@@ -4000,6 +3989,7 @@ impl Application for App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        profile_mark_view();
         let tab = self.tab();
         let now = Instant::now();
         let popup_open = self.popup_open();
@@ -4181,7 +4171,6 @@ impl Application for App {
                 _,
                 id,
             ))) => Some(Message::PopupClosed(id)),
-            Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::HoverClear),
             Event::Window(window::Event::Resized(size)) => Some(Message::WindowSize(window, size.width, size.height)),
             Event::Window(window::Event::Focused) => Some(Message::WindowFocus(window, true)),
             Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),

@@ -172,36 +172,30 @@ fn on_bg(theme: &cosmic::Theme) -> Color {
     theme.cosmic().on_bg_color().into()
 }
 
-/// A row's or cell's look: Nautilus's gray when selected (its views set the
-/// accent to #959595), else the hover tint
-/// at `hover` (animated by `motion::TabMotion::hover_alpha`, so the button's
-/// own instant hover change is not used).
-fn item_class(selected: bool, hover: f32, radius: f32) -> cosmic::style::Button {
-    let style = move |theme: &cosmic::Theme, hover: f32| {
+/// A row's or cell's button style: selection and hover fills are painted by
+/// `motion::ItemHighlight` so the button stays background-free at rest/hover
+/// (avoiding libcosmic's extra `with_layer` per item) and only adds the extra
+/// pressed tint when pressing an unselected item.
+fn item_class(selected: bool, radius: f32) -> cosmic::style::Button {
+    // Porter-Duff overlay alpha that combines with `HOVER_ALPHA` (0.05) to reach 0.09.
+    const PRESSED_OVERLAY_ALPHA: f32 = (0.09 - crate::motion::HOVER_ALPHA) / (1.0 - crate::motion::HOVER_ALPHA);
+    let style = move |theme: &cosmic::Theme, pressed: bool| {
         let mut s = widget::button::Style::new();
-        let bg = if selected {
-            // LumeOS soft accent selection highlight (matches docs/topbar-tahoe.html Finder).
-            let mut c: Color = theme.cosmic().accent_color().into();
-            c.a = if theme.cosmic().is_dark { 0.28 } else { 0.24 };
-            Some(c)
-        } else if hover > 0.0 {
+        if pressed && !selected {
             let mut c = on_bg(theme);
-            c.a = hover;
-            Some(c)
-        } else {
-            None
-        };
-        s.background = bg.map(Background::Color);
+            c.a = PRESSED_OVERLAY_ALPHA;
+            s.background = Some(Background::Color(c));
+        }
         s.border_radius = radius.into();
         s.text_color = Some(on_bg(theme));
         s.icon_color = Some(on_bg(theme));
         s
     };
     cosmic::style::Button::Custom {
-        active: Box::new(move |_, t| style(t, hover)),
-        disabled: Box::new(move |t| style(t, hover)),
-        hovered: Box::new(move |_, t| style(t, hover)),
-        pressed: Box::new(move |_, t| style(t, hover.max(0.09))),
+        active: Box::new(move |_, t| style(t, false)),
+        disabled: Box::new(move |t| style(t, false)),
+        hovered: Box::new(move |_, t| style(t, false)),
+        pressed: Box::new(move |_, t| style(t, true)),
     }
 }
 
@@ -232,13 +226,14 @@ fn dim_cell<'a>(
 }
 
 /// A column's cell (Nautilus's `.nautilus-view-cell`: 6 px at the sides),
-/// its text at the end for dates.
+/// its text at the end for dates. Every caller (`column_cell`) already
+/// ellipsizes its single-line text to `w - 2 * CELL_PAD`, so a per-cell
+/// `.clip(true)` layer would only duplicate that truncation at GPU-layer cost.
 fn padded_cell<'a>(cell: impl Into<Element<'a, Message>>, w: f32, right: bool) -> Element<'a, Message> {
     widget::container(cell)
         .width(w)
         .padding([0.0, CELL_PAD, TEXT_LIFT, CELL_PAD])
         .align_x(if right { Alignment::End } else { Alignment::Start })
-        .clip(true)
         .into()
 }
 
@@ -581,7 +576,7 @@ fn list_header<'a>(sort: SortSpec, cols: Columns, place: Place) -> Element<'a, M
 
 /// The star column: an outline star on every row (Nautilus shows them all,
 /// dimmed), filled where starred.
-fn star_cell<'a>(item: &'a Item, starred: &Starred, _show_outline: bool, is_trash: bool) -> Element<'a, Message> {
+fn star_cell<'a>(item: &'a Item, starred: &Starred, is_trash: bool) -> Element<'a, Message> {
     let Some(path) = (!is_trash).then(|| item.path_opt()).flatten() else {
         return widget::Space::new().width(STAR_W).into();
     };
@@ -976,6 +971,19 @@ mod list_anim {
     }
 }
 
+/// Row range whose thumbnails should be framed in list view: covers the
+/// viewport plus one `ScrollFilter::band` above and below so upward/downward
+/// scrolling between band updates never exposes unframed thumbnails.
+fn list_on_screen_range(scroll_y: f32, viewport_h: f32, row_h: f32) -> std::ops::Range<usize> {
+    let step = row_h.max(1.0);
+    let vh = viewport_h.max(2160.0);
+    let pad = crate::marquee::ScrollFilter::band(vh);
+    let start = ((scroll_y - pad).max(0.0) / step) as usize;
+    let end = ((scroll_y + vh + pad) / step) as usize + 2;
+    start..end
+}
+
+#[allow(clippy::too_many_arguments)]
 fn list<'a>(
     tab: &'a Tab,
     starred: &Starred,
@@ -983,6 +991,7 @@ fn list<'a>(
     scale: f32,
     cols: Columns,
     top_inset: f32,
+    locked: bool,
 ) -> Element<'a, Message> {
     let row_h = list_row_h(tab, layout);
     let tree = tab.use_tree();
@@ -991,7 +1000,7 @@ fn list<'a>(
     let clock = std::time::Instant::now();
     // The first row on screen: the cascade counts from it.
     let first_row = (tab.scroll_y / row_h.max(1.0)) as usize;
-    let on_screen = first_row..first_row + (tab.viewport_h.max(2160.0) / row_h.max(1.0)) as usize + 2;
+    let on_screen = list_on_screen_range(tab.scroll_y, tab.viewport_h, row_h);
     let is_trash = !tab.is_starred() && tab.location.is_trash();
     let mut column = widget::column::with_capacity(tab.visible.len() + tab.groups.len());
     let mut heads = tab.groups.iter().peekable();
@@ -1001,7 +1010,6 @@ fn list<'a>(
         }
         let item = &tab.items[i];
         let selected = tab.selected.contains(&pos);
-        let hovered = tab.hovered == Some(pos);
         let renaming = tab.rename.as_ref().filter(|r| item.path_opt() == Some(&r.from));
         let name: Element<'a, Message> = if let Some(rename) = renaming {
             rename_input(rename)
@@ -1036,20 +1044,19 @@ fn list<'a>(
             .push(if tree { after_prefix(tree_prefix(tab, item, tab.item_depth(i), true), icon) } else { icon })
             .push(name);
         let row = push_column_cells(row, tab, item, i, cols, place, true)
-            .push(star_cell(item, starred, hovered || selected, is_trash))
+            .push(star_cell(item, starred, is_trash))
             .align_y(Alignment::Center);
         let button = widget::button::custom(row)
             .width(Length::Fill)
             .height(row_h - layout.row_gap)
             .padding([0.0, ROW_PAD_X])
-            .class(item_class(selected, tab.motion.hover_alpha(pos, clock), ROW_RADIUS))
+            .class(item_class(selected, ROW_RADIUS))
             .on_press_maybe(renaming.is_none().then_some(Message::Click(pos)));
+        let button = crate::motion::item_highlight(button, (tab.id, tab.scan_gen), selected, locked, ROW_RADIUS);
         // The gap between rows (Nautilus's border-spacing) is half above
         // and half below each row, inside its pitch.
         let button = widget::container(button).height(row_h).padding([layout.row_gap / 2.0, 0.0]);
         let mut entry: Element<'a, Message> = cosmic_files::mouse_area::MouseArea::new(button)
-            .on_enter(move || Message::Hover(pos))
-            .on_exit(move || Message::HoverExit(pos))
             .on_right_press(move |point| Message::ContextItem(pos, point))
             .on_right_press_window_position()
             .into();
@@ -1117,6 +1124,7 @@ fn list<'a>(
     widget::container(column).padding([LIST_PAD_TOP + top_inset, LIST_PAD_X, LIST_PAD_BOTTOM, LIST_PAD_X]).into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grid<'a>(
     tab: &'a Tab,
     starred: &Starred,
@@ -1124,6 +1132,7 @@ fn grid<'a>(
     content_w: f32,
     scale: f32,
     top_inset: f32,
+    locked: bool,
 ) -> Element<'a, Message> {
     let (columns, column_w) = grid_metrics(layout, content_w);
     let cell_w = layout.grid_cell_w();
@@ -1133,7 +1142,9 @@ fn grid<'a>(
     let is_trash = !tab.is_starred() && tab.location.is_trash();
     let clock = std::time::Instant::now();
     let first_row = at.at(tab.scroll_y);
-    let on_screen = at.visible(tab.scroll_y, tab.viewport_h.max(1080.0));
+    let vh = tab.viewport_h.max(1080.0);
+    let pad = crate::marquee::ScrollFilter::band(vh);
+    let on_screen = at.visible((tab.scroll_y - pad).max(0.0), vh + 2.0 * pad);
     let starts = tab.grid_row_starts(columns);
     let mut heads = tab.groups.iter().peekable();
     let mut rows = widget::column::with_capacity(starts.len() + tab.groups.len());
@@ -1169,11 +1180,10 @@ fn grid<'a>(
             let button = widget::button::custom(cell)
                 .width(cell_w)
                 .padding([GRID_CELL_PAD - crate::icons::MARGIN, GRID_CELL_PAD, GRID_CELL_PAD, GRID_CELL_PAD])
-                .class(item_class(selected, tab.motion.hover_alpha(pos, clock), GRID_RADIUS))
+                .class(item_class(selected, GRID_RADIUS))
                 .on_press_maybe(renaming.is_none().then_some(Message::Click(pos)));
+            let button = crate::motion::item_highlight(button, (tab.id, tab.scan_gen), selected, locked, GRID_RADIUS);
             let cell = cosmic_files::mouse_area::MouseArea::new(button)
-                .on_enter(move || Message::Hover(pos))
-                .on_exit(move || Message::HoverExit(pos))
                 .on_right_press(move |point| Message::ContextItem(pos, point))
                 .on_right_press_window_position();
             row = row.push(widget::container(cell).width(column_w).height(cell_h).padding([0.0, 0.0, 0.0, beside]));
@@ -1339,8 +1349,8 @@ pub fn items<'a>(
     }
     let list_inset = top_inset + HEADER_ROW_H;
     let body = match tab.view {
-        View::List => list(tab, starred, layout, scale, cols, list_inset),
-        View::Grid => grid(tab, starred, layout, content_w, scale, top_inset),
+        View::List => list(tab, starred, layout, scale, cols, list_inset, locked),
+        View::Grid => grid(tab, starred, layout, content_w, scale, top_inset, locked),
     };
     // Intercept Ctrl+wheel inside the scrollable before it captures the wheel
     // event to scroll; also attach outside for empty space below short lists.
@@ -1361,8 +1371,15 @@ pub fn items<'a>(
         scroll,
         marquee_enabled,
         !locked,
+        (tab.id, tab.scan_gen),
         tab.scroll_y,
+        tab.has_thumb_items,
         sticky_top,
+        |m| match *m {
+            Message::Scrolled(id, y, h) => Some((id, y, h)),
+            _ => None,
+        },
+        Message::Scrolled,
         Message::MarqueeStart,
         Message::MarqueeMove,
         Message::MarqueeAutoScroll,
@@ -1761,4 +1778,78 @@ pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
             .padding([4.0, 5.0, 4.0, 4.0])
             .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_cells_ellipsize_within_narrowest_column_without_clip() {
+        use text::Paragraph as _;
+
+        let style = lume_ui::text::Style::Body;
+        let sample = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        for col_w in [crate::viewprefs::MIN_COLUMN_W, 120.0] {
+            let w_text = (col_w - 2.0 * CELL_PAD).max(0.0);
+            for ellipsize in [
+                text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
+                text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(1)),
+            ] {
+                let p = <cosmic::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+                    content: sample,
+                    bounds: cosmic::iced::Size::new(w_text, f32::INFINITY),
+                    size: style.size().into(),
+                    line_height: text::LineHeight::Absolute(style.line_height().into()),
+                    font: style.font(),
+                    align_x: text::Alignment::Default,
+                    align_y: cosmic::iced::alignment::Vertical::Top,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::None,
+                    ellipsize,
+                });
+                let bounds = p.min_bounds();
+                assert!(
+                    bounds.width <= w_text + 0.5,
+                    "ellipsized cell overflowed w_text={w_text} (got {}) for {ellipsize:?}",
+                    bounds.width
+                );
+                assert!(
+                    bounds.height <= style.line_height() + 1.0,
+                    "ellipsized cell wrapped beyond one line (height={}, line={})",
+                    bounds.height,
+                    style.line_height()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn list_on_screen_covers_one_scroll_band_above_and_below() {
+        let row_h = 36.0f32;
+        let viewport_h = 1000.0f32;
+        let scroll_y = 20_000.0f32; // e.g., after pressing End on a large folder
+        let first_row = (scroll_y / row_h) as usize;
+        let on_screen = list_on_screen_range(scroll_y, viewport_h, row_h);
+        let band = crate::marquee::ScrollFilter::band(viewport_h);
+
+        // Scrolling up by almost a full throttle band before Scrolled updates
+        // must still hit framed rows at the top edge.
+        let top_after_scroll_up = ((scroll_y - (band - 1.0)) / row_h) as usize;
+        assert!(top_after_scroll_up < first_row);
+        assert!(
+            on_screen.contains(&top_after_scroll_up),
+            "row {top_after_scroll_up} entering from top was outside {on_screen:?}"
+        );
+
+        // Scrolling down by almost a full throttle band must hit framed rows at the bottom.
+        let bottom_after_scroll_down = ((scroll_y + viewport_h + (band - 1.0)) / row_h) as usize;
+        assert!(
+            on_screen.contains(&bottom_after_scroll_down),
+            "row {bottom_after_scroll_down} entering from bottom was outside {on_screen:?}"
+        );
+
+        // At scroll_y = 0, range clamps cleanly to row 0 without underflow.
+        assert_eq!(list_on_screen_range(0.0, viewport_h, row_h).start, 0);
+    }
 }

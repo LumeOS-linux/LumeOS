@@ -552,9 +552,7 @@ pub struct Tab {
     pub selected: BTreeSet<usize>,
     /// Position in `visible` the keyboard moves from.
     pub cursor: Option<usize>,
-    /// Position in `visible` currently under the pointer (list view).
-    pub hovered: Option<usize>,
-    /// The cascade, crossfade, hover and rename motions (`motion.rs`).
+    /// The cascade, crossfade and rename motions (`motion.rs`).
     pub motion: crate::motion::TabMotion,
     anchor: Option<usize>,
     back: Vec<HistoryEntry>,
@@ -584,6 +582,8 @@ pub struct Tab {
     pub live_gen: Arc<AtomicU64>,
     /// Paths whose thumbnail has already been requested in this `scan_gen`.
     pub thumbs_requested: HashSet<PathBuf>,
+    /// Whether any currently visible item can produce a visual thumbnail.
+    pub has_thumb_items: bool,
     /// Search bar state (`None` when closed).
     pub search: Option<Search>,
     /// Whether `items` currently hold flat multi-folder results (search results
@@ -638,7 +638,6 @@ impl Tab {
             visible: Vec::new(),
             selected: BTreeSet::new(),
             cursor: None,
-            hovered: None,
             motion: crate::motion::TabMotion::new(),
             anchor: None,
             back: Vec::new(),
@@ -657,6 +656,7 @@ impl Tab {
             scan_gen: 0,
             live_gen: Arc::new(AtomicU64::new(0)),
             thumbs_requested: HashSet::new(),
+            has_thumb_items: false,
             search: None,
             is_search_results: false,
             showing_search: false,
@@ -1107,9 +1107,9 @@ impl Tab {
         self.modified_full.clear();
         self.extra_dates.clear();
         self.visible.clear();
+        self.has_thumb_items = false;
         self.selected.clear();
         self.cursor = None;
-        self.hovered = None;
         self.anchor = None;
         self.rename = None;
         self.expanded.clear();
@@ -1160,9 +1160,9 @@ impl Tab {
         self.modified_full.clear();
         self.extra_dates.clear();
         self.visible.clear();
+        self.has_thumb_items = false;
         self.selected.clear();
         self.cursor = None;
-        self.hovered = None;
         self.anchor = None;
         self.expanded.clear();
         self.expand_tweens.clear();
@@ -1241,7 +1241,6 @@ impl Tab {
             self.item_meta = vec![ItemMeta { depth: 0, parent: None }; self.items.len()];
             self.root_indices = (0..self.items.len()).collect();
             sort_indices(&mut self.root_indices, &self.items, self.sort, &self.location);
-            self.hovered = None;
             self.refilter();
         }
     }
@@ -1274,7 +1273,6 @@ impl Tab {
             return Vec::new();
         }
         self.loading = false;
-        self.hovered = None;
         self.motion.scanned();
         // A rescan of the same folder (a file changed, an operation ended)
         // keeps the thumbnails of the files that did not change (including
@@ -1828,6 +1826,10 @@ impl Tab {
             Vec::new()
         };
         self.visible = visible;
+        self.has_thumb_items = self
+            .visible
+            .iter()
+            .any(|&i| self.items.get(i).is_some_and(thumbs::watches_scroll));
         self.selected.clear();
         self.cursor = None;
         for pos in 0..self.visible.len() {
