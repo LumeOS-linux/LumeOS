@@ -828,6 +828,28 @@ fn hash_rgba_128(pixels: &[u8], w: usize, skip_sb_bottom_fade: bool) -> (u64, u6
     (h1, h2)
 }
 
+/// The live demonstrations (the switcher's card coming in, the Motion stage
+/// and its plots) ask for a frame per refresh while they play, inside their
+/// widgets, and for none once they end: nothing runs at rest.
+#[test]
+fn demonstrations_ask_for_frames_only_while_they_play() {
+    for section in [Section::Switcher, Section::Motion] {
+        let mut b = Bench::new(section);
+        let _ = b.draw();
+        assert!(b.frame(16).1, "{section:?}: the demonstration plays when the page opens");
+        let mut frames = 1;
+        while b.frame(16).1 {
+            frames += 1;
+            assert!(frames < 240, "{section:?}: the demonstration never comes to rest");
+        }
+        assert!(frames > 3, "{section:?}: it played over {frames} frames only");
+        for _ in 0..5 {
+            let (msgs, more) = b.frame(16);
+            assert!(!more && msgs.is_empty(), "{section:?}: frames asked for at rest ({msgs:?})");
+        }
+    }
+}
+
 #[test]
 fn pixel_parity_all_pages_light_and_dark() {
     let px_dir = std::env::var("LUME_SETTINGS_PX_DIR").ok();
