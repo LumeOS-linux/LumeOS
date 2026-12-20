@@ -102,6 +102,21 @@ fn overrides(settings: &Store) -> Map<String, Value> {
     settings.object("hypr_decorations").cloned().unwrap_or_default()
 }
 
+/// Snapshot of every `settings.json` key that affects `apply`, `apply_blur`, or
+/// `apply_animations`, so post-arm notifications and unrelated settings writes
+/// do not send duplicate compositor commands.
+fn deco_snapshot(settings: &Store) -> [Option<Value>; 7] {
+    [
+        settings.get("hypr_decorations").cloned(),
+        settings.get("accent").cloned(),
+        settings.get("blur_enabled").cloned(),
+        settings.get("blur_intensity").cloned(),
+        settings.get("blur_windows").cloned(),
+        settings.get("hypr_motion").cloned(),
+        settings.get("hypr_animations").cloned(),
+    ]
+}
+
 fn input_overrides(settings: &Store) -> Map<String, Value> {
     settings.object(hypr_input::SETTINGS_KEY).cloned().unwrap_or_default()
 }
@@ -153,6 +168,7 @@ async fn run(tx: watch::Sender<State>, mut inputs: mpsc::UnboundedReceiver<Input
     // The stored activeOpacity last seen: a new number while the mode is on
     // is the user moving the slider (here or in Settings), which wins.
     let mut seen_active = overrides(&settings).get("activeOpacity").cloned();
+    let mut seen_deco = deco_snapshot(&settings);
     let mut seen_input = settings.get(hypr_input::SETTINGS_KEY).cloned();
     let mut seen_layout = settings.get(multitasking::SETTINGS_KEY).cloned();
     let mut leaving: Option<f64> = None;
@@ -189,7 +205,11 @@ async fn run(tx: watch::Sender<State>, mut inputs: mpsc::UnboundedReceiver<Input
                         mode.save();
                     }
                     seen_active = now;
-                    reapply_deco = true;
+                    let now_deco = deco_snapshot(&settings);
+                    if now_deco != seen_deco {
+                        seen_deco = now_deco;
+                        reapply_deco = true;
+                    }
 
                     let now_input = settings.get(hypr_input::SETTINGS_KEY).cloned();
                     if now_input != seen_input {
@@ -203,8 +223,11 @@ async fn run(tx: watch::Sender<State>, mut inputs: mpsc::UnboundedReceiver<Input
                     }
                 }
                 Input::Theme => {
-                    dark = is_dark();
-                    reapply_deco = true;
+                    let next_dark = is_dark();
+                    if next_dark != dark {
+                        dark = next_dark;
+                        reapply_deco = true;
+                    }
                 }
                 Input::Reloaded => {
                     reapply_deco = true;
