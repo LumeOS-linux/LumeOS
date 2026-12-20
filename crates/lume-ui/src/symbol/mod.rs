@@ -133,8 +133,6 @@ pub fn fallback_glyph_for_name(name: &str) -> &'static str {
         "chevron.up" => "⌃",
         "chevron.left" => "‹",
         "chevron.right" => "›",
-        "pin" | "pin.fill" => "◆",
-        "pin.slash" => "◇",
         "plus" | "folder.badge.plus" | "plus.square.on.square" => "+",
         "plus.forwardslash.minus" => "±",
         "minus" => "−",
@@ -277,9 +275,6 @@ mod tests {
         assert_eq!(fallback_glyph(sym::MAGNIFYINGGLASS), "○");
         assert_eq!(fallback_glyph(sym::LINK), "∞");
         assert_eq!(fallback_glyph(sym::GEARSHAPE), "⚙");
-        assert_eq!(fallback_glyph_for_name("pin"), "◆");
-        assert_eq!(fallback_glyph_for_name("pin.fill"), "◆");
-        assert_eq!(fallback_glyph_for_name("pin.slash"), "◇");
 
         // Codepoints known to be missing in Inter/Adwaita/DejaVu or too tiny at 8.5 px.
         const AVOID: &[char] = &['\u{2315}', '\u{2922}', '\u{2921}', '\u{26D3}', '\u{25BE}', '\u{25B4}', '·'];
