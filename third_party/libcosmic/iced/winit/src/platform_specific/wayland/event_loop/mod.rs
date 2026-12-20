@@ -673,7 +673,9 @@ impl SctkEventLoop {
                         }
                         wake_up = true;
 
-                        _ = s.frame(&state.state.queue_handle, s.clone());
+                        // lume: a frame callback is asked for with the frame
+                        // (`pre_present_notify`). One asked for here as well went out
+                        // with whatever was committed first, the frame before.
                         _ = state.state.frame_status.remove(&id);
                         _ = state.state.events_sender.unbounded_send(
                             Control::Winit(

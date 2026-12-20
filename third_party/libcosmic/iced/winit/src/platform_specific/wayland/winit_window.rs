@@ -7,7 +7,7 @@ use cctk::sctk::reexports::{
     },
 };
 use raw_window_handle::HandleError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::AtomicU32};
 use winit::{
     dpi::{LogicalSize, PhysicalPosition},
     error::{NotSupportedError, RequestError},
@@ -17,6 +17,7 @@ use winit::{
 use crate::platform_specific::SurfaceIdWrapper;
 
 use super::event_loop::state::{Common, CommonSurface, SctkState, TOKEN_CTR};
+use super::handlers::compositor::PresentedFrame;
 
 #[derive(Debug)]
 pub struct SctkWinitWindow {
@@ -26,6 +27,8 @@ pub struct SctkWinitWindow {
     common: Arc<Mutex<Common>>,
     display: WlDisplay,
     pub(crate) queue_handle: QueueHandle<SctkState>,
+    /// lume: how many frames were presented.
+    presented: Arc<AtomicU32>,
 }
 
 impl Drop for SctkWinitWindow {
@@ -53,6 +56,7 @@ impl SctkWinitWindow {
             surface,
             display,
             queue_handle,
+            presented: Arc::default(),
         })
     }
 }
@@ -80,7 +84,10 @@ impl winit::window::Window for SctkWinitWindow {
 
     fn pre_present_notify(&self) {
         let surface = self.surface.wl_surface();
-        _ = surface.frame(&self.queue_handle, surface.clone());
+        _ = surface.frame(
+            &self.queue_handle,
+            PresentedFrame::new(surface, &self.presented),
+        );
     }
 
     fn set_cursor(&self, cursor: winit_core::cursor::Cursor) {

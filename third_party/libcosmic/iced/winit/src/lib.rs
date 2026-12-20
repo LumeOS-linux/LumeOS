@@ -1374,13 +1374,23 @@ async fn run_instance<P>(
                 }
 
                 let present_span = debug::present(id);
-                match current_compositor.present(
+                let presented = current_compositor.present(
                     &mut window.renderer,
                     &mut window.surface,
                     window.state.viewport(),
                     window.state.background_color(),
                     || window.raw.pre_present_notify(),
-                ) {
+                );
+
+                // lume: nothing may have been committed, and only a commit
+                // brings the frame callback that has it tried again.
+                if presented.is_err() && window.keeps_frames {
+                    window.raw.pre_present_notify();
+                    _ = platform_specific_handler
+                        .commit_unchanged(id, window.raw.rwh_06_window_handle());
+                }
+
+                match presented {
                     Ok(()) => {
                         present_span.finish();
 
