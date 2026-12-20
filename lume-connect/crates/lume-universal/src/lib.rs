@@ -8,11 +8,14 @@
 //! ```
 //!
 //! Android draws its own pointer and applies its own keyboard layout, because
-//! it sees a real USB mouse and keyboard. Nothing is installed on the device.
+//! it sees a real USB mouse and keyboard. Nothing needs to be installed on the
+//! device; with Lume Connect there, files dragged on the desktop can be
+//! dropped on its apps (`drop.rs`), and without it they land in Download.
 
 pub mod adb;
 pub mod config;
 pub mod daemon;
+pub mod drop;
 pub mod hid;
 pub mod keymap;
 pub mod pointer;

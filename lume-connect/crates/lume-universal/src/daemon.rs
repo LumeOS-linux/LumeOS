@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use crate::adb::{self, HidProc, UsbDevice};
 use crate::config::{Config, DeviceLink};
+use crate::drop::{self as dropping, ApkEvent, Bridge, Cmd, FileMeta};
 use crate::hid;
 use crate::session::{Controller, LinkParams, Out};
 use crate::wire::{self, FromComp, ToComp};
@@ -37,6 +38,11 @@ const KEYBOARD_RETRY: Duration = Duration::from_secs(2);
 /// the queue fills, the reader stops reading, the compositor's backlog grows
 /// and it drops us past its own limit: memory stays bounded on both sides.
 const INTERNAL_QUEUE: usize = 1024;
+/// The device app has this long to end its drag before the button comes up
+/// anyway.
+const CANCEL_WAIT: Duration = Duration::from_millis(400);
+/// Most files carried in one drag (the compositor sends at most as many).
+const MAX_CARRY: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -101,6 +107,21 @@ enum Internal {
     },
     Comp(u64, FromComp),
     CompClosed(u64),
+    /// `am start` of the drag activity answered: `Ok(false)` when the app is
+    /// not there.
+    Launched {
+        serial: String,
+        token: String,
+        result: Result<bool, String>,
+    },
+}
+
+/// The device app's side of a carried drag.
+struct ApkLink {
+    token: String,
+    cmds: mpsc::UnboundedSender<Cmd>,
+    /// Its Android drag is on: the drop is its to handle.
+    dragging: bool,
 }
 
 struct Dev {
@@ -117,6 +138,11 @@ struct Dev {
     /// Pointer speed read from the device (used unless the config sets one).
     device_speed: Option<i32>,
     failed: bool,
+    /// Paths of the drag the pointer carried, while the list comes in.
+    carry_paths: Vec<String>,
+    /// The carried files, until they are dropped.
+    carry_files: Vec<FileMeta>,
+    apk: Option<ApkLink>,
 }
 
 struct Starting {
@@ -135,6 +161,9 @@ struct Daemon {
     comp_lost: bool,
     devs: HashMap<String, Dev>,
     on_cable: Vec<UsbDevice>,
+    /// Started at the first carried drag.
+    bridge: Option<Bridge>,
+    apk_tx: mpsc::Sender<(String, String, ApkEvent)>,
 }
 
 /// Runs until the process ends. Until a device is linked in the
@@ -148,6 +177,7 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
     let (dev_tx, mut dev_rx) = mpsc::unbounded_channel();
     adb::track_devices(dev_tx);
     let (tx, mut rx) = mpsc::channel(INTERNAL_QUEUE);
+    let (apk_tx, mut apk_rx) = mpsc::channel(64);
     let mut d = Daemon {
         opts,
         t0: Instant::now(),
@@ -158,6 +188,8 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
         comp_lost: false,
         devs: HashMap::new(),
         on_cable: Vec::new(),
+        bridge: None,
+        apk_tx,
     };
     info!(socket = %d.opts.comp_socket.display(), config = %d.opts.config.display(), "lume-universal ready");
     loop {
@@ -171,6 +203,7 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
         tokio::select! {
             Some(list) = dev_rx.recv() => d.devices_changed(list).await,
             Some(ev) = rx.recv() => d.internal(ev).await,
+            Some((serial, token, ev)) = apk_rx.recv() => d.apk_event(&serial, &token, ev).await,
             _ = sleep => d.tick().await,
             _ = hup.recv() => d.reload().await,
         }
@@ -253,6 +286,9 @@ impl Daemon {
                     starting: None,
                     device_speed: None,
                     failed: false,
+                    carry_paths: Vec::new(),
+                    carry_files: Vec::new(),
+                    apk: None,
                 },
             );
             self.query_size(&serial, true);
@@ -284,6 +320,9 @@ impl Daemon {
         };
         info!(%serial, "device unlinked");
         self.send_comp(ToComp::Disarm { link: d.link }).await;
+        if let Some(b) = &self.bridge {
+            b.forget_device(serial);
+        }
         if let Some(k) = d.keyboard.take() {
             k.close().await;
         }
@@ -403,6 +442,128 @@ impl Daemon {
                     self.from_comp(m).await;
                 }
             }
+            Internal::Launched {
+                serial,
+                token,
+                result,
+            } => {
+                let Some(d) = self.devs.get_mut(&serial) else {
+                    return;
+                };
+                if d.apk.as_ref().is_none_or(|a| a.token != token) {
+                    return;
+                }
+                match result {
+                    Ok(true) => info!(%serial, "drag handed to Lume Connect on the device"),
+                    Ok(false) => {
+                        info!(%serial, "Lume Connect drag support not on the device: the drop goes to Download");
+                        d.apk = None;
+                    }
+                    Err(why) => {
+                        warn!(%serial, why, "cannot start the drag on the device: the drop goes to Download");
+                        d.apk = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pointer carried a desktop drag: describe the files, hold the
+    /// button for them, and offer them to the device app if it can take them.
+    async fn carry_end(&mut self, serial: &str, button: u32) {
+        let Some(d) = self.devs.get_mut(serial) else {
+            return;
+        };
+        let files = dropping::describe(&std::mem::take(&mut d.carry_paths));
+        if files.is_empty() {
+            return;
+        }
+        let Some(ctl) = d.ctl.as_mut() else {
+            return;
+        };
+        ctl.carry(button);
+        info!(%serial, files = files.len(), "carrying files to the device");
+        d.carry_files = files.clone();
+        // Folders cannot be dragged as content: they go to Download.
+        let apk = std::env::var("LUME_UNIVERSAL_APK").map_or(true, |v| v != "0");
+        if !apk || files.iter().any(|f| f.dir) {
+            return;
+        }
+        if self.bridge.is_none() {
+            match Bridge::start(self.apk_tx.clone()).await {
+                Ok(b) => self.bridge = Some(b),
+                Err(e) => {
+                    warn!(error = %e, "drag bridge not available: drops go to Download");
+                    return;
+                }
+            }
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            return;
+        };
+        let Ok((token, cmds)) = bridge.open(serial, files) else {
+            return;
+        };
+        if let Some(d) = self.devs.get_mut(serial) {
+            d.apk = Some(ApkLink {
+                token: token.clone(),
+                cmds,
+                dragging: false,
+            });
+        }
+        let (tx, serial) = (self.tx.clone(), serial.to_string());
+        tokio::spawn(async move {
+            let result = bridge.launch(&serial, &token).await;
+            let _ = tx
+                .send(Internal::Launched {
+                    serial,
+                    token,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    /// Forgets the carried drag of `serial`, closing the app's side of it.
+    fn carry_reset(&mut self, serial: &str) {
+        if let Some(d) = self.devs.get_mut(serial) {
+            d.carry_paths.clear();
+            d.carry_files.clear();
+            if let Some(a) = d.apk.take() {
+                let _ = a.cmds.send(Cmd::Close);
+            }
+        }
+    }
+
+    async fn apk_event(&mut self, serial: &str, token: &str, ev: ApkEvent) {
+        let now = self.now();
+        let Some(d) = self.devs.get_mut(serial) else {
+            return;
+        };
+        let Some(a) = d.apk.as_mut().filter(|a| a.token == token) else {
+            return;
+        };
+        match ev {
+            ApkEvent::Ready => {
+                let carrying = d.ctl.as_ref().is_some_and(|c| c.carrying());
+                if !carrying {
+                    let _ = a.cmds.send(Cmd::Close);
+                    return;
+                }
+                info!(%serial, "the device app is ready: the button goes down there");
+                let outs = d.ctl.as_mut().map(|c| c.carry_press(now)).unwrap_or_default();
+                self.apply(serial, outs).await;
+            }
+            ApkEvent::Dragging => {
+                a.dragging = true;
+                info!(%serial, "the device is dragging the files");
+            }
+            ApkEvent::Failed(why) => warn!(%serial, why, "the device could not drag the files"),
+            ApkEvent::Ended { accepted } => {
+                info!(%serial, accepted, "drag ended on the device");
+                d.apk = None;
+            }
+            ApkEvent::Gone => d.apk = None,
         }
     }
 
@@ -496,6 +657,15 @@ impl Daemon {
             FromComp::Enter { link, .. } | FromComp::Leave { link, .. } => Some(*link),
             _ => None,
         };
+        // The carried list belongs to the device being visited.
+        if let FromComp::Carry { path } = m {
+            if let Some(d) = self.devs.values_mut().find(|d| d.ctl.as_ref().is_some_and(|c| c.visiting()))
+                && d.carry_paths.len() < MAX_CARRY
+            {
+                d.carry_paths.push(path);
+            }
+            return;
+        }
         // Motion, buttons, axes and keys belong to the device being visited.
         let serial = self
             .devs
@@ -518,6 +688,7 @@ impl Daemon {
         let outs = match m {
             FromComp::Enter { frac, .. } => {
                 let outs = ctl.enter(frac, now);
+                self.carry_reset(&serial);
                 // The device may have rotated since the last visit: if so the
                 // pointer is placed again when the answer comes.
                 self.query_size(&serial, false);
@@ -536,8 +707,16 @@ impl Daemon {
                 let outs = ctl.leave(now);
                 // The device may have rotated meanwhile.
                 self.query_size(&serial, false);
-                outs
+                // Its drag is cancelled first (in apply), then forgotten.
+                self.apply(&serial, outs).await;
+                self.carry_reset(&serial);
+                return;
             }
+            FromComp::CarryEnd { button, .. } => {
+                self.carry_end(&serial, button).await;
+                return;
+            }
+            FromComp::Carry { .. } => return,
         };
         self.apply(&serial, outs).await;
     }
@@ -637,6 +816,39 @@ impl Daemon {
                     }
                     Out::KeyboardIdle => d.keyboard_grace = Some(Instant::now() + KEYBOARD_GRACE),
                     Out::Return { frac } => to_comp.push(ToComp::Return { link: d.link, frac }),
+                    Out::CancelCarry => {
+                        // The button comes up right after this: the device must
+                        // have ended its drag, or the files drop under the pointer.
+                        if let Some(a) = d.apk.as_ref().filter(|a| a.dragging) {
+                            let (done, wait) = tokio::sync::oneshot::channel();
+                            if a.cmds.send(Cmd::Cancel(done)).is_ok()
+                                && tokio::time::timeout(CANCEL_WAIT, wait).await.is_err()
+                            {
+                                warn!(serial = %d.serial, "the device did not end its drag in time");
+                            }
+                        }
+                        d.apk = None;
+                        d.carry_files.clear();
+                    }
+                    Out::Drop { on_device } => {
+                        let dragging = d.apk.as_ref().is_some_and(|a| a.dragging);
+                        let files = std::mem::take(&mut d.carry_files);
+                        if on_device && dragging {
+                            info!(serial = %d.serial, "dropped on the device");
+                            continue;
+                        }
+                        // No app drag: the files go to Download.
+                        if let Some(a) = d.apk.take() {
+                            let _ = a.cmds.send(Cmd::Close);
+                        }
+                        let serial = d.serial.clone();
+                        tokio::spawn(async move {
+                            match dropping::save_to_downloads(&serial, &files).await {
+                                Ok(names) => info!(%serial, ?names, "saved in Download"),
+                                Err(why) => warn!(%serial, why, "could not save in Download"),
+                            }
+                        });
+                    }
                 }
             }
         }

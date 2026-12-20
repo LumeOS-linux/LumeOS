@@ -24,7 +24,16 @@ pub struct UsbDevice {
 }
 
 /// Parses `adb devices -l` (or one `track-devices -l` update).
+/// `LUME_UNIVERSAL_EXTRA_SERIALS` (comma-separated) admits serials without a
+/// USB transport, such as an emulator on a test bench; never a network one.
 pub fn parse_devices(text: &str) -> Vec<UsbDevice> {
+    let extra: Vec<String> = std::env::var("LUME_UNIVERSAL_EXTRA_SERIALS")
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
+        .unwrap_or_default();
+    parse_devices_with(text, &extra)
+}
+
+fn parse_devices_with(text: &str, extra: &[String]) -> Vec<UsbDevice> {
     text.lines()
         .filter_map(|line| {
             let mut cols = line.split_whitespace();
@@ -36,7 +45,7 @@ pub fn parse_devices(text: &str) -> Vec<UsbDevice> {
                 return None;
             }
             let rest: Vec<&str> = cols.collect();
-            if !rest.iter().any(|c| c.starts_with("usb:")) {
+            if !rest.iter().any(|c| c.starts_with("usb:")) && !extra.iter().any(|e| e == serial) {
                 return None;
             }
             let model = rest
@@ -228,6 +237,17 @@ mod tests {
             }]
         );
         assert!(parse_devices("").is_empty());
+    }
+
+    #[test]
+    fn an_emulator_is_listed_only_when_named_and_never_a_network_device() {
+        let text = "emulator-5554          device product:sdk model:Pixel transport_id:1\n\
+                    10.0.0.2:5555 device product:x model:Y transport_id:2\n";
+        assert!(parse_devices_with(text, &[]).is_empty());
+        let extra = ["emulator-5554".to_string(), "10.0.0.2:5555".to_string()];
+        let got = parse_devices_with(text, &extra);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].serial, "emulator-5554");
     }
 
     #[test]

@@ -135,6 +135,11 @@ pub enum FromComp {
     /// evdev `KEY_*` code.
     Key { code: u32, pressed: bool },
     Leave { link: u8, reason: LeaveReason },
+    /// One local file (absolute path) of a desktop drag the pointer carried
+    /// to the device. Sent after `Enter`, one frame per file.
+    Carry { path: String },
+    /// The carried list is complete; releasing `button` drops it on the device.
+    CarryEnd { button: u32, count: u16 },
 }
 
 const K_ARM: u8 = 0x01;
@@ -146,9 +151,13 @@ const K_BUTTON: u8 = 0x83;
 const K_AXIS: u8 = 0x84;
 const K_KEY: u8 = 0x85;
 const K_LEAVE: u8 = 0x86;
+const K_CARRY: u8 = 0x87;
+const K_CARRY_END: u8 = 0x88;
 
-/// Largest frame either side accepts (an output name is the only variable part).
-pub const MAX_FRAME: usize = 512;
+/// Largest frame accepted: a carried path (Linux `PATH_MAX`) plus the header.
+/// The compositor takes at most 512 from us (an output name is our only
+/// variable part).
+pub const MAX_FRAME: usize = 4352;
 
 fn frame(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {
     let len = (payload.len() + 1) as u16;
@@ -166,7 +175,7 @@ impl ToComp {
                 resist_px,
                 output,
             } => {
-                let name = &output.as_bytes()[..output.len().min(MAX_FRAME - 8)];
+                let name = &output.as_bytes()[..output.len().min(500)];
                 let mut p = vec![*link, *edge as u8];
                 p.extend_from_slice(&resist_px.to_le_bytes());
                 p.extend_from_slice(name);
@@ -227,6 +236,12 @@ impl FromComp {
                 frame(out, K_KEY, &p);
             }
             Self::Leave { link, reason } => frame(out, K_LEAVE, &[*link, *reason as u8]),
+            Self::Carry { path } => frame(out, K_CARRY, path.as_bytes()),
+            Self::CarryEnd { button, count } => {
+                let mut p = button.to_le_bytes().to_vec();
+                p.extend_from_slice(&count.to_le_bytes());
+                frame(out, K_CARRY_END, &p);
+            }
         }
     }
 }
@@ -297,6 +312,13 @@ impl FromComp {
             K_LEAVE => Self::Leave {
                 link: *p.first()?,
                 reason: LeaveReason::from_u8(*p.get(1)?)?,
+            },
+            K_CARRY => Self::Carry {
+                path: String::from_utf8(p.to_vec()).ok()?,
+            },
+            K_CARRY_END => Self::CarryEnd {
+                button: u32_at(p, 0)?,
+                count: u16::from_le_bytes(p.get(4..6)?.try_into().ok()?),
             },
             _ => return None,
         })
@@ -373,6 +395,19 @@ mod tests {
             }),
             [3, 0, 0x86, 1, 2]
         );
+        assert_eq!(
+            enc_from(&FromComp::Carry {
+                path: "/h/a b".into()
+            }),
+            [7, 0, 0x87, b'/', b'h', b'/', b'a', b' ', b'b']
+        );
+        assert_eq!(
+            enc_from(&FromComp::CarryEnd {
+                button: 0x110,
+                count: 2
+            }),
+            [7, 0, 0x88, 0x10, 0x01, 0, 0, 2, 0]
+        );
         let m = enc_from(&FromComp::Motion {
             dx: 1.0,
             dy: -2.0,
@@ -425,6 +460,13 @@ mod tests {
             FromComp::Leave {
                 link: 3,
                 reason: LeaveReason::Locked,
+            },
+            FromComp::Carry {
+                path: format!("/home/u/{}", "é".repeat(2000)),
+            },
+            FromComp::CarryEnd {
+                button: 0x110,
+                count: 1,
             },
         ];
         let mut buf = Vec::new();
