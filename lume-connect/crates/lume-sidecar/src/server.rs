@@ -266,8 +266,9 @@ async fn handle_client(
         }
     }
 
-    let req_w = hello.width.clamp(640, 3840) & !1;
-    let req_h = hello.height.clamp(480, 2400) & !1;
+    // Either side may be the long one: a tablet held upright is 1600x2560.
+    let req_w = hello.width.clamp(480, 3840) & !1;
+    let req_h = hello.height.clamp(480, 3840) & !1;
     let req_fps = hello.fps.clamp(24, 120);
     let scale = hello
         .scale
@@ -368,8 +369,14 @@ async fn handle_client(
     //    session: 0% idle GPU natively, 0 screencast IPC spam, <1 ms wake, 0-ms AU framing).
     // 2. `wf-recorder` DMA-BUF VA-API fallback (with SIGSTOP idle sleep).
     // 3. Wayland SHM screencopy + GStreamer fallback.
-    let use_ext_capture = ext_capture::is_available();
-    let use_dmabuf = !use_ext_capture && dmabuf::is_available();
+    // LUME_SIDECAR_VIDEO=off: screen and input without the video path, to tell a capture or
+    // encoder problem apart from the rest (and to test input where there is no GPU).
+    let video_off = std::env::var("LUME_SIDECAR_VIDEO").is_ok_and(|v| v == "off");
+    if video_off {
+        warn!("LUME_SIDECAR_VIDEO=off: no video for this session");
+    }
+    let use_ext_capture = !video_off && ext_capture::is_available();
+    let use_dmabuf = !video_off && !use_ext_capture && dmabuf::is_available();
     let (wake_tx, _wake_rx) = watch::channel(0u64);
     let force_keyframe_flag = Arc::new(AtomicBool::new(false));
     let mut capturer: Option<OutputCapturer> = None;
@@ -423,7 +430,7 @@ async fn handle_client(
                 stop_bg.store(true, Ordering::Relaxed);
             }
         }));
-    } else {
+    } else if !video_off {
         let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<CapturedFrame>(1);
         capturer = Some(OutputCapturer::start(
             display.output_name.clone(),
@@ -645,8 +652,8 @@ async fn handle_client(
             }
             FrameType::ResizeRequest => {
                 if let Ok(r) = serde_json::from_slice::<ResizeRequest>(&frame.payload) {
-                    let nw = r.width.clamp(640, 3840) & !1;
-                    let nh = r.height.clamp(480, 2400) & !1;
+                    let nw = r.width.clamp(480, 3840) & !1;
+                    let nh = r.height.clamp(480, 3840) & !1;
                     let nfps = r.fps.unwrap_or(display.fps).clamp(24, 120);
                     let nscale = r.scale.unwrap_or(display.scale).clamp(0.5, 3.0);
                     if let Err(e) = display.reconfigure(nw, nh, nfps, nscale).await {
