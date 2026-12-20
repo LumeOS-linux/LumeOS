@@ -82,6 +82,7 @@ fn main() -> cosmic::iced::Result {
         return Ok(());
     }
     logging::init();
+    configure_tokio_workers();
     if args.first().is_some_and(|a| a == "--preview") {
         let Some(flags) = preview_app::flags(&args[1..]) else {
             eprintln!("{}", preview_app::usage());
@@ -863,6 +864,15 @@ fn sample_wallpaper_top_dark(
 /// Bounded worker pool for the bar's async services (avoids spawning one
 /// `tokio-rt-worker` thread per host CPU core on 16+ thread machines).
 const TOKIO_WORKERS: usize = 4;
+
+/// Sets `TOKIO_WORKER_THREADS` before any thread is spawned so `cosmic::app::run`
+/// (which creates iced's default tokio runtime directly) uses `TOKIO_WORKERS`.
+fn configure_tokio_workers() {
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        // SAFETY: invoked once at process startup while single-threaded.
+        unsafe { std::env::set_var("TOKIO_WORKER_THREADS", TOKIO_WORKERS.to_string()) };
+    }
+}
 
 struct BarExecutor(tokio::runtime::Runtime);
 
