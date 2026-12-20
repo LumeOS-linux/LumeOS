@@ -4,6 +4,7 @@
 //! crisp SF-Symbol popover menu, and floating pill toast.
 
 use cosmic::iced::font::Weight;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector, mouse};
 use cosmic::{Element, widget};
@@ -11,20 +12,67 @@ use lume_ui::symbol::{Symbol, sym, symbol};
 
 use crate::{App, Message, actions, props, stage};
 
-/// The strip's height: the unified toolbar's (Files, Settings), so the
-/// lights' first centre sits `lights::CENTRE` from the window's corner, as
-/// in every other LumeOS window.
-pub const STRIP_H: f32 = lume_ui::unified::STRIP_H;
-/// The lights' left edge, from the window's edge.
-const LIGHTS_X: f32 = lume_ui::lights::LEFT;
+/// The strip's height (`lume_ui::framed`): the lights sit in its middle.
+pub const STRIP_H: f32 = lume_ui::framed::STRIP_H;
 /// Between the strip's groups.
 const ROW_GAP: f32 = 12.0;
-/// The room the lights keep at the strip's left end: the ‹ › capsule starts
-/// where the unified toolbar puts its `start` controls (`LIGHTS_W`).
-const LIGHTS_SLOT: f32 = lume_ui::unified::LIGHTS_W - LIGHTS_X - ROW_GAP;
-/// The strip's right end, from the window's edge, as the capsules are from
-/// its top and bottom plus the unified toolbar's extra (`END_PAD`).
-const END_X: f32 = (STRIP_H - lume_ui::glass::CAPSULE_H) / 2.0 + lume_ui::tokens::unified::END_EXTRA;
+/// The lights' room in the row: the ‹ › capsule starts at `framed::START_X`.
+const LIGHTS_SLOT: f32 = lume_ui::framed::START_X - lume_ui::framed::LEFT - ROW_GAP;
+/// A capsule (‹ ›, zoom) and a round button (info, ⋯): their height and
+/// the capsule's inner padding, a capsule button's width, the gap between
+/// two of them, and the zoom's percent label.
+const PILL_H: f32 = lume_ui::glass::CAPSULE_H;
+const PILL_PAD: f32 = 3.0;
+const PILL_BTN_W: f32 = 26.0;
+const PILL_GAP: f32 = 1.0;
+const ZOOM_LABEL_W: f32 = 50.0;
+const ROUND_W: f32 = PILL_H;
+/// Between the controls at the strip's right end.
+const END_GAP: f32 = 6.0;
+/// The narrowest the window can be.
+pub const MIN_WIDTH: f32 = 360.0;
+/// What the title keeps at least, beside the controls: an ellipsized name
+/// and the counter.
+const TITLE_MIN: f32 = 80.0;
+/// The menu card: under the ⋯ by this much, or this far in from the
+/// corner in full screen (no strip, no ⋯ there).
+const MENU_GAP: f32 = 6.0;
+const MENU_INSET: f32 = 12.0;
+
+fn nav_w() -> f32 {
+    2.0 * PILL_PAD + 2.0 * PILL_BTN_W + PILL_GAP
+}
+
+fn zoom_w() -> f32 {
+    2.0 * PILL_PAD + 2.0 * PILL_BTN_W + ZOOM_LABEL_W + 2.0 * PILL_GAP
+}
+
+/// The right end: [zoom,] info, ⋯ and the window menu's `⌄`.
+fn end_w(zoom: bool) -> f32 {
+    let zoom = if zoom { zoom_w() + END_GAP } else { 0.0 };
+    zoom + ROUND_W + END_GAP + ROUND_W + END_GAP + lume_ui::framed::WINDOW_MENU_W
+}
+
+/// Everything in the strip but the title.
+fn fixed_w(zoom: bool) -> f32 {
+    lume_ui::framed::START_X + nav_w() + ROW_GAP + ROW_GAP + end_w(zoom) + lume_ui::framed::END
+}
+
+/// Whether the zoom capsule fits at this window width (0: not known yet).
+/// Below it the title keeps its room; −, + and the percent stay on the keys.
+pub fn shows_zoom(width: f32) -> bool {
+    width <= 0.0 || width >= fixed_w(true) + TITLE_MIN
+}
+
+/// The menu card's top and right, from the window's corner.
+fn menu_anchor(fullscreen: bool) -> (f32, f32) {
+    if fullscreen {
+        (MENU_INSET, MENU_INSET)
+    } else {
+        // Under the ⋯: the `⌄` and a gap right of it.
+        (STRIP_H + MENU_GAP, lume_ui::framed::END + lume_ui::framed::WINDOW_MENU_W + END_GAP)
+    }
+}
 
 /// Cohesive LumeOS color palette for the Image Viewer (matching lume-settings,
 /// lume-files, and lume-term).
@@ -117,9 +165,9 @@ pub fn hairline(color: Color, width: Length, height: Length) -> Element<'static,
 
 /// Floating LumeOS pill capsule (matching `lume-settings` & `lume-files` `.nav-group`).
 fn pill_capsule<'a>(content: Element<'a, Message>, look: ViewerLook) -> Element<'a, Message> {
-    widget::container(content)
-        .height(30)
-        .padding([0, 3])
+    let capsule = widget::container(content)
+        .height(PILL_H)
+        .padding([0.0, PILL_PAD])
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
             background: Some(Background::Color(look.pill_bg)),
@@ -130,8 +178,10 @@ fn pill_capsule<'a>(content: Element<'a, Message>, look: ViewerLook) -> Element<
                 blur_radius: 6.0,
             },
             ..Default::default()
-        })))
-        .into()
+        })));
+    // A press on the capsule is its own (an arrow that is off, the edge, the
+    // gap): it must not move the window.
+    widget::mouse_area(capsule).on_press(Message::Nop).into()
 }
 
 /// Crisp SF-Symbol icon button inside a LumeOS pill capsule.
@@ -151,7 +201,7 @@ fn pill_icon_btn<'a>(
     };
     let rest_bg = active.then(|| look.accent_fill());
     let glyph = widget::container(symbol(s, size, Weight::Semibold).class(cosmic::style::Text::Color(fg)))
-        .width(26)
+        .width(PILL_BTN_W)
         .height(24)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
@@ -192,8 +242,8 @@ fn circle_pill_btn<'a>(s: Symbol, size: f32, active: bool, msg: Message, look: V
     let bg = if active { look.accent_fill() } else { look.pill_bg };
     let edge = if active { Color { a: 0.40, ..look.accent } } else { look.pill_edge };
     let glyph = widget::container(symbol(s, size, Weight::Semibold).class(cosmic::style::Text::Color(fg)))
-        .width(30)
-        .height(30)
+        .width(ROUND_W)
+        .height(ROUND_W)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
     widget::button::custom(glyph)
@@ -251,7 +301,7 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
                 look,
             ),
         ])
-        .spacing(1)
+        .spacing(PILL_GAP)
         .align_y(Alignment::Center)
         .into(),
         look,
@@ -263,6 +313,8 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
                 .size(lume_ui::text::px(13.5))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
+                // A long name gives way to the controls, as the unified toolbar's title.
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(look.fg)),
         )
         .spacing(8)
@@ -307,7 +359,7 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(zoom_fg)),
     )
-    .width(50)
+    .width(ZOOM_LABEL_W)
     .height(24)
     .align_x(Alignment::Center)
     .align_y(Alignment::Center);
@@ -342,24 +394,27 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
             zoom_label,
             pill_icon_btn(sym::PLUS, 11.5, has_image.then_some(Message::ZoomIn), false, look),
         ])
-        .spacing(1)
+        .spacing(PILL_GAP)
         .align_y(Alignment::Center)
         .into(),
         look,
     );
 
-    let end = widget::row::with_children(vec![
-        zoom_pill,
+    let mut end = Vec::with_capacity(4);
+    if shows_zoom(app.window.width) {
+        end.push(zoom_pill);
+    }
+    end.extend([
         circle_pill_btn(sym::INFO_CIRCLE, 13.0, app.props.open, Message::Props(props::Message::Toggle), look),
         circle_pill_btn(sym::ELLIPSIS, 13.0, app.menu_open, Message::MenuToggle, look),
         lume_ui::lights::window_menu_button(look.dark, Message::WindowMenu),
-    ])
-    .spacing(6)
-    .align_y(Alignment::Center);
+    ]);
+    let end = widget::row::with_children(end).spacing(END_GAP).align_y(Alignment::Center);
 
     // The window's frame, drawn here as Files, Settings and Terminal draw
     // theirs (the compositor leaves `org.lumeos.*` windows to the app): the
-    // traffic lights at the left end, the window menu's `⌄` at the right.
+    // traffic lights at the left end (`lume_ui::framed`), the window menu's
+    // `⌄` at the right.
     let lights = widget::container(lume_ui::lights::view(app.lights, look.dark, Message::Lights))
         .width(LIGHTS_SLOT)
         .align_x(Alignment::Start)
@@ -371,16 +426,19 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill);
 
-    let bar = widget::mouse_area(
+    // The strip's empty parts (the title too) move the window past the drag
+    // threshold, and a double-click zooms it, as Files' toolbar.
+    let bar = lume_ui::unified::strip(
         widget::container(bar_row)
             .width(Length::Fill)
             .height(STRIP_H)
-            .padding(Padding { top: 0.0, right: END_X, bottom: 0.0, left: LIGHTS_X })
+            .padding(Padding { top: 0.0, right: lume_ui::framed::END, bottom: 0.0, left: lume_ui::framed::LEFT })
             .class(fill_color(look.header_bg, look.fg)),
-    )
-    .on_press(Message::Drag);
+        Message::Drag,
+        Message::ToggleMaximize,
+    );
 
-    widget::column::with_children(vec![bar.into(), hairline(look.divider, Length::Fill, Length::Fixed(1.0))])
+    widget::column::with_children(vec![bar, hairline(look.divider, Length::Fill, Length::Fixed(1.0))])
         .width(Length::Fill)
         .into()
 }
@@ -589,7 +647,10 @@ fn menu(app: &App, look: ViewerLook) -> Element<'_, Message> {
     let card = widget::mouse_area(card).on_press(Message::Nop);
     widget::mouse_area(
         widget::container(card)
-            .padding(Padding { top: STRIP_H + 6.0, right: END_X + 20.0 + 6.0, bottom: 0.0, left: 0.0 })
+            .padding({
+                let (top, right) = menu_anchor(app.fullscreen);
+                Padding { top, right, bottom: 0.0, left: 0.0 }
+            })
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End),
@@ -629,28 +690,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lights_sit_where_every_lumeos_window_has_them() {
-        // The first light's centre, from the window's corner: x from the
-        // strip's left padding, y half the strip (the row centres them).
-        let first_centre_x = LIGHTS_X + lume_ui::lights::SIZE / 2.0;
-        assert_eq!(first_centre_x, lume_ui::lights::CENTRE);
-        assert_eq!(STRIP_H / 2.0, lume_ui::lights::CENTRE);
+    fn the_strip_fits_every_width_down_to_the_windows_least() {
+        // From the narrowest window up: what the strip shows (the zoom capsule
+        // or not) plus the title's least never passes the window's width.
+        let mut w = MIN_WIDTH;
+        while w <= 2400.0 {
+            let fixed = fixed_w(shows_zoom(w));
+            assert!(fixed + TITLE_MIN <= w, "at {w}: {fixed} of controls and {TITLE_MIN} of title");
+            w += 1.0;
+        }
+        // At the least the zoom gives way; at the default size it shows.
+        assert!(!shows_zoom(MIN_WIDTH));
+        assert!(shows_zoom(1100.0));
     }
 
     #[test]
-    fn lights_fit_their_slot_and_the_capsule_starts_after_them() {
-        let lights_w = 2.0 * lume_ui::lights::PITCH + lume_ui::lights::SIZE;
-        assert!(lights_w <= LIGHTS_SLOT, "the lights ({lights_w}) overflow their slot ({LIGHTS_SLOT})");
-        // The ‹ › capsule starts where the unified toolbar starts its controls.
-        assert_eq!(LIGHTS_X + LIGHTS_SLOT + ROW_GAP, lume_ui::unified::LIGHTS_W);
-        assert!(lume_ui::unified::LIGHTS_W >= lume_ui::unified::LIGHTS_END);
-    }
-
-    #[test]
-    fn right_end_matches_the_unified_toolbar() {
-        // A capsule is as far from the strip's right edge as from its top and
-        // bottom, plus the unified toolbar's extra: 14 at 52.
-        assert_eq!(END_X, 14.0);
-        assert!(STRIP_H >= lume_ui::glass::CAPSULE_H);
+    fn the_menu_card_sits_under_the_dots_or_in_the_corner_in_full_screen() {
+        let (top, right) = menu_anchor(false);
+        assert_eq!(top, STRIP_H + MENU_GAP);
+        // The ⋯ is the end's control before the `⌄`: its right edge is the
+        // window menu's width and a gap in from the strip's end.
+        assert_eq!(right, end_w(false) - (ROUND_W + END_GAP + ROUND_W) + lume_ui::framed::END);
+        // Full screen: no strip and no `⌄` to clear.
+        assert_eq!(menu_anchor(true), (MENU_INSET, MENU_INSET));
     }
 }
