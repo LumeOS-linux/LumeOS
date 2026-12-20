@@ -3995,3 +3995,138 @@ fn chunk_sync_device_policy_classifies_removable_slow_and_fast_targets() {
         assert_eq!(fs_safe::dev_minor(dev), 257);
     }
 }
+
+/// Regression test (fails on `7feb14c`): moving 40 files out of an unstable-inode
+/// filesystem (`vfat`/`exfat`) when synthetic inodes change between copy and
+/// source cleanup must still remove every unchanged source file, while keeping
+/// any source file whose content/size/mtime changed AND still rejecting swapped
+/// inodes on stable-inode filesystems (`ext4`/`tmpfs`).
+#[test]
+fn vfat_source_cleanup_removes_unchanged_source_after_inode_change_but_keeps_edited_source() {
+    use cosmic_files::operation::fs_safe;
+    use std::sync::atomic::AtomicBool;
+
+    let (src_dev, dst_dev) = two_device_tempdirs("vfat-src-cleanup");
+    let src_dir = src_dev.path().join("card");
+    let dst_dir = dst_dev.path().join("disk");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    // Create 40 source files on device A.
+    let mut pairs = Vec::new();
+    let mut src_files = Vec::new();
+    for i in 0..40usize {
+        let name = format!("photo_{i:02}.jpg");
+        let s = src_dir.join(&name);
+        let d = dst_dir.join(&name);
+        fs::write(&s, format!("photo-bytes-{i:02}\n")).unwrap();
+        src_files.push(s.clone());
+        pairs.push((s, d));
+    }
+
+    // Simulate kernel icache eviction changing all 40 inodes on vfat/exfat right
+    // after the last copy finishes and BEFORE cleanup starts: replace each source
+    // file with a fresh inode having identical bytes and identical mtime.
+    // On file #0..39 we preserve exact bytes + mtime; on file #39 we keep it
+    // untouched in this first run so all 40 must be cleanly removed!
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_cb = swapped.clone();
+    let src_files_cb = src_files.clone();
+    let ctrl = Controller::default();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone())
+            .assume_unstable_inodes_for_test(true)
+            .on_progress(move |op, _p| {
+                if op.is_cleanup && !swapped_cb.swap(true, Ordering::SeqCst) {
+                    for s in &src_files_cb {
+                        let bytes = fs::read(s).unwrap();
+                        let meta = fs::metadata(s).unwrap();
+                        let mtime = meta.modified().unwrap();
+                        let tmp = s.with_extension("reino");
+                        fs::write(&tmp, &bytes).unwrap();
+                        let f = fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+                        f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+                        drop(f);
+                        let old_ino = meta.ino();
+                        fs::rename(&tmp, s).unwrap();
+                        assert_ne!(
+                            fs::metadata(s).unwrap().ino(),
+                            old_ino,
+                            "expected fresh inode to simulate FAT/exFAT eviction"
+                        );
+                    }
+                }
+            });
+        ctx.recursive_copy_or_move(
+            pairs.clone(),
+            CopyMethod::Move {
+                cross_device_copy: false,
+            },
+        )
+        .await
+    });
+    assert!(
+        res.is_ok(),
+        "vfat/exfat move with evicted inodes must clean all 40 unchanged sources: {:?}",
+        res.err()
+    );
+    for (s, d) in &pairs {
+        assert!(!s.exists(), "unchanged source {} was left behind", s.display());
+        assert!(d.exists(), "destination {} missing", d.display());
+    }
+
+    // Now test that an edited source on vfat/exfat (different size/content) is
+    // STILL kept safe, and that on a stable-inode filesystem (`assume_unstable = false`)
+    // an inode-swapped file with identical size+mtime is STILL NOT removed.
+    let src_edit = src_dev.path().join("card_edit");
+    let dst_edit = dst_dev.path().join("disk_edit");
+    fs::create_dir_all(&src_edit).unwrap();
+    fs::create_dir_all(&dst_edit).unwrap();
+    let s_keep = src_edit.join("edited.txt");
+    let d_keep = dst_edit.join("edited.txt");
+    fs::write(&s_keep, b"original-10").unwrap();
+    let s_keep_cb = s_keep.clone();
+    let did_edit = Arc::new(AtomicBool::new(false));
+    let did_edit_cb = did_edit.clone();
+    let ctrl_edit = Controller::default();
+    let res_edit = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl_edit.clone())
+            .assume_unstable_inodes_for_test(true)
+            .on_progress(move |op, _p| {
+                if op.is_cleanup && !did_edit_cb.swap(true, Ordering::SeqCst) {
+                    fs::write(&s_keep_cb, b"edited-after-copy-longer").unwrap();
+                }
+            });
+        ctx.recursive_copy_or_move(
+            vec![(s_keep.clone(), d_keep.clone())],
+            CopyMethod::Move {
+                cross_device_copy: false,
+            },
+        )
+        .await
+    });
+    assert!(
+        res_edit.is_err(),
+        "edited source on vfat/exfat must still fail cleanup and stay intact"
+    );
+    assert_eq!(fs::read(&s_keep).unwrap(), b"edited-after-copy-longer");
+    assert_eq!(fs::read(&d_keep).unwrap(), b"original-10");
+
+    // Stable-inode control (`unstable_inode_fs = false`): inode swap with same
+    // metadata signature must NOT match.
+    let s_stable = src_edit.join("stable.txt");
+    fs::write(&s_stable, b"same-bytes").unwrap();
+    let expected = fs_safe::entry_id(&s_stable).unwrap();
+    let mtime = fs::metadata(&s_stable).unwrap().modified().unwrap();
+    let tmp = src_edit.join("stable.new");
+    fs::write(&tmp, b"same-bytes").unwrap();
+    let f = fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+    drop(f);
+    fs::rename(&tmp, &s_stable).unwrap();
+    assert!(
+        !fs_safe::unlink_source_if_matches(&s_stable, expected, false),
+        "stable-inode filesystem must reject inode-swapped source file"
+    );
+    assert!(s_stable.exists());
+}

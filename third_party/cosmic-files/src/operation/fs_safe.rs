@@ -134,6 +134,22 @@ pub fn is_own_backup_name(name: &std::ffi::OsStr) -> bool {
     }
 }
 
+/// Checks whether a source entry being cleaned up after a cross-device move
+/// still matches `expected`:
+/// - strictly by `(dev, ino, file_type, size, mtime, ctime?)` everywhere;
+/// - plus `(dev, file_type, size, mtime)` on `vfat`/`exfat` when the kernel
+///   evicted and reassigned synthetic inode numbers between copy and cleanup.
+pub const fn entry_matches_source(
+    actual: EntryId,
+    expected: EntryId,
+    unstable_inode_fs: bool,
+) -> bool {
+    if actual.same_exact_content(expected) {
+        return true;
+    }
+    unstable_inode_fs && actual.same_metadata_signature(expected)
+}
+
 /// Checks whether an operation-private backup entry still matches `expected`:
 /// exact `(dev, ino, file_type, size, mtime)` everywhere, plus
 /// `(dev, file_type, size, mtime)` on `vfat`/`exfat` when the filename belongs
@@ -449,6 +465,43 @@ pub fn unlink_if_entry_id(remove: &Path, expected: EntryId) -> bool {
     #[cfg(not(unix))]
     {
         let _ = (remove, expected);
+        false
+    }
+}
+
+/// Unlinks a moved source entry via its parent directory fd if it still
+/// matches `expected` strictly by `same_exact_content`, or — on
+/// unstable-inode filesystems (`vfat`/`exfat` via `fstatfs`, or when
+/// `assume_unstable_inodes` is set by tests) — by matching `(dev, file_type,
+/// size, mtime)` when synthetic inode numbers change after cache eviction.
+pub fn unlink_source_if_matches(
+    remove: &Path,
+    expected: EntryId,
+    assume_unstable_inodes: bool,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let Some(entry) = open_parent_dir(remove) else {
+            return false;
+        };
+        let Some(st) = stat_entry_at(&entry) else {
+            return false;
+        };
+        if st.is_dir {
+            return false;
+        }
+        let unstable =
+            assume_unstable_inodes || dirfd_has_unstable_inodes(entry.dirfd.as_raw_fd());
+        if !entry_matches_source(st.id, expected, unstable) {
+            return false;
+        }
+        unsafe { libc::unlinkat(entry.dirfd.as_raw_fd(), entry.name.as_ptr(), 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (remove, expected, assume_unstable_inodes);
         false
     }
 }

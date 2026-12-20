@@ -1784,8 +1784,9 @@ impl Op {
                 } else {
                     let expected = self.source_id.get();
                     let rem = self.from.clone();
+                    let assume_unstable = ctx.assume_unstable_inodes;
                     let removed = compio::runtime::spawn_blocking(move || match expected {
-                        Some(id) => fs_safe::unlink_if_entry_id(&rem, id),
+                        Some(id) => fs_safe::unlink_source_if_matches(&rem, id, assume_unstable),
                         None => false,
                     })
                     .await
