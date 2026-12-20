@@ -748,7 +748,11 @@ impl SctkEvent {
                 id: surface,
             } => match variant {
                 LayerSurfaceEventVariant::Done { .. } => {
-                    if let Some(id) = surface_ids.remove(&surface.id()) {
+                    if let Some(id) = surface_gone(
+                        surface_ids,
+                        &surface.id(),
+                        control_sender,
+                    ) {
                         if let Some(w) = window_manager.remove(id.inner()) {
                             clipboard.register_dnd_destination(
                                 DndSurface(Arc::new(Box::new(w.raw.clone()))),
@@ -963,7 +967,12 @@ impl SctkEvent {
                 match variant {
                     PopupEventVariant::Done { .. } => {
                         if let Some(e) =
-                            surface_ids.remove(&surface.id()).map(|id| {
+                            surface_gone(
+                                surface_ids,
+                                &surface.id(),
+                                control_sender,
+                            )
+                            .map(|id| {
                                 if let Some(w) =
                                     window_manager.remove(id.inner())
                                 {
@@ -1428,7 +1437,9 @@ impl SctkEvent {
                 }
             }
             SctkEvent::SessionLockSurfaceDone { surface } => {
-                if let Some(id) = surface_ids.remove(&surface.id()) {
+                if let Some(id) =
+                    surface_gone(surface_ids, &surface.id(), control_sender)
+                {
                     _ = window_manager.remove(id.inner());
                 }
             }
@@ -1726,9 +1737,11 @@ impl SctkEvent {
                 SubsurfaceEventVariant::Destroyed(instance) => {
                     remove_iced_subsurface(&instance.wl_surface);
 
-                    if let Some(id_wrapper) =
-                        surface_ids.remove(&instance.wl_surface.id())
-                    {
+                    if let Some(id_wrapper) = surface_gone(
+                        surface_ids,
+                        &instance.wl_surface.id(),
+                        control_sender,
+                    ) {
                         _ = user_interfaces.remove(&id_wrapper.inner());
 
                         if let Some(w) =
@@ -1823,4 +1836,72 @@ fn keysym_to_vkey_location(keysym: Keysym) -> (Key, Location) {
 
     let location = keymap::keysym_location(raw);
     (key, location)
+}
+
+/// lume: takes a surface that is gone out of the ones that are known.
+///
+/// Each of them got an accessibility adapter when it was created
+/// (`Control::InitAdapter`), and only `window::Action::Close` gave it back,
+/// which is not how these surfaces go: an app kept one for every popup it had
+/// ever opened.
+fn surface_gone<K: std::hash::Hash + Eq>(
+    surface_ids: &mut HashMap<K, SurfaceIdWrapper>,
+    surface: &K,
+    control_sender: &mut mpsc::UnboundedSender<Control>,
+) -> Option<SurfaceIdWrapper> {
+    let id = surface_ids.remove(surface)?;
+
+    #[cfg(feature = "a11y")]
+    {
+        _ = control_sender.start_send(Control::Cleanup(id.inner())).ok();
+    }
+    #[cfg(not(feature = "a11y"))]
+    let _ = control_sender;
+
+    Some(id)
+}
+
+#[cfg(all(test, feature = "a11y"))]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_surface_that_is_gone_gives_its_adapter_back() {
+        let (mut control_sender, mut controls) = mpsc::unbounded();
+        let mut surface_ids = HashMap::new();
+
+        let window = window::Id::unique();
+        // The windows `Runner::adapters` has one for.
+        let mut adapters = HashSet::from([window]);
+
+        for kind in [
+            SurfaceIdWrapper::Popup,
+            SurfaceIdWrapper::LayerSurface,
+            SurfaceIdWrapper::SessionLock,
+            SurfaceIdWrapper::Subsurface,
+        ] {
+            for surface in 0..1000 {
+                let id = window::Id::unique();
+                _ = adapters.insert(id);
+                _ = surface_ids.insert(surface, kind(id));
+
+                let gone = surface_gone(
+                    &mut surface_ids,
+                    &surface,
+                    &mut control_sender,
+                );
+                assert_eq!(gone.map(|gone| gone.inner()), Some(id));
+
+                while let Ok(Some(control)) = controls.try_next() {
+                    if let Control::Cleanup(id) = control {
+                        _ = adapters.remove(&id);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(adapters, HashSet::from([window]));
+        assert!(surface_ids.is_empty());
+    }
 }
