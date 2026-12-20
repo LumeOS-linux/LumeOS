@@ -612,6 +612,8 @@ fn pages_stay_within_layer_budget_and_constant_with_list_size() {
         (Section::Devices, 7),
     ] {
         let mut b = Bench::new(section);
+        // As it is seen: the switcher's card come in.
+        populate_for_pixel_check(&mut b, section);
         let st = b.draw();
         assert!(
             st.merged_visible <= max_layers,
@@ -795,10 +797,14 @@ fn populate_for_pixel_check(bench: &mut Bench, section: Section) {
             populate_wallpapers(bench, 16);
         }
         Section::Switcher => {
-            std::thread::sleep(Duration::from_millis(200));
-            let _ = bench.app.update(Message::Page(PageMsg::Switcher(
-                pages::switcher::Msg::AnimTick,
-            )));
+            // The card's entrance plays inside its widget, a frame per
+            // refresh: let it reach its end.
+            let _ = bench.draw();
+            for _ in 0..120 {
+                if !bench.frame(16).1 {
+                    break;
+                }
+            }
         }
         _ => {}
     }
@@ -1249,3 +1255,4 @@ fn shortcuts_duplicate_non_adjacent_groups_settle_and_keep_all_rows() {
     }
     assert_eq!(after_clear_msgs, 0, "clearing filter must settle cleanly");
 }
+
