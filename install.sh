@@ -67,6 +67,7 @@ PATH_BIN_SCRIPTS=(
 )
 
 SYSTEMD_UNITS=(
+  lume-ui.slice
   lume-bar.service
   lume-launcherd.service
   lume-accent-sync.service
@@ -722,6 +723,8 @@ install_systemd_units() {
 
   if [[ "$installed" -eq 0 ]]; then
     warn "No systemd user units found in ${ASSETS_ROOT}/systemd"
+  elif has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
   fi
 }
 
