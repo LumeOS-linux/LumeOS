@@ -1,0 +1,67 @@
+# LumeOS default MIME type associations (/etc/xdg/lumeos-mimeapps.list).
+# Selected automatically by XDG when XDG_CURRENT_DESKTOP=LumeOS.
+#
+# Note: image/* entries target org.lumeos.Viewer.desktop; install.sh only binds
+# org.lumeos.Viewer.desktop when lume-viewer is actually installed on the host.
+
+[Default Applications]
+# File manager
+inode/directory=org.lumeos.Files.desktop;
+
+# Text editor
+text/plain=org.lumeos.Edit.desktop;
+text/markdown=org.lumeos.Edit.desktop;
+text/x-markdown=org.lumeos.Edit.desktop;
+text/csv=org.lumeos.Edit.desktop;
+text/x-log=org.lumeos.Edit.desktop;
+text/x-shellscript=org.lumeos.Edit.desktop;
+application/json=org.lumeos.Edit.desktop;
+application/toml=org.lumeos.Edit.desktop;
+application/yaml=org.lumeos.Edit.desktop;
+application/x-yaml=org.lumeos.Edit.desktop;
+application/xml=org.lumeos.Edit.desktop;
+application/x-shellscript=org.lumeos.Edit.desktop;
+inode/x-empty=org.lumeos.Edit.desktop;
+
+# Media player (video)
+video/mp4=org.lumeos.Player.desktop;
+video/x-matroska=org.lumeos.Player.desktop;
+video/webm=org.lumeos.Player.desktop;
+video/quicktime=org.lumeos.Player.desktop;
+video/x-msvideo=org.lumeos.Player.desktop;
+video/mpeg=org.lumeos.Player.desktop;
+video/ogg=org.lumeos.Player.desktop;
+video/x-flv=org.lumeos.Player.desktop;
+video/mp2t=org.lumeos.Player.desktop;
+video/3gpp=org.lumeos.Player.desktop;
+video/x-ms-wmv=org.lumeos.Player.desktop;
+video/x-m4v=org.lumeos.Player.desktop;
+
+# Media player (audio)
+audio/mpeg=org.lumeos.Player.desktop;
+audio/flac=org.lumeos.Player.desktop;
+audio/x-flac=org.lumeos.Player.desktop;
+audio/ogg=org.lumeos.Player.desktop;
+audio/opus=org.lumeos.Player.desktop;
+audio/mp4=org.lumeos.Player.desktop;
+audio/x-m4a=org.lumeos.Player.desktop;
+audio/aac=org.lumeos.Player.desktop;
+audio/wav=org.lumeos.Player.desktop;
+audio/x-wav=org.lumeos.Player.desktop;
+audio/webm=org.lumeos.Player.desktop;
+audio/x-vorbis+ogg=org.lumeos.Player.desktop;
+audio/x-opus+ogg=org.lumeos.Player.desktop;
+
+# Image viewer (bound by install.sh only when lume-viewer is installed)
+image/png=org.lumeos.Viewer.desktop;
+image/jpeg=org.lumeos.Viewer.desktop;
+image/webp=org.lumeos.Viewer.desktop;
+image/gif=org.lumeos.Viewer.desktop;
+image/svg+xml=org.lumeos.Viewer.desktop;
+image/avif=org.lumeos.Viewer.desktop;
+image/heif=org.lumeos.Viewer.desktop;
+image/heic=org.lumeos.Viewer.desktop;
+image/bmp=org.lumeos.Viewer.desktop;
+image/tiff=org.lumeos.Viewer.desktop;
+image/jxl=org.lumeos.Viewer.desktop;
+image/x-icon=org.lumeos.Viewer.desktop;
