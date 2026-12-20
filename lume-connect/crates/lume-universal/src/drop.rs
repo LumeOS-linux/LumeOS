@@ -653,7 +653,15 @@ impl Bridge {
                 };
                 // The file described, still: not one put in its place since
                 // (a symlink, a rename), and no more than its size then.
-                let src = std::fs::File::open(&file.path).map_err(|e| e.to_string())?;
+                // Never through a link, and never waiting on a FIFO put there.
+                let src = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&file.path)
+                }
+                .map_err(|e| e.to_string())?;
                 let meta = src.metadata().map_err(|e| e.to_string())?;
                 {
                     use std::os::unix::fs::MetadataExt;
@@ -1346,7 +1354,12 @@ mod tests {
         // Replaced by a link to another file: nothing.
         std::fs::remove_file(dir.join("a.txt")).unwrap();
         std::os::unix::fs::symlink(dir.join("secret"), dir.join("a.txt")).unwrap();
-        assert!(get(token).await.is_empty());
+        assert!(get(token.clone()).await.is_empty());
+        // Replaced by a FIFO nobody writes: nothing, and at once (B3).
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(dir.join("a.txt")).status().unwrap().success());
+        let got = tokio::time::timeout(Duration::from_secs(2), get(token)).await;
+        assert!(got.expect("the bridge waited on a FIFO").is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
