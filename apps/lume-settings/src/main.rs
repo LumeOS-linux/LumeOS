@@ -107,12 +107,14 @@ fn main() -> cosmic::iced::Result {
 /// Edge Zones tab), `devices/pair` (the pairing dialog, with its code).
 fn open_target(id: &str) -> Option<Section> {
     let (section, inside) = id.split_once('/').unwrap_or((id, ""));
+    let target = Section::from_id(section);
     match inside {
         "dock" => pages::displays::request_dock_tab(),
         "pair" => pages::devices::request_pair_modal(),
+        "check" if target == Some(Section::Updates) => pages::updates::request_check(),
         _ => {}
     }
-    Section::from_id(section)
+    target
 }
 
 /// Tells the frame clock the refresh of the display the window opens on

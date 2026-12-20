@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for LumeOS and system software updates (read-only)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5min
+ExecStart=/usr/lib/lumeos/lume-update-helper --check
+Nice=19
+IOSchedulingClass=idle
