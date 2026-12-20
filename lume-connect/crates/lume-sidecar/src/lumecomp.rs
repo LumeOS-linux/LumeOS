@@ -144,6 +144,11 @@ pub struct SessionInfo {
     pub output_height: i32,
     #[serde(default)]
     pub lost: Option<String>,
+    /// The input lines the compositor takes (`touch`, `pen`, `key`, `pointer`, `text`). Empty
+    /// from a compositor before F25d, which drops the client for a line it doesn't know: then
+    /// keyboard, mouse and text of the tablet are not sent.
+    #[serde(default)]
+    pub input: Vec<String>,
 }
 
 /// A line the compositor sends about the session on its own.
@@ -543,6 +548,8 @@ pub struct CompSession {
     /// A write failed: part of a line may be on the socket, and the next line would join it into
     /// one lume-comp can't parse. The connection was shut down; nothing more is written.
     broken: bool,
+    /// Said once that the compositor takes no keyboard, mouse or text.
+    told_old: bool,
 }
 
 impl CompSession {
@@ -596,6 +603,7 @@ impl CompSession {
             info: placeholder_info(),
             token: None,
             broken: false,
+            told_old: false,
         };
         let mut req = serde_json::to_value(request).map_err(|e| e.to_string())?;
         req["op"] = "start".into();
@@ -651,18 +659,43 @@ impl CompSession {
         self.send("pen", msg)
     }
 
+    /// Whether the compositor takes `op` lines for this session (see [`SessionInfo::input`]).
+    /// Without it nothing is sent, and the first time a warning says why.
+    fn takes(&mut self, op: &str) -> bool {
+        if self.info.input.iter().any(|i| i == op) {
+            return true;
+        }
+        if !self.told_old {
+            self.told_old = true;
+            warn!(
+                op,
+                "this lume-comp takes no keyboard, mouse or text from the tablet (before F25d): not sent"
+            );
+        }
+        false
+    }
+
     /// Sends a `key` line (fire-and-forget; no reply).
     pub fn send_key(&mut self, msg: &CompKeyMessage) -> Result<(), String> {
+        if !self.takes("key") {
+            return Ok(());
+        }
         self.send("key", msg)
     }
 
     /// Sends a `pointer` line (fire-and-forget; no reply).
     pub fn send_pointer(&mut self, msg: &CompPointerMessage) -> Result<(), String> {
+        if !self.takes("pointer") {
+            return Ok(());
+        }
         self.send("pointer", msg)
     }
 
     /// Sends the `text` lines of `text` (fire-and-forget; no reply).
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if !self.takes("text") {
+            return Ok(());
+        }
         for msg in CompTextMessage::split(self.info.id, text) {
             self.send("text", &msg)?;
         }
@@ -747,6 +780,7 @@ fn placeholder_info() -> SessionInfo {
         output_width: 0,
         output_height: 0,
         lost: None,
+        input: Vec::new(),
     }
 }
 
@@ -756,8 +790,8 @@ mod tests {
     use crate::protocol::StylusTool;
     use std::os::unix::net::UnixListener;
 
-    const START_SESSION: &str = r#"{"id":3,"token":"secret-tok","mode":"mirror","output":"HDMI-A-1","virtual_output":false,"width":2560,"height":1600,"fit":{"x":0.0,"y":80.0,"w":2560.0,"h":1440.0},"output_width":3840,"output_height":2160}"#;
-    const MODE_SESSION: &str = r#"{"id":3,"mode":"extend","output":"SIDECAR-3","virtual_output":true,"width":1600,"height":2560,"fit":{"x":0.0,"y":0.0,"w":1600.0,"h":2560.0},"output_width":1600,"output_height":2560}"#;
+    const START_SESSION: &str = r#"{"id":3,"token":"secret-tok","mode":"mirror","output":"HDMI-A-1","virtual_output":false,"width":2560,"height":1600,"fit":{"x":0.0,"y":80.0,"w":2560.0,"h":1440.0},"output_width":3840,"output_height":2160,"input":["touch","pen","key","pointer","text"]}"#;
+    const MODE_SESSION: &str = r#"{"id":3,"mode":"extend","output":"SIDECAR-3","virtual_output":true,"width":1600,"height":2560,"fit":{"x":0.0,"y":0.0,"w":1600.0,"h":2560.0},"output_width":1600,"output_height":2560,"input":["touch","pen","key","pointer","text"]}"#;
 
     #[test]
     fn screen_map_converts_normalized_coords_into_device_pixels() {
@@ -1260,6 +1294,77 @@ mod tests {
         assert_eq!(session.status().unwrap().len(), 1);
         drop(session);
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A compositor before F25d says nothing about `input`: keys, mouse and text are not sent
+    /// (it would drop the client, with its sessions, for a line it doesn't know).
+    #[test]
+    fn an_older_compositor_gets_no_keyboard_mouse_or_text() {
+        let dir = std::env::temp_dir().join(format!("lume-sidecar-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sidecar.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let old = START_SESSION.replace(r#","input":["touch","pen","key","pointer","text"]"#, "");
+        assert!(!old.contains("input"));
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut ops = Vec::new();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let op = req["op"].as_str().unwrap().to_string();
+                if op == "start" {
+                    writeln!(out, r#"{{"ok":true,"session":{old}}}"#).unwrap();
+                }
+                ops.push(op);
+            }
+            ops
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = StartRequest {
+            mode: CompMode::Mirror,
+            width: 2560,
+            height: 1600,
+            refresh_mhz: None,
+            scale: None,
+            name: None,
+            side: None,
+            target: Some("HDMI-A-1".into()),
+            resume: None,
+        };
+        let mut session = CompSession::start_with_config(&sock, None, &req, tx).unwrap();
+        assert!(session.info.input.is_empty());
+        let key = CompKeyMessage {
+            op: "key",
+            id: 3,
+            key: 30,
+            down: true,
+        };
+        session.send_key(&key).unwrap();
+        session.send_text("a").unwrap();
+        let map = ScreenMap::of(&session.info);
+        let click = PointerPacket {
+            kind: PointerKind::ButtonDown,
+            button: 1,
+            x: 0,
+            y: 0,
+            scroll_x: 0,
+            scroll_y: 0,
+        };
+        let msg = PointerState::default().apply(3, &click, &map).unwrap();
+        session.send_pointer(&msg).unwrap();
+        session
+            .send_pen(&CompPenMessage::Leave {
+                op: "pen",
+                id: 3,
+                near: false,
+            })
+            .unwrap();
+        drop(session);
+        assert_eq!(server.join().unwrap(), ["start", "pen"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
