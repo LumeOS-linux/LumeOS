@@ -174,6 +174,7 @@ use log::warn as missing_warn;
 // Default font gets None for both `weight_offset` and `script_non_matches`, and thus, it is
 // always the first to be popped from the set.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[allow(dead_code)]
 pub struct MonospaceFallbackInfo {
     font_weight_diff: Option<u16>,
     codepoint_non_matches: Option<usize>,
@@ -223,13 +224,18 @@ pub struct FontFallbackIter<'a> {
     font_match_keys: &'a [FontMatchKey],
     default_families: &'a [&'a Family<'a>],
     default_i: usize,
+    default_font_id: Option<fontdb::ID>,
+    is_mono_family: bool,
     scripts: &'a [Script],
     word: &'a str,
     script_i: (usize, usize),
+    common_mono_i: usize,
     common_i: usize,
     emoji_i: usize,
     relaxed_script_i: (usize, usize),
+    relaxed_common_mono_i: usize,
     relaxed_common_i: usize,
+    mono_other_i: usize,
     other_i: usize,
     end: bool,
     yielded: bool,
@@ -248,19 +254,26 @@ impl<'a> FontFallbackIter<'a> {
         font_system
             .fallbacks
             .extend(font_system.dyn_fallback.as_ref(), scripts);
-        font_system.monospace_fallbacks_buffer.clear();
+        let is_mono_family = default_families
+            .iter()
+            .any(|family| **family == Family::Monospace);
         Self {
             font_system,
             font_match_keys,
             default_families,
             default_i: 0,
+            default_font_id: None,
+            is_mono_family,
             scripts,
             word,
             script_i: (0, 0),
+            common_mono_i: 0,
             common_i: 0,
             emoji_i: 0,
             relaxed_script_i: (0, 0),
+            relaxed_common_mono_i: 0,
             relaxed_common_i: 0,
+            mono_other_i: 0,
             other_i: 0,
             end: false,
             yielded: false,
@@ -269,6 +282,7 @@ impl<'a> FontFallbackIter<'a> {
     }
 
     pub fn check_missing(&self, word: &str) {
+        let defer_prop_common = self.is_mono_family && self.scripts.contains(&Script::Braille);
         if self.end {
             missing_warn!(
                 "Failed to find any fallback for {:?} locale '{}': '{}'",
@@ -284,8 +298,28 @@ impl<'a> FontFallbackIter<'a> {
                 self.face_name(self.font_match_keys[self.other_i - 1].id),
                 word
             );
-        } else if !self.scripts.is_empty() && (self.common_i > 0 || self.relaxed_common_i > 0) {
-            let idx = self.relaxed_common_i.max(self.common_i) - 1;
+        } else if self.mono_other_i > 0
+            && !(defer_prop_common && (self.common_i > 0 || self.relaxed_common_i > 0))
+        {
+            missing_warn!(
+                "Failed to find preset fallback for {:?} locale '{}', used '{}': '{}'",
+                self.scripts,
+                self.font_system.locale(),
+                self.face_name(self.font_match_keys[self.mono_other_i - 1].id),
+                word
+            );
+        } else if !self.scripts.is_empty()
+            && (self.common_i > 0
+                || self.common_mono_i > 0
+                || self.relaxed_common_i > 0
+                || self.relaxed_common_mono_i > 0)
+        {
+            let idx = self
+                .relaxed_common_i
+                .max(self.relaxed_common_mono_i)
+                .max(self.common_i)
+                .max(self.common_mono_i)
+                - 1;
             if let Some(family) = self.font_system.fallbacks.common_fallback().get(idx) {
                 missing_warn!(
                     "Failed to find script fallback for {:?} locale '{}', used '{}': '{}'",
@@ -383,142 +417,26 @@ impl<'a> FontFallbackIter<'a> {
     }
 
     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {
-        if let Some(fallback_info) = self.font_system.monospace_fallbacks_buffer.pop_first() {
-            if let Some(font) = self
-                .font_system
-                .get_font(fallback_info.id, self.ideal_weight)
-            {
-                return Some(font);
-            }
-        }
-
-        let font_match_keys_iter = |is_mono| {
-            self.font_match_keys.iter().filter(move |m_key| {
-                m_key.font_weight_diff == 0 || m_key.variable_weight_match || is_mono
-            })
-        };
-
-        'DEF_FAM: while self.default_i < self.default_families.len() {
+        // Yield the requested default family directly without eagerly scanning
+        // other monospace faces in `db`. This keeps fallback order and opened
+        // font count identical whether `monospace_fallback` is enabled or not.
+        while self.default_i < self.default_families.len() {
             self.default_i += 1;
-            // Without `monospace_fallback`, `Font::unicode_codepoints()` is
-            // always empty, so ranking every monospace face in `db` would map
-            // every installed monospace font for zero benefit.
-            let is_mono = cfg!(feature = "monospace_fallback")
-                && self.default_families[self.default_i - 1] == &Family::Monospace;
-            let default_font_match_key = self.default_font_match_key().copied();
-            let word_chars_count = self.word.chars().count();
-
-            macro_rules! mk_mono_fallback_info {
-                ($m_key:expr) => {{
-                    let supported_cp_count_opt =
-                        self.font_system.get_font_supported_codepoints_in_word(
-                            $m_key.id,
-                            self.ideal_weight,
-                            self.word,
-                        );
-
-                    supported_cp_count_opt.map(|supported_cp_count| {
-                        let codepoint_non_matches = word_chars_count - supported_cp_count;
-
-                        MonospaceFallbackInfo {
-                            font_weight_diff: Some($m_key.font_weight_diff),
-                            codepoint_non_matches: Some(codepoint_non_matches),
-                            font_weight: $m_key.font_weight,
-                            id: $m_key.id,
-                        }
-                    })
-                }};
-            }
-
-            match (is_mono, default_font_match_key.as_ref()) {
-                (false, None) => {
+            match self.default_font_match_key().copied() {
+                None => {
                     missing_warn!(
                         "No default font match for {:?} at weight {}",
                         self.default_families[self.default_i - 1],
                         self.ideal_weight.0,
                     );
-                    break 'DEF_FAM;
                 }
-                (false, Some(m_key)) => {
+                Some(m_key) => {
                     if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
+                        if self.default_font_id.is_none() {
+                            self.default_font_id = Some(m_key.id);
+                        }
                         return Some(font);
                     }
-                    break 'DEF_FAM;
-                }
-                (true, None) => (),
-                (true, Some(m_key)) => {
-                    // Default Monospace font
-                    if let Some(mut fallback_info) = mk_mono_fallback_info!(m_key) {
-                        fallback_info.font_weight_diff = None;
-
-                        // Return early if default Monospace font supports all word codepoints.
-                        // Otherewise, add to fallbacks set
-                        if fallback_info.codepoint_non_matches == Some(0) {
-                            if let Some(font) =
-                                self.font_system.get_font(m_key.id, self.ideal_weight)
-                            {
-                                return Some(font);
-                            }
-                        } else {
-                            assert!(self
-                                .font_system
-                                .monospace_fallbacks_buffer
-                                .insert(fallback_info));
-                        }
-                    }
-                }
-            }
-
-            let mono_ids_for_scripts = if is_mono && !self.scripts.is_empty() {
-                let scripts = self.scripts.iter().filter_map(|script| {
-                    let script_as_lower = script.short_name().to_lowercase();
-                    <[u8; 4]>::try_from(script_as_lower.as_bytes()).ok()
-                });
-                self.font_system.get_monospace_ids_for_scripts(scripts)
-            } else {
-                Vec::new()
-            };
-
-            for m_key in font_match_keys_iter(is_mono) {
-                if Some(m_key.id) != default_font_match_key.as_ref().map(|m_key| m_key.id) {
-                    let is_mono_id = if mono_ids_for_scripts.is_empty() {
-                        self.font_system.is_monospace(m_key.id)
-                    } else {
-                        mono_ids_for_scripts.binary_search(&m_key.id).is_ok()
-                    };
-
-                    if is_mono_id {
-                        let supported_cp_count_opt =
-                            self.font_system.get_font_supported_codepoints_in_word(
-                                m_key.id,
-                                self.ideal_weight,
-                                self.word,
-                            );
-                        if let Some(supported_cp_count) = supported_cp_count_opt {
-                            let codepoint_non_matches =
-                                self.word.chars().count() - supported_cp_count;
-
-                            let fallback_info = MonospaceFallbackInfo {
-                                font_weight_diff: Some(m_key.font_weight_diff),
-                                codepoint_non_matches: Some(codepoint_non_matches),
-                                font_weight: m_key.font_weight,
-                                id: m_key.id,
-                            };
-                            assert!(self
-                                .font_system
-                                .monospace_fallbacks_buffer
-                                .insert(fallback_info));
-                        }
-                    }
-                }
-            }
-            // If default family is Monospace fallback to first monospaced font
-            if let Some(fallback_info) = self.font_system.monospace_fallbacks_buffer.pop_first() {
-                if let Some(font) = self
-                    .font_system
-                    .get_font(fallback_info.id, self.ideal_weight)
-                {
-                    return Some(font);
                 }
             }
         }
@@ -535,8 +453,10 @@ impl<'a> FontFallbackIter<'a> {
                 let script_family = script_families[self.script_i.1];
                 self.script_i.1 += 1;
                 if let Some(id) = self.match_exact_family_key(script_family).map(|k| k.id) {
-                    if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
-                        return Some(font);
+                    if Some(id) != self.default_font_id {
+                        if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                            return Some(font);
+                        }
                     }
                 }
                 log::debug!(
@@ -552,15 +472,41 @@ impl<'a> FontFallbackIter<'a> {
         }
 
         let common_families = fallbacks.common_fallback();
-        while self.common_i < common_families.len() {
-            let common_family = common_families[self.common_i];
-            self.common_i += 1;
-            if let Some(id) = self.match_exact_family_key(common_family).map(|k| k.id) {
-                if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
-                    return Some(font);
+        // In `Family::Monospace`, keep Braille cells aligned by scanning
+        // monospace faces lazily before falling back to proportional `DejaVu Sans`.
+        let defer_prop_common = self.is_mono_family && self.scripts.contains(&Script::Braille);
+
+        // Pass 1b (mono): for `Family::Monospace`, try monospace families in
+        // `common_fallback` before proportional ones.
+        if self.is_mono_family {
+            while self.common_mono_i < common_families.len() {
+                let common_family = common_families[self.common_mono_i];
+                self.common_mono_i += 1;
+                if let Some(id) = self.match_exact_family_key(common_family).map(|k| k.id) {
+                    if Some(id) != self.default_font_id && self.font_system.is_monospace(id) {
+                        if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                            return Some(font);
+                        }
+                    }
                 }
             }
-            log::debug!("failed to find exact-weight family '{common_family}'");
+        }
+
+        if !defer_prop_common {
+            while self.common_i < common_families.len() {
+                let common_family = common_families[self.common_i];
+                self.common_i += 1;
+                if let Some(id) = self.match_exact_family_key(common_family).map(|k| k.id) {
+                    if Some(id) != self.default_font_id
+                        && !(self.is_mono_family && self.font_system.is_monospace(id))
+                    {
+                        if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                            return Some(font);
+                        }
+                    }
+                }
+                log::debug!("failed to find exact-weight family '{common_family}'");
+            }
         }
 
         // Never scan emoji or system fonts for Plane 16 PUA codepoints
@@ -584,9 +530,10 @@ impl<'a> FontFallbackIter<'a> {
             let m_key = self.font_match_keys[self.emoji_i];
             self.emoji_i += 1;
             if !m_key.not_emoji {
-                if forbidden_families
-                    .iter()
-                    .all(|family_name| !self.face_contains_family(m_key.id, family_name))
+                if Some(m_key.id) != self.default_font_id
+                    && forbidden_families
+                        .iter()
+                        .all(|family_name| !self.face_contains_family(m_key.id, family_name))
                 {
                     if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
                         return Some(font);
@@ -609,7 +556,7 @@ impl<'a> FontFallbackIter<'a> {
                 self.relaxed_script_i.1 += 1;
                 if self.match_exact_family_key(script_family).is_none() {
                     if let Some(m_key) = self.match_family_key(script_family) {
-                        if m_key.not_emoji {
+                        if m_key.not_emoji && Some(m_key.id) != self.default_font_id {
                             let id = m_key.id;
                             if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
                                 return Some(font);
@@ -623,15 +570,99 @@ impl<'a> FontFallbackIter<'a> {
             self.relaxed_script_i.1 = 0;
         }
 
-        while self.relaxed_common_i < common_families.len() {
-            let common_family = common_families[self.relaxed_common_i];
-            self.relaxed_common_i += 1;
-            if self.match_exact_family_key(common_family).is_none() {
-                if let Some(m_key) = self.match_family_key(common_family) {
-                    if m_key.not_emoji {
-                        let id = m_key.id;
+        if self.is_mono_family {
+            while self.relaxed_common_mono_i < common_families.len() {
+                let common_family = common_families[self.relaxed_common_mono_i];
+                self.relaxed_common_mono_i += 1;
+                if self.match_exact_family_key(common_family).is_none() {
+                    if let Some(m_key) = self.match_family_key(common_family) {
+                        if m_key.not_emoji
+                            && Some(m_key.id) != self.default_font_id
+                            && self.font_system.is_monospace(m_key.id)
+                        {
+                            let id = m_key.id;
+                            if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                                return Some(font);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !defer_prop_common {
+            while self.relaxed_common_i < common_families.len() {
+                let common_family = common_families[self.relaxed_common_i];
+                self.relaxed_common_i += 1;
+                if self.match_exact_family_key(common_family).is_none() {
+                    if let Some(m_key) = self.match_family_key(common_family) {
+                        if m_key.not_emoji
+                            && Some(m_key.id) != self.default_font_id
+                            && !(self.is_mono_family && self.font_system.is_monospace(m_key.id))
+                        {
+                            let id = m_key.id;
+                            if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                                return Some(font);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 3a: for `Family::Monospace`, lazily try remaining monospace
+        // faces in `font_match_keys` order before proportional system faces.
+        // Faces are opened one by one only until `shape_run` resolves all
+        // missing glyphs.
+        if self.is_mono_family {
+            while self.mono_other_i < self.font_match_keys.len() {
+                let m_key = self.font_match_keys[self.mono_other_i];
+                self.mono_other_i += 1;
+                if !m_key.not_emoji
+                    || Some(m_key.id) == self.default_font_id
+                    || !self.font_system.is_monospace(m_key.id)
+                {
+                    continue;
+                }
+                if forbidden_families
+                    .iter()
+                    .all(|family_name| !self.face_contains_family(m_key.id, family_name))
+                {
+                    if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
+                        return Some(font);
+                    }
+                }
+            }
+        }
+
+        // If `Family::Monospace` deferred proportional `common_fallback` for
+        // Braille and no monospace face covered it, check those named families
+        // now before scanning arbitrary system faces.
+        if defer_prop_common {
+            while self.common_i < common_families.len() {
+                let common_family = common_families[self.common_i];
+                self.common_i += 1;
+                if let Some(id) = self.match_exact_family_key(common_family).map(|k| k.id) {
+                    if Some(id) != self.default_font_id && !self.font_system.is_monospace(id) {
                         if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
                             return Some(font);
+                        }
+                    }
+                }
+            }
+            while self.relaxed_common_i < common_families.len() {
+                let common_family = common_families[self.relaxed_common_i];
+                self.relaxed_common_i += 1;
+                if self.match_exact_family_key(common_family).is_none() {
+                    if let Some(m_key) = self.match_family_key(common_family) {
+                        if m_key.not_emoji
+                            && Some(m_key.id) != self.default_font_id
+                            && !self.font_system.is_monospace(m_key.id)
+                        {
+                            let id = m_key.id;
+                            if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                                return Some(font);
+                            }
                         }
                     }
                 }
@@ -643,7 +674,10 @@ impl<'a> FontFallbackIter<'a> {
         while self.other_i < self.font_match_keys.len() {
             let m_key = self.font_match_keys[self.other_i];
             self.other_i += 1;
-            if !m_key.not_emoji {
+            if !m_key.not_emoji
+                || Some(m_key.id) == self.default_font_id
+                || (self.is_mono_family && self.font_system.is_monospace(m_key.id))
+            {
                 continue;
             }
             if forbidden_families

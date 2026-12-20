@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The view settings Nautilus keeps in GSettings, shared with it: the zoom of
 //! each view, the list's visible columns and their order, the tree, the
-//! default view and sort, hidden files and folders first. Read, written and
-//! watched through the `gsettings` and `dconf` tools (no GLib in this app),
-//! so a change in either file manager shows in the other.
+//! default view and sort, hidden files and folders first. Reads run in-process
+//! through GIO (already linked into `lume-files` via `cosmic-files`, avoiding
+//! 6 `gsettings` subprocesses at startup), while writes and watching continue
+//! to sync with Nautilus via `gsettings` and `dconf`.
 
 use std::any::TypeId;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc};
 use cosmic::iced::{Subscription, stream};
+use gio::prelude::SettingsExt;
 use tokio::io::AsyncBufReadExt;
+
+/// Maximum wall time startup will wait for background GSettings loading before
+/// falling back to defaults so a stalled backend can never block window creation.
+pub const STARTUP_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub const LIST: &str = "org.gnome.nautilus.list-view";
 pub const ICON: &str = "org.gnome.nautilus.icon-view";
@@ -82,73 +90,163 @@ fn strv(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// Reads every key at once (one `gsettings` run per schema). Blocking: call
-/// it off the UI thread, or once at startup.
+/// Schema and keys read into [`Settings`].
+const SCHEMA_KEYS: [(&str, &[&str]); 6] = [
+    (
+        LIST,
+        &["default-zoom-level", "default-visible-columns", "default-column-order", "use-tree-view"],
+    ),
+    (ICON, &["default-zoom-level"]),
+    (
+        PREFS,
+        &["default-folder-viewer", "default-sort-order", "default-sort-in-reverse-order"],
+    ),
+    (CHOOSER, &["show-hidden", "sort-directories-first"]),
+    (WINDOW, &["maximized", "initial-size"]),
+    (INTERFACE, &["icon-theme"]),
+];
+
+/// In-flight startup read with a bounded wait budget.
+pub struct PendingRead {
+    rx: mpsc::Receiver<Settings>,
+    started: Instant,
+    timeout: Duration,
+}
+
+impl PendingRead {
+    fn from_fn(timeout: Duration, f: impl FnOnce() -> Settings + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        Self { rx, started, timeout }
+    }
+
+    /// Waits up to the remaining startup budget and falls back to defaults if
+    /// reading takes too long or fails.
+    pub fn recv_bounded(self) -> Settings {
+        let remaining = self.timeout.saturating_sub(self.started.elapsed());
+        match self.rx.recv_timeout(remaining) {
+            Ok(settings) => settings,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                log::warn!("gsettings read exceeded {:?}; using defaults", self.timeout);
+                Settings::default()
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Settings::default(),
+        }
+    }
+}
+
+/// Starts reading Nautilus's settings on a worker thread so startup work (such
+/// as localization) runs in parallel, bounded by [`STARTUP_READ_TIMEOUT`].
+pub fn spawn_read() -> PendingRead {
+    PendingRead::from_fn(STARTUP_READ_TIMEOUT, read)
+}
+
+/// Reads every key directly in-process via GIO (`dconf` mmap, zero `gsettings`
+/// subprocesses). Missing schemas or keys keep their defaults without aborting.
 pub fn read() -> Settings {
     let mut s = Settings::default();
-    for schema in [LIST, ICON, PREFS, CHOOSER, WINDOW, INTERFACE] {
-        let Ok(out) = Command::new("gsettings").args(["list-recursively", schema]).stderr(Stdio::null()).output() else {
+    let Some(source) = gio::SettingsSchemaSource::default() else {
+        return s;
+    };
+    for (schema_id, keys) in SCHEMA_KEYS {
+        let Some(schema) = source.lookup(schema_id, true) else {
             continue;
         };
-        if !out.status.success() {
+        // Non-relocatable schemas always carry a path; guard against overrides
+        // that drop it so `Settings::new_full` can never abort inside GLib.
+        if schema.path().is_none() {
             continue;
         }
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut parts = line.splitn(3, ' ');
-            let (Some(sch), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
+        let gs = gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None);
+        for &key in keys {
+            if !schema.has_key(key) {
                 continue;
-            };
-            apply(&mut s, sch, key, value);
+            }
+            apply_variant(&mut s, schema_id, key, &gs.value(key));
         }
     }
     s
 }
 
-fn apply(s: &mut Settings, schema: &str, key: &str, value: &str) {
+fn apply_variant(s: &mut Settings, schema: &str, key: &str, value: &gio::glib::Variant) {
     match (schema, key) {
         (LIST, "default-zoom-level") => {
-            if let Some(i) = LIST_ZOOM.iter().position(|z| *z == parse_str(value)) {
+            if let Some(level) = value.get::<String>()
+                && let Some(i) = LIST_ZOOM.iter().position(|z| *z == level)
+            {
                 s.list_zoom = i as u8;
             }
         }
         (ICON, "default-zoom-level") => {
-            if let Some(i) = GRID_ZOOM.iter().position(|z| *z == parse_str(value)) {
+            if let Some(level) = value.get::<String>()
+                && let Some(i) = GRID_ZOOM.iter().position(|z| *z == level)
+            {
                 s.grid_zoom = i as u8;
             }
         }
-        (LIST, "default-visible-columns") => s.visible_columns = parse_strv(value),
-        (LIST, "default-column-order") => s.column_order = parse_strv(value),
-        (LIST, "use-tree-view") => s.use_tree_view = value.trim() == "true",
-        (PREFS, "default-folder-viewer") => s.grid_view = parse_str(value) == "icon-view",
-        (PREFS, "default-sort-order") => s.sort_order = parse_str(value),
-        (PREFS, "default-sort-in-reverse-order") => s.sort_reversed = value.trim() == "true",
-        (CHOOSER, "show-hidden") => s.show_hidden = value.trim() == "true",
-        (CHOOSER, "sort-directories-first") => s.folders_first = value.trim() == "true",
-        (WINDOW, "maximized") => s.maximized = value.trim() == "true",
-        (INTERFACE, "icon-theme") => s.icon_theme = Some(parse_str(value)).filter(|t| !t.is_empty()),
+        (LIST, "default-visible-columns") => {
+            if let Some(cols) = value.get::<Vec<String>>() {
+                s.visible_columns = cols.into_iter().filter(|c| !c.is_empty()).collect();
+            }
+        }
+        (LIST, "default-column-order") => {
+            if let Some(cols) = value.get::<Vec<String>>() {
+                s.column_order = cols.into_iter().filter(|c| !c.is_empty()).collect();
+            }
+        }
+        (LIST, "use-tree-view") => {
+            if let Some(v) = value.get::<bool>() {
+                s.use_tree_view = v;
+            }
+        }
+        (PREFS, "default-folder-viewer") => {
+            if let Some(v) = value.get::<String>() {
+                s.grid_view = v == "icon-view";
+            }
+        }
+        (PREFS, "default-sort-order") => {
+            if let Some(v) = value.get::<String>() {
+                s.sort_order = v;
+            }
+        }
+        (PREFS, "default-sort-in-reverse-order") => {
+            if let Some(v) = value.get::<bool>() {
+                s.sort_reversed = v;
+            }
+        }
+        (CHOOSER, "show-hidden") => {
+            if let Some(v) = value.get::<bool>() {
+                s.show_hidden = v;
+            }
+        }
+        (CHOOSER, "sort-directories-first") => {
+            if let Some(v) = value.get::<bool>() {
+                s.folders_first = v;
+            }
+        }
+        (WINDOW, "maximized") => {
+            if let Some(v) = value.get::<bool>() {
+                s.maximized = v;
+            }
+        }
+        (INTERFACE, "icon-theme") => {
+            if let Some(theme) = value.get::<String>() {
+                s.icon_theme = Some(theme).filter(|t| !t.is_empty());
+            }
+        }
         (WINDOW, "initial-size") => {
-            let v = value.trim().trim_start_matches('(').trim_end_matches(')');
-            if let Some((w, h)) = v.split_once(',')
-                && let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>())
+            if let Some((w, h)) = value.get::<(i32, i32)>()
+                && w > 0
+                && h > 0
             {
-                s.initial_size = (w, h);
+                s.initial_size = (w as f32, h as f32);
             }
         }
         _ => {}
     }
-}
-
-/// `'medium'` → `medium`.
-fn parse_str(value: &str) -> String {
-    let v = value.trim();
-    v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).unwrap_or(v).to_string()
-}
-
-/// `['name', 'size']` (or `@as []`) → `["name", "size"]`.
-fn parse_strv(value: &str) -> Vec<String> {
-    let v = value.trim().trim_start_matches("@as").trim();
-    let v = v.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or("");
-    v.split(',').map(parse_str).filter(|s| !s.is_empty()).collect()
 }
 
 fn format_strv(items: &[String]) -> String {
@@ -337,6 +435,7 @@ mod tests {
 
     const WATCH_HELPER_MODE: &str = "LUME_FILES_WATCH_HELPER_MODE";
     const WATCH_HELPER_PIDFILE: &str = "LUME_FILES_WATCH_HELPER_PIDFILE";
+    const READ_HELPER_MODE: &str = "LUME_FILES_READ_HELPER_MODE";
 
     fn pid_alive(pid: u32) -> bool {
         // A zombie ("12 (sleep) Z ...") is dead, only not reaped yet.
@@ -392,17 +491,154 @@ mod tests {
     }
 
     #[test]
-    fn parses_gsettings_values() {
-        assert_eq!(parse_str("'medium'"), "medium");
-        assert_eq!(parse_strv("['name', 'size', 'date_modified']"), ["name", "size", "date_modified"]);
-        assert!(parse_strv("@as []").is_empty());
+    fn applies_gio_variant_values() {
+        use gio::glib::Variant;
+
         let mut s = Settings::default();
-        apply(&mut s, LIST, "default-zoom-level", "'large'");
-        apply(&mut s, ICON, "default-zoom-level", "'small'");
-        apply(&mut s, LIST, "use-tree-view", "true");
-        apply(&mut s, PREFS, "default-folder-viewer", "'list-view'");
-        assert_eq!((s.list_zoom, s.grid_zoom, s.use_tree_view, s.grid_view), (2, 0, true, false));
+        apply_variant(&mut s, LIST, "default-zoom-level", &Variant::from("large"));
+        apply_variant(&mut s, ICON, "default-zoom-level", &Variant::from("small"));
+        apply_variant(
+            &mut s,
+            LIST,
+            "default-visible-columns",
+            &Variant::from(vec!["name".to_string(), "".to_string(), "size".to_string()]),
+        );
+        apply_variant(
+            &mut s,
+            LIST,
+            "default-column-order",
+            &Variant::from(vec!["name".to_string(), "date_modified".to_string()]),
+        );
+        apply_variant(&mut s, LIST, "use-tree-view", &Variant::from(true));
+        apply_variant(&mut s, PREFS, "default-folder-viewer", &Variant::from("list-view"));
+        apply_variant(&mut s, PREFS, "default-sort-order", &Variant::from("mtime"));
+        apply_variant(&mut s, PREFS, "default-sort-in-reverse-order", &Variant::from(true));
+        apply_variant(&mut s, CHOOSER, "show-hidden", &Variant::from(true));
+        apply_variant(&mut s, CHOOSER, "sort-directories-first", &Variant::from(false));
+        apply_variant(&mut s, WINDOW, "maximized", &Variant::from(true));
+        apply_variant(&mut s, WINDOW, "initial-size", &Variant::from((1280i32, 720i32)));
+        apply_variant(&mut s, INTERFACE, "icon-theme", &Variant::from("Papirus"));
+        assert_eq!(s.list_zoom, 2);
+        assert_eq!(s.grid_zoom, 0);
+        assert_eq!(s.visible_columns, ["name", "size"]);
+        assert_eq!(s.column_order, ["name", "date_modified"]);
+        assert!(s.use_tree_view);
+        assert!(!s.grid_view);
+        assert_eq!(s.sort_order, "mtime");
+        assert!(s.sort_reversed);
+        assert!(s.show_hidden);
+        assert!(!s.folders_first);
+        assert!(s.maximized);
+        assert_eq!(s.initial_size, (1280.0, 720.0));
+        assert_eq!(s.icon_theme.as_deref(), Some("Papirus"));
+
+        // Empty icon theme clears to None; invalid/wrong-type values leave prior values untouched.
+        apply_variant(&mut s, INTERFACE, "icon-theme", &Variant::from(""));
+        apply_variant(&mut s, WINDOW, "initial-size", &Variant::from((-1i32, -1i32)));
+        apply_variant(&mut s, LIST, "default-zoom-level", &Variant::from(42i32));
+        assert_eq!(s.icon_theme, None);
+        assert_eq!(s.initial_size, (1280.0, 720.0));
+        assert_eq!(s.list_zoom, 2);
         assert_eq!(format_strv(&strv(&["name", "size"])), "['name', 'size']");
+    }
+
+    /// Child process helper used by the startup `read()` isolation tests.
+    /// No-op in a normal test run.
+    #[test]
+    fn read_test_helper() {
+        let Ok(mode) = std::env::var(READ_HELPER_MODE) else {
+            return;
+        };
+        let s = read();
+        if mode == "defaults" {
+            assert_eq!(s, Settings::default());
+        }
+    }
+
+    #[test]
+    fn read_ignores_missing_or_hung_gsettings_binary() {
+        let dir = std::env::temp_dir().join(format!("lume-files-fake-gsettings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("invoked");
+        let fake = dir.join("gsettings");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho hit >'{}'\nexec /bin/sleep 5\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+
+        // 1. Fake `gsettings` sleeping 5 s at the front of PATH must not delay startup.
+        let t0 = Instant::now();
+        let status = Command::new(&exe)
+            .args(["--exact", "gsettings::tests::read_test_helper"])
+            .env(READ_HELPER_MODE, "hung")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        let elapsed_hung = t0.elapsed();
+
+        // 2. Empty PATH (`gsettings` absent) must also finish quickly without error.
+        let t1 = Instant::now();
+        let status_absent = Command::new(&exe)
+            .args(["--exact", "gsettings::tests::read_test_helper"])
+            .env(READ_HELPER_MODE, "absent")
+            .env("PATH", "")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        let elapsed_absent = t1.elapsed();
+
+        let invoked = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(status.success(), "helper failed with hung fake gsettings");
+        assert!(status_absent.success(), "helper failed with absent gsettings");
+        assert!(!invoked, "read() must not invoke the gsettings binary");
+        assert!(
+            elapsed_hung < Duration::from_secs(2),
+            "read() took {elapsed_hung:?} with a 5 s fake gsettings in PATH"
+        );
+        assert!(
+            elapsed_absent < Duration::from_secs(2),
+            "read() took {elapsed_absent:?} with gsettings absent from PATH"
+        );
+    }
+
+    #[test]
+    fn read_returns_defaults_when_schemas_missing() {
+        let dir = std::env::temp_dir().join(format!("lume-files-no-schemas-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new(&exe)
+            .args(["--exact", "gsettings::tests::read_test_helper"])
+            .env(READ_HELPER_MODE, "defaults")
+            .env("GSETTINGS_SCHEMA_DIR", &dir)
+            .env("XDG_DATA_DIRS", &dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "read() panicked or aborted when GSettings schemas were absent");
+    }
+
+    #[test]
+    fn pending_read_times_out_on_stalled_reader() {
+        let t0 = Instant::now();
+        let pending = PendingRead::from_fn(Duration::from_millis(60), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Settings { list_zoom: 2, ..Settings::default() }
+        });
+        let got = pending.recv_bounded();
+        let elapsed = t0.elapsed();
+        assert_eq!(got, Settings::default());
+        assert!(elapsed < Duration::from_millis(500), "bounded startup wait stalled for {elapsed:?}");
     }
 
     /// Child process helper used by `watch_leaves_no_orphan_dconf_across_exits_and_sigkill`.

@@ -530,4 +530,103 @@ mod tests {
         assert_eq!(g_unmapped2[0].1, 0);
         assert_eq!(fs4.loaded_font_count(), after_unmapped);
     }
+
+    #[test]
+    fn hermetic_monospace_lazy_fallback_terminal_glyphs() {
+        use std::sync::Arc;
+        use cosmic::iced::advanced::graphics::text::cosmic_text::{
+            Attrs, Buffer, Family as CtFamily, FontSystem, Metrics, Shaping, fontdb,
+        };
+
+        let load = |db: &mut fontdb::Database, bytes: Vec<u8>| {
+            db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
+        };
+        let shape = |fs: &mut FontSystem, text: &str, attrs: &Attrs<'_>| -> Vec<(fontdb::ID, u16)> {
+            let mut buf = Buffer::new(fs, Metrics::new(14.0, 18.0));
+            buf.set_text(text, attrs, Shaping::Advanced, None);
+            buf.shape_until_scroll(fs, false);
+            buf.layout_runs()
+                .flat_map(|run| run.glyphs.iter().map(|g| (g.font_id, g.glyph_id)))
+                .collect()
+        };
+
+        let mut db = fontdb::Database::new();
+        load(&mut db, make_test_ttf("SF Mono", 400, true, &[0x0020, 0x0041, 0x2026, 0x2500]));
+        load(&mut db, make_test_ttf("DejaVu Sans", 400, false, &[0x0020, 0x0041, 0x2726, 0x28FF]));
+        load(&mut db, make_test_ttf("DejaVu Sans Mono", 400, true, &[0x0020, 0x0041, 0x2726]));
+        load(&mut db, make_test_ttf("Noto Sans CJK SC", 400, false, &[0x0020, 0x4E2D]));
+        load(&mut db, make_test_ttf("Adwaita Mono", 400, true, &[0x0020, 0x28FF, 0xE0B0]));
+        load(&mut db, make_test_ttf("FantasqueSansM Nerd Font", 400, true, &[0x0020, 0xF0001]));
+        load(&mut db, make_test_ttf("Noto Color Emoji", 400, false, &[0x0020, 0x1F680]));
+        for i in 0..20 {
+            load(&mut db, make_test_ttf(&format!("Decoy Mono {i}"), 400, true, &[0x0020, 0x0041]));
+        }
+        db.set_monospace_family("SF Mono");
+
+        let mut fs = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let mono = Attrs::new().family(CtFamily::Monospace);
+        let fam = |fs: &FontSystem, id: fontdb::ID| -> String {
+            fs.db().face(id).unwrap().families[0].0.clone()
+        };
+
+        // ASCII + box drawing: default mono only (1 font opened).
+        let g = shape(&mut fs, "A\u{2500}", &mono);
+        assert_eq!(g.len(), 2);
+        assert_ne!(g[0].1, 0);
+        assert_ne!(g[1].1, 0);
+        assert_eq!(fam(&fs, g[0].0), "SF Mono");
+        assert_eq!(fam(&fs, g[1].0), "SF Mono");
+        assert_eq!(fs.loaded_font_count(), 1);
+
+        // When `monospace_fallback` is active (e.g. unified workspace build),
+        // `monospace_em_width()` still populates even without GPOS/GSUB tables.
+        if let Some(em_w) = fs.get_font(g[0].0, fontdb::Weight(400)).unwrap().monospace_em_width() {
+            assert!((em_w - 0.5).abs() < 1e-4, "expected 0.5 em width, got {em_w}");
+        }
+
+        // CJK resolves via script_fallback without scanning decoy monospace fonts.
+        let g_cjk = shape(&mut fs, "\u{4E2D}", &mono);
+        assert_eq!(g_cjk.len(), 1);
+        assert_ne!(g_cjk[0].1, 0);
+        assert_eq!(fam(&fs, g_cjk[0].0), "Noto Sans CJK SC");
+        assert_eq!(fs.loaded_font_count(), 2);
+
+        // Symbol resolves via monospace common_fallback before proportional DejaVu Sans.
+        let g_sym = shape(&mut fs, "\u{2726}", &mono);
+        assert_eq!(g_sym.len(), 1);
+        assert_ne!(g_sym[0].1, 0);
+        assert_eq!(fam(&fs, g_sym[0].0), "DejaVu Sans Mono");
+        assert_eq!(fs.loaded_font_count(), 3);
+
+        // Emoji resolves via Noto Color Emoji without scanning decoys.
+        let g_emo = shape(&mut fs, "\u{1F680}", &mono);
+        assert_eq!(g_emo.len(), 1);
+        assert_ne!(g_emo[0].1, 0);
+        assert_eq!(fam(&fs, g_emo[0].0), "Noto Color Emoji");
+        assert!(fs.loaded_font_count() <= 5, "opened {}", fs.loaded_font_count());
+
+        // Braille stays monospace (Adwaita Mono beats proportional DejaVu Sans) and stops lazily.
+        let g_br = shape(&mut fs, "\u{28FF}", &mono);
+        assert_eq!(g_br.len(), 1);
+        assert_ne!(g_br[0].1, 0);
+        assert_eq!(fam(&fs, g_br[0].0), "Adwaita Mono");
+
+        // Powerline and Nerd Font resolve lazily from monospace fonts without opening decoys.
+        let g_pl = shape(&mut fs, "\u{E0B0}", &mono);
+        assert_eq!(g_pl.len(), 1);
+        assert_ne!(g_pl[0].1, 0);
+        assert_eq!(fam(&fs, g_pl[0].0), "Adwaita Mono");
+
+        let g_nf = shape(&mut fs, "\u{F0001}", &mono);
+        assert_eq!(g_nf.len(), 1);
+        assert_ne!(g_nf[0].1, 0);
+        assert_eq!(fam(&fs, g_nf[0].0), "FantasqueSansM Nerd Font");
+
+        // All 20 decoy monospace fonts remain unopened.
+        assert!(
+            fs.loaded_font_count() <= 7,
+            "lazy monospace fallback must not open decoy fonts, opened {}",
+            fs.loaded_font_count()
+        );
+    }
 }

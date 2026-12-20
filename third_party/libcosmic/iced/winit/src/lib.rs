@@ -888,7 +888,7 @@ async fn run_instance<P>(
                         $id,
                         $window.raw.clone(),
                         $window.prev_dnd_destination_rectangles_count,
-                        &mut $window.autosizes,
+                        &mut $window.autosize,
                         &mut clipboard,
                     ),
                 );
@@ -1025,7 +1025,7 @@ async fn run_instance<P>(
                         id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
-                        &mut window.autosizes,
+                        &mut window.autosize,
                         &mut clipboard,
                     ),
                 );
@@ -1198,6 +1198,10 @@ async fn run_instance<P>(
                         &mut messages,
                     );
 
+                    if state.has_layout_changed() {
+                        window.autosize.laid_out();
+                    }
+
                     if message_count == messages.len()
                         && !state.has_layout_changed()
                     {
@@ -1267,7 +1271,7 @@ async fn run_instance<P>(
                             // We are already redrawing this window
                             if window_id == id
                                 || !(operated
-                                    || window.autosizes
+                                    || window.autosize.is_on()
                                     || is_changed(window_id))
                             {
                                 continue;
@@ -1534,7 +1538,7 @@ async fn run_instance<P>(
                 let mut told = Vec::new();
                 let mut resized = false;
                 for (id, window) in window_manager.iter_mut() {
-                    if skip && !window.resize_enabled {
+                    if skip && !window.autosize.is_due() {
                         continue;
                     }
                     if asleep.contains_key(&id) {
@@ -1543,7 +1547,6 @@ async fn run_instance<P>(
                         }
                         wake!(id, window);
                     }
-                    let interact_span = debug::interact(id);
                     let mut window_events = vec![];
 
                     events.retain(|(window_id, event)| {
@@ -1555,7 +1558,7 @@ async fn run_instance<P>(
                         }
                     });
                     #[cfg(wayland_platform)]
-                    if window.autosizes {
+                    if window.autosize.ask() {
                         window_events.push(core::Event::PlatformSpecific(
                             core::event::PlatformSpecific::Wayland(
                                 core::event::wayland::Event::RequestResize,
@@ -1569,6 +1572,7 @@ async fn run_instance<P>(
                         continue;
                     }
 
+                    let interact_span = debug::interact(id);
                     let message_count = messages.len();
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
@@ -1583,6 +1587,9 @@ async fn run_instance<P>(
                     if messages.len() > message_count {
                         told.push(id);
                     }
+                    if ui_state.has_layout_changed() {
+                        window.autosize.laid_out();
+                    }
                     // Whoever is changed by the messages is drawn after that.
                     let mut needs_redraw = false;
                     if let Some(requested_size) =
@@ -1595,13 +1602,12 @@ async fn run_instance<P>(
                             );
 
                         let physical_size = window.state.physical_size();
-                        if requested_physical_size.width != physical_size.width
-                            || requested_physical_size.height
-                                != physical_size.height
+                        if window.autosize.needs(requested_size)
+                            && (requested_physical_size.width
+                                != physical_size.width
+                                || requested_physical_size.height
+                                    != physical_size.height)
                         {
-                            // FIXME what to do when we are stuck in a configure event/resize request loop
-                            // We don't have control over how winit handles this.
-                            window.resize_enabled = true;
                             resized = true;
                             needs_redraw = true;
                             let s = winit::dpi::Size::Logical(
@@ -1739,7 +1745,10 @@ async fn run_instance<P>(
 
                     let operated = std::mem::take(&mut operated);
                     for (id, window) in window_manager.iter_mut() {
-                        if operated || window.autosizes || is_changed(id) {
+                        if operated
+                            || window.autosize.is_on()
+                            || is_changed(id)
+                        {
                             window.raw.request_redraw();
                         }
                     }
@@ -2184,7 +2193,7 @@ fn build_user_interface<'a, P: Program>(
     id: window::Id,
     raw: Arc<dyn winit::window::Window>,
     prev_dnd_destination_rectangles_count: usize,
-    autosizes: &mut bool,
+    autosize: &mut window::Autosize,
     clipboard: &mut Clipboard,
 ) -> UserInterface<'a, P::Message, P::Theme, P::Renderer>
 where
@@ -2197,7 +2206,7 @@ where
     let layout_span = debug::layout(id);
     let _ = runtime::window::take_autosizes();
     let user_interface = UserInterface::build(view, size, cache, renderer);
-    *autosizes = runtime::window::take_autosizes();
+    autosize.built(runtime::window::take_autosizes());
     layout_span.finish();
 
     let dnd_rectangles = user_interface
@@ -2812,7 +2821,7 @@ where
                         id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
-                        &mut window.autosizes,
+                        &mut window.autosize,
                         clipboard,
                     ),
                 );
@@ -2892,7 +2901,7 @@ where
 {
     // One that sizes itself to its contents is always asked what it needs.
     let is_changed = |id: window::Id, window: &window::Window<P, C>| {
-        window.autosizes || is_changed(id)
+        window.autosize.is_on() || is_changed(id)
     };
 
     for (id, window) in window_manager.iter_mut() {
@@ -2926,7 +2935,7 @@ where
                     id,
                     window.raw.clone(),
                     window.prev_dnd_destination_rectangles_count,
-                    &mut window.autosizes,
+                    &mut window.autosize,
                     clipboard,
                 ),
             ))

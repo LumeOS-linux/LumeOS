@@ -148,55 +148,48 @@ impl Font {
         let metrics = font_ref.metrics(Size::unscaled(), &location);
 
         let monospace_fallback = if cfg!(feature = "monospace_fallback") {
-            (|| {
-                let glyph_metrics = font_ref.glyph_metrics(Size::unscaled(), &location);
-                let charmap = font_ref.charmap();
-                let monospace_em_width = info
-                    .monospaced
-                    .then(|| {
-                        let hor_advance = glyph_metrics.advance_width(charmap.map(' ')?)?;
-                        let upem = metrics.units_per_em;
-                        Some(hor_advance / f32::from(upem))
-                    })
-                    .flatten();
-
-                if info.monospaced && monospace_em_width.is_none() {
-                    None?;
-                }
-
-                let scripts = font_ref
-                    .gpos()
-                    .ok()?
-                    .script_list()
-                    .ok()?
-                    .script_records()
-                    .iter()
-                    .chain(
-                        font_ref
-                            .gsub()
-                            .ok()?
-                            .script_list()
-                            .ok()?
-                            .script_records()
-                            .iter(),
-                    )
-                    .map(|script| script.script_tag().into_bytes())
-                    .collect();
-
-                let mut unicode_codepoints = Vec::new();
-
-                for (code_point, _) in charmap.mappings() {
-                    unicode_codepoints.push(code_point);
-                }
-
-                unicode_codepoints.shrink_to_fit();
-
-                Some(FontMonospaceFallback {
-                    monospace_em_width,
-                    scripts,
-                    unicode_codepoints,
+            let glyph_metrics = font_ref.glyph_metrics(Size::unscaled(), &location);
+            let charmap = font_ref.charmap();
+            let monospace_em_width = info
+                .monospaced
+                .then(|| {
+                    let hor_advance = glyph_metrics.advance_width(charmap.map(' ')?)?;
+                    let upem = metrics.units_per_em;
+                    (upem != 0).then(|| hor_advance / f32::from(upem))
                 })
-            })()
+                .flatten();
+
+            let mut scripts = Vec::new();
+            if let Ok(gpos) = font_ref.gpos() {
+                if let Ok(list) = gpos.script_list() {
+                    scripts.extend(
+                        list.script_records()
+                            .iter()
+                            .map(|script| script.script_tag().into_bytes()),
+                    );
+                }
+            }
+            if let Ok(gsub) = font_ref.gsub() {
+                if let Ok(list) = gsub.script_list() {
+                    scripts.extend(
+                        list.script_records()
+                            .iter()
+                            .map(|script| script.script_tag().into_bytes()),
+                    );
+                }
+            }
+
+            let mut unicode_codepoints = Vec::new();
+            for (code_point, _) in charmap.mappings() {
+                unicode_codepoints.push(code_point);
+            }
+            unicode_codepoints.shrink_to_fit();
+
+            Some(FontMonospaceFallback {
+                monospace_em_width,
+                scripts,
+                unicode_codepoints,
+            })
         } else {
             None
         };

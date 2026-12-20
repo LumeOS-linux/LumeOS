@@ -66,7 +66,6 @@ use cosmic_files::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
 use cosmic_files::config::IconSizes;
 use cosmic_files::item::FsKind;
 use cosmic_files::location::Location;
-use cosmic_files::mime_app::MimeAppCache;
 use cosmic_files::mounter::{MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage};
 use cosmic_files::operation::Operation;
 
@@ -129,13 +128,13 @@ fn main() -> cosmic::iced::Result {
                     std::process::exit(2);
                 }
             };
-            let nautilus = std::thread::spawn(gsettings::read);
+            let nautilus = gsettings::spawn_read();
             cosmic_files::localize::localize();
-            let nautilus = nautilus.join().unwrap_or_default();
             let settings = Settings::default()
                 .size_limits(Limits::NONE.min_width(600.0).min_height(400.0))
                 .size(cosmic::iced::Size::new(980.0, 640.0));
             let settings = lume_ui::settings(settings);
+            let nautilus = nautilus.recv_bounded();
             let layout_from_settings = layout.is_none();
             let layout = layout.unwrap_or_default();
             cosmic::app::run::<ChooserApp>(
@@ -150,18 +149,20 @@ fn main() -> cosmic::iced::Result {
             )
         }
         CliMode::Normal { layout, paths } => {
-            if dbus::start_or_forward(&paths) {
+            // Claim single-instance D-Bus ownership in parallel with reading
+            // Nautilus's settings in-process via GIO so neither waits on the other.
+            let single = dbus::spawn_start_or_forward(&paths);
+            let nautilus = gsettings::spawn_read();
+            if single.forwarded() {
                 return Ok(());
             }
-            // Nautilus's settings, read while the rest starts.
-            let nautilus = std::thread::spawn(gsettings::read);
             cosmic_files::localize::localize();
-            let nautilus = nautilus.join().unwrap_or_default();
+            let settings = lume_ui::settings(
+                Settings::default().size_limits(Limits::NONE.min_width(520.0).min_height(320.0)),
+            );
+            let nautilus = nautilus.recv_bounded();
             let (w, h) = nautilus.initial_size;
-            let settings = Settings::default()
-                .size_limits(Limits::NONE.min_width(520.0).min_height(320.0))
-                .size(cosmic::iced::Size::new(w.max(520.0), h.max(520.0)));
-            let settings = lume_ui::settings(settings);
+            let settings = settings.size(cosmic::iced::Size::new(w.max(520.0), h.max(520.0)));
             let layout_from_settings = layout.is_none();
             let layout = layout.unwrap_or_default();
             cosmic::app::run::<App>(
@@ -525,7 +526,7 @@ pub struct App {
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
-    mime_apps: MimeAppCache,
+    mime_apps: open::LazyMimeApps,
     /// The Finder's Quick Look, when open.
     quick_look: Option<quicklook::QuickLook>,
     /// The listing (tab, scan, size) whose apps the groups last learned.
@@ -984,6 +985,7 @@ impl App {
             }
             Message::WindowOpened(id) => {
                 if self.core.main_window_id() == Some(id) {
+                    self.mime_apps.start_loading();
                     return window::scale_factor(id).map(move |s| cosmic::Action::App(Message::WindowScale(id, s)));
                 }
             }
@@ -1401,7 +1403,8 @@ impl App {
                 if target.exists() {
                     // A file: open it with its default app, as a double click does.
                     self.path_edit = None;
-                    open::open(&self.mime_apps, &[target]);
+                    let cache = self.mime_apps.get();
+                    open::open(&cache, &[target]);
                     return Task::none();
                 }
                 // Nothing there: the field stays, with an error border.
@@ -1749,7 +1752,8 @@ impl App {
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
-                self.open_with = open::apps_for(&self.mime_apps, &self.tab().selected_paths());
+                let cache = self.mime_apps.get();
+                self.open_with = open::apps_for(&cache, &self.tab().selected_paths());
                 self.menu = Some(menu::ContextMenu::new(menu::Kind::Item, point.unwrap_or_default()));
             }
             Message::ContextEmpty(point) => {
@@ -1849,7 +1853,8 @@ impl App {
             }
             Message::QuickLookOpen => {
                 if let Some(path) = self.quick_look.take().and_then(|ql| ql.path().cloned()) {
-                    open::open(&self.mime_apps, &[path]);
+                    let cache = self.mime_apps.get();
+                    open::open(&cache, &[path]);
                 }
             }
             Message::ShareMail => {
@@ -1896,7 +1901,8 @@ impl App {
             }
             Message::OpenWith(id) => {
                 let paths = self.tab().selected_paths();
-                open::open_with(&self.mime_apps, &id, &paths);
+                let cache = self.mime_apps.get();
+                open::open_with(&cache, &id, &paths);
             }
             Message::Duplicate => {
                 let tab = self.tab();
@@ -2103,35 +2109,8 @@ impl App {
                 watch::Event::Ready(handle) => {
                     self.watcher.attach(handle, self.tabs.iter().flat_map(Tab::watched_dirs));
                 }
-                watch::Event::Changed(paths) => {
-                    let sizes = self.sizes;
-                    let mut tasks = Vec::new();
-                    for tab in &mut self.tabs {
-                        // A tab showing search results or a virtual view keeps its
-                        // state; folder changes do not rescan it.
-                        if tab.is_search_results || tab.is_virtual() {
-                            continue;
-                        }
-                        if tab.location.path_opt().is_some_and(|dir| watch::affects_dir(&paths, dir)) {
-                            let (scan_gen, target) = tab.rescan();
-                            tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, Vec::new()));
-                        } else if tab.use_tree() {
-                            let affected: Vec<PathBuf> = tab
-                                .expanded_dirs()
-                                .filter(|dir| watch::affects_dir(&paths, dir))
-                                .map(Path::to_path_buf)
-                                .collect();
-                            for dir in affected {
-                                if let Some(req) = tab.rescan_folder(&dir) {
-                                    tasks.push(cosmic::task::future(async move {
-                                        Message::FolderScanned(tab::scan_folder(req, sizes).await)
-                                    }));
-                                }
-                            }
-                        }
-                    }
-                    return Task::batch(tasks);
-                }
+                watch::Event::Changed(paths) => return self.rescan_watched(Some(&paths)),
+                watch::Event::RescanAll => return self.rescan_watched(None),
             },
             Message::Drag => return self.core.drag(None),
             Message::Lights(event) => match self.lights.update(event) {
@@ -2280,6 +2259,45 @@ impl App {
 
     fn sync_watcher(&mut self) {
         self.watcher.sync(self.tabs.iter().flat_map(Tab::watched_dirs));
+    }
+
+    /// Rescans watched tabs matching `paths`, or every watched tab (and its
+    /// expanded tree folders via `sync_restored_expanded`) when `paths` is
+    /// `None` after an inotify queue overflow (`RescanAll`).
+    fn rescan_watched(&mut self, paths: Option<&[PathBuf]>) -> Task<Message> {
+        let sizes = self.sizes;
+        let mut tasks = Vec::new();
+        for tab in &mut self.tabs {
+            // A tab showing search results or a virtual view keeps its
+            // state; folder changes do not rescan it.
+            if tab.is_search_results || tab.is_virtual() {
+                continue;
+            }
+            let root_hit = match paths {
+                None => tab.location.path_opt().is_some(),
+                Some(changed) => tab.location.path_opt().is_some_and(|dir| watch::affects_dir(changed, dir)),
+            };
+            if root_hit {
+                let (scan_gen, target) = tab.rescan();
+                tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, Vec::new()));
+            } else if let Some(changed) = paths
+                && tab.use_tree()
+            {
+                let affected: Vec<PathBuf> = tab
+                    .expanded_dirs()
+                    .filter(|dir| watch::affects_dir(changed, dir))
+                    .map(Path::to_path_buf)
+                    .collect();
+                for dir in affected {
+                    if let Some(req) = tab.rescan_folder(&dir) {
+                        tasks.push(cosmic::task::future(async move {
+                            Message::FolderScanned(tab::scan_folder(req, sizes).await)
+                        }));
+                    }
+                }
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn toggle_expand(&mut self, folder: PathBuf) -> Task<Message> {
@@ -3103,7 +3121,8 @@ impl App {
     /// Quick Look of `item`, its preview on its way.
     fn quick_look_at(&mut self, item: cosmic_files::item::Item) -> Task<Message> {
         let app = item.path_opt().and_then(|p| {
-            open::apps_for(&self.mime_apps, std::slice::from_ref(p)).into_iter().find(|a| a.default).map(|a| a.name)
+            let cache = self.mime_apps.get();
+            open::apps_for(&cache, std::slice::from_ref(p)).into_iter().find(|a| a.default).map(|a| a.name)
         });
         let ql = quicklook::QuickLook::new(item, app);
         let task = ql.load();
@@ -3140,7 +3159,7 @@ impl App {
         if unknown.is_empty() {
             return;
         }
-        let cache = &self.mime_apps;
+        let cache = self.mime_apps.get();
         groups::learn_default_apps(unknown.into_iter().map(|essence| {
             let name = essence
                 .parse::<cosmic_files::mime_app::Mime>()
@@ -3263,7 +3282,8 @@ impl App {
             }
         }
         if !files.is_empty() {
-            open::open(&self.mime_apps, &files);
+            let cache = self.mime_apps.get();
+            open::open(&cache, &files);
         }
         match folders.len() {
             0 => Task::none(),
@@ -3807,7 +3827,7 @@ impl Application for App {
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 0,
-            mime_apps: MimeAppCache::new(),
+            mime_apps: open::LazyMimeApps::new(),
             quick_look: None,
             apps_learned: None,
             bookmarks: places::bookmarks(),
