@@ -971,6 +971,18 @@ mod list_anim {
     }
 }
 
+/// Row range whose thumbnails should be framed in list view: covers the
+/// viewport plus one `ScrollFilter::band` above and below so upward/downward
+/// scrolling between band updates never exposes unframed thumbnails.
+fn list_on_screen_range(scroll_y: f32, viewport_h: f32, row_h: f32) -> std::ops::Range<usize> {
+    let step = row_h.max(1.0);
+    let vh = viewport_h.max(2160.0);
+    let pad = crate::marquee::ScrollFilter::band(vh);
+    let start = ((scroll_y - pad).max(0.0) / step) as usize;
+    let end = ((scroll_y + vh + pad) / step) as usize + 2;
+    start..end
+}
+
 #[allow(clippy::too_many_arguments)]
 fn list<'a>(
     tab: &'a Tab,
@@ -988,7 +1000,7 @@ fn list<'a>(
     let clock = std::time::Instant::now();
     // The first row on screen: the cascade counts from it.
     let first_row = (tab.scroll_y / row_h.max(1.0)) as usize;
-    let on_screen = first_row..first_row + (tab.viewport_h.max(2160.0) / row_h.max(1.0)) as usize + 2;
+    let on_screen = list_on_screen_range(tab.scroll_y, tab.viewport_h, row_h);
     let is_trash = !tab.is_starred() && tab.location.is_trash();
     let mut column = widget::column::with_capacity(tab.visible.len() + tab.groups.len());
     let mut heads = tab.groups.iter().peekable();
@@ -1810,5 +1822,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn list_on_screen_covers_one_scroll_band_above_and_below() {
+        let row_h = 36.0f32;
+        let viewport_h = 1000.0f32;
+        let scroll_y = 20_000.0f32; // e.g., after pressing End on a large folder
+        let first_row = (scroll_y / row_h) as usize;
+        let on_screen = list_on_screen_range(scroll_y, viewport_h, row_h);
+        let band = crate::marquee::ScrollFilter::band(viewport_h);
+
+        // Scrolling up by almost a full throttle band before Scrolled updates
+        // must still hit framed rows at the top edge.
+        let top_after_scroll_up = ((scroll_y - (band - 1.0)) / row_h) as usize;
+        assert!(top_after_scroll_up < first_row);
+        assert!(
+            on_screen.contains(&top_after_scroll_up),
+            "row {top_after_scroll_up} entering from top was outside {on_screen:?}"
+        );
+
+        // Scrolling down by almost a full throttle band must hit framed rows at the bottom.
+        let bottom_after_scroll_down = ((scroll_y + viewport_h + (band - 1.0)) / row_h) as usize;
+        assert!(
+            on_screen.contains(&bottom_after_scroll_down),
+            "row {bottom_after_scroll_down} entering from bottom was outside {on_screen:?}"
+        );
+
+        // At scroll_y = 0, range clamps cleanly to row 0 without underflow.
+        assert_eq!(list_on_screen_range(0.0, viewport_h, row_h).start, 0);
     }
 }
