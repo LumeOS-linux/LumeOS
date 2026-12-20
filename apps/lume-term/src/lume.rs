@@ -456,6 +456,12 @@ mod tests {
         let held_term = Arc::clone(&terminal.term);
         drop(terminal);
 
+        // Teardown runs off the UI thread on the background cleanup worker so
+        // closing a 100k-line tab never stalls a frame; wait briefly for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while held_term.lock().grid().history_size() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(
             held_term.lock().grid().history_size(),
             0,

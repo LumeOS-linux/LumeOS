@@ -1788,9 +1788,15 @@ fn clear_shape_run_cache(cache: &mut cosmic_text::ShapeRunCache) {
     cache.trim(0);
 }
 
-fn trim_shape_run_cache() {
-    if let Ok(mut fs) = font_system().try_write() {
-        clear_shape_run_cache(&mut fs.raw().shape_run_cache);
+fn trim_shape_run_cache_nonblocking() {
+    for attempt in 0..3 {
+        if let Ok(mut fs) = font_system().try_write() {
+            clear_shape_run_cache(&mut fs.raw().shape_run_cache);
+            return;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
@@ -1809,31 +1815,101 @@ fn trim_heap_after_drop() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim_heap_after_drop() {}
 
+struct DeferredDrop {
+    term: Arc<FairMutex<Term<EventProxy>>>,
+    metadata_set: IndexSet<Metadata>,
+    regex_matches: Vec<alacritty_terminal::term::search::Match>,
+    search_regex_opt: Option<RegexSearch>,
+    search_value: String,
+    buffer: Arc<Buffer>,
+}
+
+/// Release scrollback rows and owned terminal buffers on the cleanup thread,
+/// returning whether the closed tab had scrollback history.
+fn release_deferred_drop(job: DeferredDrop) -> bool {
+    let had_history = {
+        let mut term = job.term.lock();
+        let had = term.grid().history_size() > 0;
+        // Release scrollback memory even if the PTY reader thread stays blocked
+        // in `Pty::drop` waiting on a child process that ignores SIGHUP.
+        term.set_options(Config {
+            scrolling_history: 0,
+            ..Default::default()
+        });
+        had
+    };
+    drop(job);
+    had_history
+}
+
+/// Single lazy background worker that frees closed terminals' scrollback
+/// buffers, flushes stale `ShapeRunCache` entries, and trims glibc arenas off
+/// the UI thread so closing even a 100k-line tab never stalls a frame.
+///
+/// Spawned only on the first tab close (zero startup cost) and blocks in
+/// `rx.recv()` between closes (zero idle wakeups).
+fn deferred_drop_sender() -> Option<&'static std::sync::mpsc::Sender<DeferredDrop>> {
+    static TX: OnceLock<Option<std::sync::mpsc::Sender<DeferredDrop>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DeferredDrop>();
+        let spawn_res = std::thread::Builder::new()
+            .name("term-drop".to_string())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut had_history = release_deferred_drop(first);
+                    // Coalesce burst tab closes so shape-cache flush and
+                    // malloc_trim run once per burst.
+                    while let Ok(next) = rx.try_recv() {
+                        had_history |= release_deferred_drop(next);
+                    }
+                    if had_history {
+                        trim_shape_run_cache_nonblocking();
+                    }
+                    trim_heap_after_drop();
+                }
+            });
+        match spawn_res {
+            Ok(_) => Some(tx),
+            Err(err) => {
+                log::warn!("Failed to spawn terminal cleanup thread: {err}");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         // Ensure shutdown on terminal drop
         if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
             log::warn!("Failed to send shutdown message on dropped terminal: {err}");
         }
-        // Release scrollback memory even if the PTY reader thread stays blocked
-        // in `Pty::drop` waiting on a child process that ignores SIGHUP.
-        self.term.lock().set_options(Config {
-            scrolling_history: 0,
-            ..Default::default()
-        });
-        // Release owned buffers/DFAs before trimming so glibc returns freed
-        // small Row<Cell> arena pages (~2-5 KiB each, below mmap threshold)
-        // to the OS immediately on tab close.
-        self.metadata_set.clear();
-        self.metadata_set.shrink_to_fit();
-        self.regex_matches.clear();
-        self.regex_matches.shrink_to_fit();
-        self.search_regex_opt = None;
-        self.search_value.clear();
-        self.search_value.shrink_to_fit();
-        self.buffer = Arc::new(Buffer::new_empty(self.buffer.metrics()));
-        trim_shape_run_cache();
-        trim_heap_after_drop();
+        // Move expensive teardown (freeing up to 100k scrollback Row<Cell>s,
+        // flushing ShapeRunCache, and calling malloc_trim) off the UI thread.
+        let job = DeferredDrop {
+            term: Arc::clone(&self.term),
+            metadata_set: mem::take(&mut self.metadata_set),
+            regex_matches: mem::take(&mut self.regex_matches),
+            search_regex_opt: self.search_regex_opt.take(),
+            search_value: mem::take(&mut self.search_value),
+            buffer: Arc::clone(&self.buffer),
+        };
+        if let Some(tx) = deferred_drop_sender() {
+            if let Err(std::sync::mpsc::SendError(job)) = tx.send(job) {
+                let had_history = release_deferred_drop(job);
+                if had_history {
+                    trim_shape_run_cache_nonblocking();
+                }
+                trim_heap_after_drop();
+            }
+        } else {
+            let had_history = release_deferred_drop(job);
+            if had_history {
+                trim_shape_run_cache_nonblocking();
+            }
+            trim_heap_after_drop();
+        }
     }
 }
 
@@ -1953,6 +2029,58 @@ mod scroll_tests {
         let degenerate = initial_terminal_size(Some((0, 0)), 8.0, 16.0);
         assert_eq!(degenerate.columns(), 80);
         assert_eq!(degenerate.screen_lines(), 24);
+    }
+
+    #[test]
+    fn deferred_drop_worker_releases_scrollback_off_calling_thread() {
+        let size = Size {
+            width: 80 * 8,
+            height: 24 * 16,
+            cell_width: 8.0,
+            cell_height: 16.0,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut model = segmented_button::ModelBuilder::default().build();
+        let entity = model.insert().id();
+        let pane_grid = TerminalPaneGrid::new(model);
+        let proxy = EventProxy(pane_grid.focused(), entity, tx);
+        let term = Arc::new(FairMutex::new(Term::new(
+            TermConfig {
+                scrolling_history: 2_000,
+                ..Default::default()
+            },
+            &size,
+            proxy,
+        )));
+        {
+            let mut guard = term.lock();
+            let mut parser: Processor = Processor::new();
+            for i in 0..2_000 {
+                parser.advance(&mut *guard, format!("deferred drop line {i:04}\r\n").as_bytes());
+            }
+            assert!(guard.grid().history_size() >= 1_900);
+        }
+
+        let job = DeferredDrop {
+            term: Arc::clone(&term),
+            metadata_set: IndexSet::new(),
+            regex_matches: Vec::new(),
+            search_regex_opt: None,
+            search_value: String::new(),
+            buffer: Arc::new(Buffer::new_empty(cosmic_text::Metrics::new(14.0, 20.0))),
+        };
+        let worker = deferred_drop_sender().expect("deferred drop worker must spawn");
+        worker.send(job).expect("deferred drop send must succeed");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while term.lock().grid().history_size() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "deferred drop worker did not clear scrollback in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(term.lock().grid().history_size(), 0);
     }
 }
 
