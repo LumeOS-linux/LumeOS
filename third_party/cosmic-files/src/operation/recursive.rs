@@ -214,13 +214,17 @@ async fn cleanup_staged_on_cancel(
     if let Err(rm_err) = compio::fs::remove_file(write_path).await
         && rm_err.kind() != std::io::ErrorKind::NotFound
     {
-        return OperationError::incomplete(
-            format!(
+        // Build the typed error WITHOUT `OperationError::incomplete`, which
+        // flips the controller to `Failed`: the caller must still see
+        // `is_cancelled()` so it takes the cancel rollback path (which keeps
+        // this warning typed) instead of `rollback_on_err` (which would wrap
+        // it as a plain string and lose `Incomplete`).
+        return OperationError {
+            kind: super::OperationErrorType::Incomplete(format!(
                 "Operation cancelled, but temporary file could not be removed: {} ({rm_err})",
                 write_path.display()
-            ),
-            controller,
-        )
+            )),
+        }
         .into();
     }
     OperationError::from_state(state, controller).into()
@@ -1409,7 +1413,10 @@ impl Context {
                         }
                         return res;
                     }
-                    return Err(self.rollback_on_err(
+                    let op_incomplete = err
+                        .downcast_ref::<OperationError>()
+                        .is_some_and(OperationError::is_incomplete);
+                    let rb_err = self.rollback_on_err(
                         &mut rollback_log,
                         format!(
                             "failed to {:?} {} to {}: {}",
@@ -1418,7 +1425,14 @@ impl Context {
                             op.to.display(),
                             err
                         ),
-                    ));
+                    );
+                    // A leftover reported by the failing op itself (e.g. an
+                    // unremovable `.cosmic-tmp-*`) must stay typed `Incomplete`
+                    // even when the rollback that follows is clean.
+                    if op_incomplete && !rb_err.is_incomplete() {
+                        return Err(OperationError::incomplete(rb_err, &self.controller));
+                    }
+                    return Err(rb_err);
                 }
             };
             let OpResult {
