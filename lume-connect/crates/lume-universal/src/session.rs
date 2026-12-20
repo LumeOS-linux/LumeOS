@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use crate::hid::{KeyboardReport, MouseReport, mouse_button_bit};
 use crate::keymap::KeyState;
-use crate::pointer::{AccelParams, Estimator};
+use crate::pointer::{AccelParams, Estimator, STOPPED_GAP};
 use crate::wire::Edge;
 
 /// At most one mouse report per 4 ms (250 Hz): reports bunched by the USB link
@@ -75,6 +75,9 @@ pub struct Controller {
     pressure: f32,
     /// The pointer was slammed against the facing edge in this push.
     checked: bool,
+    /// Motion waits until then after that check: the slam's speed must be
+    /// forgotten by Android (and the estimate) before the push goes on.
+    hold: Option<Duration>,
     last_report: Option<Duration>,
     returned: bool,
     /// Buttons and wheel steps that came before the placement.
@@ -106,6 +109,7 @@ impl Controller {
             wheel: (0.0, 0.0),
             pressure: 0.0,
             checked: false,
+            hold: None,
             last_report: None,
             returned: false,
             deferred: Vec::new(),
@@ -212,6 +216,7 @@ impl Controller {
         self.returned = false;
         self.pressure = 0.0;
         self.checked = false;
+        self.hold = None;
         self.acc = (0.0, 0.0);
         self.wheel = (0.0, 0.0);
         self.deferred.clear();
@@ -232,12 +237,16 @@ impl Controller {
         if self.visiting
             && (self.acc.0.abs() >= 1.0 || self.acc.1.abs() >= 1.0 || !self.deferred.is_empty())
         {
-            return Some(last + MIN_REPORT_GAP);
+            return Some(self.hold.unwrap_or_default().max(last + MIN_REPORT_GAP));
         }
         None
     }
 
     fn flush_motion(&mut self, now: Duration) -> Vec<Out> {
+        if self.hold.is_some_and(|h| now < h) {
+            return Vec::new();
+        }
+        self.hold = None;
         // Truncated, the remainder carries: nothing below a whole px is sent.
         let dx = self.acc.0.trunc().clamp(-32767.0, 32767.0) as i16;
         let dy = self.acc.1.trunc().clamp(-32767.0, 32767.0) as i16;
@@ -273,6 +282,10 @@ impl Controller {
                 self.checked = true;
                 self.pressure = 0.0;
                 out.push(self.slam_normal(now));
+                // A pause Android's velocity tracker takes for a stop: the next
+                // report is not accelerated by the slam, so a few px of the same
+                // gesture cannot return at once (R7).
+                self.hold = Some(now + STOPPED_GAP);
             } else {
                 self.returned = true;
                 out.push(Out::Return {
@@ -563,9 +576,9 @@ mod tests {
         assert_eq!(checks.len(), 1, "one check: {checks:?}");
         assert!(checks[0] >= 20 && checks[0] <= 24, "at 24 px of push: {checks:?}");
         let (frac, at) = ret.expect("returned");
-        // Android still counts the check's speed for 40 ms (gain ×3), and so
-        // does the estimate: up to 24 px more of hand movement are needed.
-        assert!(at > checks[0] && at <= checks[0] + 24, "{at}");
+        // Motion waits 40 ms after the check, so the slam's speed is forgotten
+        // (by Android and the estimate): 24 px more of new push are needed.
+        assert!(at >= checks[0] + 24 && at <= checks[0] + 32, "{at}");
         // The check kept the height.
         assert_eq!(c.estimate().1, y);
         assert!((frac - 0.25).abs() < 0.001, "{frac}");
@@ -575,6 +588,38 @@ mod tests {
                 .iter()
                 .any(|o| matches!(o, Out::Return { .. }))
         );
+    }
+
+    // R7: an estimate that drifted to the edge while the pointer is mid-screen.
+    // The check slams it there; the same gesture going on a few px must not
+    // hand control back at once.
+    #[test]
+    fn the_edge_check_does_not_return_in_the_same_flick() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        let mut t = 200;
+        let mut checked_at = None;
+        while checked_at.is_none() && t < 2000 {
+            let out = c.motion(-4.0, 0.0, ms(t));
+            assert!(!out.iter().any(is_return));
+            if mice(&out).iter().any(|m| m.dx == -32767) {
+                checked_at = Some(t);
+            }
+            t += 16;
+        }
+        let at = checked_at.expect("checked");
+        // 8 px 10 ms later: held, nothing goes out, no return.
+        let out = c.motion(-8.0, 0.0, ms(at + 10));
+        assert!(mice(&out).is_empty() && !out.iter().any(is_return), "{out:?}");
+        assert_eq!(c.deadline(), Some(ms(at) + STOPPED_GAP));
+        // After the pause: one report at the plain gain, still no return.
+        let out = c.tick(ms(at) + STOPPED_GAP);
+        let m = mice(&out);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].dx, -8);
+        assert!(!out.iter().any(is_return));
+        assert_eq!(c.estimate().0, 0.0);
     }
 
     #[test]

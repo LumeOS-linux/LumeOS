@@ -160,25 +160,6 @@ impl Estimator {
         over
     }
 
-    /// The pointer was pushed into the top-left corner of the `facing` edge by
-    /// a report far larger than the screen: position known, velocity history
-    /// forgotten after the next gap.
-    pub fn slammed(&mut self, t: Duration, facing: Edge) {
-        self.x = if facing == Edge::Right {
-            self.width - 1.0
-        } else {
-            0.0
-        };
-        self.y = if facing == Edge::Bottom {
-            self.height - 1.0
-        } else {
-            0.0
-        };
-        self.raw = (0.0, 0.0);
-        self.samples.clear();
-        self.samples.push_back((t, 0.0, 0.0));
-    }
-
     /// Position along `facing`, in 0..1 (top to bottom, or left to right).
     pub fn frac_along(&self, facing: Edge) -> f32 {
         if facing.is_vertical() {
@@ -244,7 +225,7 @@ mod tests {
     #[test]
     fn a_lone_report_after_a_gap_is_not_accelerated() {
         let mut e = Estimator::new(AccelParams::default(), 2560, 1600);
-        e.slammed(ms(0), Edge::Left);
+        e.apply(ms(0), -32767, -32767);
         // 45 ms later: the slam sample is forgotten, so 800 raw = 800 px.
         e.apply(ms(45), 0, 800);
         assert_eq!((e.x, e.y), (0.0, 800.0));
