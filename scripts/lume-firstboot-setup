@@ -2,14 +2,17 @@
 # lume-firstboot-setup — one-shot first-boot user session initialization for LumeOS.
 #
 # Seeds sensible out-of-the-box defaults on a clean install (XDG user dirs,
-# dark/light theme sync across gsettings/GTK/COSMIC, system keyboard layout
-# from /etc/vconsole.conf, touchpad tap-to-click, and installed web browser
-# in dock_favorites) while strictly preserving any pre-existing user files or
-# custom settings.
+# dark/light theme & accent sync across gsettings/GTK/COSMIC, touchpad
+# tap-to-click + natural scroll, and default dock_favorites with detected
+# browser) while strictly preserving pre-existing accounts and user files.
+#
+# Already-used accounts without a stamp are adopted (stamp written, nothing
+# seeded). Keyboard layout fallback is left to lume-comp's runtime
+# apply_system_xkb_fallback so localectl changes are never frozen.
 #
 # Usage:
 #   lume-firstboot-setup           run once (guarded by firstboot-v1.done stamp)
-#   lume-firstboot-setup --force   ignore stamp (still never overwrites user files)
+#   lume-firstboot-setup --force   ignore stamp/adoption (still never overwrites files)
 #   lume-firstboot-setup --help    show this help
 
 set -euo pipefail
@@ -17,7 +20,7 @@ set -euo pipefail
 FORCE=0
 
 usage() {
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 for arg in "$@"; do
@@ -41,21 +44,30 @@ fi
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
-CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
 
 STAMP_FILE="${STATE_HOME}/lumeos/firstboot-v1.done"
 SETTINGS_FILE="${CONFIG_HOME}/lumeos/settings.json"
 COSMIC_COMP_DIR="${CONFIG_HOME}/cosmic/com.system76.CosmicComp/v1"
 COSMIC_MODE_DIR="${CONFIG_HOME}/cosmic/com.system76.CosmicTheme.Mode/v1"
 
-VCONSOLE_CONF="${LUME_FIRSTBOOT_VCONSOLE:-/etc/vconsole.conf}"
-XORG_KBD_CONF="${LUME_FIRSTBOOT_XORG_KBD:-/etc/X11/xorg.conf.d/00-keyboard.conf}"
-
 if (( ! FORCE )) && [[ -f "$STAMP_FILE" ]]; then
     exit 0
 fi
 
 # ---------------------------------------------------------------- helpers ----
+
+write_stamp_atomic() {
+    local mode=$1 dir tmp
+    dir=$(dirname -- "$STAMP_FILE")
+    mkdir -p -- "$dir"
+    tmp=$(mktemp "${dir}/.firstboot-v1.XXXXXX")
+    if ! printf 'version=1\nmode=%s\ntimestamp=%s\n' "$mode" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    chmod 644 "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$STAMP_FILE"
+}
 
 # Write stdin to $1 only if $1 does not already exist (no symlink, no regular
 # file). Uses a temp file in the same directory + mv -n and always removes any
@@ -96,17 +108,108 @@ unquote_val() {
     printf '%s' "$s"
 }
 
-ron_quote() {
-    local s=$1
-    s="${s//$'\r'/}"
-    s="${s//$'\n'/}"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    printf '"%s"' "$s"
+# Returns 0 if this HOME already belongs to a used LumeOS account:
+#   1. Any file/symlink in ~/.config/cosmic/com.system76.CosmicComp/v1/
+#   2. Any existing entry in ~/.local/state/lumeos/ (other than the stamp)
+#   3. settings.json containing keys beyond the clean installer seed
+is_existing_account() {
+    local entry base
+    if [[ -d "$COSMIC_COMP_DIR" ]]; then
+        for entry in "$COSMIC_COMP_DIR"/* "$COSMIC_COMP_DIR"/.*; do
+            base=$(basename -- "$entry")
+            if [[ "$base" == "." || "$base" == ".." ]]; then
+                continue
+            fi
+            if [[ -e "$entry" || -L "$entry" ]]; then
+                return 0
+            fi
+        done
+    fi
+
+    if [[ -d "${STATE_HOME}/lumeos" ]]; then
+        for entry in "${STATE_HOME}/lumeos"/* "${STATE_HOME}/lumeos"/.*; do
+            base=$(basename -- "$entry")
+            case "$base" in
+                .|..|firstboot-v1.done|.firstboot-v1.*) continue ;;
+            esac
+            if [[ -e "$entry" || -L "$entry" ]]; then
+                return 0
+            fi
+        done
+    fi
+
+    if [[ -f "$SETTINGS_FILE" ]] && command -v python3 >/dev/null 2>&1; then
+        if python3 - "$SETTINGS_FILE" <<'PY' 2>/dev/null
+import json, sys
+
+BC1A698_DOCK = [
+    "org.lumeos.files",
+    "org.lumeos.term",
+    "org.lumeos.settings",
+    "org.lumeos.monitor",
+    "org.lumeos.edit",
+    "org.lumeos.calc",
+]
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    sys.exit(1)
+
+keys = set(data.keys())
+# Minimal seed: {} or {"theme": "dark"|"light"}
+if keys <= {"theme"}:
+    sys.exit(1)
+
+# Exact installer/session seed from perf/integra bc1a698
+if (
+    keys == {"theme", "blur_enabled", "dock_favorites"}
+    and data.get("theme") in ("dark", "light")
+    and data.get("blur_enabled") is True
+    and data.get("dock_favorites") == BC1A698_DOCK
+):
+    sys.exit(1)
+
+# Any other keys or customized values mean an already-used account.
+sys.exit(0)
+PY
+        then
+            return 0
+        fi
+    fi
+
+    return 1
 }
 
-read_theme_mode() {
-    local mode=""
+# Authoritative color-scheme order (matching lume-cosmic-theme):
+#   1. gsettings org.gnome.desktop.interface color-scheme (prefer-dark / prefer-light)
+#   2. ~/.config/cosmic/com.system76.CosmicTheme.Mode/v1/is_dark (true / false)
+#   3. ~/.config/lumeos/settings.json "theme" (dark / light)
+#   4. fallback: dark
+resolve_theme_mode() {
+    local cs cosmic_raw mode=""
+
+    if command -v gsettings >/dev/null 2>&1; then
+        cs=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)
+        cs=$(unquote_val "$cs")
+        case "$cs" in
+            prefer-dark)  printf 'dark';  return 0 ;;
+            prefer-light) printf 'light'; return 0 ;;
+        esac
+    fi
+
+    if [[ -r "${COSMIC_MODE_DIR}/is_dark" ]]; then
+        cosmic_raw=$(tr -d '[:space:]' < "${COSMIC_MODE_DIR}/is_dark" 2>/dev/null || true)
+        case "$cosmic_raw" in
+            true)  printf 'dark';  return 0 ;;
+            false) printf 'light'; return 0 ;;
+        esac
+    fi
+
     if [[ -f "$SETTINGS_FILE" ]]; then
         if command -v python3 >/dev/null 2>&1; then
             mode=$(python3 - "$SETTINGS_FILE" <<'PY' 2>/dev/null || true
@@ -124,6 +227,7 @@ PY
             mode=$(jq -r 'if type == "object" and (.theme | type == "string") then (.theme | ascii_downcase) else "" end' "$SETTINGS_FILE" 2>/dev/null || true)
         fi
     fi
+
     if [[ "$mode" == "light" ]]; then
         printf 'light'
     else
@@ -171,243 +275,19 @@ run_helper_if_present() {
 # ---------------------------------------------- (a) XDG user directories ----
 
 setup_user_dirs() {
+    local dirs_file="${CONFIG_HOME}/user-dirs.dirs"
+    if [[ -e "$dirs_file" || -L "$dirs_file" ]]; then
+        return 0
+    fi
     if command -v xdg-user-dirs-update >/dev/null 2>&1; then
         xdg-user-dirs-update >/dev/null 2>&1 || true
     fi
 }
 
-# --------------------------- (b) Theme, icons, GTK 3/4, COSMIC & accent -----
+# ----------------------- (b) Default dock_favorites & accent in settings ----
 
-setup_theme_and_icons() {
-    local mode prefer_dark picked_icon cur_cs cur_icon gtk_ini cosmic_val
-    mode=$(read_theme_mode)
-    if [[ "$mode" == "light" ]]; then
-        prefer_dark=0
-        cosmic_val="false"
-    else
-        prefer_dark=1
-        cosmic_val="true"
-    fi
-
-    picked_icon=$(pick_icon_theme "$mode")
-
-    if command -v gsettings >/dev/null 2>&1; then
-        cur_cs=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)
-        cur_cs=$(unquote_val "$cur_cs")
-        if [[ -z "$cur_cs" || "$cur_cs" == "default" ]]; then
-            gsettings set org.gnome.desktop.interface color-scheme "prefer-${mode}" >/dev/null 2>&1 || true
-        fi
-
-        if [[ -n "$picked_icon" ]]; then
-            cur_icon=$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null || true)
-            cur_icon=$(unquote_val "$cur_icon")
-            if [[ -z "$cur_icon" || "$cur_icon" == "Adwaita" || "$cur_icon" == "hicolor" ]]; then
-                gsettings set org.gnome.desktop.interface icon-theme "$picked_icon" >/dev/null 2>&1 || true
-            fi
-        fi
-    fi
-
-    for gtk_ini in "${CONFIG_HOME}/gtk-3.0/settings.ini" "${CONFIG_HOME}/gtk-4.0/settings.ini"; do
-        if [[ ! -e "$gtk_ini" && ! -L "$gtk_ini" ]]; then
-            {
-                printf '[Settings]\n'
-                printf 'gtk-application-prefer-dark-theme=%s\n' "$prefer_dark"
-                if [[ -n "$picked_icon" ]]; then
-                    printf 'gtk-icon-theme-name=%s\n' "$picked_icon"
-                fi
-            } | seed_file_atomic "$gtk_ini"
-        fi
-    done
-
-    if [[ ! -e "${COSMIC_MODE_DIR}/is_dark" && ! -L "${COSMIC_MODE_DIR}/is_dark" ]]; then
-        printf '%s' "$cosmic_val" | seed_file_atomic "${COSMIC_MODE_DIR}/is_dark"
-    fi
-
-    if [[ ! -e "${CACHE_HOME}/lumeos/color-scheme" && ! -L "${CACHE_HOME}/lumeos/color-scheme" ]]; then
-        printf '%s\n' "$mode" | seed_file_atomic "${CACHE_HOME}/lumeos/color-scheme"
-    fi
-
-    run_helper_if_present lume-accent-sync
-    run_helper_if_present lume-cosmic-theme
-}
-
-# ----------------------------------- (c) Keyboard layout (xkb_config RON) ---
-
-# Matches lume-comp/src/lume/mod.rs::map_console_keymap.
-# Emits "layout|variant|model" (non-whitespace delimiter so empty fields survive).
-map_console_keymap() {
-    local km
-    km=$(trim "$1")
-    km="${km,,}"
-    [[ -n "$km" ]] || return 1
-
-    case "$km" in
-        br-abnt2|br-abnt|br-latin1-abnt2)
-            printf 'br||abnt2\n'
-            return 0
-            ;;
-        br-thinkpad)
-            printf 'br|thinkpad|\n'
-            return 0
-            ;;
-        us-acentos|us-intl)
-            printf 'us|intl|\n'
-            return 0
-            ;;
-        la-latin1)
-            printf 'latam||\n'
-            return 0
-            ;;
-        uk)
-            printf 'gb||\n'
-            return 0
-            ;;
-        *)
-            local prefix
-            prefix="${km%%[-_]*}"
-            if [[ "$prefix" =~ ^[a-z]{2}$ ]]; then
-                printf '%s||\n' "$prefix"
-                return 0
-            fi
-            return 1
-            ;;
-    esac
-}
-
-setup_xkb_config() {
-    local target="${COSMIC_COMP_DIR}/xkb_config"
-    if [[ -e "$target" || -L "$target" ]]; then
-        return 0
-    fi
-
-    local layout="" variant="" model="" options="" keymap=""
-    local raw_line line key val mapped km_layout km_variant km_model
-
-    if [[ -r "$VCONSOLE_CONF" ]]; then
-        while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-            line="${raw_line%%#*}"
-            line=$(trim "$line")
-            [[ "$line" == *=* ]] || continue
-            key=$(trim "${line%%=*}")
-            val=$(unquote_val "${line#*=}")
-            [[ -n "$val" ]] || continue
-            case "$key" in
-                XKBLAYOUT)  layout="$val" ;;
-                XKBVARIANT) variant="$val" ;;
-                XKBMODEL)   model="$val" ;;
-                XKBOPTIONS) options="$val" ;;
-                KEYMAP)     keymap="$val" ;;
-            esac
-        done < "$VCONSOLE_CONF"
-
-        if [[ -z "$layout" && -n "$keymap" ]]; then
-            if mapped=$(map_console_keymap "$keymap"); then
-                IFS='|' read -r km_layout km_variant km_model <<< "$mapped"
-                layout="$km_layout"
-                if [[ -z "$variant" ]]; then
-                    variant="$km_variant"
-                fi
-                if [[ -z "$model" ]]; then
-                    model="$km_model"
-                fi
-            fi
-        fi
-    fi
-
-    if [[ -z "$layout" && -r "$XORG_KBD_CONF" ]]; then
-        while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-            line="${raw_line%%#*}"
-            line=$(trim "$line")
-            if [[ "$line" =~ ^[Oo]ption[[:space:]]+\"([^\"]+)\"[[:space:]]+\"([^\"]+)\" ]]; then
-                key="${BASH_REMATCH[1]}"
-                val=$(trim "${BASH_REMATCH[2]}")
-                [[ -n "$val" ]] || continue
-                case "${key,,}" in
-                    xkblayout)
-                        layout="$val"
-                        ;;
-                    xkbvariant)
-                        if [[ -z "$variant" ]]; then
-                            variant="$val"
-                        fi
-                        ;;
-                    xkbmodel)
-                        if [[ -z "$model" ]]; then
-                            model="$val"
-                        fi
-                        ;;
-                    xkboptions)
-                        if [[ -z "$options" ]]; then
-                            options="$val"
-                        fi
-                        ;;
-                esac
-            fi
-        done < "$XORG_KBD_CONF"
-    fi
-
-    [[ -n "$layout" ]] || return 0
-
-    local q_model q_layout q_variant ron_options
-    q_model=$(ron_quote "$model")
-    q_layout=$(ron_quote "$layout")
-    q_variant=$(ron_quote "$variant")
-    if [[ -n "$options" ]]; then
-        ron_options="Some($(ron_quote "$options"))"
-    else
-        ron_options="None"
-    fi
-
-    # Matches cosmic_comp_config::XkbConfig (cosmic-comp-config/src/lib.rs).
-    seed_file_atomic "$target" <<EOF
-(
-    rules: "",
-    model: ${q_model},
-    layout: ${q_layout},
-    variant: ${q_variant},
-    options: ${ron_options},
-    repeat_delay: 600,
-    repeat_rate: 25,
-)
-EOF
-}
-
-# ------------------------------- (d) Touchpad defaults (input_touchpad RON) --
-
-setup_touchpad_config() {
-    local target="${COSMIC_COMP_DIR}/input_touchpad"
-    if [[ -e "$target" || -L "$target" ]]; then
-        return 0
-    fi
-
-    # Matches cosmic_comp_config::input::InputConfig (cosmic-comp-config/src/input.rs)
-    # and CosmicCompConfig::default() (tap-to-click, clickfinger, disable-while-typing,
-    # two-finger natural scroll).
-    seed_file_atomic "$target" <<'EOF'
-(
-    state: Enabled,
-    click_method: Some(Clickfinger),
-    disable_while_typing: Some(true),
-    scroll_config: Some((
-        method: Some(TwoFinger),
-        natural_scroll: Some(true),
-        scroll_button: None,
-        scroll_factor: None,
-    )),
-    tap_config: Some((
-        enabled: true,
-        button_map: Some(LeftRightMiddle),
-        drag: true,
-        drag_lock: false,
-    )),
-)
-EOF
-}
-
-# ----------------------- (e) Browser detection & dock_favorites injection ----
-
-setup_dock_browser() {
-    [[ -f "$SETTINGS_FILE" ]] || return 0
+setup_settings_defaults() {
+    local mode=$1
     command -v python3 >/dev/null 2>&1 || return 0
 
     local app_dirs=""
@@ -416,6 +296,7 @@ setup_dock_browser() {
     else
         local xdg_data_dirs="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
         local d
+        local _xdg_arr=()
         app_dirs="${DATA_HOME}/applications"
         IFS=':' read -r -a _xdg_arr <<< "$xdg_data_dirs"
         for d in "${_xdg_arr[@]}"; do
@@ -426,7 +307,7 @@ setup_dock_browser() {
         app_dirs="${app_dirs}:/var/lib/flatpak/exports/share/applications:${DATA_HOME}/flatpak/exports/share/applications"
     fi
 
-    python3 - "$SETTINGS_FILE" "$app_dirs" <<'PY'
+    python3 - "$SETTINGS_FILE" "$app_dirs" "$mode" <<'PY'
 import fcntl
 import json
 import os
@@ -436,23 +317,26 @@ import tempfile
 
 settings_path = sys.argv[1]
 app_dirs = [d for d in sys.argv[2].split(":") if d]
+theme_mode = sys.argv[3] if sys.argv[3] in ("dark", "light") else "dark"
+
+DEFAULT_ACCENT = "#4da7f5"
 
 BROWSER_DESKTOPS = (
     "firefox.desktop",
-    "chromium.desktop",
     "google-chrome.desktop",
-    "brave-browser.desktop",
-    "vivaldi-stable.desktop",
-    "zen.desktop",
-    "zen-browser.desktop",
-    "librewolf.desktop",
+    "chromium.desktop",
     "org.mozilla.firefox.desktop",
-    "org.chromium.Chromium.desktop",
     "com.google.Chrome.desktop",
-    "com.brave.Browser.desktop",
-    "app.zen_browser.zen.desktop",
-    "io.gitlab.librewolf-community.desktop",
 )
+
+BC1A698_DOCK = [
+    "org.lumeos.files",
+    "org.lumeos.term",
+    "org.lumeos.settings",
+    "org.lumeos.monitor",
+    "org.lumeos.edit",
+    "org.lumeos.calc",
+]
 
 
 def parse_desktop_dock_key(path: str, desktop_name: str):
@@ -500,78 +384,184 @@ def detect_browser_key():
     return None
 
 
-browser_key = detect_browser_key()
-if not browser_key:
-    sys.exit(0)
+def default_dock_favorites(browser_key):
+    favs = ["org.lumeos.files"]
+    if browser_key:
+        favs.append(browser_key)
+    favs.extend(["org.lumeos.term", "org.lumeos.settings", "org.lumeos.monitor"])
+    return favs
 
+
+browser_key = detect_browser_key()
 parent = os.path.dirname(os.path.abspath(settings_path)) or "."
 lock_path = os.path.join(parent, f".{os.path.basename(settings_path)}.lock")
-os.makedirs(parent, exist_ok=True)
 
-with open(lock_path, "a+", encoding="utf-8") as lock_fh:
-    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        sys.exit(0)
+try:
+    os.makedirs(parent, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
 
-    if not isinstance(data, dict):
-        sys.exit(0)
+        created = False
+        if not os.path.exists(settings_path):
+            if os.path.islink(settings_path):
+                sys.exit(0)
+            data = {"theme": theme_mode}
+            created = True
+        else:
+            try:
+                with open(settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except ValueError:
+                sys.exit(0)
 
-    favs = data.get("dock_favorites")
-    if not isinstance(favs, list) or len(favs) == 0:
-        sys.exit(0)
-    if not all(isinstance(x, str) and x.lower().startswith("org.lumeos.") for x in favs):
-        sys.exit(0)
-    if any(x.lower() == browser_key for x in favs):
-        sys.exit(0)
+        if not isinstance(data, dict):
+            sys.exit(0)
 
-    new_favs = list(favs)
-    files_idx = next((i for i, x in enumerate(new_favs) if x.lower() == "org.lumeos.files"), None)
-    if files_idx is not None:
-        new_favs.insert(files_idx + 1, browser_key)
-    else:
-        new_favs.append(browser_key)
+        changed = created
 
-    data["dock_favorites"] = new_favs
-    payload = json.dumps(data, indent=2) + "\n"
+        if not isinstance(data.get("accent"), str) or not data["accent"].strip():
+            data["accent"] = DEFAULT_ACCENT
+            changed = True
 
-    orig_mode = None
-    try:
-        orig_mode = stat.S_IMODE(os.stat(settings_path).st_mode)
-    except OSError:
-        pass
+        if "dock_favorites" not in data:
+            data["dock_favorites"] = default_dock_favorites(browser_key)
+            changed = True
+        elif data["dock_favorites"] == BC1A698_DOCK and browser_key:
+            new_favs = list(data["dock_favorites"])
+            new_favs.insert(1, browser_key)
+            data["dock_favorites"] = new_favs
+            changed = True
 
-    fd, tmp_path = tempfile.mkstemp(prefix=".settings.json.", suffix=".tmp", dir=parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tf:
-            tf.write(payload)
-            tf.flush()
-            os.fsync(tf.fileno())
-        if orig_mode is not None:
-            os.chmod(tmp_path, orig_mode)
-        os.replace(tmp_path, settings_path)
-    except Exception:
+        if not changed:
+            sys.exit(0)
+
+        payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+        orig_mode = None
         try:
-            os.unlink(tmp_path)
+            orig_mode = stat.S_IMODE(os.stat(settings_path).st_mode)
         except OSError:
             pass
-        raise
+
+        fd, tmp_path = tempfile.mkstemp(prefix=".settings.json.", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                tf.write(payload)
+                tf.flush()
+                os.fsync(tf.fileno())
+            if orig_mode is not None:
+                os.chmod(tmp_path, orig_mode)
+            else:
+                os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, settings_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+except OSError as exc:
+    print(f"lume-firstboot-setup: warning: could not update settings.json ({exc})", file=sys.stderr)
+    sys.exit(0)
 PY
+}
+
+# --------------------------- (c) Theme, icons, GTK 3/4, COSMIC & accent -----
+
+setup_theme_and_icons() {
+    local mode=$1
+    local prefer_dark picked_icon cur_cs cur_icon gtk_ini cosmic_val
+
+    if [[ "$mode" == "light" ]]; then
+        prefer_dark=0
+        cosmic_val="false"
+    else
+        prefer_dark=1
+        cosmic_val="true"
+    fi
+
+    picked_icon=$(pick_icon_theme "$mode")
+
+    if command -v gsettings >/dev/null 2>&1; then
+        cur_cs=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)
+        cur_cs=$(unquote_val "$cur_cs")
+        if [[ -z "$cur_cs" || "$cur_cs" == "default" ]]; then
+            gsettings set org.gnome.desktop.interface color-scheme "prefer-${mode}" >/dev/null 2>&1 || true
+        fi
+
+        if [[ -n "$picked_icon" ]]; then
+            cur_icon=$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null || true)
+            cur_icon=$(unquote_val "$cur_icon")
+            if [[ -z "$cur_icon" || "$cur_icon" == "Adwaita" || "$cur_icon" == "hicolor" ]]; then
+                gsettings set org.gnome.desktop.interface icon-theme "$picked_icon" >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+
+    for gtk_ini in "${CONFIG_HOME}/gtk-3.0/settings.ini" "${CONFIG_HOME}/gtk-4.0/settings.ini"; do
+        if [[ ! -e "$gtk_ini" && ! -L "$gtk_ini" ]]; then
+            {
+                printf '[Settings]\n'
+                printf 'gtk-application-prefer-dark-theme=%s\n' "$prefer_dark"
+                if [[ -n "$picked_icon" ]]; then
+                    printf 'gtk-icon-theme-name=%s\n' "$picked_icon"
+                fi
+            } | seed_file_atomic "$gtk_ini"
+        fi
+    done
+
+    if [[ ! -e "${COSMIC_MODE_DIR}/is_dark" && ! -L "${COSMIC_MODE_DIR}/is_dark" ]]; then
+        printf '%s' "$cosmic_val" | seed_file_atomic "${COSMIC_MODE_DIR}/is_dark"
+    fi
+
+    run_helper_if_present lume-accent-sync
+    run_helper_if_present lume-cosmic-theme
+}
+
+# ------------------------------- (d) Touchpad defaults (input_touchpad RON) --
+
+setup_touchpad_config() {
+    local target="${COSMIC_COMP_DIR}/input_touchpad"
+    if [[ -e "$target" || -L "$target" ]]; then
+        return 0
+    fi
+
+    # Matches cosmic_comp_config::input::InputConfig (cosmic-comp-config/src/input.rs)
+    # and CosmicCompConfig::default() (tap-to-click, clickfinger, disable-while-typing,
+    # two-finger natural scroll).
+    seed_file_atomic "$target" <<'EOF'
+(
+    state: Enabled,
+    click_method: Some(Clickfinger),
+    disable_while_typing: Some(true),
+    scroll_config: Some((
+        method: Some(TwoFinger),
+        natural_scroll: Some(true),
+        scroll_button: None,
+        scroll_factor: None,
+    )),
+    tap_config: Some((
+        enabled: true,
+        button_map: Some(LeftRightMiddle),
+        drag: true,
+        drag_lock: false,
+    )),
+)
+EOF
 }
 
 # ------------------------------------------------------------------ main ----
 
-setup_user_dirs
-setup_theme_and_icons
-setup_xkb_config
-setup_touchpad_config
-setup_dock_browser
+if (( ! FORCE )) && is_existing_account; then
+    write_stamp_atomic adopted
+    exit 0
+fi
 
-# Write versioned stamp atomically so subsequent logins exit immediately.
-mkdir -p -- "$(dirname -- "$STAMP_FILE")"
-_tmp_stamp=$(mktemp "$(dirname -- "$STAMP_FILE")/.firstboot-v1.XXXXXX")
-printf 'version=1\ntimestamp=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$_tmp_stamp"
-chmod 644 "$_tmp_stamp" 2>/dev/null || true
-mv -f -- "$_tmp_stamp" "$STAMP_FILE"
+THEME_MODE=$(resolve_theme_mode)
+
+setup_user_dirs
+setup_settings_defaults "$THEME_MODE"
+setup_theme_and_icons "$THEME_MODE"
+setup_touchpad_config
+
+write_stamp_atomic seeded
