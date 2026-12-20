@@ -584,7 +584,8 @@ fn media_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// A tick at every minute boundary.
+/// A tick at every minute boundary (clock only; `settings_stream` handles
+/// live settings.json updates via `AsyncFd` inotify).
 fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(1, async |mut out| {
         use chrono::Timelike;
@@ -593,8 +594,6 @@ fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
             let now = chrono::Local::now();
             let left = 60.0 - now.second() as f64 - now.nanosecond() as f64 / 1e9;
             tokio::time::sleep(Duration::from_secs_f64(left.max(0.05) + 0.02)).await;
-            // The safety net for a change the watcher missed, read off the UI thread.
-            let _ = tokio::task::spawn_blocking(settings::reload).await;
             if out.send(Message::Minute).await.is_err() {
                 return;
             }
@@ -1034,14 +1033,9 @@ impl Application for Bar {
             }
             Message::Minute => {
                 self.now = chrono::Local::now();
-                let prev_cfg = self.config;
-                let prev_anim = self.animations;
-                self.take_settings();
-                if self.config == prev_cfg && self.animations == prev_anim {
-                    let mut ids = self.surfaces.clock_windows();
-                    ids.extend(self.surface.as_ref().map(|(bar, _)| *bar));
-                    window::changed(ids);
-                }
+                let mut ids = self.surfaces.clock_windows();
+                ids.extend(self.surface.as_ref().map(|(bar, _)| *bar));
+                window::changed(ids);
             }
             Message::ClockSecond => {
                 self.now = chrono::Local::now();
