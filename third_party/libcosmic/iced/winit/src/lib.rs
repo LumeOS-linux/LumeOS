@@ -1538,10 +1538,7 @@ async fn run_instance<P>(
                 let mut told = Vec::new();
                 let mut resized = false;
                 for (id, window) in window_manager.iter_mut() {
-                    if skip
-                        && !window.resize_enabled
-                        && !window.autosize.is_due()
-                    {
+                    if skip && !window.autosize.is_due() {
                         continue;
                     }
                     if asleep.contains_key(&id) {
@@ -1590,6 +1587,9 @@ async fn run_instance<P>(
                     if messages.len() > message_count {
                         told.push(id);
                     }
+                    if ui_state.has_layout_changed() {
+                        window.autosize.laid_out();
+                    }
                     // Whoever is changed by the messages is drawn after that.
                     let mut needs_redraw = false;
                     if let Some(requested_size) =
@@ -1602,13 +1602,12 @@ async fn run_instance<P>(
                             );
 
                         let physical_size = window.state.physical_size();
-                        if requested_physical_size.width != physical_size.width
-                            || requested_physical_size.height
-                                != physical_size.height
+                        if window.autosize.needs(requested_size)
+                            && (requested_physical_size.width
+                                != physical_size.width
+                                || requested_physical_size.height
+                                    != physical_size.height)
                         {
-                            // FIXME what to do when we are stuck in a configure event/resize request loop
-                            // We don't have control over how winit handles this.
-                            window.resize_enabled = true;
                             resized = true;
                             needs_redraw = true;
                             let s = winit::dpi::Size::Logical(

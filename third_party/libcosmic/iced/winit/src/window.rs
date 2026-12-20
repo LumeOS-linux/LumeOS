@@ -98,7 +98,6 @@ where
                 prev_dnd_destination_rectangles_count: 0,
                 viewport_version: 0,
                 redraw_requested: false,
-                resize_enabled: false,
                 autosize: Autosize::default(),
                 keeps_frames: false,
                 max_size,
@@ -116,9 +115,7 @@ where
 
     pub fn is_idle(&self) -> bool {
         self.entries.values().all(|window| {
-            window.redraw_at.is_none()
-                && !window.resize_enabled
-                && !window.autosize.is_due()
+            window.redraw_at.is_none() && !window.autosize.is_due()
         })
     }
 
@@ -185,11 +182,18 @@ where
 
 /// lume: whether the contents of a window ask for the size they need, which
 /// they are to be asked for (`RequestResize`) once they are laid out.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Autosize {
+    asks: Asks,
+    /// The size they last said they need.
+    needs: Option<LogicalSize<f32>>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Autosize {
+enum Asks {
     /// They do not.
     #[default]
-    Off,
+    Never,
     /// They do, and have been laid out since they were last asked.
     Due,
     /// They do, and were asked after they were laid out.
@@ -202,7 +206,7 @@ impl Autosize {
     /// Only a new interface tells: `UserInterface::relayout` and the layout an
     /// `update` does again are of the widgets that already said so.
     pub fn built(&mut self, autosizes: bool) {
-        *self = if autosizes { Self::Due } else { Self::Off };
+        self.asks = if autosizes { Asks::Due } else { Asks::Never };
     }
 
     /// The very same contents were laid out again.
@@ -213,20 +217,31 @@ impl Autosize {
     /// Whether the contents are to be asked for their size: they are from here
     /// on.
     pub fn ask(&mut self) -> bool {
-        if self.is_on() {
-            *self = Self::Asked;
+        let is_due = self.is_due();
+        if is_due {
+            self.asks = Asks::Asked;
         }
-        self.is_on()
+        is_due
+    }
+
+    /// The contents need this size. Whether that is news, and the window is to
+    /// request it if it has another one.
+    ///
+    /// Who has the last word is the compositor: a popup that does not fit in the
+    /// screen gets less than it requested, and requesting the same once more
+    /// gets the same answer, forever.
+    pub fn needs(&mut self, size: LogicalSize<f32>) -> bool {
+        self.needs.replace(size) != Some(size)
     }
 
     pub fn is_on(self) -> bool {
-        self != Self::Off
+        self.asks != Asks::Never
     }
 
     /// Whether the contents may need another size than the one they asked for,
     /// and no one knows yet.
     pub fn is_due(self) -> bool {
-        self == Self::Due
+        self.asks == Asks::Due
     }
 }
 
@@ -258,7 +273,6 @@ where
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
-    pub resize_enabled: bool,
     /// lume: whether its contents ask for the size they need.
     pub autosize: Autosize,
     /// lume: a frame that looks like the one on screen is not presented; the
@@ -643,8 +657,9 @@ mod tests {
         // Nothing else has to happen for a window that grew to be asked.
         autosize.built(true);
         assert!(autosize.is_due() && autosize.ask());
-        // And it rests after that, but is asked along with any event.
-        assert!(!autosize.is_due() && autosize.ask());
+        // And it rests after that, whatever happens in it.
+        assert!(!autosize.is_due() && !autosize.ask());
+        assert!(autosize.is_on());
 
         autosize.laid_out();
         assert!(autosize.is_due() && autosize.ask() && !autosize.is_due());
@@ -652,5 +667,30 @@ mod tests {
         autosize.built(false);
         autosize.laid_out();
         assert!(!autosize.is_due() && !autosize.ask());
+    }
+
+    #[test]
+    fn a_size_that_was_refused_is_not_requested_again() {
+        let mut autosize = Autosize::default();
+        let mut requests = Vec::new();
+
+        // The compositor gives at most 400 to contents that need 500, then 450,
+        // then 300; an app builds them again after each resize.
+        for height in [500.0, 450.0, 300.0] {
+            let needed = LogicalSize::new(300.0, height);
+            let mut size = LogicalSize::new(300.0, 400.0);
+
+            for _ in 0..1000 {
+                autosize.built(true);
+                assert!(autosize.ask());
+
+                if autosize.needs(needed) && needed != size {
+                    requests.push(height);
+                    size.height = height.min(400.0);
+                }
+            }
+        }
+
+        assert_eq!(requests, [500.0, 450.0, 300.0]);
     }
 }

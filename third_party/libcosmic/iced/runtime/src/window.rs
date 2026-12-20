@@ -245,7 +245,7 @@ thread_local! {
 }
 
 /// lume: what is being laid out asks for the size it needs. Its window is
-/// asked for it (`RequestResize`) each time something happens; no other is.
+/// asked for it (`RequestResize`) once it is; no other is.
 pub fn autosizes() {
     AUTOSIZES.set(true);
 }
