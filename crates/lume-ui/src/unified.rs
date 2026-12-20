@@ -173,6 +173,15 @@ pub fn unified_toolbar<'a, M: Clone + 'a>(bar: Toolbar<'a, M>, on_drag: M, on_do
     Element::new(Strip { content: strip.into(), on_drag, on_double })
 }
 
+/// Any strip that moves its window, as the unified toolbar's: a press on an
+/// empty part of `content` that leaves the drag threshold sends `on_drag`,
+/// a double-click sends `on_double`. Presses its controls capture stay
+/// theirs (a control that is off, or a capsule's edge, must capture its
+/// own to not drag).
+pub fn strip<'a, M: Clone + 'a>(content: impl Into<Element<'a, M>>, on_drag: M, on_double: M) -> Element<'a, M> {
+    Element::new(Strip { content: content.into(), on_drag, on_double })
+}
+
 /// The pointer on the strip's empty parts.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct Gesture {
