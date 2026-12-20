@@ -1216,8 +1216,9 @@ impl SctkState {
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::Destroy(id) => {
-                            if let Some(id) = self.layer_surfaces.iter().find_map(|l| if l.id == id {self.popmgr.popups().find_map(|p| (p.data.parent.wl_surface() == l.surface.wl_surface()).then(|| p.data.id))} else {None}).clone() {
-                                _ = self.handle_action(Action::Popup(platform_specific::wayland::popup::Action::Destroy { id }));
+                            self.forget_pending(id);
+                            if let Some(popup) = self.layer_surfaces.iter().find_map(|l| if l.id == id {self.popmgr.popups().find_map(|p| (p.data.parent.wl_surface() == l.surface.wl_surface()).then(|| p.data.id))} else {None}).clone() {
+                                _ = self.destroy_popup(popup, false, id);
                             }
                             if let Some(i) = self.layer_surfaces.iter().position(|l| l.id == id) {
                                 let l = self.layer_surfaces.remove(i);
@@ -1244,7 +1245,7 @@ impl SctkState {
                                 }
 
                                 send_event(&self.events_sender, &self.proxy, SctkEvent::LayerSurfaceEvent {
-                                            variant: LayerSurfaceEventVariant::Done,
+                                            variant: LayerSurfaceEventVariant::Done { asked: true },
                                             id: l.surface.wl_surface().clone(),
                                     }
                                 );
@@ -1408,11 +1409,11 @@ impl SctkState {
                                 None
                             };
                             if let Some(to_destroy) = to_destroy {
-                                _ = self.destroy_popup(to_destroy, true);
+                                _ = self.destroy_popup(to_destroy, true, settings.id);
                             }
 
                             if self.popmgr.popup_id(settings.id).is_some() {
-                                let _  = self.handle_action(Action::Popup(platform_specific::wayland::popup::Action::Destroy { id: settings.id }));
+                                _ = self.destroy_popup(settings.id, false, settings.id);
                             }
                             if self.pending_popup.replace((settings, 0)).is_none() {
                                 let timer = cctk::sctk::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(30));
@@ -1473,7 +1474,8 @@ impl SctkState {
                     // XXX popup destruction must be done carefully
                     // first destroy the uppermost popup, then work down to the requested popup
                     platform_specific::wayland::popup::Action::Destroy { id } => {
-                        if let Some(value) = self.destroy_popup(id, false) {
+                        self.forget_pending(id);
+                        if let Some(value) = self.destroy_popup(id, false, id) {
                             return value;
                         }
                     },
@@ -1902,10 +1904,19 @@ impl SctkState {
         _ = self.frame_status.remove(surface);
     }
 
+    /// lume: lets go of what was asked for a surface that was not created. The
+    /// program closes it, and has not asked for anything for the next one yet.
+    fn forget_pending(&mut self, id: core::window::Id) {
+        _ = self.pending_blur.remove(&id);
+        _ = self.pending_corner_radius.remove(&id);
+    }
+
+    /// `asked` is the surface the program speaks of: the others go with it.
     fn destroy_popup(
         &mut self,
         id: core::window::Id,
         ignore_children: bool,
+        asked: core::window::Id,
     ) -> Option<Result<(), Infallible>> {
         let Some(to_destroy) = self.popmgr.popup_id(id) else {
             if self.pending_popup.take().is_none_or(|p_id| p_id.0.id != id) {
@@ -1953,7 +1964,9 @@ impl SctkState {
                 &self.events_sender,
                 &self.proxy,
                 SctkEvent::PopupEvent {
-                    variant: crate::sctk_event::PopupEventVariant::Done,
+                    variant: crate::sctk_event::PopupEventVariant::Done {
+                        asked: popup.data.id == asked,
+                    },
                     parent_window: popup.data.parent_window,
                     toplevel_id: popup.data.toplevel.clone(),
                     parent_id: popup.data.parent.wl_surface().clone(),

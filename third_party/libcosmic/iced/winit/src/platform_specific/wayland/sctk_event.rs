@@ -263,7 +263,10 @@ pub enum PopupEventVariant {
         WlDisplay,
     ),
     /// <https://wayland.app/protocols/xdg-shell#xdg_popup:event:popup_done>
-    Done,
+    Done {
+        /// lume: the program closed this very one. If not, it does not know yet.
+        asked: bool,
+    },
     /// <https://wayland.app/protocols/xdg-shell#xdg_popup:event:configure>
     Configure(PopupConfigure, WlSurface, bool),
     /// <https://wayland.app/protocols/xdg-shell#xdg_popup:event:repositioned>
@@ -306,7 +309,10 @@ pub enum LayerSurfaceEventVariant {
         String,
     ),
     /// <https://wayland.app/protocols/wlr-layer-shell-unstable-v1#zwlr_layer_surface_v1:event:closed>
-    Done,
+    Done {
+        /// lume: the program closed this very one. If not, it does not know yet.
+        asked: bool,
+    },
     /// <https://wayland.app/protocols/wlr-layer-shell-unstable-v1#zwlr_layer_surface_v1:event:configure>
     Configure(LayerSurfaceConfigure, WlSurface, bool),
     /// Scale Factor
@@ -741,7 +747,7 @@ impl SctkEvent {
                 variant,
                 id: surface,
             } => match variant {
-                LayerSurfaceEventVariant::Done => {
+                LayerSurfaceEventVariant::Done { .. } => {
                     if let Some(id) = surface_ids.remove(&surface.id()) {
                         if let Some(w) = window_manager.remove(id.inner()) {
                             clipboard.register_dnd_destination(
@@ -955,7 +961,7 @@ impl SctkEvent {
                 ..
             } => {
                 match variant {
-                    PopupEventVariant::Done => {
+                    PopupEventVariant::Done { .. } => {
                         if let Some(e) =
                             surface_ids.remove(&surface.id()).map(|id| {
                                 if let Some(w) =

@@ -98,7 +98,7 @@ struct Object {
     proxy: LumeSurfaceMotionV1,
     waiting: Waiting,
     serial: u32,
-    /// The program closed the window of `surface`, which may still be there.
+    /// The window of `surface` is closed, though it may still be there.
     closed: bool,
 }
 
@@ -273,6 +273,20 @@ pub(crate) fn window_closed(
         *queued = Queue::default();
     } else {
         _ = motions.remove(&id);
+    }
+}
+
+/// The same for a window that goes without the program asking for it: the
+/// compositor closes it, or another one takes it along. The program hears of it
+/// after this, so what it asked for was for this window, unless it had closed
+/// it as well.
+pub(crate) fn window_taken(
+    motions: &mut HashMap<window::Id, Motions>,
+    id: window::Id,
+    surface: &WlSurface,
+) {
+    if motions.get(&id).is_some_and(|it| !it.is_closed(surface)) {
+        window_closed(motions, id);
     }
 }
 
@@ -501,16 +515,45 @@ mod tests {
 
     #[test]
     fn a_window_the_compositor_closes_takes_its_motion_along() {
-        let id = window::Id::unique();
+        let (unseen, seen) = (window::Id::unique(), window::Id::unique());
         let mut platform = PlatformSpecific::default();
-        let (mut motions, _surface, _wire) = shown();
-        let mut never = enter(&mut motions);
-        _ = platform.wayland.motions.insert(id, motions);
+        let (motions, surface, _wire) = shown();
+        _ = platform.wayland.motions.insert(seen, motions);
+        _ = platform.wayland.motions.insert(unseen, Motions::default());
+        let enter = |platform: &mut PlatformSpecific, id| {
+            enter(platform.wayland.motions.get_mut(&id).unwrap())
+        };
+        let mut never = enter(&mut platform, unseen);
+        let mut late = enter(&mut platform, seen);
 
+        for id in [unseen, seen] {
+            window_taken(&mut platform.wayland.motions, id, &surface);
+        }
+        assert!(never.try_recv().is_err(), "who waits is told");
+        assert!(late.try_recv().is_err(), "who waits is told");
+
+        // The program hears of it and opens another one at once.
+        let mut entrance = enter(&mut platform, seen);
         platform.retain_subsurfaces(|_| false);
 
-        assert!(platform.wayland.motions.is_empty());
-        assert!(never.try_recv().is_err(), "who waits is told");
+        assert!(!platform.wayland.motions.contains_key(&unseen));
+        assert_eq!(entrance.try_recv(), Ok(None), "its window is to come");
+        assert!(platform.wayland.motions[&seen].object.is_none());
+    }
+
+    #[test]
+    fn a_window_closed_by_both_sides_leaves_the_next_one_alone() {
+        let id = window::Id::unique();
+        let mut platform = PlatformSpecific::default();
+        let (motions, surface, _wire) = shown();
+        _ = platform.wayland.motions.insert(id, motions);
+
+        close(&mut platform, id);
+        let motions = &mut platform.wayland.motions;
+        let mut entrance = enter(motions.get_mut(&id).unwrap());
+        window_taken(motions, id, &surface);
+
+        assert_eq!(entrance.try_recv(), Ok(None));
     }
 
     #[test]

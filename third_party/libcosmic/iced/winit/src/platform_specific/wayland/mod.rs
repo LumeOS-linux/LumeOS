@@ -21,7 +21,7 @@ use iced_graphics::{Compositor, compositor};
 use iced_runtime::core::{Vector, window};
 use raw_window_handle::{DisplayHandle, HasDisplayHandle, HasWindowHandle};
 use raw_window_handle::{HasRawDisplayHandle, RawWindowHandle};
-use sctk_event::{PopupEventVariant, SctkEvent};
+use sctk_event::{LayerSurfaceEventVariant, PopupEventVariant, SctkEvent};
 use std::sync::OnceLock;
 use std::{collections::HashMap, sync::Arc};
 use subsurface_widget::{SubsurfaceInstance, SubsurfaceState};
@@ -210,8 +210,22 @@ impl WaylandSpecific {
             subsurface_state,
             surface_subsurfaces,
             popup_toplevels,
-            motions: _,
+            motions,
         } = self;
+
+        if let SctkEvent::PopupEvent {
+            variant: PopupEventVariant::Done { asked: false },
+            id: surface,
+            ..
+        }
+        | SctkEvent::LayerSurfaceEvent {
+            variant: LayerSurfaceEventVariant::Done { asked: false },
+            id: surface,
+        } = &e
+            && let Some(id) = surface_ids.get(&surface.id())
+        {
+            motion::window_taken(motions, id.inner(), surface);
+        }
 
         if let SctkEvent::PopupEvent {
             variant,
@@ -230,7 +244,7 @@ impl WaylandSpecific {
                         .unwrap_or(*parent_window);
                     _ = popup_toplevels.insert(id.id(), toplevel);
                 }
-                PopupEventVariant::Done => {
+                PopupEventVariant::Done { .. } => {
                     _ = popup_toplevels.remove(&id.id());
                 }
                 _ => {}

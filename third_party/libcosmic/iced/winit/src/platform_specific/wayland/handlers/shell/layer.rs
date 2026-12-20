@@ -30,7 +30,7 @@ impl LayerShellHandler for SctkState {
         self.forget_surface(layer.id, layer.surface.wl_surface());
 
         self.sctk_events.push(SctkEvent::LayerSurfaceEvent {
-            variant: LayerSurfaceEventVariant::Done,
+            variant: LayerSurfaceEventVariant::Done { asked: false },
             id: layer.surface.wl_surface().clone(),
         })
         // TODO popup cleanup

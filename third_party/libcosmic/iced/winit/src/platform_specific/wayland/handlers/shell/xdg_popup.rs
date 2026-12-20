@@ -65,7 +65,7 @@ impl PopupHandler for SctkState {
             self.forget_surface(popup.data.id, popup.popup.wl_surface());
 
             self.sctk_events.push(SctkEvent::PopupEvent {
-                variant: PopupEventVariant::Done,
+                variant: PopupEventVariant::Done { asked: false },
                 parent_window: popup.data.parent_window,
                 toplevel_id: popup.data.toplevel.clone(),
                 parent_id: popup.data.parent.wl_surface().clone(),
