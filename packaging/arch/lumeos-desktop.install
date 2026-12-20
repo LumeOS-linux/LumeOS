@@ -1,0 +1,66 @@
+# shellcheck shell=bash
+# Pacman install scriptlet for lumeos-desktop.
+
+_setup_greeter_cache() {
+  install -dm755 \
+    /etc/lumeos \
+    /var/cache/lume-greeter \
+    /var/cache/lume-greeter/config \
+    /var/cache/lume-greeter/cache \
+    /var/cache/lume-greeter/state
+
+  if id -u greeter >/dev/null 2>&1; then
+    if getent group greeter >/dev/null 2>&1; then
+      chown -R greeter:greeter /var/cache/lume-greeter
+    else
+      chown -R greeter /var/cache/lume-greeter
+    fi
+  fi
+}
+
+_enable_user_units() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --global enable lume-accent-sync.path lume-cosmic-theme.path >/dev/null 2>&1 || true
+  fi
+}
+
+_print_greeter_hint() {
+  cat <<'EOF'
+==> LumeOS desktop installed.
+==> User theme-sync watchers enabled globally (lume-accent-sync.path, lume-cosmic-theme.path).
+==>
+==> To enable the LumeOS login screen (greetd + lume-greeter) without overwriting
+==> an existing display manager automatically:
+==>   sudo install -Dm644 /usr/share/lumeos/greeter/greetd.config.toml /etc/greetd/config.toml && sudo systemctl enable greetd.service
+==>
+==> If another display manager (e.g. sddm, gdm, lightdm) is already enabled, either
+==> select "LumeOS (lume-comp)" from it or disable it first:
+==>   sudo systemctl disable <display-manager>.service
+==>
+==> Run `lume-doctor` inside your session to verify portals, fonts, and GPU/Vulkan.
+EOF
+}
+
+post_install() {
+  _setup_greeter_cache
+  _enable_user_units
+  _print_greeter_hint
+}
+
+post_upgrade() {
+  _setup_greeter_cache
+  _enable_user_units
+
+  if [[ -f /etc/greetd/config.toml ]] && grep -q '/usr/local/bin/lume-greeter-session' /etc/greetd/config.toml 2>/dev/null; then
+    cat <<'EOF'
+==> Note: /etc/greetd/config.toml still references /usr/local/bin/lume-greeter-session.
+==> Update it to /usr/bin/lume-greeter-session (or install /usr/share/lumeos/greeter/greetd.config.toml).
+EOF
+  fi
+}
+
+pre_remove() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --global disable lume-accent-sync.path lume-cosmic-theme.path >/dev/null 2>&1 || true
+  fi
+}
