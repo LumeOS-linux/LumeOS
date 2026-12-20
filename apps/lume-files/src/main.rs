@@ -2109,35 +2109,8 @@ impl App {
                 watch::Event::Ready(handle) => {
                     self.watcher.attach(handle, self.tabs.iter().flat_map(Tab::watched_dirs));
                 }
-                watch::Event::Changed(paths) => {
-                    let sizes = self.sizes;
-                    let mut tasks = Vec::new();
-                    for tab in &mut self.tabs {
-                        // A tab showing search results or a virtual view keeps its
-                        // state; folder changes do not rescan it.
-                        if tab.is_search_results || tab.is_virtual() {
-                            continue;
-                        }
-                        if tab.location.path_opt().is_some_and(|dir| watch::affects_dir(&paths, dir)) {
-                            let (scan_gen, target) = tab.rescan();
-                            tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, Vec::new()));
-                        } else if tab.use_tree() {
-                            let affected: Vec<PathBuf> = tab
-                                .expanded_dirs()
-                                .filter(|dir| watch::affects_dir(&paths, dir))
-                                .map(Path::to_path_buf)
-                                .collect();
-                            for dir in affected {
-                                if let Some(req) = tab.rescan_folder(&dir) {
-                                    tasks.push(cosmic::task::future(async move {
-                                        Message::FolderScanned(tab::scan_folder(req, sizes).await)
-                                    }));
-                                }
-                            }
-                        }
-                    }
-                    return Task::batch(tasks);
-                }
+                watch::Event::Changed(paths) => return self.rescan_watched(Some(&paths)),
+                watch::Event::RescanAll => return self.rescan_watched(None),
             },
             Message::Drag => return self.core.drag(None),
             Message::Lights(event) => match self.lights.update(event) {
@@ -2286,6 +2259,45 @@ impl App {
 
     fn sync_watcher(&mut self) {
         self.watcher.sync(self.tabs.iter().flat_map(Tab::watched_dirs));
+    }
+
+    /// Rescans watched tabs matching `paths`, or every watched tab (and its
+    /// expanded tree folders via `sync_restored_expanded`) when `paths` is
+    /// `None` after an inotify queue overflow (`RescanAll`).
+    fn rescan_watched(&mut self, paths: Option<&[PathBuf]>) -> Task<Message> {
+        let sizes = self.sizes;
+        let mut tasks = Vec::new();
+        for tab in &mut self.tabs {
+            // A tab showing search results or a virtual view keeps its
+            // state; folder changes do not rescan it.
+            if tab.is_search_results || tab.is_virtual() {
+                continue;
+            }
+            let root_hit = match paths {
+                None => tab.location.path_opt().is_some(),
+                Some(changed) => tab.location.path_opt().is_some_and(|dir| watch::affects_dir(changed, dir)),
+            };
+            if root_hit {
+                let (scan_gen, target) = tab.rescan();
+                tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, Vec::new()));
+            } else if let Some(changed) = paths
+                && tab.use_tree()
+            {
+                let affected: Vec<PathBuf> = tab
+                    .expanded_dirs()
+                    .filter(|dir| watch::affects_dir(changed, dir))
+                    .map(Path::to_path_buf)
+                    .collect();
+                for dir in affected {
+                    if let Some(req) = tab.rescan_folder(&dir) {
+                        tasks.push(cosmic::task::future(async move {
+                            Message::FolderScanned(tab::scan_folder(req, sizes).await)
+                        }));
+                    }
+                }
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn toggle_expand(&mut self, folder: PathBuf) -> Task<Message> {
