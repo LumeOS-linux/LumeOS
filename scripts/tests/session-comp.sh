@@ -183,7 +183,12 @@ try:
         if with_clip:
             write_exec(fbin / "cliphist", "#!/usr/bin/env bash\nexit 0\n")
 
-        gen_env = {"HOME": str(home), "XDG_RUNTIME_DIR": str(run), "PATH": f"{fbin}:{sys_bin}"}
+        gen_env = {
+            "HOME": str(home),
+            "XDG_RUNTIME_DIR": str(run),
+            "PATH": f"{fbin}:{sys_bin}",
+            "LUME_FIRSTBOOT_SETUP": "",
+        }
         res = subprocess.run([str(script)], env=gen_env, capture_output=True, text=True, check=True)
         inner = Path(res.stdout.strip())
         assert inner.is_file(), f"inner script not created: {inner}"
@@ -1067,6 +1072,98 @@ exit 0
     stop_session(proc, pids, "desk_loop")
     for s in wl_socks: s.close()
     print("[OK] lume-desktop: lume-ui.slice, crash restarts, clean exit / no Wayland / 5 a minute stop, TERM takes it down")
+
+    # 11. Optional clean-install hooks:
+    #     11a) lume-firstboot-setup runs once before lume-comp (after settings.json seed)
+    #          and a non-zero exit does not abort session startup;
+    #     11b) swayidle wires lock + before-sleep to lume-lock-session --now when present;
+    #     11c) swayidle preserves exact fallback when lume-lock-session is absent.
+    fb_home = work / "firstboot" / "home"
+    fb_run = run_work / "firstboot"
+    fb_bin = work / "firstboot" / "bin"
+    fb_rec = work / "firstboot" / "rec"
+    fb_home.mkdir(parents=True)
+    fb_run.mkdir(parents=True)
+    fb_bin.mkdir(parents=True)
+    fb_rec.mkdir(parents=True)
+    (fb_bin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (fb_bin / "gsettings").chmod(0o755)
+    (fb_bin / "lume-firstboot-setup").write_text(
+        f"""#!/usr/bin/env bash
+printf "firstboot settings=%d\\n" "$([[ -f "$HOME/.config/lumeos/settings.json" ]] && echo 1 || echo 0)" >> "{fb_rec}/order.log"
+exit 1
+"""
+    )
+    (fb_bin / "lume-firstboot-setup").chmod(0o755)
+    (fb_bin / "lume-comp").write_text(
+        f"""#!/usr/bin/env bash
+printf "lume-comp\\n" >> "{fb_rec}/order.log"
+printf "%s\\n" "$1"
+"""
+    )
+    (fb_bin / "lume-comp").chmod(0o755)
+    fb_env = {"HOME": str(fb_home), "XDG_RUNTIME_DIR": str(fb_run), "PATH": f"{fb_bin}:{sys_bin}"}
+    res = subprocess.run([str(script)], env=fb_env, capture_output=True, text=True, check=True)
+    fb_inner = Path(res.stdout.strip())
+    assert fb_inner.is_file()
+    fb_order = (fb_rec / "order.log").read_text().splitlines()
+    assert fb_order == ["firstboot settings=1", "lume-comp"], f"unexpected firstboot order: {fb_order}"
+    print("[OK] lume-firstboot-setup ran once after settings.json seed and before lume-comp (non-fatal on rc!=0)")
+
+    def run_swayidle_case(name: str, with_locker: bool):
+        shome = work / name / "home"
+        srun = run_work / name
+        sbin = work / name / "bin"
+        srec = work / name / "rec"
+        shome.mkdir(parents=True)
+        srun.mkdir(parents=True)
+        sbin.mkdir(parents=True)
+        srec.mkdir(parents=True)
+        (sbin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (sbin / "gsettings").chmod(0o755)
+        (sbin / "lume-comp").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$1"\n')
+        (sbin / "lume-comp").chmod(0o755)
+        (sbin / "swayidle").write_text(
+            f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{srec}/swayidle.argv"\nexit 0\n'
+        )
+        (sbin / "swayidle").chmod(0o755)
+        if with_locker:
+            (sbin / "lume-lock-session").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (sbin / "lume-lock-session").chmod(0o755)
+        senv = {
+            "HOME": str(shome),
+            "XDG_RUNTIME_DIR": str(srun),
+            "PATH": f"{sbin}:{sys_bin}",
+            "LUME_FIRSTBOOT_SETUP": "",
+            "LUME_POLKIT_AGENT": "",
+        }
+        if not with_locker:
+            senv["LUME_LOCK_SESSION"] = ""
+        r = subprocess.run([str(script)], env=senv, capture_output=True, text=True, check=True)
+        sinner = Path(r.stdout.strip())
+        subprocess.run([str(sinner)], env=senv, capture_output=True, text=True, timeout=5, check=True, preexec_fn=reset_signals)
+        return (srec / "swayidle.argv").read_text().splitlines()
+
+    argv_locked = run_swayidle_case("swayidle_locked", with_locker=True)
+    assert argv_locked == [
+        "-w",
+        "timeout",
+        "600",
+        "loginctl lock-session",
+        "lock",
+        "lume-lock-session --now",
+        "before-sleep",
+        "lume-lock-session --now",
+    ], f"unexpected swayidle locked argv: {argv_locked}"
+
+    argv_fallback = run_swayidle_case("swayidle_fallback", with_locker=False)
+    assert argv_fallback == [
+        "-w",
+        "timeout",
+        "600",
+        "loginctl lock-session",
+    ], f"unexpected swayidle fallback argv: {argv_fallback}"
+    print("[OK] swayidle wires lock + before-sleep to lume-lock-session --now when present and preserves fallback when absent")
 
     print("ALL SESSION TESTS PASSED")
 finally:
