@@ -226,13 +226,14 @@ fn dim_cell<'a>(
 }
 
 /// A column's cell (Nautilus's `.nautilus-view-cell`: 6 px at the sides),
-/// its text at the end for dates.
+/// its text at the end for dates. Every caller (`column_cell`) already
+/// ellipsizes its single-line text to `w - 2 * CELL_PAD`, so a per-cell
+/// `.clip(true)` layer would only duplicate that truncation at GPU-layer cost.
 fn padded_cell<'a>(cell: impl Into<Element<'a, Message>>, w: f32, right: bool) -> Element<'a, Message> {
     widget::container(cell)
         .width(w)
         .padding([0.0, CELL_PAD, TEXT_LIFT, CELL_PAD])
         .align_x(if right { Alignment::End } else { Alignment::Start })
-        .clip(true)
         .into()
 }
 
@@ -1765,4 +1766,49 @@ pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
             .padding([4.0, 5.0, 4.0, 4.0])
             .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_cells_ellipsize_within_narrowest_column_without_clip() {
+        use text::Paragraph as _;
+
+        let style = lume_ui::text::Style::Body;
+        let sample = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        for col_w in [crate::viewprefs::MIN_COLUMN_W, 120.0] {
+            let w_text = (col_w - 2.0 * CELL_PAD).max(0.0);
+            for ellipsize in [
+                text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
+                text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(1)),
+            ] {
+                let p = <cosmic::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+                    content: sample,
+                    bounds: cosmic::iced::Size::new(w_text, f32::INFINITY),
+                    size: style.size().into(),
+                    line_height: text::LineHeight::Absolute(style.line_height().into()),
+                    font: style.font(),
+                    align_x: text::Alignment::Default,
+                    align_y: cosmic::iced::alignment::Vertical::Top,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::None,
+                    ellipsize,
+                });
+                let bounds = p.min_bounds();
+                assert!(
+                    bounds.width <= w_text + 0.5,
+                    "ellipsized cell overflowed w_text={w_text} (got {}) for {ellipsize:?}",
+                    bounds.width
+                );
+                assert!(
+                    bounds.height <= style.line_height() + 1.0,
+                    "ellipsized cell wrapped beyond one line (height={}, line={})",
+                    bounds.height,
+                    style.line_height()
+                );
+            }
+        }
+    }
 }
