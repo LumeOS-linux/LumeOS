@@ -1,9 +1,10 @@
 //! Sockets: our own control socket (toggle/open/close/quit), the
 //! lume-launcherd search socket, and Hyprland's request socket.
 
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use cosmic::iced::futures::{SinkExt, Stream};
@@ -65,38 +66,86 @@ pub fn already_running() -> bool {
 
 /// `lume-launcher-ui toggle` and friends: one line to the daemon, or start it.
 pub fn client_command(cmd: &str) {
-    match StdUnixStream::connect(control_socket()) {
-        Ok(mut s) => {
-            let _ = s.write_all(format!("{cmd}\n").as_bytes());
+    let sock = control_socket();
+    if cmd == "toggle" || cmd == "open" {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(h) = lume_shell_core::detached::ensure_ui_daemon(
+                "lume-launcher-ui",
+                std::path::Path::new(&sock),
+                exe.as_os_str(),
+                ["--open"],
+                Some(cmd),
+                Some("open\n"),
+            )
+        {
+            let _ = h.join();
         }
-        Err(_) if cmd == "toggle" || cmd == "open" => {
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(h) = lume_shell_core::detached::spawn_ui_scope(exe.as_os_str(), ["--open"])
-            {
-                let _ = h.join();
-            }
-        }
-        Err(_) => {}
+        return;
     }
+    if let Ok(mut s) = StdUnixStream::connect(&sock) {
+        let _ = s.write_all(format!("{cmd}\n").as_bytes());
+        if cmd == "quit" {
+            let _ = s.shutdown(Shutdown::Write);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = [0u8; 1];
+            let _ = s.read(&mut buf);
+        }
+    }
+}
+
+static CONTROL_LISTENER: OnceLock<Mutex<Option<lume_shell_core::detached::BoundControlSocket>>> =
+    OnceLock::new();
+
+/// Binds the control socket up front in `main()` (without listening yet) so a
+/// bind failure exits cleanly instead of holding the resident lock alive, while
+/// `connect()` still fails with `ECONNREFUSED` until `ipc_server` starts.
+pub fn bind_control_socket() -> std::io::Result<()> {
+    let path = control_socket();
+    let bound = lume_shell_core::detached::BoundControlSocket::bind(std::path::Path::new(&path))?;
+    let cell = CONTROL_LISTENER.get_or_init(|| Mutex::new(None));
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
+    Ok(())
 }
 
 /// Control socket server: every line received becomes `Message::Ipc`.
 pub fn ipc_server() -> impl Stream<Item = Message> {
     cosmic::iced::stream::channel(16, async |mut out| {
         let path = control_socket();
-        let _ = std::fs::remove_file(&path);
-        let listener = match UnixListener::bind(&path) {
+        let prebound = CONTROL_LISTENER
+            .get()
+            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let listener = match prebound {
+            Some(bound) => bound.listen().and_then(UnixListener::from_std),
+            None => {
+                let _ = std::fs::remove_file(&path);
+                UnixListener::bind(&path)
+            }
+        };
+        let listener = match listener {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("[lume-launcher-ui] cannot bind {path}: {e}");
-                return;
+                eprintln!("[lume-launcher-ui] fatal: cannot bind control socket {path}: {e}");
+                std::process::exit(1);
             }
         };
         loop {
             let Ok((stream, _)) = listener.accept().await else { continue };
             let mut lines = BufReader::new(stream).lines();
+            let mut quitting = false;
             while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim() == "quit" {
+                    quitting = true;
+                }
                 let _ = out.send(Message::Ipc(line)).await;
+                if quitting {
+                    break;
+                }
+            }
+            if quitting {
+                drop(listener);
+                let _ = std::fs::remove_file(&path);
+                drop(lines);
+                break;
             }
         }
     })

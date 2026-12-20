@@ -132,16 +132,30 @@ fn local_bin(name: &str) -> String {
 }
 
 fn toggle_ui(sock: &str, bin: &str) {
-    use std::io::Write;
     let path = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join(sock);
-    if std::os::unix::net::UnixStream::connect(&path).and_then(|mut s| s.write_all(b"toggle\n")).is_err() {
-        crate::detached::launch_in_slice(crate::detached::UI_SLICE, &local_bin(bin), ["--open"]);
-    }
+    let exe = local_bin(bin);
+    let _ = crate::detached::ensure_ui_daemon(
+        bin,
+        &path,
+        std::ffi::OsStr::new(&exe),
+        ["--open"],
+        Some("toggle"),
+        Some("open\n"),
+    );
 }
 
-/// Starts the Launchpad hidden inside `lume-ui.slice`. Nothing happens if it already runs.
+/// Starts the Launchpad hidden inside `lume-ui.slice`. Nothing happens if it already runs or is starting.
 pub fn prewarm_launchpad() {
-    crate::detached::launch_in_slice(crate::detached::UI_SLICE, &local_bin("lume-launchpad"), [] as [&str; 0]);
+    let path = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("lume-launchpad.sock");
+    let exe = local_bin("lume-launchpad");
+    let _ = crate::detached::ensure_ui_daemon(
+        "lume-launchpad",
+        &path,
+        std::ffi::OsStr::new(&exe),
+        [] as [&str; 0],
+        None,
+        None,
+    );
 }
 
 pub fn toggle_launchpad() { toggle_ui("lume-launchpad.sock", "lume-launchpad"); }

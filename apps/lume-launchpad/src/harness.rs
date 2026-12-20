@@ -157,6 +157,8 @@ impl Bench {
         let style = Style { icon_color: ink, text_color: ink, scale_factor: self.scale as f64 };
         ui.draw(&mut self.renderer, &cosmic::theme::active(), &style, self.cursor);
         self.cache = ui.into_cache();
+        // Mirrors iced_winit's listen_raw(RedrawRequested) broadcast right after draw.
+        let _ = self.app.update(Message::WindowDrawn(id));
     }
 
     /// Frames until none is wanted; how many it took.
