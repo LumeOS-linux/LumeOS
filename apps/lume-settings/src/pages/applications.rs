@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use cosmic::Element;
@@ -39,7 +40,9 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
+    #[cfg_attr(not(test), allow(dead_code))]
     Read(Vec<DesktopEntry>),
+    ReadResolved(Vec<DesktopEntry>, HashMap<String, Option<PathBuf>>),
     Query(String),
     ListRange(virtual_list::Update),
     Open(String),
@@ -52,7 +55,21 @@ pub enum Msg {
 }
 
 fn read() -> Task<Msg> {
-    Task::future(async { Msg::Read(tokio::task::spawn_blocking(apps::entries).await.unwrap_or_default()) })
+    Task::future(async {
+        let (entries, icon_paths) = tokio::task::spawn_blocking(|| {
+            let entries = apps::entries();
+            let mut paths: HashMap<String, Option<PathBuf>> = HashMap::new();
+            for e in &entries {
+                if !paths.contains_key(&e.icon) {
+                    paths.insert(e.icon.clone(), crate::icons::resolve_app_icon_path(&e.icon));
+                }
+            }
+            (entries, paths)
+        })
+        .await
+        .unwrap_or_default();
+        Msg::ReadResolved(entries, icon_paths)
+    })
 }
 
 fn unique_mimes(e: &DesktopEntry) -> Vec<String> {
@@ -148,6 +165,17 @@ impl Page {
                     if !self.icons.contains_key(&e.icon) {
                         self.icons.insert(e.icon.clone(), crate::icons::app_icon(&e.icon));
                     }
+                }
+                self.entries = entries;
+                self.loaded = true;
+                self.rebuild_filtered();
+                if let Some(e) = self.selected_entry() {
+                    return read_defaults(unique_mimes(e));
+                }
+            }
+            Msg::ReadResolved(entries, icon_paths) => {
+                for (name, path) in icon_paths {
+                    self.icons.entry(name).or_insert_with(|| crate::icons::handle_from_path(path));
                 }
                 self.entries = entries;
                 self.loaded = true;

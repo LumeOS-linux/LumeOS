@@ -11,16 +11,30 @@ pub fn whitesur(relative: &str) -> cosmic::widget::icon::Handle {
     h
 }
 
+/// Resolves an application icon name or path to its file on disk using the
+/// shell's icon theme. Performs blocking filesystem lookups — call inside
+/// `spawn_blocking`, never on the UI thread.
+pub fn resolve_app_icon_path(name: &str) -> Option<std::path::PathBuf> {
+    use lume_shell_core::icons::lookup;
+    if name.is_empty() {
+        return lookup("application-x-executable");
+    }
+    lookup(name).or_else(|| lookup("application-x-executable"))
+}
+
+/// Converts a pre-resolved icon path into a `Handle` without filesystem I/O.
+pub fn handle_from_path(path: Option<std::path::PathBuf>) -> cosmic::widget::icon::Handle {
+    match path {
+        Some(p) => cosmic::widget::icon::from_path(p),
+        None => cosmic::widget::icon::from_name("application-x-executable").handle(),
+    }
+}
+
 /// An application's icon from its Icon= value (a path or a theme name),
 /// looked up in the shell's icon theme as AppIcon.qml does, not in
 /// COSMIC's; the generic executable when there is none.
 pub fn app_icon(name: &str) -> cosmic::widget::icon::Handle {
-    use cosmic::widget::icon;
-    use lume_shell_core::icons::lookup;
-    match lookup(name).or_else(|| lookup("application-x-executable")) {
-        Some(path) => icon::from_path(path),
-        None => icon::from_name("application-x-executable").handle(),
-    }
+    handle_from_path(resolve_app_icon_path(name))
 }
 
 /// The glyphs the QML draws with its icon fonts (SymbolicIcon), as SVGs
