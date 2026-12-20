@@ -41,13 +41,13 @@ need_root() {
 }
 
 # The interface name ends up in resolvectl/nmcli argv as root: accept only
-# what a real netdev name can be.
+# what a real netdev name can be (reject leading '.' such as '.' and '..').
 check_iface() {
-    if [[ ! "${1:-}" =~ ^[A-Za-z0-9._-]{1,15}$ ]]; then
+    if [[ ! "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$ ]]; then
         echo "bad interface: ${1:-}" >&2
         exit 2
     fi
-    if [ ! -e "/sys/class/net/$1" ]; then
+    if [ ! -e "/sys/class/net/$1/ifindex" ]; then
         echo "no such interface: $1" >&2
         exit 2
     fi
@@ -137,10 +137,12 @@ case "${1:-}" in
     fi
     install -o root -g root -m 0755 "${BASH_SOURCE[0]}" "$DEST"
     tmp="$(mktemp)"
+    trap 'rm -f "$tmp"' EXIT
     echo "$user ALL=(root) NOPASSWD: $DEST prepare *, $DEST restore *" > "$tmp"
     visudo -cf "$tmp" >/dev/null
     install -o root -g root -m 0440 "$tmp" "$SUDOERS"
     rm -f "$tmp"
+    trap - EXIT
     echo "installed (user: $user)"
     ;;
 --remove)

@@ -69,6 +69,8 @@ DETACHED = {
 
 
 def ssh_args(host: str, port: int) -> list[str]:
+    if not host or host.startswith("-"):
+        raise ValueError("invalid host")
     runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
     args = [
         "ssh", "-p", str(port),
@@ -84,7 +86,7 @@ def ssh_args(host: str, port: int) -> list[str]:
     ]
     if HOST_KEY_ALIAS:
         args.extend(["-o", f"HostKeyAlias={HOST_KEY_ALIAS}"])
-    args.append(host)
+    args.extend(["--", host])
     return args
 
 
@@ -98,7 +100,12 @@ def resolve_path() -> dict | None:
         r = json.loads(out or "null")
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
-    return r if isinstance(r, dict) and r.get("ip") else None
+    if not isinstance(r, dict):
+        return None
+    ip = r.get("ip")
+    if not isinstance(ip, str) or not ip or ip.startswith("-"):
+        return None
+    return r
 
 
 def tailscale_peer(host: str) -> dict | None:
@@ -313,18 +320,18 @@ def run(host: str, port: int, action: tuple[str, str] | None) -> dict:
     nonce = os.urandom(6).hex()
     script = f"( echo nonce={nonce}\n{remote}\n) >{OUT} 2>/dev/null </dev/null; chmod 644 {OUT}"
     remote_cmd = f"rish -c {_sh_quote(script)} >/dev/null 2>&1; cat {OUT}"
-    args = ssh_args(host, port) + [remote_cmd]
     try:
+        args = ssh_args(host, port) + [remote_cmd]
         proc = subprocess.run(args, capture_output=True, timeout=HARD_TIMEOUT_S, check=False)
     except subprocess.TimeoutExpired:
         try:
-            subprocess.run(ssh_args(host, port)[:-1] + ["-O", "exit", host],
+            subprocess.run(ssh_args(host, port)[:-2] + ["-O", "exit", "--", host],
                            capture_output=True, timeout=3, check=False)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, ValueError):
             pass
         result["error"] = "timeout"
         return result
-    except OSError as e:
+    except (OSError, ValueError) as e:
         result["error"] = "ssh"
         result["detail"] = str(e)[:200]
         return result

@@ -53,6 +53,8 @@ def _tail(text: bytes) -> str:
 
 def taildrop(host: str, path: str) -> tuple[bool, str, str]:
     """(ok, error, detail) of `tailscale file cp PATH HOST:`."""
+    if not host or host.startswith("-"):
+        return False, "taildrop", "invalid host"
     try:
         proc = subprocess.run(["tailscale", "file", "cp", path, f"{host}:"],
                               capture_output=True, timeout=_timeout_for(path), check=False)
@@ -67,9 +69,11 @@ def taildrop(host: str, path: str) -> tuple[bool, str, str]:
 
 def scp(host: str, port: int, path: str) -> tuple[bool, str, str]:
     """(ok, error, detail) of scp PATH to SCP_DEST, with phone-status.py's ssh options."""
+    if not host or host.startswith("-"):
+        return False, "ssh", "invalid host"
     ssh = status.ssh_args(host, port)
-    opts = ssh[3:-1]  # drop "ssh", "-p", PORT and the host: only the -o pairs stay
-    cmd = ["scp", "-q", "-P", str(port), *opts, path, f"{host}:{SCP_DEST}"]
+    opts = ssh[3:-2]  # drop "ssh", "-p", PORT, "--" and the host: only the -o pairs stay
+    cmd = ["scp", "-q", "-P", str(port), *opts, "--", path, f"{host}:{SCP_DEST}"]
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=_timeout_for(path), check=False)
     except subprocess.TimeoutExpired:

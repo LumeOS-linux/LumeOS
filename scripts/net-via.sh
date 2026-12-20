@@ -189,7 +189,7 @@ case "${1:-status}" in
         down "$L"
         up "$W"
         ;;
-    lan|eth|ethernet)
+    lan|cabo|eth|ethernet)
         need_tools
         if [ -z "$L" ]; then
             echo "no wired NIC on this machine" >&2
@@ -203,7 +203,7 @@ case "${1:-status}" in
         down "$T"
         up "$L"
         ;;
-    cel|phone|usb|tether)
+    cel|celular|phone|usb|tether)
         need_tools
         if [ -z "$T" ]; then
             echo "no tethering interface — cable plugged and tethering on?" >&2
