@@ -154,39 +154,40 @@ impl SctkEventLoop {
                                 }
                                 _ = state.pending_blur.remove(&id);
                                 _ = state.pending_corner_radius.remove(&id);
-                                // TODO clean up popups matching the window.
                                 if let Some(pos) = state
                                     .windows
                                     .iter()
                                     .position(|window| id == window.id)
                                 {
+                                    let surface = state.windows[pos]
+                                        .wl_surface(&state.connection);
+                                    let had_popups =
+                                        state.close_popups(&surface);
                                     let w = state.windows.remove(pos);
                                     state.frame_status.retain(|surface, _| {
                                         winit::window::WindowId::from_raw(
                                             surface.as_ptr() as usize,
                                         ) != w.window.id()
                                     });
-                                    for subsurface_id in state
-                                        .subsurfaces
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(i, s)| {
-                                            (winit::window::WindowId::from_raw(
+                                    for s in take_where(
+                                        &mut state.subsurfaces,
+                                        |s| {
+                                            winit::window::WindowId::from_raw(
                                                 s.instance.parent.id().as_ptr()
                                                     as usize,
-                                            ) == w.window.id())
-                                            .then_some(i)
-                                        })
-                                        .collect::<Vec<_>>()
-                                    {
-                                        let s = state
-                                            .subsurfaces
-                                            .remove(subsurface_id);
+                                            ) == w.window.id()
+                                        },
+                                    ) {
                                         crate::subsurface_widget::remove_iced_subsurface(
                                             &s.instance.wl_surface,
                                         );
                                         send_event(&state.events_sender, &state.proxy,
                                             SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
+                                        );
+                                    }
+                                    if had_popups {
+                                        send_event(&state.events_sender, &state.proxy,
+                                            SctkEvent::PopupsClosed(w.window)
                                         );
                                     }
                                 }
@@ -611,5 +612,33 @@ impl SctkEventLoop {
         } else {
             Ok(action_tx)
         }
+    }
+}
+
+/// lume: takes out all that `is_taken` picks, and leaves the rest as it was.
+fn take_where<T>(
+    items: &mut Vec<T>,
+    is_taken: impl FnMut(&T) -> bool,
+) -> Vec<T> {
+    let (taken, rest) = items.drain(..).partition(is_taken);
+    *items = rest;
+    taken
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_takes_all_of_its_subsurfaces_and_no_other() {
+        // Each with the window it is in.
+        let mut subsurfaces = vec![("a", 1), ("b", 1), ("c", 2), ("d", 1)];
+
+        let gone = take_where(&mut subsurfaces, |(_, window)| *window == 1);
+        assert_eq!(gone, [("a", 1), ("b", 1), ("d", 1)]);
+        assert_eq!(subsurfaces, [("c", 2)]);
+
+        assert!(take_where(&mut subsurfaces, |(_, w)| *w == 3).is_empty());
+        assert_eq!(subsurfaces, [("c", 2)]);
     }
 }

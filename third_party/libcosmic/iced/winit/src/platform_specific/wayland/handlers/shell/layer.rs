@@ -27,13 +27,13 @@ impl LayerShellHandler for SctkState {
             None => return,
         };
 
+        _ = self.close_popups(layer.surface.wl_surface());
         self.forget_surface(layer.id, layer.surface.wl_surface());
 
         self.sctk_events.push(SctkEvent::LayerSurfaceEvent {
             variant: LayerSurfaceEventVariant::Done { asked: false },
             id: layer.surface.wl_surface().clone(),
         })
-        // TODO popup cleanup
     }
 
     fn configure(
