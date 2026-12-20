@@ -16,3 +16,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "LumeConnect"
 include(":sdk", ":app", ":widgets")
+include(":universal")
+include(":universal-dev")

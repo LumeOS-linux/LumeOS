@@ -19,6 +19,12 @@
 //!   px more returns control at that height.
 //! - **Leave**: every button and key is released on the device, the pointer is
 //!   slammed back into the corner, and the keyboard device is dropped later.
+//! - **Carry**: the pointer brought files dragged on the desktop, held by a
+//!   button pressed there. The device gets that button pressed only when it is
+//!   ready to drag them ([`Controller::carry_press`]); its release is the drop
+//!   ([`Out::Drop`]). Going back to the desktop with the button still held
+//!   first has the device end its drag ([`Out::CancelCarry`]), then the button
+//!   comes up there and the desktop drag goes on.
 
 use std::time::Duration;
 
@@ -47,6 +53,13 @@ pub enum Out {
     KeyboardIdle,
     /// Give the desktop its pointer back at `frac` along the edge.
     Return { frac: f32 },
+    /// The carried files were let go of. `on_device`: the device had been
+    /// dragging them (the button came up there, it drops them); otherwise the
+    /// caller delivers them.
+    Drop { on_device: bool },
+    /// The device must end its drag of the carried files now: the button is
+    /// about to come up there and would drop them under the pointer.
+    CancelCarry,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +95,16 @@ pub struct Controller {
     returned: bool,
     /// Buttons and wheel steps that came before the placement.
     deferred: Vec<Deferred>,
+    carry: Option<Carry>,
+}
+
+/// A desktop drag that came along with the pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Carry {
+    code: u32,
+    bit: u8,
+    /// The button is pressed on the device (its drag is on).
+    on_device: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,6 +136,7 @@ impl Controller {
             last_report: None,
             returned: false,
             deferred: Vec::new(),
+            carry: None,
         }
     }
 
@@ -220,6 +244,7 @@ impl Controller {
         self.acc = (0.0, 0.0);
         self.wheel = (0.0, 0.0);
         self.deferred.clear();
+        self.carry = None;
         // Parked again whatever happened to the pointer since the last visit.
         out.push(self.slam(now));
         let len = self.est.len_along(self.facing());
@@ -275,7 +300,10 @@ impl Controller {
                 self.checked = false;
             }
         }
-        if self.pressure >= self.p.resist && self.buttons == 0 && !self.returned {
+        // The button of a carried drag does not hold the pointer here: going
+        // back takes the drag back to the desktop.
+        let carried = self.carry.filter(|c| c.on_device).map_or(0, |c| c.bit);
+        if self.pressure >= self.p.resist && self.buttons & !carried == 0 && !self.returned {
             if !self.checked {
                 // First make sure the pointer really is on the edge: a drifted
                 // estimate must not hand control back from mid-screen.
@@ -288,6 +316,12 @@ impl Controller {
                 self.hold = Some(now + STOPPED_GAP);
             } else {
                 self.returned = true;
+                if let Some(c) = self.carry.take()
+                    && c.on_device
+                {
+                    out.push(Out::CancelCarry);
+                    out.extend(self.set_button(c.bit, false, now));
+                }
                 out.push(Out::Return {
                     frac: self.est.frac_along(facing),
                 });
@@ -375,6 +409,17 @@ impl Controller {
         let Some(bit) = mouse_button_bit(code) else {
             return Vec::new();
         };
+        if !pressed && let Some(c) = self.carry.take_if(|c| c.code == code) {
+            let mut out = Vec::new();
+            if c.on_device && !self.defer(Deferred::Button(bit, false)) {
+                out = self.flush_motion(now);
+                out.extend(self.set_button(bit, false, now));
+            }
+            out.push(Out::Drop {
+                on_device: c.on_device,
+            });
+            return out;
+        }
         if self.defer(Deferred::Button(bit, pressed)) {
             return Vec::new();
         }
@@ -423,6 +468,39 @@ impl Controller {
         out
     }
 
+    /// The pointer brought files dragged on the desktop, held by button
+    /// `code` (pressed there, so the device has not seen it).
+    pub fn carry(&mut self, code: u32) {
+        if !self.visiting {
+            return;
+        }
+        self.carry = mouse_button_bit(code).map(|bit| Carry {
+            code,
+            bit,
+            on_device: false,
+        });
+    }
+
+    pub fn carrying(&self) -> bool {
+        self.carry.is_some()
+    }
+
+    /// The device is ready to drag the carried files: the button goes down
+    /// there, where the pointer is (after the placement, if that still waits).
+    pub fn carry_press(&mut self, now: Duration) -> Vec<Out> {
+        let Some(c) = self.carry.as_mut().filter(|c| !c.on_device) else {
+            return Vec::new();
+        };
+        c.on_device = true;
+        let bit = c.bit;
+        if self.defer(Deferred::Button(bit, true)) {
+            return Vec::new();
+        }
+        let mut out = self.flush_motion(now);
+        out.extend(self.set_button(bit, true, now));
+        out
+    }
+
     /// The compositor took control back (for any reason).
     pub fn leave(&mut self, now: Duration) -> Vec<Out> {
         let mut out = Vec::new();
@@ -430,6 +508,9 @@ impl Controller {
             return out;
         }
         self.visiting = false;
+        if self.carry.take().is_some_and(|c| c.on_device) {
+            out.push(Out::CancelCarry);
+        }
         self.place = None;
         self.deferred.clear();
         self.acc = (0.0, 0.0);
@@ -645,6 +726,83 @@ mod tests {
             back |= c.motion(-8.0, 0.0, ms(t + 16 * i)).iter().any(is_return);
         }
         assert!(back);
+    }
+
+    const BTN_LEFT: u32 = 0x110;
+
+    #[test]
+    fn carried_files_without_a_device_drag_are_handed_to_the_caller() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        c.carry(BTN_LEFT);
+        let moved = c.motion(30.0, 0.0, ms(200));
+        assert!(mice(&moved).iter().all(|m| m.buttons == 0));
+        let up = c.button(BTN_LEFT, false, ms(220));
+        assert_eq!(up, vec![Out::Drop { on_device: false }]);
+        assert!(!c.carrying());
+        // The desktop's button never went down here: nothing to release.
+        assert!(mice(&c.leave(ms(300))).iter().all(|m| m.buttons == 0));
+    }
+
+    #[test]
+    fn the_device_drag_holds_the_button_until_the_drop() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        // Ready before the placement: the press waits for it.
+        c.enter(0.5, ms(100));
+        c.carry(BTN_LEFT);
+        assert!(c.carry_press(ms(110)).is_empty());
+        let placed = mice(&c.tick(ms(145)));
+        assert_eq!((placed[0].dy, placed[0].buttons), (800, 0));
+        let pressed = mice(&c.tick(ms(149)));
+        assert_eq!(pressed.last().map(|m| m.buttons), Some(1));
+        // Dragging on the device: the reports carry the button.
+        let moved = mice(&c.motion(-40.0, 30.0, ms(200)));
+        assert!(moved.iter().all(|m| m.buttons == 1));
+        // Only one press, however often the device says it is ready.
+        assert!(c.carry_press(ms(201)).is_empty());
+        let up = c.button(BTN_LEFT, false, ms(240));
+        assert_eq!(mice(&up).last().map(|m| m.buttons), Some(0));
+        assert_eq!(up.last(), Some(&Out::Drop { on_device: true }));
+    }
+
+    #[test]
+    fn going_back_with_a_carried_drag_ends_it_on_the_device_first() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        c.carry(BTN_LEFT);
+        c.carry_press(ms(150));
+        let mut seen = Vec::new();
+        let mut t = 200;
+        for _ in 0..20 {
+            seen.extend(c.motion(-8.0, 0.0, ms(t)));
+            t += 16;
+        }
+        let at = |pred: &dyn Fn(&Out) -> bool| seen.iter().position(|o| pred(o)).unwrap();
+        let cancel = at(&|o| *o == Out::CancelCarry);
+        let up = at(&|o| matches!(o, Out::Mouse(m) if m.buttons == 0));
+        let ret = at(&is_return);
+        assert!(cancel < up && up < ret, "{seen:?}");
+        // The desktop's release that follows is not a drop any more.
+        assert!(!c.button(BTN_LEFT, false, ms(t)).iter().any(|o| matches!(o, Out::Drop { .. })));
+    }
+
+    #[test]
+    fn leaving_during_a_device_drag_cancels_it_before_the_release() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        c.carry(BTN_LEFT);
+        c.carry_press(ms(150));
+        let out = c.leave(ms(200));
+        assert_eq!(out[0], Out::CancelCarry);
+        assert_eq!(mice(&out)[0].buttons, 0);
+        // Not carried on the device: leaving has nothing to cancel.
+        entered(&mut c, 0.5, 300);
+        c.carry(BTN_LEFT);
+        assert!(!c.leave(ms(400)).contains(&Out::CancelCarry));
     }
 
     #[test]

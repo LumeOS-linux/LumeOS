@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application>
+        <!-- Started by lume-universal with `adb shell am start` (shell holds DUMP;
+             apps cannot): shown over the current app while the desktop pointer
+             brings files, it turns the mouse button into an Android drag. -->
+        <activity
+            android:name=".DragActivity"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:theme="@style/Theme.LumeUniversal.Drag"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.universal"
+            android:noHistory="false"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density" />
+
+        <!-- The dragged files. Not exported: a drop target reads them only with
+             the grant the drag gives it (DRAG_FLAG_GLOBAL_URI_READ). -->
+        <provider
+            android:name=".DropProvider"
+            android:authorities="${applicationId}.universal.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>
