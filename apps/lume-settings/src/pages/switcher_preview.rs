@@ -643,7 +643,8 @@ mod tests {
     /// broke six windows into two rows. Every style fits its screen now.
     #[test]
     fn every_style_fits_for_none_to_six_windows() {
-        assert!(!fits(SwitcherStyle::CoverStrip, 4, SCREEN));
+        // Cover Strip shrinks into a narrow screen now (the bar's too).
+        assert!(fits(SwitcherStyle::CoverStrip, 4, SCREEN));
         assert!(!fits(SwitcherStyle::MacosIcons, 6, SCREEN));
         for style in [SwitcherStyle::TahoeCards, SwitcherStyle::MacosIcons, SwitcherStyle::SpotlightList, SwitcherStyle::CoverStrip] {
             for n in 0..=6 {

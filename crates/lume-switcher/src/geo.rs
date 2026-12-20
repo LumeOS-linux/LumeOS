@@ -182,9 +182,14 @@ impl CoverGeo {
     pub fn new(count: usize, screen_w: f32, screen_h: f32) -> Self {
         let max_w = (screen_w * 0.90).max(460.0);
         let max_hero_h = ((screen_h - BAR_H) * 0.62).max(240.0);
+        // The hero and its two neighbours (0.58 of it each) fit in 90% of
+        // the screen: on a narrow one (under ~860 px) the strip shrinks
+        // instead of being cut at the card's edges.
+        let fit_w = ((max_w - 2.0 * COVER_GAP - COVER_PAD_X * 2.0 - 2.0) / (1.0 + 2.0 * 0.58)).floor();
         let hero_w = (screen_w * 0.25)
             .clamp(320.0, 420.0)
-            .min(((max_hero_h - 64.0) * 16.0 / 9.0).floor().max(280.0));
+            .min(((max_hero_h - 64.0) * 16.0 / 9.0).floor().max(280.0))
+            .min(fit_w.max(120.0));
         let hero_thumb_h = (hero_w * 9.0 / 16.0).round();
         let hero_h = hero_thumb_h + 62.0;
 
@@ -355,9 +360,18 @@ mod tests {
         assert!(g.strip_w(4) + 2.0 * COVER_PAD_X <= g.card_w + 0.01);
         let g = CoverGeo::new(6, 1920.0, 1200.0);
         assert!(g.show_outer && g.strip_w(6) + 2.0 * COVER_PAD_X <= g.card_w + 0.01);
-        // A narrow one cuts them (the card is held to 90% of the screen).
-        let g = CoverGeo::new(4, 720.0, 480.0);
-        assert!(g.strip_w(4) > g.card_w);
+        // A narrow one shrinks the strip into 90% of it. Before: the three
+        // middle windows were 768 px in a 648 px card, cut at both edges.
+        for w in [480.0, 640.0, 720.0, 800.0, 850.0] {
+            for n in 2..=6 {
+                let g = CoverGeo::new(n, w, 600.0);
+                assert!(g.card_w <= (w * 0.90).max(460.0) + 0.01, "{n} at {w}");
+                assert!(g.strip_w(n) + 2.0 * COVER_PAD_X <= g.card_w + 0.01, "{n} at {w}: {} in {}", g.strip_w(n), g.card_w);
+            }
+        }
+        // Wide enough: as before.
+        assert_eq!(CoverGeo::new(4, 1920.0, 1200.0).hero_w, 420.0);
+        assert_eq!(CoverGeo::new(4, 1000.0, 800.0).hero_w, 320.0);
     }
 
     #[test]
