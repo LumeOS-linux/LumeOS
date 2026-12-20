@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
+use crate::lumecomp::{CompEvent, CompMode, CompSession, StartRequest};
 use crate::uinput::{STYLUS_DEVICE_NAME, TOUCH_DEVICE_NAME};
 
 pub const DEFAULT_VIRTUAL_NAME: &str = "HEADLESS-sidecar";
@@ -485,6 +486,10 @@ pub struct SidecarDisplay {
     pub scale: f32,
     pub x: i32,
     pub y: i32,
+    /// The `lume-comp` session behind this display, when the compositor has Sidecar sessions.
+    pub comp: Option<CompSession>,
+    /// Events of that session, for whoever runs it.
+    pub comp_events: Option<tokio::sync::mpsc::UnboundedReceiver<CompEvent>>,
     torn_down: bool,
 }
 
@@ -498,6 +503,17 @@ impl SidecarDisplay {
         fps: u32,
         scale: f32,
     ) -> Result<Self, String> {
+        if let Some(sock) = lume_comp_socket_path() {
+            let probe = sock.clone();
+            let native = tokio::task::spawn_blocking(move || crate::lumecomp::supports_sidecar(&probe))
+                .await
+                .unwrap_or(false);
+            if native {
+                return Self::create_comp(sock, mode, placement, mirror_output, width, height, fps, scale)
+                    .await;
+            }
+        }
+
         let before = list_monitors().await?;
 
         if mode == SidecarMode::Mirror {
@@ -515,6 +531,8 @@ impl SidecarDisplay {
                 scale: target.scale,
                 x: target.x,
                 y: target.y,
+                comp: None,
+                comp_events: None,
                 torn_down: false,
             });
         }
@@ -565,6 +583,8 @@ impl SidecarDisplay {
                 scale: actual.scale,
                 x: actual.x,
                 y: actual.y,
+                comp: None,
+                comp_events: None,
                 torn_down: false,
             });
         }
@@ -637,6 +657,79 @@ impl SidecarDisplay {
             scale,
             x,
             y,
+            comp: None,
+            comp_events: None,
+            torn_down: false,
+        })
+    }
+
+    /// A display made by `lume-comp`: a virtual output that extends the desktop, or an output that
+    /// exists, mirrored. `width` and `height` are the device's screen.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_comp(
+        sock: PathBuf,
+        mode: SidecarMode,
+        placement: SidecarPlacement,
+        mirror_output: Option<&str>,
+        width: u32,
+        height: u32,
+        fps: u32,
+        scale: f32,
+    ) -> Result<Self, String> {
+        let request = match mode {
+            SidecarMode::Mirror => {
+                let target = match mirror_output {
+                    Some(name) => name.to_string(),
+                    None => tokio::task::spawn_blocking(lume_comp_list_monitors)
+                        .await
+                        .map_err(|e| e.to_string())??
+                        .into_iter()
+                        .find(|m| !m.disabled && !is_virtual_output_name(&m.name) && !m.name.starts_with("SIDECAR-"))
+                        .map(|m| m.name)
+                        .ok_or_else(|| "no enabled monitor found to mirror".to_string())?,
+                };
+                comp_request(CompMode::Mirror, width, height, fps, scale, Some(target))
+            }
+            _ => {
+                if placement != SidecarPlacement::Right {
+                    // lume-comp places a new output right of the others; it can be moved in Settings.
+                    info!(?placement, "lume-comp places the Sidecar output on the right");
+                }
+                comp_request(CompMode::Extend, width, height, fps, scale, None)
+            }
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = tokio::task::spawn_blocking(move || CompSession::start(&sock, &request, tx))
+            .await
+            .map_err(|e| e.to_string())??;
+        let info = session.info.clone();
+        info!(
+            id = info.id,
+            output = %info.output,
+            mode = ?info.mode,
+            touch = %info.touch_device,
+            pen = %info.pen_device,
+            fit = ?info.fit,
+            "lume-comp Sidecar session started"
+        );
+        // The stream carries the captured picture: the tablet's screen when extending, the
+        // mirrored output when mirroring (the device fits it into `fit`).
+        let (w, h) = if info.mode == CompMode::Mirror {
+            (info.output_width.max(1) as u32, info.output_height.max(1) as u32)
+        } else {
+            (info.width, info.height)
+        };
+        Ok(Self {
+            output_name: info.output.clone(),
+            is_virtual: info.virtual_output,
+            width: w,
+            height: h,
+            fps,
+            scale,
+            x: 0,
+            y: 0,
+            comp: Some(session),
+            comp_events: Some(rx),
             torn_down: false,
         })
     }
@@ -648,6 +741,30 @@ impl SidecarDisplay {
         fps: u32,
         scale: f32,
     ) -> Result<(), String> {
+        if let Some(mut session) = self.comp.take() {
+            let target = (session.info.mode == CompMode::Mirror).then(|| session.info.output.clone());
+            let mode = session.info.mode;
+            let request = comp_request(mode, width, height, fps, scale, target);
+            let (session, result) = tokio::task::spawn_blocking(move || {
+                let result = session.change(&request);
+                (session, result)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            let info = session.info.clone();
+            self.comp = Some(session);
+            result?;
+            self.output_name = info.output.clone();
+            (self.width, self.height) = if info.mode == CompMode::Mirror {
+                (info.output_width.max(1) as u32, info.output_height.max(1) as u32)
+            } else {
+                (info.width, info.height)
+            };
+            self.fps = fps;
+            self.scale = scale;
+            info!(output = %self.output_name, width, height, fps, scale, "reconfigured lume-comp Sidecar session");
+            return Ok(());
+        }
         if !self.is_virtual {
             return Ok(());
         }
@@ -672,6 +789,12 @@ impl SidecarDisplay {
     }
 
     pub async fn teardown(&mut self) {
+        if let Some(mut session) = self.comp.take() {
+            self.torn_down = true;
+            info!(output = %self.output_name, "ending lume-comp Sidecar session");
+            let _ = tokio::task::spawn_blocking(move || session.stop()).await;
+            return;
+        }
         if self.torn_down || !self.is_virtual {
             return;
         }
@@ -697,7 +820,8 @@ impl SidecarDisplay {
 
 impl Drop for SidecarDisplay {
     fn drop(&mut self) {
-        if self.torn_down || !self.is_virtual {
+        // A lume-comp session ends when its connection closes, which dropping `comp` does.
+        if self.comp.is_some() || self.torn_down || !self.is_virtual {
             return;
         }
         self.torn_down = true;
@@ -730,9 +854,39 @@ impl Drop for SidecarDisplay {
     }
 }
 
+fn comp_request(
+    mode: CompMode,
+    width: u32,
+    height: u32,
+    fps: u32,
+    scale: f32,
+    target: Option<String>,
+) -> StartRequest {
+    let extend = mode == CompMode::Extend;
+    StartRequest {
+        mode,
+        width,
+        height,
+        refresh_mhz: extend.then_some(fps.clamp(1, 500) * 1000),
+        scale: extend.then_some(f64::from(scale)),
+        name: None,
+        target,
+        resume: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comp_requests_carry_what_each_mode_takes() {
+        let extend = comp_request(CompMode::Extend, 2560, 1600, 60, 1.5, None);
+        assert_eq!((extend.refresh_mhz, extend.scale), (Some(60_000), Some(1.5)));
+        let mirror = comp_request(CompMode::Mirror, 2560, 1600, 60, 1.5, Some("HDMI-A-1".into()));
+        assert_eq!((mirror.refresh_mhz, mirror.scale), (None, None));
+        assert_eq!(mirror.target.as_deref(), Some("HDMI-A-1"));
+    }
 
     fn sample_monitors() -> Vec<HyprMonitor> {
         vec![

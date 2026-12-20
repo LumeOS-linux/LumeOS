@@ -87,6 +87,7 @@ const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565; // _IOW('U', 101, int)
 const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566; // _IOW('U', 102, int)
 const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567; // _IOW('U', 103, int)
 const UI_SET_PROPBIT: libc::c_ulong = 0x4004_556e; // _IOW('U', 110, int)
+const UI_SET_PHYS: libc::c_ulong = 0x4008_556c; // _IOW('U', 108, char*)
 
 const BUS_VIRTUAL: u16 = 0x06;
 const LUME_VENDOR_ID: u16 = 0x1d6b; // Linux Foundation virtual ID
@@ -168,6 +169,56 @@ fn ioctl_abs(fd: i32, code: u16, min: i32, max: i32, resolution: i32) -> std::io
     } else {
         Ok(())
     }
+}
+
+/// The names, product id and `phys` of the touch and pen devices of a session.
+///
+/// `lume-comp` sends a Sidecar session's touch and pen to its output by their names, and libinput
+/// pairs a pen with its touch screen (palm rejection) only when both have the same vendor, product
+/// and `phys`. Two sessions need two `phys`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceNames {
+    pub touch: String,
+    pub pen: String,
+    pub touch_product: u16,
+    pub pen_product: u16,
+    pub phys: Option<String>,
+}
+
+impl Default for DeviceNames {
+    fn default() -> Self {
+        Self {
+            touch: TOUCH_DEVICE_NAME.into(),
+            pen: STYLUS_DEVICE_NAME.into(),
+            touch_product: 0x5101,
+            pen_product: 0x5102,
+            phys: None,
+        }
+    }
+}
+
+impl DeviceNames {
+    /// The devices `lume-comp` asked for in session `id`.
+    pub fn for_session(id: u32, touch: &str, pen: &str) -> Self {
+        Self {
+            touch: touch.into(),
+            pen: pen.into(),
+            touch_product: 0x5101,
+            pen_product: 0x5101,
+            phys: Some(format!("lume-sidecar/session{id}")),
+        }
+    }
+}
+
+fn set_phys(fd: i32, phys: &str) -> std::io::Result<()> {
+    let c = std::ffi::CString::new(phys)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "phys has a NUL"))?;
+    // SAFETY: UI_SET_PHYS takes a NUL-terminated string, read before the call returns.
+    let rc = unsafe { libc::ioctl(fd, UI_SET_PHYS, c.as_ptr()) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn finish_uinput_setup(fd: i32, name: &str, product_id: u16) -> std::io::Result<()> {
@@ -264,8 +315,13 @@ pub struct InputInjector {
 impl InputInjector {
     /// Creates the three `/dev/uinput` virtual devices.
     pub fn new() -> std::io::Result<Self> {
-        let touch = create_touch_device()?;
-        let stylus = create_stylus_device()?;
+        Self::with_names(&DeviceNames::default())
+    }
+
+    /// Creates the devices with the names a compositor asked for.
+    pub fn with_names(names: &DeviceNames) -> std::io::Result<Self> {
+        let touch = create_touch_device(names)?;
+        let stylus = create_stylus_device(names)?;
         let pointer_kbd = create_pointer_kbd_device()?;
         debug!("created uinput devices: Touch, Stylus, Pointer+Keyboard");
         Ok(Self {
@@ -280,6 +336,21 @@ impl InputInjector {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
         })
+    }
+
+    /// Brings the pen in and out of range once. libinput forces a pen that never left out of
+    /// range after ~50 ms without events, and stops rejecting the palm while it is held still in
+    /// the air; a real proximity out avoids that. Call it once libinput has opened the device.
+    pub fn announce_pen(&mut self) -> std::io::Result<()> {
+        if self.stylus_in_range {
+            return Ok(());
+        }
+        self.stylus.emit_batch(&[
+            (EV_KEY, BTN_TOOL_PEN, 1),
+            (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, BTN_TOOL_PEN, 0),
+            (EV_SYN, SYN_REPORT, 0),
+        ])
     }
 
     /// Injects a multi-finger Type B touch frame (up to 10 simultaneous fingers).
@@ -567,7 +638,7 @@ impl Drop for InputInjector {
     }
 }
 
-fn create_touch_device() -> std::io::Result<RawUinput> {
+fn create_touch_device(names: &DeviceNames) -> std::io::Result<RawUinput> {
     let dev = RawUinput::open()?;
     let fd = dev.fd();
     ioctl_int(fd, UI_SET_EVBIT, EV_SYN as i32)?;
@@ -585,11 +656,14 @@ fn create_touch_device() -> std::io::Result<RawUinput> {
     ioctl_abs(fd, ABS_MT_TOUCH_MAJOR, 0, 255, 0)?;
     ioctl_abs(fd, ABS_MT_PRESSURE, 0, ABS_MAX_PRESSURE, 0)?;
 
-    finish_uinput_setup(fd, TOUCH_DEVICE_NAME, 0x5101)?;
+    if let Some(phys) = &names.phys {
+        set_phys(fd, phys)?;
+    }
+    finish_uinput_setup(fd, &names.touch, names.touch_product)?;
     Ok(dev)
 }
 
-fn create_stylus_device() -> std::io::Result<RawUinput> {
+fn create_stylus_device(names: &DeviceNames) -> std::io::Result<RawUinput> {
     let dev = RawUinput::open()?;
     let fd = dev.fd();
     ioctl_int(fd, UI_SET_EVBIT, EV_SYN as i32)?;
@@ -608,7 +682,10 @@ fn create_stylus_device() -> std::io::Result<RawUinput> {
     ioctl_abs(fd, ABS_TILT_Y, -90, 90, 1)?;
     ioctl_abs(fd, ABS_DISTANCE, 0, 1024, 0)?;
 
-    finish_uinput_setup(fd, STYLUS_DEVICE_NAME, 0x5102)?;
+    if let Some(phys) = &names.phys {
+        set_phys(fd, phys)?;
+    }
+    finish_uinput_setup(fd, &names.pen, names.pen_product)?;
     Ok(dev)
 }
 
@@ -644,6 +721,16 @@ fn create_pointer_kbd_device() -> std::io::Result<RawUinput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_devices_pair_touch_and_pen() {
+        let names = DeviceNames::for_session(4, "Lume Sidecar Touch 4", "Lume Sidecar Pen 4");
+        assert_eq!(names.touch_product, names.pen_product);
+        assert_eq!(names.phys.as_deref(), Some("lume-sidecar/session4"));
+        let other = DeviceNames::for_session(5, "Lume Sidecar Touch 5", "Lume Sidecar Pen 5");
+        assert_ne!(names.phys, other.phys);
+        assert_eq!(UI_SET_PHYS, (1 << 30) | (8 << 16) | (0x55 << 8) | 108);
+    }
 
     #[test]
     fn uinput_struct_sizes_match_linux_abi() {

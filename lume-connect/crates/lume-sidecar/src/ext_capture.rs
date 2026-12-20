@@ -949,6 +949,8 @@ pub fn run_ext_capture_blocking(
         .map_err(|e| format!("gbm::Device::new failed: {e}"))?;
 
     let started = Instant::now();
+    // A virtual output made for this session may reach this connection a moment after it exists.
+    let mut missing_output = 0u32;
 
     // Outer loop cleanly rebuilds the session on output resize / constraint updates.
     while !stop.load(Ordering::Relaxed) {
@@ -975,12 +977,19 @@ pub fn run_ext_capture_blocking(
             .clone()
             .ok_or_else(|| "compositor missing ext_image_copy_capture_manager_v1".to_string())?;
 
-        let target_output = state
+        let Some(target_output) = state
             .outputs
             .iter()
             .find(|(_, name)| name.as_deref() == Some(output_name.as_str()))
             .map(|(o, _)| o.clone())
-            .ok_or_else(|| format!("Wayland output '{output_name}' not found"))?;
+        else {
+            missing_output += 1;
+            if missing_output > 20 {
+                return Err(format!("Wayland output '{output_name}' not found"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
 
         let source = source_mgr.create_source(&target_output, &qh, ());
         let session = copy_mgr.create_session(

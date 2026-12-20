@@ -30,7 +30,8 @@ use crate::protocol::{
     ResizeRequest, ServerHello, decode_key_packet, decode_pointer_packet, decode_stylus_packet,
     decode_touch_frame, read_frame, read_preamble, write_frame, write_preamble, write_video_au,
 };
-use crate::uinput::InputInjector;
+use crate::lumecomp::{CompEvent, ScreenMap};
+use crate::uinput::{DeviceNames, InputInjector};
 
 #[derive(Clone)]
 pub struct ServerAuth {
@@ -298,7 +299,14 @@ async fn handle_client(
     )
     .await?;
 
-    let injector = match InputInjector::new() {
+    // Under lume-comp the session names the devices, and touch and pen reach its output by them.
+    let names = match &display.comp {
+        Some(comp) => DeviceNames::for_session(comp.info.id, &comp.info.touch_device, &comp.info.pen_device),
+        None => DeviceNames::default(),
+    };
+    let mut screen_map = display.comp.as_ref().map(|comp| ScreenMap::of(&comp.info));
+    let mut comp_events = display.comp_events.take();
+    let injector = match InputInjector::with_names(&names) {
         Ok(inj) => Some(inj),
         Err(e) => {
             warn!(
@@ -309,10 +317,16 @@ async fn handle_client(
         }
     };
 
-    if injector.is_some() {
+    let mut injector = injector;
+    if let Some(inj) = injector.as_mut() {
         // Give udev/libinput a brief beat to register the new uinput devices before binding.
         tokio::time::sleep(Duration::from_millis(120)).await;
-        bind_touch_and_stylus_to_output(&display.output_name).await;
+        if display.comp.is_none() {
+            bind_touch_and_stylus_to_output(&display.output_name).await;
+        }
+        if let Err(e) = inj.announce_pen() {
+            warn!(error = %e, "pen proximity announce failed");
+        }
     }
 
     let session_id = uuid::Uuid::new_v4().simple().to_string();
@@ -523,10 +537,27 @@ async fn handle_client(
 
     // Reader loop: receives touch, stylus, pointer, keyboard, text, gestures, resize, ping
     // from EITHER the dedicated Input TCP socket (`input_chan_rx`) OR legacy single-socket (`reader`).
-    let mut injector = injector;
     while !session_stop.load(Ordering::Relaxed) {
         let frame = tokio::select! {
             _ = stop_notify.notified() => break,
+            event = next_comp_event(&mut comp_events) => match event {
+                CompEvent::Fit(info) => {
+                    info!(output = %info.output, fit = ?info.fit, "lume-comp Sidecar output changed");
+                    screen_map = Some(ScreenMap::of(&info));
+                    if let Some(comp) = display.comp.as_mut() {
+                        comp.info = info;
+                    }
+                    continue;
+                }
+                CompEvent::TargetLost(reason) | CompEvent::Ended(reason) => {
+                    info!(%reason, "lume-comp ended the Sidecar picture");
+                    break;
+                }
+                CompEvent::Closed => {
+                    warn!("lume-comp closed the Sidecar session");
+                    break;
+                }
+            },
             Some(f) = input_chan_rx.recv() => f,
             res = read_frame(&mut reader) => match res {
                 Ok(f) => f,
@@ -540,18 +571,30 @@ async fn handle_client(
         match frame.frame_type {
             FrameType::TouchFrame => {
                 wake_tx.send_modify(|v| *v = v.wrapping_add(1));
-                if let (Some(inj), Some(pts)) =
+                if let (Some(inj), Some(mut pts)) =
                     (injector.as_mut(), decode_touch_frame(&frame.payload))
-                    && let Err(e) = inj.inject_touch(&pts)
+                    && let Err(e) = {
+                        if let Some(map) = &screen_map {
+                            for p in &mut pts {
+                                (p.x, p.y) = map.map(p.x, p.y);
+                            }
+                        }
+                        inj.inject_touch(&pts)
+                    }
                 {
                     warn!(error = %e, "touch inject failed");
                 }
             }
             FrameType::StylusEvent => {
                 wake_tx.send_modify(|v| *v = v.wrapping_add(1));
-                if let (Some(inj), Some(pkt)) =
+                if let (Some(inj), Some(mut pkt)) =
                     (injector.as_mut(), decode_stylus_packet(&frame.payload))
-                    && let Err(e) = inj.inject_stylus(&pkt)
+                    && let Err(e) = {
+                        if let Some(map) = &screen_map {
+                            (pkt.x, pkt.y) = map.map(pkt.x, pkt.y);
+                        }
+                        inj.inject_stylus(&pkt)
+                    }
                 {
                     warn!(error = %e, "stylus inject failed");
                 }
@@ -584,7 +627,10 @@ async fn handle_client(
             }
             FrameType::GestureAction => {
                 wake_tx.send_modify(|v| *v = v.wrapping_add(1));
-                if let Ok(g) = serde_json::from_slice::<GestureAction>(&frame.payload) {
+                // lume-comp reads the gestures from the session's touch device itself.
+                if display.comp.is_none()
+                    && let Ok(g) = serde_json::from_slice::<GestureAction>(&frame.payload)
+                {
                     dispatch_gesture(&display.output_name, &g.action).await;
                 }
             }
@@ -606,6 +652,9 @@ async fn handle_client(
                     if let Err(e) = display.reconfigure(nw, nh, nfps, nscale).await {
                         warn!(error = %e, "failed to resize virtual display");
                     } else {
+                        if let Some(comp) = &display.comp {
+                            screen_map = Some(ScreenMap::of(&comp.info));
+                        }
                         let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
                     }
                 }
@@ -644,6 +693,16 @@ async fn handle_client(
     display.teardown().await;
 
     Ok(())
+}
+
+/// The next event of the lume-comp session, or never when there is none.
+async fn next_comp_event(
+    events: &mut Option<tokio::sync::mpsc::UnboundedReceiver<CompEvent>>,
+) -> CompEvent {
+    match events.as_mut() {
+        Some(rx) => rx.recv().await.unwrap_or(CompEvent::Closed),
+        None => std::future::pending().await,
+    }
 }
 
 fn encode_worker(

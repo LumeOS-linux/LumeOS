@@ -3,6 +3,7 @@ pub mod dmabuf;
 pub mod encoder;
 pub mod ext_capture;
 pub mod hypr;
+pub mod lumecomp;
 pub mod mirror;
 pub mod protocol;
 pub mod server;

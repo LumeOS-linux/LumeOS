@@ -17,6 +17,27 @@ Lume Sidecar turns your Android tablet or phone into a native second Hyprland mo
   - **`SidecarInputController`**: 3 instant modes (`Touch`, `Trackpad`, `Mouse`), always-on native S-Pen/stylus with automatic palm rejection, letterbox-accurate coordinate mapping, and 3-finger horizontal swipe for Hyprland workspace switching.
   - **`SidecarActivity`**: immersive fullscreen surface with a retractable glassmorphic Apple Sidecar sidebar (`Ctrl`/`Alt`/`Super`/`Shift` sticky modifiers, `Esc`, `Undo`, UTF-8 soft keyboard bar, `Fit/Resize`, and live Performance HUD).
 
+## On lume-comp (LumeOS)
+
+When `$XDG_RUNTIME_DIR/lume-comp.sock` answers `sidecar_status`, the host asks the compositor for the
+screen instead of making one (`src/lumecomp.rs`):
+
+- **Extend:** `sidecar_start` with the device's screen size, refresh and scale. The compositor makes a
+  virtual output with no connector, which draws only when something changed, places it right of the
+  others and removes it when the session's connection closes.
+- **Mirror:** `sidecar_start` with `target` (the output to show, or the first enabled one). The
+  stream carries the whole output; the device fits it into its screen, and touch and pen positions
+  across the picture are moved into `fit` before they reach `uinput` (`ScreenMap`).
+- **Input:** the touch and pen devices take the names the session gives (`Lume Sidecar Touch N`,
+  `Lume Sidecar Pen N`), the same product id and a `phys` of their own (`lume-sidecar/sessionN`), so
+  libinput pairs them for palm rejection and two tablets stay apart. The pen comes in and out of
+  range once right after it is made. No `hyprctl` binding: the compositor routes by name, and reads
+  edge and three-finger gestures from the touch device itself.
+- **Events:** `fit` updates the mapping; `target_lost` and `ended` end the stream.
+- A left/above/below placement is not applied yet: move the output in Settings.
+
+The protocol is described in the lume-comp report of `feat/tela-virtual` (`sidecar_*` requests).
+
 ## Quick Start
 
 ### 1. Check host readiness
