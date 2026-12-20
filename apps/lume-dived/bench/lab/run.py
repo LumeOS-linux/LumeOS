@@ -83,6 +83,8 @@ CASES = {
 }
 # Same 613 elements as the full mode on a heavy page, at 44 instead of 25 frames per second.
 TREE = "--force-renderer-accessibility=basic"
+# Chrome where it is installed under another name (a test VM has `chromium`).
+CHROME = os.environ.get("LAB_CHROME", "google-chrome-stable")
 ELECTRON = next((e for e in sorted(glob.glob("/usr/lib/electron*/electron"), reverse=True)), None)
 FIREFOX_PREFS = """
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
@@ -166,7 +168,7 @@ def browser_command(kind, root, page="shop.html"):
     flags = ["--ozone-platform=wayland", "--no-first-run", "--password-store=basic", "--no-proxy-server"]
     if kind == "chrome":
         flags.append(TREE)
-    return ["google-chrome-stable", *flags, f"--user-data-dir={root / 'chrome'}", url]
+    return [CHROME, *flags, f"--user-data-dir={root / 'chrome'}", url]
 
 
 @contextlib.contextmanager
