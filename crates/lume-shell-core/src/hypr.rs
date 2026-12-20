@@ -38,6 +38,31 @@ pub async fn request(req: &str) -> std::io::Result<String> {
     Ok(out)
 }
 
+/// The Dock's bottom-edge barrier on an output with another right below it:
+/// the part `[a, b]` (% of the upper output's width, or everything but it
+/// when `inside` is false) holds the pointer so that resting there reveals
+/// the Dock. `mode` is 0 off, 1 soft, 2 firm. Hyprland does it in the
+/// `lume_winanim` plugin (when it is loaded), lume-comp by itself.
+pub async fn set_edge_barrier(enabled: bool, a: f64, b: f64, inside: bool, mode: u8) {
+    if is_lume_comp() {
+        let action = WmAction::SetEdgeBarrier { enabled, a, b, inside, mode };
+        if let Err(err) = lume_wm::lume_comp::send_action(action).await {
+            log::warn!("lume-comp edge barrier not set: {err}");
+        }
+        return;
+    }
+    let _ = request(&edge_barrier_lua(enabled, a, b, inside, mode)).await;
+}
+
+fn edge_barrier_lua(enabled: bool, a: f64, b: f64, inside: bool, mode: u8) -> String {
+    format!(
+        "eval if hl.get_config(\"plugin.lume_winanim.edge_barrier_enabled\") ~= nil then \
+         hl.config({{ plugin = {{ lume_winanim = {{ edge_barrier_enabled = {enabled}, \
+         edge_barrier_a = {a:.1}, edge_barrier_b = {b:.1}, \
+         edge_barrier_inside = {inside}, edge_barrier_mode = {mode} }} }} }}) end"
+    )
+}
+
 async fn request_lume_comp(req: &str) -> std::io::Result<String> {
     if let Some(expr) = req.strip_prefix("dispatch ") {
         dispatch_lume_comp(expr).await;
@@ -1101,6 +1126,17 @@ mod null_id_tests {
         assert_eq!(eighth.logical_size(), (1152.0, 2048.0));
         let qhd = Monitor { width: 2560, height: 1440, scale: 1.5, transform: 0, ..Default::default() };
         assert_eq!(qhd.logical_size(), (1707.0, 960.0));
+    }
+
+    #[test]
+    fn the_edge_barrier_lua_is_what_the_plugin_reads() {
+        assert_eq!(
+            edge_barrier_lua(true, 30.0, 70.5, false, 2),
+            "eval if hl.get_config(\"plugin.lume_winanim.edge_barrier_enabled\") ~= nil then \
+             hl.config({ plugin = { lume_winanim = { edge_barrier_enabled = true, \
+             edge_barrier_a = 30.0, edge_barrier_b = 70.5, \
+             edge_barrier_inside = false, edge_barrier_mode = 2 } } }) end"
+        );
     }
 
     #[test]

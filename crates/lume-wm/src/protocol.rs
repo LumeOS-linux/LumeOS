@@ -364,6 +364,11 @@ pub enum WmAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssd_enabled: Option<bool>,
     },
+    /// The Dock's bottom-edge barrier on an output with another one right
+    /// below it: the part `[a, b]` (% of the upper output's width) holds the
+    /// pointer, or everything but it when `inside` is false. `mode` is 0 off,
+    /// 1 soft (gives way to a long push), 2 firm. Only for relative motion.
+    SetEdgeBarrier { enabled: bool, a: f64, b: f64, inside: bool, mode: u8 },
 }
 
 /// Touchpad / touchscreen gesture event streamed by `lume-comp`.

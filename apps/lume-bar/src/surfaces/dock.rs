@@ -481,10 +481,11 @@ impl Dock {
         }
     }
 
+    /// Keeps the compositor's bottom-edge barrier (Hyprland's `lume_winanim`
+    /// plugin or lume-comp itself) on while some Dock output has another
+    /// output right below it, so that resting the pointer in the Dock's part
+    /// of that edge reveals the Dock (`dwell_duration`).
     fn sync_edge_barrier(&mut self) -> Task<Msg> {
-        if hypr::is_lume_comp() {
-            return Task::none();
-        }
         let mode: u8 = match self.cfg.edge_barrier {
             core::EdgeBarrier::Off => 0,
             core::EdgeBarrier::Soft => 1,
@@ -506,16 +507,9 @@ impl Dock {
         self.last_barrier = Some(state);
         let a = f64::from(a_i) / 10.0;
         let b = f64::from(b_i) / 10.0;
-        let enabled_lua = if any_stacked_bottom { "true" } else { "false" };
-        let inside_lua = if self.cfg.edge_dock_inside { "true" } else { "false" };
-        let req = format!(
-            "eval if hl.get_config(\"plugin.lume_winanim.edge_barrier_enabled\") ~= nil then \
-             hl.config({{ plugin = {{ lume_winanim = {{ edge_barrier_enabled = {enabled_lua}, \
-             edge_barrier_a = {a:.1}, edge_barrier_b = {b:.1}, \
-             edge_barrier_inside = {inside_lua}, edge_barrier_mode = {mode} }} }} }}) end"
-        );
+        let inside = self.cfg.edge_dock_inside;
         run(async move {
-            let _ = hypr::request(&req).await;
+            hypr::set_edge_barrier(any_stacked_bottom, a, b, inside, mode).await;
         })
     }
 
