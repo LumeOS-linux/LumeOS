@@ -114,6 +114,7 @@ class DragActivity : Activity() {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(giveUp)
         link?.close()
         super.onDestroy()
     }
@@ -126,6 +127,18 @@ class DragActivity : Activity() {
             return
         }
         link = Link(port, token).also { it.start() }
+        // Never left covering the screen: a drag starts within ~2 s of the launch, or
+        // the window goes (the desktop then saves the files in Downloads on release).
+        main.removeCallbacks(giveUp)
+        main.postDelayed(giveUp, GIVE_UP_MS)
+    }
+
+    private val giveUp = Runnable {
+        if (dragging || isFinishing) return@Runnable
+        Log.w(TAG, "no drag after ${GIVE_UP_MS} ms: closing")
+        link?.send(JSONObject().put("t", "failed").put("why", "timed out"))
+        link?.close()
+        finish()
     }
 
     private fun startDrag() {
@@ -253,6 +266,7 @@ class DragActivity : Activity() {
 
     private companion object {
         const val INPUT_FALLBACK_MS = 800L
+        const val GIVE_UP_MS = 8_000L
     }
 
     /** A rounded chip with the file name (or the count) under the pointer. */
