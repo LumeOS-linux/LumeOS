@@ -6,19 +6,31 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use lume_protocol::{Message, PeerInfo};
+use serde::Deserialize;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio::time::interval;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, info, warn};
 
 const PING_INTERVAL_SECS: u64 = 25;
 const HELLO_TIMEOUT_SECS: u64 = 10;
+const STREAM_JOIN_TIMEOUT_SECS: u64 = 15;
+
+#[derive(Deserialize)]
+struct StreamJoinFrame {
+    #[serde(rename = "type")]
+    kind: String,
+    token: String,
+    session: String,
+}
 
 #[derive(Clone)]
 pub struct RelayState {
     token: Arc<String>,
     peers: Arc<RwLock<HashMap<String, ConnectedPeer>>>,
+    streams: Arc<RwLock<HashMap<String, oneshot::Sender<WebSocketStream<TcpStream>>>>>,
     next_conn_id: Arc<AtomicU64>,
 }
 
@@ -33,6 +45,7 @@ impl RelayState {
         Self {
             token: Arc::new(token),
             peers: Arc::new(RwLock::new(HashMap::new())),
+            streams: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -91,6 +104,7 @@ pub async fn run_server(listener: TcpListener, token: String) -> std::io::Result
     let state = RelayState::new(token);
     loop {
         let (stream, addr) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
         let state = state.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_connection(stream, addr, state).await {
@@ -105,19 +119,27 @@ async fn handle_connection(
     addr: SocketAddr,
     state: RelayState,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let ws = tokio_tungstenite::accept_async(stream).await?;
-    let (mut ws_tx, mut ws_rx) = ws.split();
+    let mut ws = tokio_tungstenite::accept_async(stream).await?;
 
-    // First frame MUST be Hello with valid token within timeout.
-    let first = tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_SECS), ws_rx.next())
+    // First frame MUST be Hello or stream_join with valid token within timeout.
+    let first = tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_SECS), ws.next())
         .await
         .map_err(|_| "hello timeout")?
         .ok_or("closed before hello")??;
 
     let first_text = match first {
         WsMessage::Text(t) => t.to_string(),
-        _ => return Err("expected text hello frame".into()),
+        _ => return Err("expected text hello/stream_join frame".into()),
     };
+
+    // Fast path: high-throughput binary stream rendezvous (`{"type":"stream_join", ...}`).
+    if let Ok(join) = serde_json::from_str::<StreamJoinFrame>(&first_text)
+        && join.kind == "stream_join"
+    {
+        return handle_stream_join(ws, addr, state, join).await;
+    }
+
+    let (mut ws_tx, mut ws_rx) = ws.split();
 
     let (device_id, info) = match serde_json::from_str::<Message>(&first_text)? {
         Message::Hello {
@@ -258,6 +280,121 @@ async fn handle_connection(
     Ok(())
 }
 
+async fn handle_stream_join(
+    mut ws: WebSocketStream<TcpStream>,
+    addr: SocketAddr,
+    state: RelayState,
+    join: StreamJoinFrame,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if !constant_time_eq(join.token.as_bytes(), state.token.as_bytes()) {
+        let _ = ws
+            .send(WsMessage::Text(
+                r#"{"type":"error","code":"unauthorized","msg":"invalid token"}"#.into(),
+            ))
+            .await;
+        return Err("invalid stream_join token".into());
+    }
+    let session = join.session.trim().to_string();
+    if session.len() < 12 || session.len() > 128 {
+        let _ = ws
+            .send(WsMessage::Text(
+                r#"{"type":"error","code":"invalid_session","msg":"session id length invalid"}"#
+                    .into(),
+            ))
+            .await;
+        return Err("invalid stream session id".into());
+    }
+
+    // Check if the peer for this session is already waiting.
+    let peer_waiter = {
+        let mut map = state.streams.write().await;
+        map.remove(&session)
+    };
+
+    if let Some(tx) = peer_waiter {
+        // Second peer arrived — hand off our WebSocket directly to the first peer's bridge task.
+        if tx.send(ws).is_err() {
+            return Err("stream session peer vanished before bridge".into());
+        }
+        return Ok(());
+    }
+
+    // First peer — register a oneshot waiter and wait up to STREAM_JOIN_TIMEOUT_SECS.
+    let (tx, rx) = oneshot::channel::<WebSocketStream<TcpStream>>();
+    {
+        let mut map = state.streams.write().await;
+        map.insert(session.clone(), tx);
+    }
+    info!(%addr, session_prefix = &session[..8], "stream peer waiting for rendezvous");
+
+    let mut peer_ws = match tokio::time::timeout(Duration::from_secs(STREAM_JOIN_TIMEOUT_SECS), rx)
+        .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            let mut map = state.streams.write().await;
+            map.remove(&session);
+            let _ = ws
+                .send(WsMessage::Text(
+                    r#"{"type":"error","code":"timeout","msg":"stream peer timed out"}"#.into(),
+                ))
+                .await;
+            return Err("stream rendezvous timed out".into());
+        }
+    };
+
+    // Both peers matched — notify both and bridge binary frames with zero extra overhead!
+    let ready = WsMessage::Text(r#"{"type":"stream_ready"}"#.into());
+    let _ = ws.send(ready.clone()).await;
+    let _ = peer_ws.send(ready).await;
+    info!(session_prefix = &session[..8], "binary stream bridge active");
+
+    let (mut a_tx, mut a_rx) = ws.split();
+    let (mut b_tx, mut b_rx) = peer_ws.split();
+
+    let a_to_b = async {
+        while let Some(Ok(frame)) = a_rx.next().await {
+            match frame {
+                WsMessage::Binary(_) | WsMessage::Text(_) | WsMessage::Ping(_) | WsMessage::Pong(_) => {
+                    if b_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                WsMessage::Close(_) => {
+                    let _ = b_tx.send(WsMessage::Close(None)).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let b_to_a = async {
+        while let Some(Ok(frame)) = b_rx.next().await {
+            match frame {
+                WsMessage::Binary(_) | WsMessage::Text(_) | WsMessage::Ping(_) | WsMessage::Pong(_) => {
+                    if a_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                WsMessage::Close(_) => {
+                    let _ = a_tx.send(WsMessage::Close(None)).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = a_to_b => {}
+        _ = b_to_a => {}
+    }
+
+    info!(session_prefix = &session[..8], "binary stream bridge closed");
+    Ok(())
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -395,6 +532,41 @@ mod tests {
         .await
         .unwrap();
         assert!(old_evicted);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn relays_binary_stream_session_bidirectionally() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(run_server(listener, "secret123".into()));
+
+        let url = format!("ws://{addr}");
+        let (mut ws_a, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let (mut ws_b, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+        let join = r#"{"type":"stream_join","token":"secret123","session":"sess-0123456789abcdef"}"#;
+        ws_a.send(WsMessage::Text(join.into())).await.unwrap();
+        ws_b.send(WsMessage::Text(join.into())).await.unwrap();
+
+        let ra = ws_a.next().await.unwrap().unwrap().into_text().unwrap();
+        let rb = ws_b.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(ra.contains("stream_ready"));
+        assert!(rb.contains("stream_ready"));
+
+        // Send binary video frame A -> B and binary touch packet B -> A
+        ws_a.send(WsMessage::Binary(vec![0x4c, 0x4d, 0x56, 0x31].into()))
+            .await
+            .unwrap();
+        let got_b = ws_b.next().await.unwrap().unwrap();
+        assert_eq!(got_b.into_data().as_ref(), &[0x4c, 0x4d, 0x56, 0x31]);
+
+        ws_b.send(WsMessage::Binary(vec![2, 0, 1, 2, 3].into()))
+            .await
+            .unwrap();
+        let got_a = ws_a.next().await.unwrap().unwrap();
+        assert_eq!(got_a.into_data().as_ref(), &[2, 0, 1, 2, 3]);
 
         srv.abort();
     }

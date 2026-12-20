@@ -1,0 +1,1309 @@
+//! Sidecar TCP streaming server (`LMSC` v1).
+//!
+//! Coordinates per-session:
+//! 1. Authentication (ephemeral offer token or shared `~/.config/lume-connect/token`)
+//! 2. Hyprland virtual display creation (`HEADLESS-sidecar`) or mirror attachment
+//! 3. `/dev/uinput` multitouch + stylus + pointer/keyboard creation & Hyprland output binding
+//! 4. Wayland `zwlr_screencopy` capture -> GStreamer VA-API encode -> TCP_NODELAY stream
+//! 5. Live resize/rotation, dynamic bitrate control, on-demand IDR, text paste, and gestures
+
+use std::collections::{HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use lume_protocol::SidecarCodec;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::capture::{CapturedFrame, OutputCapturer};
+use crate::dmabuf;
+use crate::encoder::{
+    EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, SharedFrame, SoftwareEncoderPref, VideoEncoder,
+    idle_idr_wait, pull_unit_from_sink,
+};
+use crate::ext_capture;
+use crate::ext_shm::LatestFrameSlot;
+use crate::hypr::{SidecarDisplay, bind_touch_and_stylus_to_output, dispatch_gesture, recommended_scale};
+use crate::protocol::{
+    BitrateControl, ClientHello, FLAG_VIDEO_KEYFRAME, FrameType, GestureAction, RawFrame,
+    ResizeRequest, ServerHello, decode_key_packet, decode_pointer_packet, decode_stylus_packet,
+    decode_touch_frame, read_frame, read_preamble, write_frame, write_preamble, write_video_au,
+};
+use crate::lumecomp::{CompEvent, CompPenMessage, ScreenMap, TouchState};
+use crate::uinput::{DeviceNames, InputInjector};
+
+#[derive(Clone)]
+pub struct ServerAuth {
+    /// Persistent shared secret (e.g. `~/.config/lume-connect/token`), optional.
+    pub master_token: Option<String>,
+    /// Ephemeral single-session tokens issued via `SidecarOffer`.
+    pub session_tokens: Arc<RwLock<HashSet<String>>>,
+}
+
+impl ServerAuth {
+    pub fn new(master_token: Option<String>) -> Self {
+        Self {
+            master_token,
+            session_tokens: Arc::new(RwLock::new(HashSet::new())),
+        }
+    }
+
+    pub async fn register_session_token(&self, token: String) {
+        self.session_tokens.write().await.insert(token);
+    }
+
+    pub async fn validate(&self, candidate: &str) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        if let Some(ref master) = self.master_token
+            && constant_time_eq(master.as_bytes(), candidate.as_bytes())
+        {
+            return true;
+        }
+        let guard = self.session_tokens.read().await;
+        guard
+            .iter()
+            .any(|t| constant_time_eq(t.as_bytes(), candidate.as_bytes()))
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+enum ControlCmd {
+    SetBitrate(u32),
+    Reconfigure { fps: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoPathMode {
+    Normal,
+    Off,
+    Software(SoftwareEncoderPref),
+}
+
+fn parse_video_path_mode(video_env: Option<&str>, swenc_env: Option<&str>) -> VideoPathMode {
+    let video = video_env.unwrap_or("").trim().to_ascii_lowercase();
+    if video == "off" {
+        return VideoPathMode::Off;
+    }
+    let swenc = swenc_env.unwrap_or("").trim().to_ascii_lowercase();
+    match swenc.as_str() {
+        "1" | "true" | "yes" => return VideoPathMode::Software(SoftwareEncoderPref::Auto),
+        "x264" | "x264enc" => return VideoPathMode::Software(SoftwareEncoderPref::X264),
+        "openh264" | "openh264enc" => return VideoPathMode::Software(SoftwareEncoderPref::OpenH264),
+        _ => {}
+    }
+    if video == "shm" {
+        return VideoPathMode::Software(SoftwareEncoderPref::Auto);
+    }
+    VideoPathMode::Normal
+}
+
+fn current_video_path_mode() -> VideoPathMode {
+    let video = std::env::var("LUME_SIDECAR_VIDEO").ok();
+    let swenc = std::env::var("LUME_SIDECAR_SWENC").ok();
+    parse_video_path_mode(video.as_deref(), swenc.as_deref())
+}
+
+enum FrameSource {
+    Channel(std::sync::mpsc::Receiver<CapturedFrame>),
+    Latest(LatestFrameSlot),
+}
+
+impl FrameSource {
+    fn recv_timeout(&self, timeout: Duration) -> Result<Option<CapturedFrame>, ()> {
+        match self {
+            Self::Channel(rx) => match rx.recv_timeout(timeout) {
+                Ok(f) => Ok(Some(f)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+            },
+            Self::Latest(slot) => slot.take_timeout(timeout),
+        }
+    }
+}
+
+type ActiveInputSlot = Arc<RwLock<Option<(String, mpsc::Sender<RawFrame>)>>>;
+type ActiveCancelSlot = Arc<Mutex<Option<(Arc<AtomicBool>, Arc<Notify>)>>>;
+
+/// Runs the Sidecar TCP server on `bind_addr`. Supports dual-channel sessions:
+/// - Primary socket (`channel = "video"`): 100% unidirectional Video stream PC -> Android.
+/// - Secondary socket (`channel = "input"`): dedicated Touch / Stylus / Keyboard / Ping channel
+///   attaching to the active `session_id`, preventing reverse traffic from triggering `adbd` Nagle
+///   turnaround stalls on the video stream!
+pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Result<()> {
+    let addr: SocketAddr = listener.local_addr()?;
+    info!(%addr, "lume-sidecar server listening");
+
+    let active_cancel: ActiveCancelSlot = Arc::new(Mutex::new(None));
+    let active_input: ActiveInputSlot = Arc::new(RwLock::new(None));
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        // Enable TCP_QUICKACK on Linux to prevent 40 ms Delayed-ACK stalls on small CQP P-frames.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let one: libc::c_int = 1;
+            // SAFETY: valid TCP socket fd and standard Linux TCP_QUICKACK option.
+            unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_QUICKACK,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        let auth = auth.clone();
+        let active_cancel = active_cancel.clone();
+        let active_input = active_input.clone();
+
+        tokio::spawn(async move {
+            info!(%peer, "Sidecar client connected");
+            if let Err(e) = handle_client(stream, peer, auth, active_cancel, active_input).await {
+                warn!(%peer, error = %e, "Sidecar session ended with error");
+            } else {
+                info!(%peer, "Sidecar session ended cleanly");
+            }
+        });
+    }
+}
+
+async fn handle_client(
+    stream: TcpStream,
+    peer: SocketAddr,
+    auth: ServerAuth,
+    active_cancel: ActiveCancelSlot,
+    active_input: ActiveInputSlot,
+) -> Result<(), String> {
+    let (mut reader, mut writer) = stream.into_split();
+
+    read_preamble(&mut reader)
+        .await
+        .map_err(|e| format!("preamble failed: {e}"))?;
+    let hello_frame = read_frame(&mut reader)
+        .await
+        .map_err(|e| format!("failed reading ClientHello: {e}"))?;
+    if hello_frame.frame_type != FrameType::ClientHello {
+        return Err(format!(
+            "expected ClientHello, got {:?}",
+            hello_frame.frame_type
+        ));
+    }
+    let hello: ClientHello = serde_json::from_slice(&hello_frame.payload)
+        .map_err(|e| format!("invalid ClientHello JSON: {e}"))?;
+
+    if !auth.validate(&hello.token).await {
+        let reject = ServerHello {
+            ok: false,
+            session_id: String::new(),
+            codec: SidecarCodec::H264,
+            width: 0,
+            height: 0,
+            fps: 0,
+            scale: 1.0,
+            output_name: String::new(),
+            error: Some("authentication failed".into()),
+        };
+        let _ = write_preamble(&mut writer).await;
+        if let Ok(raw) = serde_json::to_vec(&reject) {
+            let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+            let _ = writer.flush().await;
+        }
+        return Err("client authentication rejected".into());
+    }
+
+    // Secondary dedicated Input + Control channel attaching to the live video session.
+    if hello.channel.as_deref() == Some("input") {
+        let req_sid = hello.session_id.clone().unwrap_or_default();
+        let tx = {
+            let guard = active_input.read().await;
+            guard
+                .as_ref()
+                .filter(|(sid, _)| sid == &req_sid)
+                .map(|(_, tx)| tx.clone())
+        };
+        let Some(input_tx) = tx else {
+            let reject = ServerHello {
+                ok: false,
+                session_id: req_sid,
+                codec: SidecarCodec::H264,
+                width: 0,
+                height: 0,
+                fps: 0,
+                scale: 1.0,
+                output_name: String::new(),
+                error: Some("no matching active video session".into()),
+            };
+            let _ = write_preamble(&mut writer).await;
+            if let Ok(raw) = serde_json::to_vec(&reject) {
+                let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+                let _ = writer.flush().await;
+            }
+            return Err("input channel rejected: session_id mismatch".into());
+        };
+
+        let ok_reply = ServerHello {
+            ok: true,
+            session_id: req_sid.clone(),
+            codec: SidecarCodec::H264,
+            width: 0,
+            height: 0,
+            fps: 0,
+            scale: 1.0,
+            output_name: String::new(),
+            error: None,
+        };
+        write_preamble(&mut writer)
+            .await
+            .map_err(|e| format!("input channel preamble failed: {e}"))?;
+        let raw = serde_json::to_vec(&ok_reply).map_err(|e| e.to_string())?;
+        write_frame(&mut writer, FrameType::ServerHello, 0, &raw)
+            .await
+            .map_err(|e| format!("input channel hello failed: {e}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("input channel flush failed: {e}"))?;
+
+        info!(%peer, session_id = %req_sid, "dedicated Input/Control channel attached");
+        loop {
+            let frame = match read_frame(&mut reader).await {
+                Ok(f) => f,
+                Err(_) => break,
+            };
+            if frame.frame_type == FrameType::Ping {
+                // Answer Ping directly on the dedicated Input/Control socket (zero impact on video!).
+                if write_frame(&mut writer, FrameType::Pong, 0, &frame.payload)
+                    .await
+                    .is_err()
+                    || writer.flush().await.is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            if input_tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+        return Ok(());
+    }
+
+    // Cancel any previous active session cleanly before connecting to sidecar.sock
+    // (lume-comp accepts only one client on sidecar.sock at a time).
+    let session_stop = Arc::new(AtomicBool::new(false));
+    let stop_notify = Arc::new(Notify::new());
+    {
+        let mut guard = active_cancel.lock().await;
+        if let Some((prev_stop, prev_notify)) =
+            guard.replace((session_stop.clone(), stop_notify.clone()))
+        {
+            let was_stopped = prev_stop.swap(true, Ordering::Relaxed);
+            prev_notify.notify_waiters();
+            drop(guard);
+            if !was_stopped {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
+
+    // Either side may be the long one: a tablet held upright is 1600x2560.
+    let req_w = hello.width.clamp(480, 3840) & !1;
+    let req_h = hello.height.clamp(480, 3840) & !1;
+    let req_fps = hello.fps.clamp(24, 120);
+    let scale = hello
+        .scale
+        .filter(|s| *s >= 0.5 && *s <= 3.0)
+        .unwrap_or_else(|| recommended_scale(req_w, req_h, hello.dpi));
+    let video_path = current_video_path_mode();
+    let codec = match video_path {
+        VideoPathMode::Software(pref) => {
+            VideoEncoder::pick_software_codec(&hello.preferred_codecs, pref)
+        }
+        VideoPathMode::Normal | VideoPathMode::Off => {
+            VideoEncoder::pick_codec(&hello.preferred_codecs)
+        }
+    };
+
+    info!(
+        %peer,
+        device = %hello.device_name,
+        mode = ?hello.mode,
+        ?codec,
+        width = req_w,
+        height = req_h,
+        fps = req_fps,
+        scale,
+        bitrate_kbps = hello.bitrate_kbps,
+        "accepted Sidecar session"
+    );
+
+    let mut display = match SidecarDisplay::create(
+        hello.mode,
+        hello.placement,
+        hello.mirror_output.as_deref(),
+        req_w,
+        req_h,
+        req_fps,
+        scale,
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(err) => {
+            let reject = ServerHello {
+                ok: false,
+                session_id: String::new(),
+                codec,
+                width: 0,
+                height: 0,
+                fps: 0,
+                scale: 1.0,
+                output_name: String::new(),
+                error: Some(err.clone()),
+            };
+            let _ = write_preamble(&mut writer).await;
+            if let Ok(raw) = serde_json::to_vec(&reject) {
+                let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+                let _ = writer.flush().await;
+            }
+            return Err(err);
+        }
+    };
+
+    // Under lume-comp (F16b `sidecar.sock`), touch and pen travel directly over the
+    // compositor's socket with no `/dev/uinput` needed. Keep `InputInjector` only for
+    // the non-lume-comp (Hyprland) backend.
+    let mut screen_map = display.comp.as_ref().map(|comp| ScreenMap::of(&comp.info));
+    let mut comp_events = display.comp_events.take();
+    let mut touch_state = TouchState::default();
+    let mut injector = if display.comp.is_some() {
+        None
+    } else {
+        match InputInjector::with_names(&DeviceNames::default()) {
+            Ok(inj) => Some(inj),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not open /dev/uinput; streaming display in view-only mode (add user to 'uinput' or 'input' group)"
+                );
+                None
+            }
+        }
+    };
+
+    if let Some(inj) = injector.as_mut() {
+        // Give udev/libinput a brief beat to register the new uinput devices before binding.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        bind_touch_and_stylus_to_output(&display.output_name).await;
+        if let Err(e) = inj.announce_pen() {
+            warn!(error = %e, "pen proximity announce failed");
+        }
+    }
+
+    let session_id = uuid::Uuid::new_v4().simple().to_string();
+    let (input_chan_tx, mut input_chan_rx) = mpsc::channel::<RawFrame>(256);
+    {
+        *active_input.write().await = Some((session_id.clone(), input_chan_tx));
+    }
+
+    // Send ServerHello immediately so Android can prepare MediaCodec + Surface + Input channel.
+    let server_hello = ServerHello {
+        ok: true,
+        session_id: session_id.clone(),
+        codec,
+        width: display.width,
+        height: display.height,
+        fps: display.fps,
+        scale: display.scale,
+        output_name: display.output_name.clone(),
+        error: None,
+    };
+    write_preamble(&mut writer)
+        .await
+        .map_err(|e| format!("write preamble failed: {e}"))?;
+    let hello_json = serde_json::to_vec(&server_hello).map_err(|e| e.to_string())?;
+    write_frame(&mut writer, FrameType::ServerHello, 0, &hello_json)
+        .await
+        .map_err(|e| format!("write ServerHello failed: {e}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("flush ServerHello failed: {e}"))?;
+
+    let (au_tx, mut au_rx) = mpsc::channel::<EncodedUnit>(16);
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<ControlCmd>();
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(8);
+
+    // Backend priority:
+    // 1. Native `ext_image_copy_capture_v1` -> GBM DMA-BUF -> GStreamer VA-API (persistent
+    //    session: 0% idle GPU natively, 0 screencast IPC spam, <1 ms wake, 0-ms AU framing).
+    // 2. `wf-recorder` DMA-BUF VA-API fallback (with SIGSTOP idle sleep).
+    // 3. Wayland SHM screencopy + GStreamer fallback.
+    // LUME_SIDECAR_VIDEO=off: screen and input without the video path, to tell a capture or
+    // encoder problem apart from the rest (and to test input where there is no GPU).
+    // LUME_SIDECAR_SWENC=1 (or LUME_SIDECAR_VIDEO=shm): the picture through shared memory and a
+    // software encoder (x264enc / openh264enc), to prove the whole chain where there is no VA-API
+    // (a test VM). Slow; never alters the normal path when unset.
+    let video_off = matches!(video_path, VideoPathMode::Off);
+    let sw_pref = match video_path {
+        VideoPathMode::Software(pref) => Some(pref),
+        _ => None,
+    };
+    let video_shm = sw_pref.is_some() && display.comp.is_some();
+    if video_off {
+        warn!("LUME_SIDECAR_VIDEO=off: no video for this session");
+    }
+    if let Some(pref) = sw_pref {
+        warn!(?pref, shm = video_shm, "software video encoding active (LUME_SIDECAR_SWENC / LUME_SIDECAR_VIDEO=shm)");
+    }
+    let use_ext_capture = !video_off && sw_pref.is_none() && ext_capture::is_available();
+    let use_dmabuf = !video_off && sw_pref.is_none() && !use_ext_capture && dmabuf::is_available();
+    let (wake_tx, _wake_rx) = watch::channel(0u64);
+    let idr_gate = Arc::new(IdrGate::default());
+    let mut keep_au_tx: Option<mpsc::Sender<EncodedUnit>> = None;
+    let mut capturer: Option<OutputCapturer> = None;
+    let mut shm_slot: Option<LatestFrameSlot> = None;
+    let mut shm_thread: Option<std::thread::JoinHandle<()>> = None;
+    let mut enc_thread: Option<std::thread::JoinHandle<()>> = None;
+    let mut dmabuf_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    if use_ext_capture {
+        let out_name = display.output_name.clone();
+        let stop_bg = session_stop.clone();
+        let idr_bg = idr_gate.clone();
+        let bitrate = hello.bitrate_kbps;
+        enc_thread = Some(
+            std::thread::Builder::new()
+                .name("sidecar-ext-dmabuf".into())
+                .spawn(move || {
+                    if let Err(e) = ext_capture::run_ext_capture_blocking(
+                        out_name,
+                        codec,
+                        bitrate,
+                        au_tx,
+                        idr_bg,
+                        stop_bg.clone(),
+                    ) {
+                        warn!(error = %e, "native ext_image_copy_capture DMA-BUF pipeline failed");
+                        stop_bg.store(true, Ordering::Relaxed);
+                    }
+                })
+                .map_err(|e| format!("failed spawning ext_capture thread: {e}"))?,
+        );
+    } else if use_dmabuf {
+        let out_name = display.output_name.clone();
+        let stop_bg = session_stop.clone();
+        let wake_bg = wake_tx.clone();
+        let fps = display.fps;
+        let bitrate = hello.bitrate_kbps;
+        dmabuf_task = Some(tokio::spawn(async move {
+            if let Err(e) = dmabuf::run_dmabuf_pipeline(
+                out_name,
+                codec,
+                fps,
+                bitrate,
+                au_tx,
+                wake_bg,
+                stop_bg.clone(),
+            )
+            .await
+            {
+                warn!(error = %e, "DMA-BUF capture pipeline failed");
+                stop_bg.store(true, Ordering::Relaxed);
+            }
+        }));
+    } else if !video_off {
+        let frame_source = if video_shm {
+            let slot = LatestFrameSlot::new();
+            let slot_cap = slot.clone();
+            shm_slot = Some(slot.clone());
+            let out_name = display.output_name.clone();
+            let stop_bg = session_stop.clone();
+            shm_thread = Some(
+                std::thread::Builder::new()
+                    .name("sidecar-ext-shm".into())
+                    .spawn(move || {
+                        if let Err(e) =
+                            crate::ext_shm::run_ext_shm_blocking(out_name, slot_cap, stop_bg.clone())
+                        {
+                            warn!(error = %e, "Sidecar SHM capture failed");
+                            stop_bg.store(true, Ordering::Relaxed);
+                        }
+                    })
+                    .map_err(|e| format!("failed spawning SHM capture thread: {e}"))?,
+            );
+            FrameSource::Latest(slot)
+        } else {
+            let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<CapturedFrame>(1);
+            capturer = Some(OutputCapturer::start(
+                display.output_name.clone(),
+                display.fps,
+                frame_tx,
+            )?);
+            FrameSource::Channel(frame_rx)
+        };
+        let enc_stop = session_stop.clone();
+        let enc_idr = idr_gate.clone();
+        let enc_fps = display.fps;
+        let enc_bitrate = hello.bitrate_kbps;
+        enc_thread = Some(
+            std::thread::Builder::new()
+                .name("sidecar-encode".into())
+                .spawn(move || {
+                    encode_worker(
+                        codec,
+                        sw_pref,
+                        enc_fps,
+                        enc_bitrate,
+                        frame_source,
+                        ctrl_rx,
+                        enc_idr,
+                        au_tx,
+                        enc_stop,
+                    );
+                })
+                .map_err(|e| format!("failed spawning encode worker: {e}"))?,
+        );
+    } else {
+        keep_au_tx = Some(au_tx);
+    }
+
+    // Writer task: pumps video AUs + Pongs to TCP socket.
+    let writer_stop = session_stop.clone();
+    let writer_notify = stop_notify.clone();
+    let idr_writer = idr_gate.clone();
+    let mut writer_task = tokio::spawn(async move {
+        let mut seq: u32 = 0;
+        let mut win_start = std::time::Instant::now();
+        let mut last_au: Option<std::time::Instant> = None;
+        let mut win_frames: u32 = 0;
+        let mut win_keys: u32 = 0;
+        let mut total_keys: u32 = 0;
+        let mut max_au_gap_ms: f32 = 0.0;
+        let mut max_write_ms: f32 = 0.0;
+        let mut pending_pong: Option<Vec<u8>> = None;
+        loop {
+            if writer_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                Some(pong_payload) = pong_rx.recv() => {
+                    // Hold Pong and coalesce it into the exact same TCP write as the next VideoAu
+                    // (within <=16.6 ms) so adbd's Nagle never stalls the next video frame by 40 ms!
+                    pending_pong = Some(pong_payload);
+                }
+                maybe_au = au_rx.recv() => {
+                    let Some(au) = maybe_au else {
+                        break;
+                    };
+                    let now = std::time::Instant::now();
+                    if let Some(prev) = last_au {
+                        let gap = (now - prev).as_secs_f32() * 1000.0;
+                        if gap > max_au_gap_ms {
+                            max_au_gap_ms = gap;
+                        }
+                    }
+                    last_au = Some(now);
+                    if au.is_keyframe {
+                        win_keys += 1;
+                        total_keys += 1;
+                    }
+                    let flags = if au.is_keyframe { FLAG_VIDEO_KEYFRAME } else { 0 };
+                    seq = seq.wrapping_add(1);
+                    let t_w = std::time::Instant::now();
+                    if let Some(pong) = pending_pong.take() {
+                        // Single coalesced write: VideoAu + Pong together in one syscall.
+                        let total_au = 12 + au.data.len();
+                        let mut combined = Vec::with_capacity(9 + total_au + 9 + pong.len());
+                        combined.push(FrameType::VideoAu as u8);
+                        combined.extend_from_slice(&(total_au as u32).to_be_bytes());
+                        combined.extend_from_slice(&flags.to_be_bytes());
+                        combined.extend_from_slice(&au.pts_us.to_be_bytes());
+                        combined.extend_from_slice(&seq.to_be_bytes());
+                        combined.extend_from_slice(&au.data);
+                        combined.push(FrameType::Pong as u8);
+                        combined.extend_from_slice(&(pong.len() as u32).to_be_bytes());
+                        combined.extend_from_slice(&0u32.to_be_bytes());
+                        combined.extend_from_slice(&pong);
+                        if writer.write_all(&combined).await.is_err() {
+                            break;
+                        }
+                    } else if write_video_au(&mut writer, au.pts_us, seq, flags, &au.data).await.is_err() {
+                        break;
+                    }
+                    if writer.flush().await.is_err() {
+                        break;
+                    }
+                    let w_ms = t_w.elapsed().as_secs_f32() * 1000.0;
+                    if w_ms > max_write_ms {
+                        max_write_ms = w_ms;
+                    }
+                    win_frames += 1;
+                    let el = win_start.elapsed().as_secs_f32();
+                    if el >= 1.0 {
+                        info!(
+                            fps = format!("{:.1}", win_frames as f32 / el),
+                            keys = win_keys,
+                            total_keys,
+                            total_aus = seq,
+                            idr_requests = idr_writer.request_count(),
+                            idr_forced = idr_writer.forced_count(),
+                            host_gap_max_ms = format!("{:.1}", max_au_gap_ms),
+                            write_max_ms = format!("{:.2}", max_write_ms),
+                            "host stream stats"
+                        );
+                        win_frames = 0;
+                        win_keys = 0;
+                        max_au_gap_ms = 0.0;
+                        max_write_ms = 0.0;
+                        win_start = std::time::Instant::now();
+                    }
+                }
+            }
+        }
+        info!(
+            total_aus = seq,
+            total_keys,
+            idr_requests = idr_writer.request_count(),
+            idr_forced = idr_writer.forced_count(),
+            "host video writer ended"
+        );
+        writer_stop.store(true, Ordering::Relaxed);
+        writer_notify.notify_waiters();
+    });
+
+    // Reader loop: receives touch, stylus, pointer, keyboard, text, gestures, resize, ping
+    // from EITHER the dedicated Input TCP socket (`input_chan_rx`) OR legacy single-socket (`reader`).
+    while !session_stop.load(Ordering::Relaxed) {
+        let frame = tokio::select! {
+            _ = stop_notify.notified() => break,
+            event = next_comp_event(&mut comp_events) => match event {
+                CompEvent::Fit(mut info) => {
+                    info!(output = %info.output, fit = ?info.fit, "lume-comp Sidecar output changed");
+                    screen_map = Some(ScreenMap::of(&info));
+                    if let Some(comp) = display.comp.as_mut() {
+                        if info.token.is_none() {
+                            info.token = comp.token.clone();
+                        }
+                        comp.info = info;
+                    }
+                    continue;
+                }
+                CompEvent::TargetLost(reason) => {
+                    info!(%reason, "lume-comp Sidecar mirrored output lost");
+                    break;
+                }
+                CompEvent::Closed => {
+                    warn!("lume-comp closed sidecar.sock");
+                    break;
+                }
+            },
+            Some(f) = input_chan_rx.recv() => f,
+            res = read_frame(&mut reader) => match res {
+                Ok(f) => f,
+                Err(e) => {
+                    debug!(%peer, error = %e, "client stream closed");
+                    break;
+                }
+            }
+        };
+
+        match frame.frame_type {
+            FrameType::TouchFrame => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let Some(pts) = decode_touch_frame(&frame.payload) {
+                    if let (Some(comp), Some(map)) = (display.comp.as_mut(), screen_map.as_ref()) {
+                        if let Some(msg) = touch_state.apply(comp.info.id, &pts, map)
+                            && let Err(e) = comp.send_touch(&msg)
+                        {
+                            warn!(error = %e, "sidecar.sock touch send failed");
+                        }
+                    } else if let Some(inj) = injector.as_mut()
+                        && let Err(e) = inj.inject_touch(&pts)
+                    {
+                        warn!(error = %e, "touch inject failed");
+                    }
+                }
+            }
+            FrameType::StylusEvent => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let Some(pkt) = decode_stylus_packet(&frame.payload) {
+                    if let (Some(comp), Some(map)) = (display.comp.as_mut(), screen_map.as_ref()) {
+                        let msg = CompPenMessage::from_stylus(comp.info.id, &pkt, map);
+                        if let Err(e) = comp.send_pen(&msg) {
+                            warn!(error = %e, "sidecar.sock pen send failed");
+                        }
+                    } else if let Some(inj) = injector.as_mut()
+                        && let Err(e) = inj.inject_stylus(&pkt)
+                    {
+                        warn!(error = %e, "stylus inject failed");
+                    }
+                }
+            }
+            FrameType::PointerEvent => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let (Some(inj), Some(pkt)) =
+                    (injector.as_mut(), decode_pointer_packet(&frame.payload))
+                    && let Err(e) = inj.inject_pointer(&pkt)
+                {
+                    warn!(error = %e, "pointer inject failed");
+                }
+            }
+            FrameType::KeyEvent => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let (Some(inj), Some(pkt)) =
+                    (injector.as_mut(), decode_key_packet(&frame.payload))
+                    && let Err(e) = inj.inject_key(&pkt)
+                {
+                    warn!(error = %e, "key inject failed");
+                }
+            }
+            FrameType::TextCommit => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let Ok(text) = String::from_utf8(frame.payload)
+                    && !text.is_empty()
+                {
+                    commit_utf8_text(&text, injector.as_mut()).await;
+                }
+            }
+            FrameType::GestureAction => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                // lume-comp reads the gestures from the session's touch device itself.
+                if display.comp.is_none()
+                    && let Ok(g) = serde_json::from_slice::<GestureAction>(&frame.payload)
+                {
+                    dispatch_gesture(&display.output_name, &g.action).await;
+                }
+            }
+            FrameType::RequestKeyframe => {
+                idr_gate.record_request();
+                if let Some(ref slot) = shm_slot {
+                    slot.wake();
+                }
+            }
+            FrameType::BitrateControl => {
+                if let Ok(b) = serde_json::from_slice::<BitrateControl>(&frame.payload) {
+                    let _ = ctrl_tx.send(ControlCmd::SetBitrate(b.bitrate_kbps));
+                }
+            }
+            FrameType::ResizeRequest => {
+                if let Ok(r) = serde_json::from_slice::<ResizeRequest>(&frame.payload) {
+                    let nw = r.width.clamp(480, 3840) & !1;
+                    let nh = r.height.clamp(480, 3840) & !1;
+                    let nfps = r.fps.unwrap_or(display.fps).clamp(24, 120);
+                    let nscale = r.scale.unwrap_or(display.scale).clamp(0.5, 3.0);
+                    if let Err(e) = display.reconfigure(nw, nh, nfps, nscale).await {
+                        warn!(error = %e, "failed to resize virtual display");
+                    } else {
+                        if let Some(comp) = &display.comp {
+                            screen_map = Some(ScreenMap::of(&comp.info));
+                            touch_state.clear();
+                        }
+                        let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
+                    }
+                }
+            }
+            FrameType::Ping => {
+                let _ = pong_tx.try_send(frame.payload);
+            }
+            FrameType::Ack => {
+                // Lightweight Delayed-ACK breaker from client; no response needed.
+            }
+            _ => {}
+        }
+    }
+
+    // Clean teardown in deterministic order: release input -> stop capture/encode -> remove display.
+    session_stop.store(true, Ordering::Relaxed);
+    {
+        let mut guard = active_input.write().await;
+        if guard.as_ref().is_some_and(|(sid, _)| sid == &session_id) {
+            *guard = None;
+        }
+    }
+    if let Some(ref mut inj) = injector {
+        inj.release_all();
+    }
+    if let Some(t) = dmabuf_task {
+        t.abort();
+    }
+    if let Some(mut cap) = capturer {
+        cap.stop();
+    }
+    if let Some(slot) = shm_slot {
+        slot.close();
+    }
+    if let Some(t) = shm_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = enc_thread {
+        let _ = t.join();
+    }
+    drop(keep_au_tx);
+    drop(pong_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(200), &mut writer_task).await;
+    writer_task.abort();
+    display.teardown().await;
+
+    Ok(())
+}
+
+/// The next event of the lume-comp session, or never when there is none.
+async fn next_comp_event(
+    events: &mut Option<tokio::sync::mpsc::UnboundedReceiver<CompEvent>>,
+) -> CompEvent {
+    match events.as_mut() {
+        Some(rx) => rx.recv().await.unwrap_or(CompEvent::Closed),
+        None => std::future::pending().await,
+    }
+}
+
+/// Matches an encoded unit's running-time PTS against the queue of pushed frames,
+/// discarding entries for any frames dropped earlier in the pipeline (e.g. leaky
+/// `appsrc`) while keeping subsequent frames aligned. Leaves the queue untouched if
+/// `unit_pts_us` is not present.
+fn match_pushed_pts(queue: &mut VecDeque<(u64, Instant)>, unit_pts_us: u64) -> Option<Instant> {
+    let pos = queue.iter().position(|(pts, _)| *pts == unit_pts_us)?;
+    for _ in 0..pos {
+        queue.pop_front();
+    }
+    queue.pop_front().map(|(_, pushed_at)| pushed_at)
+}
+
+/// Computes a strictly monotonic microsecond PTS for either a newly captured frame
+/// or an idle IDR replay of the last frame.
+fn next_monotonic_pts_us(
+    last_pushed: Option<(u64, Instant)>,
+    incoming_pts_us: Option<u64>,
+    now: Instant,
+) -> u64 {
+    match (last_pushed, incoming_pts_us) {
+        (None, Some(pts)) => pts,
+        (None, None) => 0,
+        (Some((prev_pts, _)), Some(pts)) => pts.max(prev_pts.saturating_add(1)),
+        (Some((prev_pts, prev_at)), None) => {
+            let elapsed_us = now.saturating_duration_since(prev_at).as_micros() as u64;
+            prev_pts.saturating_add(elapsed_us.max(1))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_worker(
+    codec: SidecarCodec,
+    software_pref: Option<SoftwareEncoderPref>,
+    mut fps: u32,
+    mut bitrate_kbps: u32,
+    frame_rx: FrameSource,
+    ctrl_rx: std::sync::mpsc::Receiver<ControlCmd>,
+    idr_gate: Arc<IdrGate>,
+    au_tx: mpsc::Sender<EncodedUnit>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut encoder: Option<VideoEncoder> = None;
+    let mut last_frame: Option<SharedFrame> = None;
+    let mut last_pushed: Option<(u64, Instant)> = None;
+    let mut last_real_frame_at: Option<Instant> = None;
+    let mut pull_stop: Option<Arc<AtomicBool>> = None;
+    let mut pull_join: Option<std::thread::JoinHandle<()>> = None;
+    let mut push_times: Arc<StdMutex<VecDeque<(u64, Instant)>>> =
+        Arc::new(StdMutex::new(VecDeque::with_capacity(16)));
+
+    let stop_puller = |pstop: &mut Option<Arc<AtomicBool>>,
+                       pjoin: &mut Option<std::thread::JoinHandle<()>>| {
+        if let Some(flag) = pstop.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(j) = pjoin.take() {
+            let _ = j.join();
+        }
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        while let Ok(cmd) = ctrl_rx.try_recv() {
+            match cmd {
+                ControlCmd::SetBitrate(kbps) => {
+                    bitrate_kbps = kbps;
+                    if let Some(ref enc) = encoder {
+                        enc.set_bitrate(kbps);
+                    }
+                }
+                ControlCmd::Reconfigure { fps: nfps } => {
+                    fps = nfps;
+                    stop_puller(&mut pull_stop, &mut pull_join);
+                    encoder = None;
+                    last_frame = None;
+                    last_pushed = None;
+                    last_real_frame_at = None;
+                }
+            }
+        }
+
+        let wait = match (&encoder, &last_frame, last_real_frame_at) {
+            (Some(_), Some(_), Some(last_at)) => {
+                let now = Instant::now();
+                match idle_idr_wait(
+                    last_at,
+                    idr_gate.time_until_ready(now),
+                    now,
+                    IDLE_IDR_MIN_QUIET,
+                ) {
+                    Some(rem) => rem.min(Duration::from_millis(100)),
+                    None => Duration::from_millis(100),
+                }
+            }
+            _ => Duration::from_millis(100),
+        };
+
+        let frame = match frame_rx.recv_timeout(wait) {
+            Ok(Some(f)) => Some(f),
+            Ok(None) => None,
+            Err(()) => break,
+        };
+
+        let Some(frame) = frame else {
+            // While genuinely idle (>= IDLE_IDR_MIN_QUIET since the last real frame),
+            // re-encode the last frame as an IDR keyframe when the client requests recovery
+            // so the screen never stays stuck on a dropped or corrupted picture.
+            let now = Instant::now();
+            if let (Some(enc), Some(cached), Some(last_at)) =
+                (&encoder, &last_frame, last_real_frame_at)
+                && idle_idr_wait(
+                    last_at,
+                    idr_gate.time_until_ready(now),
+                    now,
+                    IDLE_IDR_MIN_QUIET,
+                ) == Some(Duration::ZERO)
+                && idr_gate.take_if_ready(now)
+            {
+                let ok = enc.force_keyframe();
+                info!(
+                    ok,
+                    encoder = %enc.encoder_name(),
+                    idr_requests = idr_gate.request_count(),
+                    idr_forced = idr_gate.forced_count(),
+                    path = "video_encoder",
+                    idle = true,
+                    "forced IDR keyframe from last frame while idle"
+                );
+                let pts_us = next_monotonic_pts_us(last_pushed, None, now);
+                {
+                    let mut q = push_times.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.len() >= 32 {
+                        q.pop_front();
+                    }
+                    q.push_back((pts_us, now));
+                }
+                if let Err(e) = enc.push_shared_frame(cached, pts_us) {
+                    debug!(error = %e, "idle push_shared_frame error, rebuilding encoder");
+                    stop_puller(&mut pull_stop, &mut pull_join);
+                    encoder = None;
+                    last_frame = None;
+                    last_pushed = None;
+                    last_real_frame_at = None;
+                } else {
+                    last_pushed = Some((pts_us, now));
+                }
+            }
+            continue;
+        };
+
+        let (shared, raw_pts_us) = SharedFrame::from_captured(frame);
+        let need_new = match &encoder {
+            Some(enc) => !enc.matches_shared_frame(&shared),
+            None => true,
+        };
+        if need_new {
+            stop_puller(&mut pull_stop, &mut pull_join);
+            encoder = None;
+            last_pushed = None;
+            let built = match software_pref {
+                Some(pref) => VideoEncoder::new_software(
+                    codec,
+                    shared.width,
+                    shared.height,
+                    fps,
+                    bitrate_kbps,
+                    shared.gst_format_name(),
+                    pref,
+                ),
+                None => VideoEncoder::new(
+                    codec,
+                    shared.width,
+                    shared.height,
+                    fps,
+                    bitrate_kbps,
+                    shared.gst_format_name(),
+                ),
+            };
+            match built {
+                Ok(enc) => {
+                    let enc_name = enc.encoder_name().to_string();
+                    info!(
+                        encoder = %enc_name,
+                        width = shared.width,
+                        height = shared.height,
+                        "encoder pipeline active"
+                    );
+                    let sink = enc.appsink();
+                    let pflag = Arc::new(AtomicBool::new(false));
+                    let pflag_bg = pflag.clone();
+                    let stop_bg = stop.clone();
+                    let tx_bg = au_tx.clone();
+                    push_times = Arc::new(StdMutex::new(VecDeque::with_capacity(16)));
+                    let times_bg = push_times.clone();
+                    let j = std::thread::Builder::new()
+                        .name("sidecar-enc-pull".into())
+                        .spawn(move || {
+                            let mut total_aus = 0u64;
+                            let mut pts_misses = 0u64;
+                            let mut win_aus = 0u64;
+                            let mut win_enc_sum_ms = 0.0f64;
+                            let mut win_enc_max_ms = 0.0f64;
+                            let mut win_start = Instant::now();
+                            while !pflag_bg.load(Ordering::Relaxed)
+                                && !stop_bg.load(Ordering::Relaxed)
+                            {
+                                let Some(unit) =
+                                    pull_unit_from_sink(&sink, Duration::from_millis(100))
+                                else {
+                                    continue;
+                                };
+                                let enc_ms = {
+                                    let mut q = times_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                    match_pushed_pts(&mut q, unit.pts_us)
+                                        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                                };
+                                if enc_ms.is_none() {
+                                    pts_misses += 1;
+                                }
+                                total_aus += 1;
+                                if total_aus == 1 {
+                                    info!(
+                                        encoder = %enc_name,
+                                        bytes = unit.data.len(),
+                                        keyframe = unit.is_keyframe,
+                                        enc_ms = enc_ms.map(|v| format!("{v:.2}")).unwrap_or_else(|| "n/a".into()),
+                                        "first encoded AU ready"
+                                    );
+                                }
+                                if let Some(ms) = enc_ms {
+                                    win_aus += 1;
+                                    win_enc_sum_ms += ms;
+                                    if ms > win_enc_max_ms {
+                                        win_enc_max_ms = ms;
+                                    }
+                                    if win_start.elapsed() >= Duration::from_secs(1) {
+                                        info!(
+                                            encoder = %enc_name,
+                                            aus = win_aus,
+                                            total_aus,
+                                            pts_misses,
+                                            enc_avg_ms = format!("{:.2}", win_enc_sum_ms / win_aus as f64),
+                                            enc_max_ms = format!("{:.2}", win_enc_max_ms),
+                                            "encoder stats"
+                                        );
+                                        win_aus = 0;
+                                        win_enc_sum_ms = 0.0;
+                                        win_enc_max_ms = 0.0;
+                                        win_start = Instant::now();
+                                    }
+                                }
+                                if tx_bg.blocking_send(unit).is_err() {
+                                    stop_bg.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                            info!(encoder = %enc_name, total_aus, pts_misses, "encoder puller ended");
+                        })
+                        .ok();
+                    pull_stop = Some(pflag);
+                    pull_join = j;
+                    encoder = Some(enc);
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to create VideoEncoder");
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+            }
+        }
+
+        if let Some(ref enc) = encoder {
+            if idr_gate.take_if_ready(Instant::now()) {
+                let ok = enc.force_keyframe();
+                info!(
+                    ok,
+                    encoder = %enc.encoder_name(),
+                    idr_requests = idr_gate.request_count(),
+                    idr_forced = idr_gate.forced_count(),
+                    path = "video_encoder",
+                    idle = false,
+                    "forced IDR keyframe"
+                );
+            }
+            let now = Instant::now();
+            let pts_us = next_monotonic_pts_us(last_pushed, Some(raw_pts_us), now);
+            {
+                let mut q = push_times.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() >= 32 {
+                    q.pop_front();
+                }
+                q.push_back((pts_us, now));
+            }
+            if let Err(e) = enc.push_shared_frame(&shared, pts_us) {
+                debug!(error = %e, "push_shared_frame error, rebuilding encoder");
+                stop_puller(&mut pull_stop, &mut pull_join);
+                encoder = None;
+                last_frame = None;
+                last_pushed = None;
+                last_real_frame_at = None;
+            } else {
+                last_frame = Some(shared);
+                last_pushed = Some((pts_us, now));
+                last_real_frame_at = Some(now);
+            }
+        }
+    }
+
+    stop_puller(&mut pull_stop, &mut pull_join);
+}
+
+/// Commits arbitrary UTF-8 text (including accents/emoji from Android soft keyboard)
+/// by placing it in the Wayland clipboard and sending `Ctrl+V` via `uinput`.
+async fn commit_utf8_text(text: &str, injector: Option<&mut InputInjector>) {
+    let Ok(mut child) = tokio::process::Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes()).await;
+    }
+    let _ = child.wait().await;
+    if let Some(inj) = injector {
+        // KEY_LEFTCTRL = 29, KEY_V = 47
+        use crate::protocol::KeyPacket;
+        let _ = inj.inject_key(&KeyPacket {
+            keycode: 29,
+            pressed: true,
+            modifiers: 0,
+        });
+        let _ = inj.inject_key(&KeyPacket {
+            keycode: 47,
+            pressed: true,
+            modifiers: 0,
+        });
+        let _ = inj.inject_key(&KeyPacket {
+            keycode: 47,
+            pressed: false,
+            modifiers: 0,
+        });
+        let _ = inj.inject_key(&KeyPacket {
+            keycode: 29,
+            pressed: false,
+            modifiers: 0,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_path_mode_defaults_normal_and_parses_swenc_and_shm() {
+        assert_eq!(parse_video_path_mode(None, None), VideoPathMode::Normal);
+        assert_eq!(parse_video_path_mode(Some(""), Some("0")), VideoPathMode::Normal);
+        assert_eq!(parse_video_path_mode(Some("off"), Some("1")), VideoPathMode::Off);
+        assert_eq!(
+            parse_video_path_mode(None, Some("1")),
+            VideoPathMode::Software(SoftwareEncoderPref::Auto)
+        );
+        assert_eq!(
+            parse_video_path_mode(None, Some("x264")),
+            VideoPathMode::Software(SoftwareEncoderPref::X264)
+        );
+        assert_eq!(
+            parse_video_path_mode(None, Some("openh264")),
+            VideoPathMode::Software(SoftwareEncoderPref::OpenH264)
+        );
+        assert_eq!(
+            parse_video_path_mode(Some("shm"), None),
+            VideoPathMode::Software(SoftwareEncoderPref::Auto)
+        );
+    }
+
+    #[test]
+    fn monotonic_pts_advances_on_idle_replay_and_clamps_skew() {
+        let t0 = Instant::now();
+        let p0 = next_monotonic_pts_us(None, Some(10_000), t0);
+        assert_eq!(p0, 10_000);
+
+        // Idle replay 750 ms later advances PTS by elapsed time.
+        let t1 = t0 + Duration::from_millis(750);
+        let p1 = next_monotonic_pts_us(Some((p0, t0)), None, t1);
+        assert_eq!(p1, 760_000);
+
+        // Same-instant replay still advances by at least 1 us.
+        let p2 = next_monotonic_pts_us(Some((p1, t1)), None, t1);
+        assert_eq!(p2, 760_001);
+
+        // Incoming frame slightly behind replayed PTS stays strictly monotonic.
+        let p3 = next_monotonic_pts_us(Some((p2, t1)), Some(759_500), t1);
+        assert_eq!(p3, 760_002);
+
+        // Normal incoming frame ahead of previous PTS keeps its own timestamp.
+        let p4 = next_monotonic_pts_us(Some((p3, t1)), Some(800_000), t1);
+        assert_eq!(p4, 800_000);
+    }
+
+    #[test]
+    fn match_pushed_pts_handles_drops_and_unknown_pts() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1);
+        let t2 = t0 + Duration::from_millis(2);
+        let t3 = t0 + Duration::from_millis(3);
+        let t4 = t0 + Duration::from_millis(4);
+        let mut q = VecDeque::from([(100, t1), (200, t2), (300, t3), (400, t4)]);
+
+        assert_eq!(match_pushed_pts(&mut q, 100), Some(t1));
+        assert_eq!(q.len(), 3);
+
+        // Simulate frame 200 dropped inside leaky appsrc: matching 300 discards 200 and aligns.
+        assert_eq!(match_pushed_pts(&mut q, 300), Some(t3));
+        assert_eq!(q.len(), 1);
+
+        // Unknown PTS leaves remaining queue entries intact.
+        assert_eq!(match_pushed_pts(&mut q, 999), None);
+        assert_eq!(q.len(), 1);
+
+        assert_eq!(match_pushed_pts(&mut q, 400), Some(t4));
+        assert!(q.is_empty());
+        assert_eq!(match_pushed_pts(&mut q, 500), None);
+    }
+}

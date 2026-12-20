@@ -1,0 +1,14 @@
+[Unit]
+Description=Lume Sidecar virtual-display streaming host
+After=graphical-session.target network-online.target lumed.service
+Wants=lumed.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lume-sidecar serve
+EnvironmentFile=-%h/.config/lume-connect/env
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

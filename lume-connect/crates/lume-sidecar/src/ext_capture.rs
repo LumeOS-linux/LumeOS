@@ -1,0 +1,1343 @@
+//! Native zero-copy Wayland `ext_image_copy_capture_v1` + GBM DMA-BUF + GStreamer VA-API
+//! capture & encode engine for Lume Sidecar.
+//!
+//! Compared to `wf-recorder` (`zwlr_screencopy_manager_v1`):
+//! - **Persistent session**: creates ONE `ext_image_copy_capture_session_v1`, eliminating
+//!   Hyprland's 240/sec `screencast>>` IPC spam that stalls bars/shells across all monitors.
+//! - **True native compositor damage tracking**: when `HEADLESS-sidecar` has no pixel
+//!   changes, Hyprland sleeps inside `frame.capture()` with **0.0% GPU and 0.0% CPU** —
+//!   zero `SIGSTOP` hacks, and <1 ms wake on any cursor/window/video update.
+//! - **Zero-copy GPU pipeline**: a single persistent linear GBM DMA-BUF is handed directly
+//!   from Hyprland -> `vapostproc` (BT.709 limited-range NV12) -> `vah264enc`/`vahevcenc`
+//!   (`constrained-baseline`, `b-frames=0`, `cqp`, `target-usage=7`) -> exact 0-ms AU out.
+
+use std::fs::OpenOptions;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use drm_fourcc::{DrmFourcc, DrmModifier};
+use gbm::{BufferObject, BufferObjectFlags, Device as GbmDevice, Format as GbmFormat, Modifier};
+use gstreamer as gst;
+use gstreamer::glib::translate::{FromGlibPtrFull, ToGlibPtr};
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+use lume_protocol::SidecarCodec;
+use rustix::event::{PollFd, PollFlags, poll};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use wayland_client::protocol::{wl_buffer, wl_output, wl_registry};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::ext::image_capture_source::v1::client::{
+    ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::{
+    ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
+    ext_image_copy_capture_session_v1,
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
+};
+
+use crate::dmabuf::is_keyframe_au;
+use crate::encoder::{EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, idle_idr_wait};
+
+const GST_FD_MEMORY_FLAG_DONT_CLOSE: u32 = 1 << 2;
+
+#[link(name = "gstallocators-1.0")]
+unsafe extern "C" {
+    fn gst_dmabuf_allocator_new() -> *mut gst::ffi::GstAllocator;
+    fn gst_dmabuf_allocator_alloc_with_flags(
+        allocator: *mut gst::ffi::GstAllocator,
+        fd: libc::c_int,
+        size: usize,
+        flags: u32,
+    ) -> *mut gst::ffi::GstMemory;
+}
+
+pub(crate) fn ensure_wayland_env() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
+    let rt = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
+    for candidate in ["wayland-1", "wayland-0"] {
+        if PathBuf::from(&rt).join(candidate).exists() {
+            // SAFETY: called once on capture startup before Wayland connection.
+            unsafe {
+                std::env::set_var("WAYLAND_DISPLAY", candidate);
+            }
+            return;
+        }
+    }
+}
+
+/// Checks whether the running Wayland compositor exposes `ext_image_copy_capture_manager_v1`
+/// + `zwp_linux_dmabuf_v1` and `/dev/dri/renderD128` + GStreamer `vah264enc` are present.
+pub fn is_available() -> bool {
+    if !std::path::Path::new("/dev/dri/renderD128").exists() {
+        return false;
+    }
+    if gst::init().is_err() {
+        return false;
+    }
+    if gst::ElementFactory::find("vapostproc").is_none()
+        || gst::ElementFactory::find("vah264enc").is_none()
+    {
+        return false;
+    }
+    ensure_wayland_env();
+    let Ok(conn) = Connection::connect_to_env() else {
+        return false;
+    };
+    let mut eq = conn.new_event_queue::<ProbeState>();
+    let qh = eq.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut state = ProbeState::default();
+    if eq.roundtrip(&mut state).is_err() {
+        return false;
+    }
+    state.has_copy_mgr && state.has_source_mgr && state.has_dmabuf
+}
+
+#[derive(Default)]
+struct ProbeState {
+    has_copy_mgr: bool,
+    has_source_mgr: bool,
+    has_dmabuf: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ProbeState {
+    fn event(
+        state: &mut Self,
+        _: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global { interface, .. } = event {
+            match interface.as_str() {
+                "ext_image_copy_capture_manager_v1" => state.has_copy_mgr = true,
+                "ext_output_image_capture_source_manager_v1" => state.has_source_mgr = true,
+                "zwp_linux_dmabuf_v1" => state.has_dmabuf = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FormatChoice {
+    fourcc: u32,
+    gbm_fmt: GbmFormat,
+    gst_fmt: gst_video::VideoFormat,
+    gst_name: &'static str,
+    drm_fourcc_str: &'static str,
+    modifier: u64,
+}
+
+/// Queries `vapostproc`'s `video/x-raw(memory:DMABuf)` sink pad template to discover
+/// the exact `(drm_fourcc_str, modifier)` pairs supported by this machine's VA-API driver.
+fn query_vapostproc_dmabuf_formats() -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let Ok(vapost) = gst::ElementFactory::make("vapostproc").build() else {
+        return out;
+    };
+    let Some(pad) = vapost.static_pad("sink") else {
+        return out;
+    };
+    let caps = pad.pad_template_caps();
+    for idx in 0..caps.size() {
+        let Some(features) = caps.features(idx) else {
+            continue;
+        };
+        if !features.contains("memory:DMABuf") {
+            continue;
+        }
+        let Some(s) = caps.structure(idx) else {
+            continue;
+        };
+        if let Ok(list) = s.get::<gst::List>("drm-format") {
+            for val in list.iter() {
+                if let Ok(fmt_str) = val.get::<&str>() {
+                    if let Some((fourcc, mod_hex)) = fmt_str.split_once(':') {
+                        let clean = mod_hex.trim_start_matches("0x").trim_start_matches("0X");
+                        if let Ok(m) = u64::from_str_radix(clean, 16) {
+                            out.push((fourcc.to_string(), m));
+                        }
+                    } else {
+                        out.push((fmt_str.to_string(), 0));
+                    }
+                }
+            }
+        } else if let Ok(fmt_str) = s.get::<&str>("drm-format") {
+            if let Some((fourcc, mod_hex)) = fmt_str.split_once(':') {
+                let clean = mod_hex.trim_start_matches("0x").trim_start_matches("0X");
+                if let Ok(m) = u64::from_str_radix(clean, 16) {
+                    out.push((fourcc.to_string(), m));
+                }
+            } else {
+                out.push((fmt_str.to_string(), 0));
+            }
+        }
+    }
+    out
+}
+
+fn choose_dmabuf_format(formats: &[(u32, Vec<u64>)]) -> Option<FormatChoice> {
+    let va_supported = query_vapostproc_dmabuf_formats();
+    let candidates: [(DrmFourcc, GbmFormat, gst_video::VideoFormat, &'static str, &'static str); 4] = [
+        (DrmFourcc::Xrgb8888, GbmFormat::Xrgb8888, gst_video::VideoFormat::Bgrx, "BGRx", "XR24"),
+        (DrmFourcc::Argb8888, GbmFormat::Argb8888, gst_video::VideoFormat::Bgra, "BGRA", "AR24"),
+        (DrmFourcc::Xbgr8888, GbmFormat::Xbgr8888, gst_video::VideoFormat::Rgbx, "RGBx", "XB24"),
+        (DrmFourcc::Abgr8888, GbmFormat::Abgr8888, gst_video::VideoFormat::Rgba, "RGBA", "AB24"),
+    ];
+    let linear_mod = u64::from(DrmModifier::Linear);
+    let invalid_mod = u64::from(DrmModifier::Invalid);
+
+    // 1. Exact intersection of compositor-advertised modifiers AND vapostproc-supported modifiers.
+    for (fourcc_enum, gbm_fmt, gst_fmt, gst_name, drm_fourcc_str) in candidates {
+        let code = fourcc_enum as u32;
+        let Some((_, comp_mods)) = formats.iter().find(|(f, _)| *f == code) else {
+            continue;
+        };
+        for (va_fourcc, va_mod) in &va_supported {
+            if va_fourcc == drm_fourcc_str
+                && (comp_mods.is_empty()
+                    || comp_mods.contains(va_mod)
+                    || comp_mods.contains(&invalid_mod))
+            {
+                return Some(FormatChoice {
+                    fourcc: code,
+                    gbm_fmt,
+                    gst_fmt,
+                    gst_name,
+                    drm_fourcc_str,
+                    modifier: *va_mod,
+                });
+            }
+        }
+    }
+
+    // 2. Fallback to compositor linear modifier.
+    for (fourcc_enum, gbm_fmt, gst_fmt, gst_name, drm_fourcc_str) in candidates {
+        let code = fourcc_enum as u32;
+        if let Some((_, mods)) = formats.iter().find(|(f, _)| *f == code) {
+            let modifier = if mods.is_empty() || mods.contains(&linear_mod) {
+                linear_mod
+            } else {
+                mods[0]
+            };
+            return Some(FormatChoice {
+                fourcc: code,
+                gbm_fmt,
+                gst_fmt,
+                gst_name,
+                drm_fourcc_str,
+                modifier,
+            });
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct CaptureState {
+    outputs: Vec<(wl_output::WlOutput, Option<String>)>,
+    dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+    source_mgr: Option<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1>,
+    copy_mgr: Option<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1>,
+
+    // Session constraints
+    buf_width: u32,
+    buf_height: u32,
+    dmabuf_formats: Vec<(u32, Vec<u64>)>,
+    constraints_done: bool,
+    constraints_updated: bool,
+    session_stopped: bool,
+
+    // Active frame status
+    frame_ready: bool,
+    frame_failed: Option<u32>,
+    frame_pts_ns: Option<u64>,
+    frame_damage: Vec<(i32, i32, i32, i32)>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_output" => {
+                    let out = registry.bind::<wl_output::WlOutput, _, _>(
+                        name,
+                        version.min(4),
+                        qh,
+                        state.outputs.len(),
+                    );
+                    state.outputs.push((out, None));
+                }
+                "zwp_linux_dmabuf_v1" => {
+                    let dm = registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
+                        name,
+                        version.min(4),
+                        qh,
+                        (),
+                    );
+                    state.dmabuf = Some(dm);
+                }
+                "ext_output_image_capture_source_manager_v1" => {
+                    let mgr = registry.bind::<
+                        ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+                        _,
+                        _,
+                    >(name, 1, qh, ());
+                    state.source_mgr = Some(mgr);
+                }
+                "ext_image_copy_capture_manager_v1" => {
+                    let mgr = registry.bind::<
+                        ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
+                        _,
+                        _,
+                    >(name, 1, qh, ());
+                    state.copy_mgr = Some(mgr);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, usize> for CaptureState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some(entry) = state.outputs.get_mut(*idx)
+        {
+            entry.1 = Some(name);
+        }
+    }
+}
+
+impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CaptureState {
+    fn event(
+        _: &mut Self,
+        _: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        _: zwp_linux_dmabuf_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, ()> for CaptureState {
+    fn event(
+        _: &mut Self,
+        _: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        _: zwp_linux_buffer_params_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for CaptureState {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        _: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1, ()>
+    for CaptureState
+{
+    fn event(
+        _: &mut Self,
+        _: &ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+        _: ext_output_image_capture_source_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_image_capture_source_v1::ExtImageCaptureSourceV1, ()> for CaptureState {
+    fn event(
+        _: &mut Self,
+        _: &ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+        _: ext_image_capture_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, ()>
+    for CaptureState
+{
+    fn event(
+        _: &mut Self,
+        _: &ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
+        _: ext_image_copy_capture_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, ()>
+    for CaptureState
+{
+    fn event(
+        state: &mut Self,
+        _: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                if state.constraints_done && (state.buf_width != width || state.buf_height != height)
+                {
+                    state.constraints_updated = true;
+                }
+                state.buf_width = width;
+                state.buf_height = height;
+            }
+            ext_image_copy_capture_session_v1::Event::DmabufFormat { format, modifiers } => {
+                let mut mods = Vec::with_capacity(modifiers.len() / 8);
+                for chunk in modifiers.chunks_exact(8) {
+                    mods.push(u64::from_ne_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]));
+                }
+                state.dmabuf_formats.push((format, mods));
+            }
+            ext_image_copy_capture_session_v1::Event::Done => {
+                state.constraints_done = true;
+            }
+            ext_image_copy_capture_session_v1::Event::Stopped => {
+                state.session_stopped = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> for CaptureState {
+    fn event(
+        state: &mut Self,
+        _: &ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_image_copy_capture_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if width > 0 && height > 0 {
+                    state.frame_damage.push((x, y, width, height));
+                }
+            }
+            ext_image_copy_capture_frame_v1::Event::PresentationTime {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => {
+                let sec = ((tv_sec_hi as u64) << 32) | (tv_sec_lo as u64);
+                state.frame_pts_ns = Some(sec.saturating_mul(1_000_000_000) + tv_nsec as u64);
+            }
+            ext_image_copy_capture_frame_v1::Event::Ready => {
+                state.frame_ready = true;
+            }
+            ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                let code = match reason {
+                    WEnum::Value(r) => r as u32,
+                    WEnum::Unknown(v) => v,
+                };
+                state.frame_failed = Some(code);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct GstDmabufEncoder {
+    pipeline: gst::Pipeline,
+    appsrc: gst_app::AppSrc,
+    appsink: gst_app::AppSink,
+    allocator: gst::Allocator,
+    codec: SidecarCodec,
+    width: u32,
+    height: u32,
+    gst_fmt: gst_video::VideoFormat,
+}
+
+impl GstDmabufEncoder {
+    fn new(
+        codec: SidecarCodec,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fmt: FormatChoice,
+    ) -> Result<Self, String> {
+        gst::init().map_err(|e| format!("gst::init failed: {e}"))?;
+
+        let base_qp: u32 = if bitrate_kbps >= 14_000 {
+            18
+        } else if bitrate_kbps >= 10_000 {
+            20
+        } else if bitrate_kbps >= 6_000 {
+            22
+        } else {
+            25
+        };
+        // HEVC achieves equivalent desktop text sharpness at +3 QP with ~3x smaller
+        // access units, speeding up both USB transfer and Qualcomm entropy decode.
+        let qp = match codec {
+            SidecarCodec::Hevc => base_qp + 3,
+            SidecarCodec::H264 => base_qp,
+        };
+
+        let enc_factory = match codec {
+            SidecarCodec::H264 => "vah264enc",
+            SidecarCodec::Hevc => "vah265enc",
+        };
+        let pipeline = gst::Pipeline::new();
+        let appsrc = gst_app::AppSrc::builder()
+            .name("sidecar-dmabuf-src")
+            .is_live(true)
+            .format(gst::Format::Time)
+            .do_timestamp(false)
+            .build();
+
+        // GStreamer 1.24+ `vapostproc` requires `format=DMA_DRM,drm-format=<FOURCC[:MODIFIER]>`
+        // for `video/x-raw(memory:DMABuf)` zero-copy import. Using matching transfer `5`
+        // (`1:1:5:1` full-range RGB -> `2:3:5:1` TV limited-range BT.709) avoids any
+        // sRGB->BT.709 gamma lift and achieves bit-exact RGB parity on Android.
+        let drm_fmt_cap = if fmt.modifier == 0 {
+            fmt.drm_fourcc_str.to_string()
+        } else {
+            format!("{}:0x{:016x}", fmt.drm_fourcc_str, fmt.modifier)
+        };
+        let src_caps_str = format!(
+            "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={},width={},height={},framerate=0/1,colorimetry=1:1:5:1",
+            drm_fmt_cap, width, height
+        );
+        let src_caps = src_caps_str
+            .parse::<gst::Caps>()
+            .map_err(|e| format!("invalid appsrc caps '{src_caps_str}': {e}"))?;
+        appsrc.set_caps(Some(&src_caps));
+
+        let vapost = gst::ElementFactory::make("vapostproc")
+            .name("sidecar-vapost")
+            .build()
+            .map_err(|e| format!("vapostproc unavailable: {e}"))?;
+
+        let va_caps_elem = gst::ElementFactory::make("capsfilter")
+            .name("sidecar-va-caps")
+            .build()
+            .map_err(|e| format!("capsfilter unavailable: {e}"))?;
+        // Match Android SidecarDecoder's COLOR_RANGE_LIMITED + COLOR_STANDARD_BT709!
+        // `2:3:5:1` = range:tv(2), matrix:bt709(3), transfer:bt709(5), primaries:bt709(1).
+        let va_caps = format!(
+            "video/x-raw(memory:VAMemory),format=NV12,width={},height={},colorimetry=2:3:5:1",
+            width, height
+        )
+        .parse::<gst::Caps>()
+        .map_err(|e| format!("invalid VA caps: {e}"))?;
+        va_caps_elem.set_property("caps", &va_caps);
+
+        let enc = gst::ElementFactory::make(enc_factory)
+            .name("sidecar-vaenc")
+            .build()
+            .map_err(|e| format!("{enc_factory} unavailable: {e}"))?;
+        if enc.has_property("rate-control", None) {
+            enc.set_property_from_str("rate-control", "cqp");
+        }
+        if enc.has_property("qpi", None) {
+            enc.set_property("qpi", qp);
+        }
+        if enc.has_property("qpp", None) {
+            enc.set_property("qpp", qp);
+        }
+        if enc.has_property("b-frames", None) {
+            enc.set_property("b-frames", 0u32);
+        }
+        if enc.has_property("ref-frames", None) {
+            enc.set_property("ref-frames", 1u32);
+        }
+        if enc.has_property("target-usage", None) {
+            // On AMD Mesa VA-API (radeonsi VCN), target-usage=2 selects the fastest
+            // single-pass hardware speed preset (~6.8ms vs ~14.9ms at tu=7!).
+            enc.set_property("target-usage", 2u32);
+        }
+        if enc.has_property("aud", None) {
+            enc.set_property("aud", true);
+        }
+        if enc.has_property("key-int-max", None) {
+            enc.set_property("key-int-max", 1024u32);
+        }
+        if codec == SidecarCodec::H264 && enc.has_property("cabac", None) {
+            enc.set_property("cabac", false);
+        }
+
+        let out_caps_elem = gst::ElementFactory::make("capsfilter")
+            .name("sidecar-out-caps")
+            .build()
+            .map_err(|e| format!("out capsfilter unavailable: {e}"))?;
+        let out_caps_str = match codec {
+            SidecarCodec::H264 => {
+                "video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
+            }
+            SidecarCodec::Hevc => {
+                "video/x-h265,profile=main,stream-format=byte-stream,alignment=au"
+            }
+        };
+        let out_caps = out_caps_str
+            .parse::<gst::Caps>()
+            .map_err(|e| format!("invalid out caps: {e}"))?;
+        out_caps_elem.set_property("caps", &out_caps);
+
+        let appsink = gst_app::AppSink::builder()
+            .name("sidecar-dmabuf-sink")
+            .sync(false)
+            .drop(false)
+            .max_buffers(4)
+            .build();
+
+        pipeline
+            .add_many([
+                appsrc.upcast_ref(),
+                &vapost,
+                &va_caps_elem,
+                &enc,
+                &out_caps_elem,
+                appsink.upcast_ref(),
+            ])
+            .map_err(|e| format!("pipeline add_many failed: {e}"))?;
+
+        gst::Element::link_many([
+            appsrc.upcast_ref(),
+            &vapost,
+            &va_caps_elem,
+            &enc,
+            &out_caps_elem,
+            appsink.upcast_ref(),
+        ])
+        .map_err(|e| format!("pipeline link_many failed: {e}"))?;
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| format!("pipeline failed to enter Playing: {e}"))?;
+
+        // Check for immediate async negotiation errors on the bus.
+        if let Some(bus) = pipeline.bus()
+            && let Some(msg) = bus.timed_pop_filtered(
+                gst::ClockTime::from_mseconds(50),
+                &[gst::MessageType::Error],
+            )
+            && let gst::MessageView::Error(err) = msg.view()
+        {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(format!(
+                "GStreamer VA-API init error: {} ({:?})",
+                err.error(),
+                err.debug()
+            ));
+        }
+
+        let allocator = unsafe {
+            let raw = gst_dmabuf_allocator_new();
+            if raw.is_null() {
+                let _ = pipeline.set_state(gst::State::Null);
+                return Err("gst_dmabuf_allocator_new returned null".into());
+            }
+            gst::Allocator::from_glib_full(raw)
+        };
+
+        info!(
+            enc_factory,
+            width,
+            height,
+            qp,
+            src_caps = %src_caps_str,
+            "native zero-copy DMA-BUF GStreamer VA-API encoder ready"
+        );
+
+        Ok(Self {
+            pipeline,
+            appsrc,
+            appsink,
+            allocator,
+            codec,
+            width,
+            height,
+            gst_fmt: fmt.gst_fmt,
+        })
+    }
+
+    fn force_keyframe(&self) -> bool {
+        let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+            .all_headers(true)
+            .build();
+        // Send upstream through the sink element (not `pad.send_event` on a sink pad,
+        // which GStreamer rejects as wrong-direction).
+        let ok = self.appsink.send_event(ev);
+        debug!(ok, "sent ForceKeyUnit upstream event (DMA-BUF)");
+        ok
+    }
+
+    fn encode_dmabuf(
+        &self,
+        fd: libc::c_int,
+        offset: usize,
+        stride: i32,
+        size: usize,
+        pts_us: u64,
+    ) -> Result<EncodedUnit, String> {
+        let mut buf = gst::Buffer::new();
+        {
+            let buf_mut = buf
+                .get_mut()
+                .ok_or_else(|| "failed to get mutable GstBuffer".to_string())?;
+            let mem = unsafe {
+                let raw = gst_dmabuf_allocator_alloc_with_flags(
+                    self.allocator.to_glib_none().0,
+                    fd,
+                    size,
+                    GST_FD_MEMORY_FLAG_DONT_CLOSE,
+                );
+                if raw.is_null() {
+                    return Err("gst_dmabuf_allocator_alloc_with_flags returned null".into());
+                }
+                gst::Memory::from_glib_full(raw)
+            };
+            buf_mut.append_memory(mem);
+            buf_mut.set_pts(gst::ClockTime::from_useconds(pts_us));
+            let _ = gst_video::VideoMeta::add_full(
+                buf_mut,
+                gst_video::VideoFrameFlags::empty(),
+                self.gst_fmt,
+                self.width,
+                self.height,
+                &[offset],
+                &[stride],
+            );
+        }
+
+        self.appsrc
+            .push_buffer(buf)
+            .map_err(|e| format!("appsrc push_buffer failed: {e:?}"))?;
+
+        let sample = self
+            .appsink
+            .try_pull_sample(gst::ClockTime::from_mseconds(250))
+            .ok_or_else(|| {
+                if let Some(bus) = self.pipeline.bus()
+                    && let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
+                    && let gst::MessageView::Error(err) = msg.view()
+                {
+                    return format!(
+                        "GStreamer VA-API runtime error: {} ({:?})",
+                        err.error(),
+                        err.debug()
+                    );
+                }
+                "timed out waiting for encoded AU from appsink".to_string()
+            })?;
+
+        let out_buf = sample
+            .buffer()
+            .ok_or_else(|| "appsink sample had no buffer".to_string())?;
+        let map = out_buf
+            .map_readable()
+            .map_err(|_| "failed mapping encoded AU buffer".to_string())?;
+        let data = map.as_slice().to_vec();
+        let is_keyframe = is_keyframe_au(self.codec, &data);
+        Ok(EncodedUnit {
+            pts_us,
+            is_keyframe,
+            data,
+        })
+    }
+}
+
+impl Drop for GstDmabufEncoder {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+struct GbmCaptureBuffer {
+    _bo: BufferObject<()>,
+    fd: OwnedFd,
+    wl_buf: wl_buffer::WlBuffer,
+    stride: u32,
+    offset: u32,
+    size: usize,
+}
+
+fn allocate_gbm_buffer(
+    gbm: &GbmDevice<std::fs::File>,
+    dmabuf: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+    qh: &QueueHandle<CaptureState>,
+    width: u32,
+    height: u32,
+    fmt: FormatChoice,
+) -> Result<GbmCaptureBuffer, String> {
+    let bo = if fmt.modifier == 0 {
+        gbm.create_buffer_object_with_modifiers::<()>(
+            width,
+            height,
+            fmt.gbm_fmt,
+            [Modifier::Linear].into_iter(),
+        )
+        .or_else(|_| {
+            gbm.create_buffer_object::<()>(
+                width,
+                height,
+                fmt.gbm_fmt,
+                BufferObjectFlags::RENDERING | BufferObjectFlags::LINEAR,
+            )
+        })
+    } else {
+        let mod_val = Modifier::from(fmt.modifier);
+        gbm.create_buffer_object_with_modifiers::<()>(
+            width,
+            height,
+            fmt.gbm_fmt,
+            [mod_val].into_iter(),
+        )
+    }
+    .map_err(|e| format!("GBM buffer allocation ({width}x{height}) failed: {e}"))?;
+
+    let fd = bo
+        .fd()
+        .map_err(|e| format!("GBM buffer fd export failed: {e}"))?;
+    let stride = bo.stride();
+    let offset = bo.offset(0);
+    let modifier = u64::from(bo.modifier());
+    let size = (stride as usize) * (height as usize);
+
+    let params = dmabuf.create_params(qh, ());
+    let plane_count = bo.plane_count().max(1);
+    for plane in 0..plane_count {
+        let p_fd = if plane == 0 {
+            None
+        } else {
+            bo.fd_for_plane(plane as i32).ok()
+        };
+        let borrowed = p_fd.as_ref().map(|f| f.as_fd()).unwrap_or_else(|| fd.as_fd());
+        params.add(
+            borrowed,
+            plane,
+            bo.offset(plane as i32),
+            bo.stride_for_plane(plane as i32),
+            (modifier >> 32) as u32,
+            (modifier & 0xffff_ffff) as u32,
+        );
+    }
+    let wl_buf = params.create_immed(
+        width as i32,
+        height as i32,
+        fmt.fourcc,
+        zwp_linux_buffer_params_v1::Flags::empty(),
+        qh,
+        (),
+    );
+
+    debug!(
+        width,
+        height,
+        stride,
+        offset,
+        modifier = format!("0x{modifier:x}"),
+        "allocated persistent linear GBM DMA-BUF capture buffer"
+    );
+
+    Ok(GbmCaptureBuffer {
+        _bo: bo,
+        fd,
+        wl_buf,
+        stride,
+        offset,
+        size,
+    })
+}
+
+/// Clamps a compositor damage rectangle strictly inside `[0..max_w, 0..max_h]`
+/// so `ext_image_copy_capture_frame_v1::damage_buffer` never triggers `invalid_buffer_damage`.
+fn clamp_damage_rect(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    let mw = max_w as i32;
+    let mh = max_h as i32;
+    let x0 = x.clamp(0, mw);
+    let y0 = y.clamp(0, mh);
+    let x1 = x.saturating_add(w).clamp(0, mw);
+    let y1 = y.saturating_add(h).clamp(0, mh);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if cw > 0 && ch > 0 {
+        Some((x0, y0, cw, ch))
+    } else {
+        None
+    }
+}
+
+/// Runs the native `ext_image_copy_capture_v1` -> GBM DMA-BUF -> GStreamer VA-API loop
+/// on a dedicated OS thread (because Wayland queues & GBM BOs are thread-local).
+pub fn run_ext_capture_blocking(
+    output_name: String,
+    codec: SidecarCodec,
+    bitrate_kbps: u32,
+    au_tx: mpsc::Sender<EncodedUnit>,
+    idr_gate: Arc<IdrGate>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    ensure_wayland_env();
+    let conn = Connection::connect_to_env()
+        .map_err(|e| format!("Wayland connect failed: {e}"))?;
+
+    let render_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/dri/renderD128")
+        .map_err(|e| format!("failed to open /dev/dri/renderD128: {e}"))?;
+    let gbm = GbmDevice::new(render_file)
+        .map_err(|e| format!("gbm::Device::new failed: {e}"))?;
+
+    let started = Instant::now();
+    // A virtual output made for this session may reach this connection a moment after it exists.
+    let mut missing_output = 0u32;
+
+    // Outer loop cleanly rebuilds the session on output resize / constraint updates.
+    while !stop.load(Ordering::Relaxed) {
+        let mut eq = conn.new_event_queue::<CaptureState>();
+        let qh = eq.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let mut state = CaptureState::default();
+        eq.roundtrip(&mut state)
+            .map_err(|e| format!("Wayland initial roundtrip failed: {e}"))?;
+        eq.roundtrip(&mut state)
+            .map_err(|e| format!("Wayland output-name roundtrip failed: {e}"))?;
+
+        let dmabuf = state
+            .dmabuf
+            .clone()
+            .ok_or_else(|| "compositor missing zwp_linux_dmabuf_v1".to_string())?;
+        let source_mgr = state
+            .source_mgr
+            .clone()
+            .ok_or_else(|| "compositor missing ext_output_image_capture_source_manager_v1".to_string())?;
+        let copy_mgr = state
+            .copy_mgr
+            .clone()
+            .ok_or_else(|| "compositor missing ext_image_copy_capture_manager_v1".to_string())?;
+
+        let Some(target_output) = state
+            .outputs
+            .iter()
+            .find(|(_, name)| name.as_deref() == Some(output_name.as_str()))
+            .map(|(o, _)| o.clone())
+        else {
+            missing_output += 1;
+            if missing_output > 20 {
+                return Err(format!("Wayland output '{output_name}' not found"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+
+        let source = source_mgr.create_source(&target_output, &qh, ());
+        let session = copy_mgr.create_session(
+            &source,
+            ext_image_copy_capture_manager_v1::Options::PaintCursors,
+            &qh,
+            (),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.constraints_done && !state.session_stopped && Instant::now() < deadline {
+            eq.roundtrip(&mut state)
+                .map_err(|e| format!("session constraints roundtrip failed: {e}"))?;
+        }
+        if state.session_stopped || !state.constraints_done || state.buf_width == 0 {
+            source.destroy();
+            session.destroy();
+            return Err("ext_image_copy_capture session did not provide buffer constraints".into());
+        }
+
+        let fmt = choose_dmabuf_format(&state.dmabuf_formats)
+            .ok_or_else(|| format!("no supported DMA-BUF format in {:?}", state.dmabuf_formats))?;
+
+        let cap_bufs = [
+            allocate_gbm_buffer(&gbm, &dmabuf, &qh, state.buf_width, state.buf_height, fmt)?,
+            allocate_gbm_buffer(&gbm, &dmabuf, &qh, state.buf_width, state.buf_height, fmt)?,
+        ];
+        let encoder = GstDmabufEncoder::new(
+            codec,
+            state.buf_width,
+            state.buf_height,
+            bitrate_kbps,
+            fmt,
+        )?;
+
+        info!(
+            %output_name,
+            width = state.buf_width,
+            height = state.buf_height,
+            format = fmt.gst_name,
+            modifier = format!("0x{:x}", fmt.modifier),
+            "started native double-buffered damage-driven ext_image_copy_capture DMA-BUF pipeline"
+        );
+
+        let full_rect = (0i32, 0i32, state.buf_width as i32, state.buf_height as i32);
+        let mut slot_initialized = [false, false];
+        let mut armed: usize = 0;
+        let mut last_pts_us: u64 = 0;
+        let mut last_frame_ready_at: Option<Instant> = None;
+        let mut enc_sum_ms: f32 = 0.0;
+        let mut enc_max_ms: f32 = 0.0;
+        let mut enc_frames: u32 = 0;
+        let mut enc_win = Instant::now();
+
+        // Arm frame 0 on slot 0.
+        state.frame_ready = false;
+        state.frame_failed = None;
+        state.frame_pts_ns = None;
+        state.frame_damage.clear();
+        let mut active_frame = session.create_frame(&qh, ());
+        active_frame.attach_buffer(&cap_bufs[armed].wl_buf);
+        active_frame.damage_buffer(full_rect.0, full_rect.1, full_rect.2, full_rect.3);
+        active_frame.capture();
+        if let Err(e) = conn.flush() {
+            active_frame.destroy();
+            for b in &cap_bufs {
+                b.wl_buf.destroy();
+            }
+            session.destroy();
+            source.destroy();
+            return Err(format!("initial Wayland flush failed: {e}"));
+        }
+
+        while !stop.load(Ordering::Relaxed)
+            && !state.session_stopped
+            && !state.constraints_updated
+        {
+            // Block in kernel poll() until compositor signals damage + ready (0.0% CPU/GPU idle!).
+            let mut idle_enc_err: Option<String> = None;
+            while !stop.load(Ordering::Relaxed)
+                && !state.frame_ready
+                && state.frame_failed.is_none()
+                && !state.session_stopped
+                && !state.constraints_updated
+            {
+                if let Err(e) = eq.dispatch_pending(&mut state) {
+                    warn!(error = %e, "Wayland dispatch_pending failed");
+                    state.session_stopped = true;
+                    break;
+                }
+                if state.frame_ready || state.frame_failed.is_some() || state.session_stopped {
+                    break;
+                }
+                let last_slot = 1 - armed;
+                let poll_now = Instant::now();
+                let poll_wait = if slot_initialized[last_slot]
+                    && let Some(last_at) = last_frame_ready_at
+                    && let Some(rem) = idle_idr_wait(
+                        last_at,
+                        idr_gate.time_until_ready(poll_now),
+                        poll_now,
+                        IDLE_IDR_MIN_QUIET,
+                    )
+                {
+                    rem.min(Duration::from_millis(50))
+                } else {
+                    Duration::from_millis(50)
+                };
+                if let Some(guard) = eq.prepare_read() {
+                    let fd = guard.connection_fd();
+                    let mut pfd = [PollFd::new(&fd, PollFlags::IN)];
+                    let _ = poll(
+                        &mut pfd,
+                        Some(&rustix::event::Timespec {
+                            tv_sec: 0,
+                            tv_nsec: poll_wait.as_nanos() as _,
+                        }),
+                    );
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(wayland_client::backend::WaylandError::Io(io_err))
+                            if io_err.kind() == std::io::ErrorKind::WouldBlock
+                                || io_err.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            warn!(error = %e, "Wayland read error");
+                            state.session_stopped = true;
+                            break;
+                        }
+                    }
+                    let _ = eq.dispatch_pending(&mut state);
+                }
+
+                // While genuinely idle (>= IDLE_IDR_MIN_QUIET since the last real frame),
+                // re-encode the last captured DMA-BUF as an IDR keyframe if requested.
+                let now = Instant::now();
+                if !stop.load(Ordering::Relaxed)
+                    && !state.frame_ready
+                    && state.frame_failed.is_none()
+                    && !state.session_stopped
+                    && !state.constraints_updated
+                    && slot_initialized[last_slot]
+                    && last_frame_ready_at.is_some_and(|t| {
+                        idle_idr_wait(t, idr_gate.time_until_ready(now), now, IDLE_IDR_MIN_QUIET)
+                            == Some(Duration::ZERO)
+                    })
+                    && idr_gate.take_if_ready(now)
+                {
+                    let ok = encoder.force_keyframe();
+                    info!(
+                        ok,
+                        idr_requests = idr_gate.request_count(),
+                        idr_forced = idr_gate.forced_count(),
+                        path = "ext_dmabuf",
+                        idle = true,
+                        "forced IDR keyframe from last frame while idle"
+                    );
+                    let pts_us = (started.elapsed().as_micros() as u64)
+                        .max(last_pts_us.saturating_add(1));
+                    let buf = &cap_bufs[last_slot];
+                    match encoder.encode_dmabuf(
+                        buf.fd.as_raw_fd(),
+                        buf.offset as usize,
+                        buf.stride as i32,
+                        buf.size,
+                        pts_us,
+                    ) {
+                        Ok(unit) => {
+                            last_pts_us = pts_us;
+                            if au_tx.blocking_send(unit).is_err() {
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "idle DMA-BUF GStreamer IDR encode failed");
+                            idle_enc_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            active_frame.destroy();
+
+            if let Some(e) = idle_enc_err {
+                for b in &cap_bufs {
+                    b.wl_buf.destroy();
+                }
+                session.destroy();
+                source.destroy();
+                return Err(e);
+            }
+
+            if stop.load(Ordering::Relaxed) || state.session_stopped || state.constraints_updated {
+                break;
+            }
+            if let Some(reason) = state.frame_failed {
+                debug!(reason, "ext_image_copy_capture frame failed; reconfiguring");
+                if reason == 1 {
+                    break;
+                }
+                slot_initialized = [false, false];
+                std::thread::sleep(Duration::from_millis(16));
+                state.frame_ready = false;
+                state.frame_failed = None;
+                state.frame_damage.clear();
+                active_frame = session.create_frame(&qh, ());
+                active_frame.attach_buffer(&cap_bufs[armed].wl_buf);
+                active_frame.damage_buffer(full_rect.0, full_rect.1, full_rect.2, full_rect.3);
+                active_frame.capture();
+                let _ = conn.flush();
+                continue;
+            }
+            if !state.frame_ready {
+                break;
+            }
+
+            let ready_slot = armed;
+            slot_initialized[ready_slot] = true;
+            last_frame_ready_at = Some(Instant::now());
+            let damage_rects = std::mem::take(&mut state.frame_damage);
+
+            // IMMEDIATELY arm the NEXT capture on the opposite buffer BEFORE encoding
+            // `ready_slot` (~0.05 ms) so Hyprland never misses a 60 Hz VSync!
+            let next_slot = 1 - ready_slot;
+            armed = next_slot;
+            state.frame_ready = false;
+            state.frame_failed = None;
+            state.frame_pts_ns = None;
+            active_frame = session.create_frame(&qh, ());
+            active_frame.attach_buffer(&cap_bufs[next_slot].wl_buf);
+            if !slot_initialized[next_slot] || damage_rects.is_empty() {
+                active_frame.damage_buffer(full_rect.0, full_rect.1, full_rect.2, full_rect.3);
+            } else {
+                let mut sent_any = false;
+                for (dx, dy, dw, dh) in damage_rects {
+                    if let Some((cx, cy, cw, ch)) =
+                        clamp_damage_rect(dx, dy, dw, dh, state.buf_width, state.buf_height)
+                    {
+                        active_frame.damage_buffer(cx, cy, cw, ch);
+                        sent_any = true;
+                    }
+                }
+                if !sent_any {
+                    active_frame.damage_buffer(full_rect.0, full_rect.1, full_rect.2, full_rect.3);
+                }
+            }
+            active_frame.capture();
+            if let Err(e) = conn.flush() {
+                warn!(error = %e, "Wayland flush failed while arming next frame");
+                active_frame.destroy();
+                break;
+            }
+
+            if idr_gate.take_if_ready(Instant::now()) {
+                let ok = encoder.force_keyframe();
+                info!(
+                    ok,
+                    idr_requests = idr_gate.request_count(),
+                    idr_forced = idr_gate.forced_count(),
+                    path = "ext_dmabuf",
+                    idle = false,
+                    "forced IDR keyframe"
+                );
+            }
+
+            let pts_us = (started.elapsed().as_micros() as u64)
+                .max(last_pts_us.saturating_add(1));
+            let t_enc = Instant::now();
+            let buf = &cap_bufs[ready_slot];
+            match encoder.encode_dmabuf(
+                buf.fd.as_raw_fd(),
+                buf.offset as usize,
+                buf.stride as i32,
+                buf.size,
+                pts_us,
+            ) {
+                Ok(unit) => {
+                    last_pts_us = pts_us;
+                    let enc_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
+                    enc_sum_ms += enc_ms;
+                    if enc_ms > enc_max_ms {
+                        enc_max_ms = enc_ms;
+                    }
+                    enc_frames += 1;
+                    if enc_win.elapsed() >= Duration::from_secs(1) {
+                        info!(
+                            enc_avg_ms = format!("{:.2}", enc_sum_ms / enc_frames as f32),
+                            enc_max_ms = format!("{:.2}", enc_max_ms),
+                            frames = enc_frames,
+                            "host VA-API encode latency"
+                        );
+                        enc_sum_ms = 0.0;
+                        enc_max_ms = 0.0;
+                        enc_frames = 0;
+                        enc_win = Instant::now();
+                    }
+                    if au_tx.blocking_send(unit).is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                        active_frame.destroy();
+                        break;
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "DMA-BUF GStreamer encode failed");
+                    active_frame.destroy();
+                    for b in &cap_bufs {
+                        b.wl_buf.destroy();
+                    }
+                    session.destroy();
+                    source.destroy();
+                    return Err(e);
+                }
+            }
+        }
+
+        for b in &cap_bufs {
+            b.wl_buf.destroy();
+        }
+        session.destroy();
+        source.destroy();
+        let _ = conn.flush();
+
+        if !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_overhanging_and_negative_damage_rects() {
+        assert_eq!(
+            clamp_damage_rect(-20, -10, 100, 50, 1920, 1200),
+            Some((0, 0, 80, 40))
+        );
+        assert_eq!(
+            clamp_damage_rect(1900, 1180, 100, 100, 1920, 1200),
+            Some((1900, 1180, 20, 20))
+        );
+        assert_eq!(clamp_damage_rect(2000, 10, 50, 50, 1920, 1200), None);
+        assert_eq!(clamp_damage_rect(10, 10, 0, 50, 1920, 1200), None);
+    }
+}

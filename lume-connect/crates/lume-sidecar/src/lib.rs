@@ -1,0 +1,14 @@
+pub mod capture;
+pub mod dmabuf;
+pub mod encoder;
+pub mod ext_capture;
+pub mod ext_shm;
+pub mod hypr;
+pub mod lumecomp;
+pub mod mirror;
+pub mod protocol;
+pub mod server;
+pub mod uinput;
+pub mod usb;
+
+pub const DEFAULT_SIDECAR_PORT: u16 = 4785;

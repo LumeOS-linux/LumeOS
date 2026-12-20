@@ -90,13 +90,17 @@ import com.lume.connect.health.CheckState
 import com.lume.connect.health.HealthCheckItem
 import com.lume.connect.service.LumeForegroundService
 import com.lume.connect.shizuku.ShizukuStatus
+import com.lume.connect.sidecar.SidecarActivity
+import com.lume.connect.sidecar.SidecarProtocol
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        LumeForegroundService.ensureRunning(this)
+        if (com.lume.connect.BuildConfig.APPLICATION_ID == "com.lume.connect") {
+            LumeForegroundService.ensureRunning(this)
+        }
         val app = application as LumeApp
         setContent {
             val dark = isSystemInDarkTheme()
@@ -356,10 +360,13 @@ private fun DockItem(
 private fun ConnectTab(app: LumeApp, p: LumePalette, title: String, subtitle: String) {
     val conn by app.connectionManager.connectionState.collectAsState()
     val clips by app.connectionManager.clipHistory.collectAsState()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var clipEnabled by remember { mutableStateOf(app.settings.load().clipSyncEnabled) }
     var selectedHeadset by remember { mutableStateOf(conn.headsetWith.ifBlank { "pc" }) }
     var headsetMsg by remember { mutableStateOf<String?>(null) }
+    var sidecarMode by remember { mutableStateOf("extend") }
+    var sidecarPlacement by remember { mutableStateOf("right") }
 
     LazyColumn(
         contentPadding = PaddingValues(top = 46.dp, bottom = 112.dp, start = 16.dp, end = 16.dp),
@@ -425,6 +432,74 @@ private fun ConnectTab(app: LumeApp, p: LumePalette, title: String, subtitle: St
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 1.5 Lume Sidecar (Native Virtual Display + Touch / S-Pen)
+        item {
+            GlassCard(p) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Lume Sidecar", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                        Text(
+                            "Tela virtual no Hyprland com touch 10 dedos + S-Pen (USB / LAN / Tailscale)",
+                            fontSize = 11.5.sp,
+                            color = p.textSecondary
+                        )
+                    }
+                    SoberStatusPill("HEVC", p.blueAccent, p.blueSoft)
+                }
+                Spacer(Modifier.height(10.dp))
+                SoberSegmentedControl(
+                    p = p,
+                    options = listOf("extend" to "Estender", "mirror" to "Espelhar"),
+                    selectedKey = sidecarMode,
+                    onSelect = { sidecarMode = it }
+                )
+                if (sidecarMode == "extend") {
+                    Spacer(Modifier.height(8.dp))
+                    SoberSegmentedControl(
+                        p = p,
+                        options = listOf("right" to "Direita", "left" to "Esquerda", "above" to "Acima"),
+                        selectedKey = sidecarPlacement,
+                        onSelect = { sidecarPlacement = it }
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(CircleShape)
+                        .background(Brush.horizontalGradient(listOf(p.blueTop, p.blueAccent)))
+                        .clickable {
+                            val cfg = app.settings.load()
+                            val candidates = buildList {
+                                add("127.0.0.1") // USB adb reverse first (<10ms)
+                                SidecarActivity.extractHostFromUrl(cfg.tailscaleWsUrl)?.let { add(it) }
+                            }
+                            SidecarActivity.launch(
+                                context = context,
+                                hostIps = candidates,
+                                port = SidecarProtocol.DEFAULT_PORT,
+                                token = cfg.token,
+                                mode = sidecarMode,
+                                placement = sidecarPlacement
+                            )
+                        }
+                        .padding(vertical = 11.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (sidecarMode == "extend") "Estender Desktop para esta Tela" else "Espelhar Desktop",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
                 }
             }
         }

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lume_desktop::{default_runtime_dir, send_local_request};
-use lume_protocol::{BtOp, LocalRequest, RadioKind};
+use lume_protocol::{BtOp, LocalRequest, RadioKind, SidecarCodec, SidecarMode};
 
 #[derive(Parser, Debug)]
 #[command(name = "lume-ctl", about = "CLI client for lumed (lume-connect)")]
@@ -107,6 +107,41 @@ enum Command {
         #[arg(long)]
         to: Option<String>,
     },
+    /// Send a Sidecar session offer to an Android peer via lumed.
+    SidecarOffer {
+        device: String,
+        #[arg(long)]
+        session_id: String,
+        #[arg(long, value_delimiter = ',')]
+        host_ips: Vec<String>,
+        #[arg(long, default_value_t = 4785)]
+        port: u16,
+        #[arg(long)]
+        auth_token: String,
+        #[arg(long, default_value = "extend")]
+        mode: String,
+        #[arg(long, default_value = "hevc")]
+        codec: String,
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        #[arg(long, default_value_t = 1200)]
+        height: u32,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        #[arg(long, default_value_t = 20_000)]
+        bitrate_kbps: u32,
+        #[arg(long, default_value_t = false)]
+        usb_ready: bool,
+    },
+    /// Stop an active Sidecar session on an Android peer.
+    SidecarStop {
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -172,6 +207,50 @@ async fn main() {
             };
             LocalRequest::BusPublish { topic, payload, to }
         }
+        Command::SidecarOffer {
+            device,
+            session_id,
+            host_ips,
+            port,
+            auth_token,
+            mode,
+            codec,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            usb_ready,
+        } => LocalRequest::SidecarOffer {
+            device,
+            session_id,
+            host_ips,
+            port,
+            auth_token,
+            mode: if mode.eq_ignore_ascii_case("mirror") {
+                SidecarMode::Mirror
+            } else {
+                SidecarMode::Extend
+            },
+            codec: if codec.eq_ignore_ascii_case("h264") {
+                SidecarCodec::H264
+            } else {
+                SidecarCodec::Hevc
+            },
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            usb_ready,
+        },
+        Command::SidecarStop {
+            device,
+            session_id,
+            reason,
+        } => LocalRequest::SidecarStop {
+            device,
+            session_id,
+            reason,
+        },
     };
 
     match send_local_request(&sock, &req).await {

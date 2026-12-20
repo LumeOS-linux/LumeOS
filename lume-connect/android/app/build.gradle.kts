@@ -9,6 +9,7 @@ plugins {
 
 val appVersionCode = (findProperty("lume.versionCode") as String?)?.toInt() ?: 1
 val appVersionName = (findProperty("lume.versionName") as String?) ?: "0.1.0-dev"
+val appIdSuffix = (findProperty("lume.appIdSuffix") as String?) ?: ""
 val signingFile = (findProperty("lume.signing") as String?)?.let { file(it) }
 
 android {
@@ -16,11 +17,14 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.lume.connect"
+        applicationId = "com.lume.connect" + appIdSuffix
         minSdk = 31
         targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersionName
+        if (appIdSuffix.isNotEmpty()) {
+            resValue("string", "app_name", "Lume Sidecar Dev")
+        }
     }
 
     signingConfigs {

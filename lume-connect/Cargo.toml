@@ -5,6 +5,7 @@ members = [
     "crates/lume-relay",
     "crates/lume-desktop",
     "crates/lume-universal",
+    "crates/lume-sidecar",
 ]
 
 [workspace.package]
