@@ -116,6 +116,17 @@ pub fn is_close_blocking_op(op: &Operation) -> bool {
     )
 }
 
+/// Footer status shown when a deferred close is waiting on active operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloseNotice {
+    #[default]
+    None,
+    /// User chose "Close When Finished".
+    WaitForFinish { stalled: bool },
+    /// User chose "Cancel & Close"; waiting for rollback/cleanup to finish.
+    Cancelling { stalled: bool },
+}
+
 /// Modal dialogs owned by the operations subsystem.
 #[derive(Debug)]
 pub enum Dialog {
@@ -194,8 +205,8 @@ pub struct Ops {
     pop: Option<(u64, anim::Pop)>,
     /// The dialog just dismissed, drawn while it fades out.
     leaving: Option<(Dialog, anim::Pop)>,
-    /// True while the user asked to close the window once active operations end.
-    closing_when_done: bool,
+    /// Footer status while waiting for operations to finish or unwind before exit.
+    close_notice: CloseNotice,
 }
 
 /// The footer's entrance and exit: its height as a share of its own.
@@ -248,7 +259,7 @@ impl Ops {
             popped: 0,
             pop: None,
             leaving: None,
-            closing_when_done: false,
+            close_notice: CloseNotice::None,
         }
     }
 
@@ -296,8 +307,30 @@ impl Ops {
         matches!(self.dialogs.front(), Some(Dialog::CloseWhileBusy))
     }
 
-    pub fn set_closing_when_done(&mut self, closing: bool) {
-        self.closing_when_done = closing;
+    pub fn set_close_notice(&mut self, notice: CloseNotice) {
+        if self.close_notice != notice {
+            self.close_notice = notice;
+            self.sync_reveal(None);
+        }
+    }
+
+    /// Returns `true` when an interactive prompt (e.g. Replace conflict or
+    /// network sign-in) is open and legitimately pausing worker progress.
+    pub fn has_blocking_prompt(&self) -> bool {
+        self.dialogs
+            .iter()
+            .any(|d| matches!(d, Dialog::Replace(_) | Dialog::NetworkAuth { .. }))
+    }
+
+    /// Exact progress fingerprint `(op_id, progress_bits)` of every active
+    /// close-blocking operation, used to detect any forward progress even
+    /// smaller than the UI progress-bar repaint threshold.
+    pub fn close_blocking_progress_signature(&self) -> Vec<(u64, u32)> {
+        self.pending
+            .iter()
+            .filter(|(_, op)| is_close_blocking_op(&op.operation))
+            .map(|(&id, op)| (id, op.controller.progress().to_bits()))
+            .collect()
     }
 
     /// Raises the close-confirmation dialog at the front without duplicating it.
@@ -838,7 +871,17 @@ impl Ops {
 
     fn visible_rows(&self) -> (usize, usize) {
         let progress = self.pending.values().filter(|op| op.operation.show_progress_notification()).count();
-        let notice = usize::from(self.closing_when_done && self.has_close_blocking_operations());
+        let notice = if self.has_close_blocking_operations() {
+            match self.close_notice {
+                CloseNotice::None => 0,
+                CloseNotice::WaitForFinish { stalled: false }
+                | CloseNotice::Cancelling { stalled: false } => 1,
+                CloseNotice::WaitForFinish { stalled: true }
+                | CloseNotice::Cancelling { stalled: true } => 2,
+            }
+        } else {
+            0
+        };
         (progress, self.errors.len() + notice)
     }
 
@@ -944,20 +987,54 @@ impl Ops {
                 .align_y(Alignment::Center);
             rows.push(row.into());
         }
-        if self.closing_when_done && self.has_close_blocking_operations() {
-            let notice = widget::row::with_capacity(2)
-                .push(
-                    lume_ui::text::subheadline("Closing when finished…")
+        if self.has_close_blocking_operations() {
+            let stalled = match self.close_notice {
+                CloseNotice::None => false,
+                CloseNotice::WaitForFinish { stalled } => {
+                    let notice = widget::row::with_capacity(2)
+                        .push(
+                            lume_ui::text::subheadline("Closing when finished…")
+                                .class(cosmic::style::Text::Custom(lume_ui::dim))
+                                .width(Length::Fill),
+                        )
+                        .push(
+                            widget::button::text("Keep Open")
+                                .on_press(Message::ClosePromptDismiss),
+                        )
+                        .spacing(8)
+                        .align_y(Alignment::Center);
+                    rows.push(notice.into());
+                    stalled
+                }
+                CloseNotice::Cancelling { stalled } => {
+                    let notice = widget::row::with_capacity(1)
+                        .push(
+                            lume_ui::text::subheadline("Cancelling and restoring files…")
+                                .class(cosmic::style::Text::Custom(lume_ui::dim))
+                                .width(Length::Fill),
+                        )
+                        .align_y(Alignment::Center);
+                    rows.push(notice.into());
+                    stalled
+                }
+            };
+            if stalled {
+                let force_row = widget::row::with_capacity(2)
+                    .push(
+                        lume_ui::text::subheadline(
+                            "No progress — force closing may leave partial files.",
+                        )
                         .class(cosmic::style::Text::Custom(lume_ui::dim))
                         .width(Length::Fill),
-                )
-                .push(
-                    widget::button::text("Keep Open")
-                        .on_press(Message::ClosePromptDismiss),
-                )
-                .spacing(8)
-                .align_y(Alignment::Center);
-            rows.push(notice.into());
+                    )
+                    .push(
+                        widget::button::destructive("Close Anyway")
+                            .on_press(Message::CloseForceExit),
+                    )
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                rows.push(force_row.into());
+            }
         }
         if rows.is_empty() {
             // Leaving: the finished operation's line, full.
@@ -1696,5 +1773,49 @@ mod finder_names {
         let done = done.expect("completion info");
         assert!(!done.errored);
         assert!(!ops.has_close_blocking_operations());
+    }
+
+    #[test]
+    fn close_notice_rows_and_progress_signature_track_cancelling_wait_and_stall() {
+        let mut ops = Ops::new();
+        let ctrl = Controller::default();
+        ops.pending.insert(
+            7,
+            PendingOp {
+                operation: Operation::Move {
+                    paths: vec![PathBuf::from("/tmp/src")],
+                    to: PathBuf::from("/tmp/dst"),
+                    cross_device_copy: false,
+                },
+                controller: ctrl.clone(),
+                progress: 0.0,
+            },
+        );
+
+        assert_eq!(ops.visible_rows(), (1, 0));
+        let sig0 = ops.close_blocking_progress_signature();
+        assert_eq!(sig0, vec![(7, 0.0_f32.to_bits())]);
+
+        // Tiny progress increment (< 0.005 UI bar delta) still changes signature.
+        ctrl.set_progress(0.0001);
+        let sig1 = ops.close_blocking_progress_signature();
+        assert_ne!(sig0, sig1);
+
+        ops.set_close_notice(CloseNotice::Cancelling { stalled: false });
+        assert_eq!(ops.visible_rows(), (1, 1));
+
+        ops.set_close_notice(CloseNotice::Cancelling { stalled: true });
+        assert_eq!(ops.visible_rows(), (1, 2));
+
+        ops.set_close_notice(CloseNotice::WaitForFinish { stalled: false });
+        assert_eq!(ops.visible_rows(), (1, 1));
+
+        ops.set_close_notice(CloseNotice::WaitForFinish { stalled: true });
+        assert_eq!(ops.visible_rows(), (1, 2));
+
+        // Once no close-blocking ops remain, notice rows drop to zero.
+        let _ = ops.update(Event::Complete(7, OperationSelection::default()));
+        assert_eq!(ops.visible_rows(), (0, 0));
+        assert!(ops.close_blocking_progress_signature().is_empty());
     }
 }

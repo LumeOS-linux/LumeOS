@@ -513,7 +513,8 @@ pub enum Message {
     ClosePromptDismiss,
     CloseWaitForFinish,
     CloseCancelAndExit,
-    CloseForceTimeout,
+    CloseStallCheck(u64),
+    CloseForceExit,
     SetView(View),
     ViewMenuToggle,
     SortBy(SortBy, bool),
@@ -672,8 +673,8 @@ enum CloseMode {
     /// operations succeed (cleared if an operation fails with a real error so
     /// the error banner remains visible).
     WaitForFinish,
-    /// User chose "Cancel & Close": cancel all active operations and exit as
-    /// soon as they finish cleaning up (bounded by a short safety timeout).
+    /// User chose "Cancel & Close": cancel all active operations and wait until
+    /// they finish rolling back or cleaning up before exiting (no auto-timeout).
     CancellingToClose,
 }
 
@@ -713,8 +714,114 @@ fn on_op_finished_close_action(
     }
 }
 
-/// Safety ceiling for "Cancel & Close" if an operation is wedged on remote I/O.
-const CANCEL_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Duration with zero progress before offering an explicit "Close Anyway"
+/// button while waiting for operations to finish or unwind. Never auto-exits.
+const CLOSE_STALL_THRESHOLD: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CloseStallTracker {
+    /// Generation counter so stale timer callbacks are ignored.
+    generation: u64,
+    /// Last instant at which any blocking operation made progress (or waiting began).
+    last_activity: Option<Instant>,
+    /// Snapshot of `(op_id, progress_bits)` at `last_activity`.
+    last_signature: Vec<(u64, u32)>,
+    /// Whether a single stall-check timer for `generation` is currently scheduled.
+    timer_armed: bool,
+    /// True once `CLOSE_STALL_THRESHOLD` elapsed with zero progress; cleared if progress resumes.
+    stalled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallCheck {
+    Ignore,
+    Rearm { generation: u64, delay: Duration },
+    Stalled,
+}
+
+impl CloseStallTracker {
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_activity = None;
+        self.last_signature.clear();
+        self.timer_armed = false;
+        self.stalled = false;
+    }
+
+    fn start(&mut self, now: Instant, signature: Vec<(u64, u32)>) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_activity = Some(now);
+        self.last_signature = signature;
+        self.timer_armed = true;
+        self.stalled = false;
+        self.generation
+    }
+
+    fn note_activity(&mut self, now: Instant, signature: Vec<(u64, u32)>) -> Option<u64> {
+        self.last_activity = Some(now);
+        self.last_signature = signature;
+        let was_stalled = self.stalled;
+        self.stalled = false;
+        if was_stalled || !self.timer_armed {
+            self.generation = self.generation.wrapping_add(1);
+            self.timer_armed = true;
+            Some(self.generation)
+        } else {
+            None
+        }
+    }
+
+    fn on_timer(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        signature: Vec<(u64, u32)>,
+        waiting_on_user: bool,
+        threshold: Duration,
+    ) -> StallCheck {
+        if generation != self.generation || !self.timer_armed {
+            return StallCheck::Ignore;
+        }
+        self.timer_armed = false;
+
+        // While waiting on an interactive prompt (Replace/Auth) or whenever any
+        // blocking op's exact progress value changed, I/O is not stalled.
+        if waiting_on_user || signature != self.last_signature {
+            self.last_activity = Some(now);
+            self.last_signature = signature;
+            self.stalled = false;
+            self.generation = self.generation.wrapping_add(1);
+            self.timer_armed = true;
+            return StallCheck::Rearm {
+                generation: self.generation,
+                delay: threshold,
+            };
+        }
+
+        let elapsed = self
+            .last_activity
+            .map_or(threshold, |last| now.saturating_duration_since(last));
+        if elapsed >= threshold {
+            self.stalled = true;
+            return StallCheck::Stalled;
+        }
+
+        let delay = threshold.saturating_sub(elapsed);
+        self.generation = self.generation.wrapping_add(1);
+        self.timer_armed = true;
+        StallCheck::Rearm {
+            generation: self.generation,
+            delay,
+        }
+    }
+}
+
+fn schedule_close_stall_check(generation: u64, delay: Duration) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(delay).await;
+        Message::CloseStallCheck(generation)
+    })
+}
 
 pub struct App {
     core: Core,
@@ -800,6 +907,9 @@ pub struct App {
     marquee_base: Option<std::collections::BTreeSet<usize>>,
     /// Deferred close state when closing while file operations are running.
     close_mode: CloseMode,
+    /// Tracks zero-progress stalls during deferred close to surface an explicit
+    /// "Close Anyway" escape hatch without ever auto-exiting.
+    close_stall: CloseStallTracker,
 }
 
 impl App {
@@ -1251,39 +1361,56 @@ impl App {
             }
             Message::Quit => return self.request_close(),
             Message::ClosePromptDismiss => {
-                self.close_mode = CloseMode::None;
-                self.ops.set_closing_when_done(false);
+                self.reset_close_state();
                 self.ops.dismiss_close_while_busy();
             }
             Message::CloseWaitForFinish => {
                 self.ops.dismiss_close_while_busy();
                 if !self.ops.has_close_blocking_operations() {
-                    self.close_mode = CloseMode::None;
-                    self.ops.set_closing_when_done(false);
+                    self.reset_close_state();
                     return self.close_window();
                 }
-                self.close_mode = CloseMode::WaitForFinish;
-                self.ops.set_closing_when_done(true);
+                return self.begin_deferred_close(CloseMode::WaitForFinish);
             }
             Message::CloseCancelAndExit => {
                 self.ops.dismiss_close_while_busy();
-                self.ops.set_closing_when_done(false);
                 let cancel_task = self.ops.cancel_all_operations();
                 if !self.ops.has_close_blocking_operations() {
-                    self.close_mode = CloseMode::None;
+                    self.reset_close_state();
                     return Task::batch([cancel_task, self.close_window()]);
                 }
-                self.close_mode = CloseMode::CancellingToClose;
-                let timeout = cosmic::task::future(async {
-                    tokio::time::sleep(CANCEL_CLOSE_TIMEOUT).await;
-                    Message::CloseForceTimeout
-                });
-                return Task::batch([cancel_task, timeout]);
+                let stall_task = self.begin_deferred_close(CloseMode::CancellingToClose);
+                return Task::batch([cancel_task, stall_task]);
             }
-            Message::CloseForceTimeout => {
-                if self.close_mode == CloseMode::CancellingToClose {
-                    self.close_mode = CloseMode::None;
-                    self.ops.set_closing_when_done(false);
+            Message::CloseStallCheck(generation) => {
+                if self.close_mode == CloseMode::None || !self.ops.has_close_blocking_operations() {
+                    self.close_stall.reset();
+                    self.sync_close_notice();
+                    return Task::none();
+                }
+                let sig = self.ops.close_blocking_progress_signature();
+                let waiting_on_user = self.ops.has_blocking_prompt();
+                match self.close_stall.on_timer(
+                    generation,
+                    Instant::now(),
+                    sig,
+                    waiting_on_user,
+                    CLOSE_STALL_THRESHOLD,
+                ) {
+                    StallCheck::Ignore => {}
+                    StallCheck::Rearm { generation, delay } => {
+                        self.sync_close_notice();
+                        return schedule_close_stall_check(generation, delay);
+                    }
+                    StallCheck::Stalled => {
+                        self.sync_close_notice();
+                    }
+                }
+            }
+            Message::CloseForceExit => {
+                if self.close_mode != CloseMode::None && self.close_stall.stalled {
+                    self.reset_close_state();
+                    self.ops.dismiss_close_while_busy();
                     return self.close_window();
                 }
             }
@@ -2298,6 +2425,12 @@ impl App {
             }
             Message::Op(event) => {
                 let op_failed = matches!(event, ops::Event::Error(..));
+                let op_activity = matches!(
+                    event,
+                    ops::Event::Progress(..)
+                        | ops::Event::ReplacePrompt(..)
+                        | ops::Event::ReplaceAnswer(..)
+                );
                 let (task, done) = self.ops.update(event);
                 if op_failed {
                     self.pending_rename = None;
@@ -2312,12 +2445,32 @@ impl App {
                         has_remaining,
                         done.errored,
                     );
-                    self.ops.set_closing_when_done(self.close_mode == CloseMode::WaitForFinish);
+                    let stall_task = if self.close_mode == CloseMode::None {
+                        self.close_stall.reset();
+                        Task::none()
+                    } else {
+                        let sig = self.ops.close_blocking_progress_signature();
+                        self.close_stall
+                            .note_activity(Instant::now(), sig)
+                            .map(|g| schedule_close_stall_check(g, CLOSE_STALL_THRESHOLD))
+                            .unwrap_or_else(Task::none)
+                    };
+                    self.sync_close_notice();
                     let rescan = self.rescan_affected(&done.affected, &done.selection.selected);
                     return match action {
                         CloseAction::CloseNow => Task::batch([task, rescan, self.close_window()]),
-                        CloseAction::KeepOpen => Task::batch([task, rescan]),
+                        CloseAction::KeepOpen => Task::batch([task, stall_task, rescan]),
                     };
+                }
+                if op_activity && self.close_mode != CloseMode::None {
+                    let sig = self.ops.close_blocking_progress_signature();
+                    let stall_task = self
+                        .close_stall
+                        .note_activity(Instant::now(), sig)
+                        .map(|g| schedule_close_stall_check(g, CLOSE_STALL_THRESHOLD))
+                        .unwrap_or_else(Task::none);
+                    self.sync_close_notice();
+                    return Task::batch([task, stall_task]);
                 }
                 return task;
             }
@@ -2712,6 +2865,30 @@ impl App {
         }
     }
 
+    fn sync_close_notice(&mut self) {
+        let stalled = self.close_stall.stalled;
+        let notice = match self.close_mode {
+            CloseMode::None => ops::CloseNotice::None,
+            CloseMode::WaitForFinish => ops::CloseNotice::WaitForFinish { stalled },
+            CloseMode::CancellingToClose => ops::CloseNotice::Cancelling { stalled },
+        };
+        self.ops.set_close_notice(notice);
+    }
+
+    fn reset_close_state(&mut self) {
+        self.close_mode = CloseMode::None;
+        self.close_stall.reset();
+        self.sync_close_notice();
+    }
+
+    fn begin_deferred_close(&mut self, mode: CloseMode) -> Task<Message> {
+        self.close_mode = mode;
+        let sig = self.ops.close_blocking_progress_signature();
+        let generation = self.close_stall.start(Instant::now(), sig);
+        self.sync_close_notice();
+        schedule_close_stall_check(generation, CLOSE_STALL_THRESHOLD)
+    }
+
     /// Handles a user-initiated close request (window close button, WM close,
     /// closing the last tab, Ctrl+W, Ctrl+Q): closes immediately when idle,
     /// or asks before closing while file operations are running.
@@ -2721,9 +2898,14 @@ impl App {
             return self.close_window();
         }
         if !self.ops.has_close_blocking_operations() {
-            self.close_mode = CloseMode::None;
-            self.ops.set_closing_when_done(false);
+            self.reset_close_state();
             return self.close_window();
+        }
+        if self.close_mode == CloseMode::CancellingToClose {
+            // Already cancelling/restoring; keep waiting so rollback or source
+            // cleanup cannot be interrupted. If I/O genuinely stalls, the footer
+            // exposes an explicit "Close Anyway" button.
+            return Task::none();
         }
         self.ops.open_close_while_busy();
         Task::none()
@@ -4224,6 +4406,7 @@ impl Application for App {
             chooser,
             marquee_base: None,
             close_mode: CloseMode::None,
+            close_stall: CloseStallTracker::default(),
         };
         app.refresh_places();
         let mut tasks = vec![app.starred.load()];
@@ -4792,5 +4975,73 @@ mod args_tests {
         assert_eq!(mode, CloseMode::CancellingToClose);
         assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::CloseNow);
         assert_eq!(mode, CloseMode::None);
+    }
+
+    #[test]
+    fn close_stall_tracker_detects_zero_progress_without_auto_exit_and_resets_on_activity() {
+        let mut tracker = CloseStallTracker::default();
+        let threshold = Duration::from_secs(6);
+        let t0 = Instant::now();
+        let sig0 = vec![(1, 0.25_f32.to_bits())];
+
+        let g1 = tracker.start(t0, sig0.clone());
+        assert!(!tracker.stalled);
+
+        // Stale timer generation is ignored.
+        assert_eq!(
+            tracker.on_timer(g1.wrapping_sub(1), t0 + threshold, sig0.clone(), false, threshold),
+            StallCheck::Ignore
+        );
+        assert!(!tracker.stalled);
+
+        // Progress event mid-window updates activity without spawning extra timers.
+        let sig1 = vec![(1, 0.30_f32.to_bits())];
+        assert_eq!(tracker.note_activity(t0 + Duration::from_secs(4), sig1.clone()), None);
+
+        // First timer fires at t0 + 6s: only 2s elapsed since activity -> rearm for remaining 4s.
+        let check = tracker.on_timer(g1, t0 + threshold, sig1.clone(), false, threshold);
+        let StallCheck::Rearm { generation: g2, delay } = check else {
+            panic!("expected Rearm, got {check:?}");
+        };
+        assert_eq!(delay, Duration::from_secs(4));
+        assert!(!tracker.stalled);
+
+        // Tiny silent progress (< UI repaint threshold) detected via signature -> rearm full window.
+        let sig2 = vec![(1, 0.3001_f32.to_bits())];
+        let check = tracker.on_timer(g2, t0 + Duration::from_secs(10), sig2.clone(), false, threshold);
+        let StallCheck::Rearm { generation: g3, delay } = check else {
+            panic!("expected Rearm on signature change, got {check:?}");
+        };
+        assert_eq!(delay, threshold);
+        assert!(!tracker.stalled);
+
+        // Waiting on an interactive Replace/Auth prompt is not an I/O stall.
+        let check = tracker.on_timer(g3, t0 + Duration::from_secs(16), sig2.clone(), true, threshold);
+        let StallCheck::Rearm { generation: g4, delay } = check else {
+            panic!("expected Rearm while waiting on user prompt, got {check:?}");
+        };
+        assert_eq!(delay, threshold);
+        assert!(!tracker.stalled);
+
+        // Full threshold with zero progress and no prompt -> Stalled (exposes Close Anyway, never auto-exits).
+        let check = tracker.on_timer(g4, t0 + Duration::from_secs(22), sig2.clone(), false, threshold);
+        assert_eq!(check, StallCheck::Stalled);
+        assert!(tracker.stalled);
+        assert!(!tracker.timer_armed);
+
+        // Resuming progress clears stalled state and arms a fresh timer.
+        let sig3 = vec![(1, 0.35_f32.to_bits())];
+        let g5 = tracker
+            .note_activity(t0 + Duration::from_secs(25), sig3)
+            .expect("must re-arm timer after recovering from stall");
+        assert!(!tracker.stalled);
+        assert!(tracker.timer_armed);
+
+        // Reset invalidates any in-flight timer.
+        tracker.reset();
+        assert_eq!(
+            tracker.on_timer(g5, t0 + Duration::from_secs(35), vec![], false, threshold),
+            StallCheck::Ignore
+        );
     }
 }
