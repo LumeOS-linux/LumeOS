@@ -28,7 +28,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::{mouse_area, pin, stack};
-use cosmic::iced::{Alignment, Border, Color, Event, Length, Padding, Point, Shadow, Subscription, Vector, event, window};
+use cosmic::iced::{Alignment, Border, Color, Event, Length, Padding, Point, Subscription, event, window};
 use cosmic::widget::{self, container, text};
 use lume_shell_core::winmenu::{self, Action, Side, Target};
 use lume_ui::anim::{self, ease};
@@ -477,19 +477,16 @@ impl Surface for WindowMenu {
 
         // Follow unified Palette surface opacity: 100% opaque when blur is disabled
         // (zero background text bleed), frosted glass when blur is enabled.
-        let bg = look.card.bg;
-        let edge = look.card.edge;
-        let shadow = look.card.shadow;
-        let card = container(widget::column::with_children(col).padding(INSET))
-            .width(CARD_W)
-            .height(self.card_h())
-            .clip(true)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bg.into()),
-                border: Border { radius: CARD_RADIUS.into(), width: 1.0, color: edge },
-                shadow: Shadow { color: shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
-                ..Default::default()
-            })));
+        let card = lume_ui::frame::framed(
+            container(widget::column::with_children(col).padding(INSET))
+                .width(CARD_W)
+                .height(self.card_h())
+                .clip(true),
+            look.card.bg,
+            CARD_RADIUS,
+            look.card.frame,
+            kit::card_shadow(&look),
+        );
         lume_ui::pace::paced(card, self.moving_at(now), |_| Msg::Frame)
     }
 

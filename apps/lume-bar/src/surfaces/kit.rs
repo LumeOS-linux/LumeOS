@@ -627,19 +627,23 @@ pub fn obsidian_popup_look(base: &Look, content_alpha: f32) -> Look {
     p
 }
 
-/// The card around a popover's content, with its shadow and hairline.
+/// The card around a popover's content, with its shadow and the frame of
+/// a window (`lume_ui::frame`).
 pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look, content: Element<'a, M>) -> Element<'a, M> {
     let card = look.card;
-    container(content)
-        .width(width)
-        .clip(true)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(card.bg.into()),
-            border: Border { radius: radius.into(), width: 1.0, color: card.edge },
-            shadow: Shadow { color: card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
-            ..Default::default()
-        })))
-        .into()
+    lume_ui::frame::framed(
+        container(content).width(width).clip(true),
+        card.bg,
+        radius,
+        card.frame,
+        card_shadow(look),
+    )
+    .into()
+}
+
+/// The shadow under a popover's card.
+pub fn card_shadow(look: &Look) -> Shadow {
+    Shadow { color: look.card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 }
 }
 
 /// A popover's column: the content under the 14 px top padding, 8 px of air

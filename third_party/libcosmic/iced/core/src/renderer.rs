@@ -66,6 +66,13 @@ pub trait Renderer {
     /// lume: ends the last [`Renderer::start_opacity`].
     fn end_opacity(&mut self) {}
 
+    /// lume: the factor every alpha drawn now is multiplied by, from the
+    /// [`Renderer::start_opacity`] in force (1 with none, and on renderers
+    /// without it).
+    fn opacity(&self) -> f32 {
+        1.0
+    }
+
     /// lume: draws `f` with every alpha multiplied by `opacity`, to fade a
     /// whole group of widgets in or out.
     fn with_opacity(&mut self, opacity: f32, f: impl FnOnce(&mut Self)) {

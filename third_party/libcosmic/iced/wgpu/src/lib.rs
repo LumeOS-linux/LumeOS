@@ -827,6 +827,10 @@ impl core::Renderer for Renderer {
         let _ = self.opacity.pop();
     }
 
+    fn opacity(&self) -> f32 {
+        self.alpha()
+    }
+
     fn start_motion(&mut self, moving: bool) {
         self.motion.push(moving);
     }

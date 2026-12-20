@@ -16,6 +16,32 @@ pub const LIGHT_FG_SUBTLE: Color = Color::from_rgb8(0x63, 0x67, 0x70);
 pub const DARK_FG: Color = Color::from_rgb8(0xF5, 0xF7, 0xFC);
 pub const DARK_FG_SUBTLE: Color = Color::from_rgb8(0x98, 0xA0, 0xB0);
 
+/// The line around a window in the compositor, as it shows on light and on
+/// dark (`shadow.rs`'s `line_alpha`): the outer line of a card's frame.
+pub const FRAME_LINE_LIGHT: Color = Color::from_rgb8(0xBA, 0xBA, 0xBA);
+pub const FRAME_LINE_DARK: Color = Color::from_rgb8(0x0D, 0x0E, 0x11);
+
+/// The frame of the shell's cards (`frame.rs`): the line, and the rim
+/// inside it, both opaque whatever the panel's opacity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameColors {
+    pub outer: Color,
+    pub inner: Color,
+}
+
+impl FrameColors {
+    /// The frame of a panel of `panel`: the rim is the panel made opaque,
+    /// a half (light) or a fifth (dark) of the way to white.
+    pub fn new(dark: bool, panel: Color) -> Self {
+        let solid = Color { a: 1.0, ..panel };
+        if dark {
+            Self { outer: FRAME_LINE_DARK, inner: over(solid, Color::WHITE, 0.20) }
+        } else {
+            Self { outer: FRAME_LINE_LIGHT, inner: over(solid, Color::WHITE, 0.50) }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub dark: bool,
@@ -134,6 +160,9 @@ impl PopupSurface {
 pub struct CardColors {
     pub bg: Color,
     pub edge: Color,
+    /// The frame of the card around a popover, a menu, the launcher
+    /// (`frame.rs`); `edge` is the hairline of everything else.
+    pub frame: FrameColors,
     pub shadow: Color,
     /// Hairlines between a card's sections.
     pub divider: Color,
@@ -213,6 +242,7 @@ impl Palette {
                 card: CardColors {
                     bg,
                     edge: over(bg, Color::WHITE, 0.095),
+                    frame: FrameColors::new(true, bg),
                     // Keep shadow alpha <= 0.34 when blur is on so drop-shadow pixels
                     // stay below Hyprland's 0.40 ignore_alpha; richer depth when opaque.
                     shadow: rgba(0.0, 0.0, 0.0, if blur_enabled { 0.34 } else { 0.42 }),
@@ -268,6 +298,7 @@ impl Palette {
                 card: CardColors {
                     bg,
                     edge: Color::from_rgba(1.0, 1.0, 1.0, if blur_enabled { 0.72 } else { 0.85 }),
+                    frame: FrameColors::new(false, bg),
                     shadow: rgba(0.05, 0.08, 0.14, if blur_enabled { 0.24 } else { 0.26 }),
                     divider: over(bg, Color::BLACK, 0.09),
                     track: over(bg, Color::BLACK, 0.12),

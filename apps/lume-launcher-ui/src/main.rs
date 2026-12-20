@@ -36,6 +36,7 @@ use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::{Application, Element, executor};
 
 use backend::{BackendTx, Response, Row};
+use lume_ui::palette::FrameColors;
 
 const NAMESPACE: &str = "lume_launcher_rs";
 
@@ -1294,7 +1295,9 @@ struct Look {
     hover: Color,
     shadow: Color,
     glyph_bg: Color,
-    edge: Color,
+    /// The frame of the card (`lume_ui::frame`), and of its popovers.
+    frame: FrameColors,
+    pop_frame: FrameColors,
     kbd_bg: Color,
     kbd_border: Color,
     kbd_fg: Color,
@@ -1317,6 +1320,7 @@ impl Look {
 
         if dark {
             let plate = Color::from_rgba(0.094, 0.110, 0.141, alpha); // #181C24 Tahoe Dark canvas
+            let pop_bg = Color::from_rgba(0.125, 0.141, 0.180, if blur_enabled { 0.94 } else { 1.0 });
             let pill_alpha = if blur_enabled { (alpha + 0.10).min(0.94) } else { 1.0 };
             Look {
                 dark: true,
@@ -1333,11 +1337,12 @@ impl Look {
                 hover: w(0.048),
                 shadow: b(0.56),
                 glyph_bg: w(0.09),
-                edge: w(0.14),
+                frame: FrameColors::new(true, plate),
+                pop_frame: FrameColors::new(true, pop_bg),
                 kbd_bg: Color::from_rgb8(0x28, 0x2E, 0x3B),
                 kbd_border: w(0.14),
                 kbd_fg: w(0.70),
-                pop_bg: Color::from_rgba(0.125, 0.141, 0.180, if blur_enabled { 0.94 } else { 1.0 }),
+                pop_bg,
                 pop_divider: w(0.09),
                 pill_fill: Color::from_rgba(0.141, 0.161, 0.204, pill_alpha),
                 pill_edge: w(0.16),
@@ -1347,6 +1352,7 @@ impl Look {
             let plate = Color::from_rgba(0.953, 0.961, 0.973, alpha); // #F3F5F8 Tahoe Light canvas so pure white selection card pops with depth
             let pill_alpha = if blur_enabled { (alpha + 0.12).min(0.96) } else { 1.0 };
             let light_border = Color::from_rgba(0.059, 0.090, 0.165, 0.14);
+            let pop_bg = Color::from_rgba(1.0, 1.0, 1.0, if blur_enabled { 0.97 } else { 1.0 });
             Look {
                 dark: false,
                 accent,
@@ -1362,11 +1368,12 @@ impl Look {
                 hover: b(0.032),
                 shadow: Color::from_rgba(0.059, 0.090, 0.165, 0.24),
                 glyph_bg: b(0.055),
-                edge: light_border,
+                frame: FrameColors::new(false, plate),
+                pop_frame: FrameColors::new(false, pop_bg),
                 kbd_bg: Color::WHITE,
                 kbd_border: Color::from_rgba(0.059, 0.090, 0.165, 0.12),
                 kbd_fg: Color::from_rgba(0.078, 0.094, 0.129, 0.68),
-                pop_bg: Color::from_rgba(1.0, 1.0, 1.0, if blur_enabled { 0.97 } else { 1.0 }),
+                pop_bg,
                 pop_divider: b(0.09),
                 pill_fill: Color::from_rgba(1.0, 1.0, 1.0, pill_alpha),
                 pill_edge: light_border,
@@ -2387,17 +2394,15 @@ impl Application for Launcher {
             .height(CARD_H)
             .clip(true);
 
-        let card = container(card_inner)
-            .width(CARD_W)
-            .height(CARD_H)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(look.plate.into()),
-                text_color: Some(look.fg),
-                icon_color: Some(look.fg),
-                border: Border { radius: RADIUS_OUTER.into(), width: 1.0, color: look.edge },
-                shadow: Shadow { color: look.shadow, offset: Vector::new(0.0, 14.0), blur_radius: 28.0 },
-                ..Default::default()
-            })));
+        let card = lume_ui::frame::framed(
+            container(card_inner).width(CARD_W).height(CARD_H).class(cosmic::style::Container::Custom(Box::new(
+                move |_| container::Style { text_color: Some(look.fg), icon_color: Some(look.fg), ..Default::default() },
+            ))),
+            look.plate,
+            RADIUS_OUTER,
+            look.frame,
+            Shadow { color: look.shadow, offset: Vector::new(0.0, 14.0), blur_radius: 28.0 },
+        );
 
         let animated_card: Element<'_, Message> = Element::new(LauncherMotion {
             content: mouse_area(card).on_press(Message::Nop).into(),
@@ -3305,16 +3310,13 @@ impl Launcher {
 }
 
 fn popover_shell<'a>(content: Element<'a, Message>, width: f32, look: Look) -> Element<'a, Message> {
-    mouse_area(
-        container(content)
-            .width(width)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(look.pop_bg.into()),
-                border: Border { radius: POPOVER_RADIUS.into(), width: 1.0, color: look.edge },
-                shadow: Shadow { color: look.shadow, offset: Vector::new(0.0, 12.0), blur_radius: 26.0 },
-                ..Default::default()
-            }))),
-    )
+    mouse_area(lume_ui::frame::framed(
+        container(content).width(width),
+        look.pop_bg,
+        POPOVER_RADIUS,
+        look.pop_frame,
+        Shadow { color: look.shadow, offset: Vector::new(0.0, 12.0), blur_radius: 26.0 },
+    ))
     .on_press(Message::Nop)
     .into()
 }
