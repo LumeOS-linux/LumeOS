@@ -11,14 +11,20 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cosmic::iced::futures::{SinkExt, Stream};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
-use tokio::net::UnixListener;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader as TokioBufReader};
+use tokio::net::{UnixListener, UnixStream as TokioUnixStream};
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::Message;
+
+const UI_SOCK_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const UI_SOCK_MAX_LINE_BYTES: u64 = 256;
+const UI_SOCK_MAX_CONCURRENT: usize = 8;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,7 +176,49 @@ pub fn already_running() -> bool {
     StdUnixStream::connect(ui_control_socket()).is_ok()
 }
 
+async fn read_ui_command(stream: TokioUnixStream) -> Option<String> {
+    let mut reader = TokioBufReader::new(stream.take(UI_SOCK_MAX_LINE_BYTES));
+    let mut buf = Vec::with_capacity(64);
+    let n = tokio::time::timeout(UI_SOCK_READ_TIMEOUT, reader.read_until(b'\n', &mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    if n == 0 {
+        return None;
+    }
+    // Reject oversized lines that filled the cap without a newline terminator.
+    if !buf.ends_with(b"\n") && buf.len() as u64 >= UI_SOCK_MAX_LINE_BYTES {
+        return None;
+    }
+    let cmd = String::from_utf8(buf).ok()?.trim().to_string();
+    (!cmd.is_empty()).then_some(cmd)
+}
+
+async fn serve_ui_listener(listener: UnixListener, tx: mpsc::Sender<String>) {
+    let slots = Arc::new(Semaphore::new(UI_SOCK_MAX_CONCURRENT));
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Some(cmd) = read_ui_command(stream).await {
+                        let _ = tx.send(cmd).await;
+                    }
+                });
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
 /// Async UI control socket server: every command line becomes `Message::Ipc`.
+/// Each connection is bounded by size and read timeout on its own task so a stalled
+/// client can never block `Super+H`.
 pub fn ipc_server() -> impl Stream<Item = Message> {
     cosmic::iced::stream::channel(16, async |mut out| {
         let path = ui_control_socket();
@@ -185,21 +233,14 @@ pub fn ipc_server() -> impl Stream<Item = Message> {
                 return;
             }
         };
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let mut reader = TokioBufReader::new(stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.is_ok() {
-                        let cmd = line.trim().to_string();
-                        if !cmd.is_empty() {
-                            let _ = out.send(Message::Ipc(cmd)).await;
-                        }
-                    }
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        let (tx, mut rx) = mpsc::channel::<String>(32);
+        let accept_task = tokio::spawn(serve_ui_listener(listener, tx));
+        while let Some(cmd) = rx.recv().await {
+            if out.send(Message::Ipc(cmd)).await.is_err() {
+                break;
             }
         }
+        accept_task.abort();
     })
 }
 
@@ -312,5 +353,42 @@ pub fn wm_snapshot() -> Result<lume_wm::WmState, String> {
         resp.state.ok_or_else(|| "missing state in snapshot".into())
     } else {
         Err(resp.error.unwrap_or_else(|| "snapshot failed".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn stalled_and_oversized_ui_clients_never_block_control_socket() {
+        let dir = env::temp_dir().join(format!("lume-hints-ui-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let srv = tokio::spawn(serve_ui_listener(listener, tx));
+
+        // 1. Stalled client connects and never writes a byte.
+        let _stalled = TokioUnixStream::connect(&sock).await.unwrap();
+
+        // 2. Oversized client sends 512 bytes without a newline.
+        let mut flood = TokioUnixStream::connect(&sock).await.unwrap();
+        let _ = flood.write_all(&vec![b'x'; 512]).await;
+
+        // 3. Normal client must be delivered immediately without waiting on #1 or #2.
+        let mut ok_client = TokioUnixStream::connect(&sock).await.unwrap();
+        ok_client.write_all(b"toggle\n").await.unwrap();
+        let cmd = tokio::time::timeout(Duration::from_millis(150), rx.recv())
+            .await
+            .expect("normal command must not be stalled")
+            .expect("channel open");
+        assert_eq!(cmd, "toggle");
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
