@@ -1,184 +1,84 @@
 # Maintainer: LumeOS Contributors <https://github.com/LumeOS-linux/LumeOS>
 #
-# Proposal PKGBUILD for a standalone, COSMIC-style LumeOS desktop built against
-# the host distro's rolling shared libraries (notably libdisplay-info, libinput,
-# pixman, lua, libseat), avoiding SONAME mismatches such as libdisplay-info.so.3
-# vs libdisplay-info.so.4 across Arch/CachyOS updates.
+# Native Rust Wayland compositor for LumeOS (Smithay/COSMIC-based, zero Hyprland).
 #
-# Builds BOTH `lume-comp` and the `LumeOS` shell/apps/greeter suite cleanly with
-# zero Hyprland requirement.
+# NOTE (private repository): LumeOS-linux/lume-comp is currently private.
+# Do not publish built binary packages publicly while the source repo is private
+# (GPL-3.0-only). For internal/VM/chroot builds, either authenticate via a git
+# credential helper (`gh auth setup-git`) or pass a local checkout path via
+# `LUME_COMP_SRC=/path/to/lume-comp` — never embed tokens in URLs or LUME_COMP_REPO.
+#
+# Building lume-comp dynamically against the target Arch/CachyOS system libraries
+# and declaring SONAME dependencies (libdisplay-info.so, libseat.so, etc.) lets
+# makepkg pin the exact ABI (e.g. libdisplay-info.so=3-64 vs libdisplay-info.so=4-64),
+# preventing runtime linker failures across rolling upgrades.
 
-pkgname=lumeos-desktop-git
-pkgver=0.1.0.r0.g0000000
+pkgname=lume-comp
+pkgver=1.0.0.r0.g0000000
 pkgrel=1
-pkgdesc="Standalone native Rust Wayland desktop environment (lume-comp + LumeOS shell, apps & greetd greeter)"
+pkgdesc="Native Rust Wayland compositor for LumeOS (Smithay/COSMIC-based, zero Hyprland)"
 arch=('x86_64')
-url="https://github.com/LumeOS-linux/LumeOS"
+_repo="${LUME_COMP_REPO:-LumeOS-linux/lume-comp}"
+url="https://github.com/${_repo}"
 license=('GPL-3.0-only')
-provides=('lumeos' 'lume-comp')
-conflicts=('lumeos' 'lumeos-git' 'lumeos-bin')
+conflicts=('lume-comp-git' 'lume-comp-bin')
 depends=(
-  # Compositor & Wayland session runtime (built against host SONAMEs)
+  'gcc-libs'
+  'glibc'
   'libdisplay-info'
+  'libdisplay-info.so'
   'libinput'
-  'libwacom'
+  'libinput.so'
+  'libpixman-1.so'
+  'libseat.so'
+  'libudev.so'
   'libxkbcommon'
-  'pixman'
-  'lua'
-  'seatd'
+  'libxkbcommon.so'
   'mesa'
+  'pixman'
+  'seatd'
+  'systemd-libs'
   'vulkan-icd-loader'
-  'wayland'
   'xorg-xwayland'
-  'swaybg'
-  'swayidle'
-  'polkit-gnome'
-  # Desktop shell, portals & apps runtime
-  'networkmanager'
-  'bluez'
-  'bluez-utils'
-  'pipewire'
-  'wireplumber'
-  'upower'
-  'power-profiles-daemon'
-  'wl-clipboard'
-  'cliphist'
-  'grim'
-  'slurp'
-  'gstreamer'
-  'gst-plugins-base'
-  'gst-plugins-good'
-  'gst-libav'
-  'libqalculate'
-  'libheif'
-  'gvfs'
-  'fd'
-  'fzf'
-  'xdg-desktop-portal'
-  'xdg-desktop-portal-gtk'
-  'gtk3'
-  'gtk4'
-  'libadwaita'
-  'fontconfig'
-  'inter-font'
-  'adwaita-fonts'
-  'adwaita-icon-theme'
-  'adwaita-cursors'
-  'noto-fonts-emoji'
-  'python'
 )
 makedepends=(
-  'git'
   'cargo'
-  'rust'
-  'pkgconf'
   'clang'
   'cmake'
+  'git'
+  'pkgconf'
   'wayland-protocols'
 )
-optdepends=(
-  'greetd: login manager for lume-greeter (run /usr/share/lumeos/greeter/install-greeter.sh)'
-  'xdg-desktop-portal-cosmic: native screencast & screenshot portal for lume-comp'
-  'brightnessctl: laptop display backlight slider'
-  'playerctl: MPRIS media controls'
-  'ttf-jetbrains-mono-nerd: monospace font for lume-term'
-  'papirus-icon-theme: optional icon theme'
-  'kvantum: Qt/Kvantum theme sync'
-  'qt6ct: Qt6 style configuration'
-  'xsettingsd: XWayland GTK theme sync'
-)
-source=(
-  "lumeos::git+https://github.com/LumeOS-linux/LumeOS.git"
-  "lume-comp::git+https://github.com/LumeOS-linux/lume-comp.git"
-)
-sha256sums=('SKIP' 'SKIP')
+options=('!lto')
+if [[ -n "${LUME_COMP_SRC:-}" ]]; then
+  source=("lume-comp::git+file://${LUME_COMP_SRC}")
+else
+  source=("lume-comp::git+https://github.com/${_repo}.git")
+fi
+sha256sums=('SKIP')
 
 pkgver() {
-  cd "${srcdir}/lumeos"
-  printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+  cd "${srcdir}/lume-comp"
+  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf '1.0.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+prepare() {
+  cd "${srcdir}/lume-comp"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  export CARGO_TARGET_DIR="${srcdir}/target"
-
-  # 1. Build lume-comp against the system's current libdisplay-info/libinput/lua
   cd "${srcdir}/lume-comp"
-  cargo build --release --locked
-
-  # 2. Build LumeOS shell, apps & greeter
-  cd "${srcdir}/lumeos"
-  cargo build --release --locked --workspace
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  cargo build --frozen --release --bin lume-comp
 }
 
 package() {
-  local bindir="${pkgdir}/usr/bin"
-  install -dm755 \
-    "${bindir}" \
-    "${pkgdir}/usr/share/applications" \
-    "${pkgdir}/usr/share/dbus-1/services" \
-    "${pkgdir}/usr/share/xdg-desktop-portal/portals" \
-    "${pkgdir}/etc/xdg/xdg-desktop-portal" \
-    "${pkgdir}/usr/share/wayland-sessions" \
-    "${pkgdir}/usr/share/lumeos/scripts" \
-    "${pkgdir}/usr/share/lumeos/greeter" \
-    "${pkgdir}/usr/lib/systemd/user"
-
-  # Compositor
-  install -Dm755 "${srcdir}/target/release/lume-comp" "${bindir}/lume-comp"
-
-  # LumeOS binaries
-  local bins=(
-    lume-bar lume-launcher-ui lume-launchpad lume-launcherd
-    lume-settings lume-monitor lume-files lume-term lume-edit
-    lume-player lume-viewer lume-calc lume-cosmic-theme lume-greeter
-  )
-  for b in "${bins[@]}"; do
-    if [[ -x "${srcdir}/target/release/${b}" ]]; then
-      install -Dm755 "${srcdir}/target/release/${b}" "${bindir}/${b}"
-    fi
-  done
-
-  cd "${srcdir}/lumeos"
-
-  # Session launcher & helper scripts
-  install -Dm755 scripts/lume-session-comp "${bindir}/lume-session-comp"
-  install -Dm755 scripts/lume-doctor "${bindir}/lume-doctor"
-  install -Dm755 scripts/lume-dpms "${bindir}/lume-dpms"
-  install -Dm755 scripts/toggle-theme "${bindir}/toggle-theme"
-  install -Dm755 scripts/lume-accent-sync "${bindir}/lume-accent-sync"
-  for s in scripts/pick-path.py scripts/setup-icons.sh scripts/normalize-theme-icons.py scripts/fetch-app-icons.sh; do
-    [[ -f "$s" ]] && install -Dm755 "$s" "${pkgdir}/usr/share/lumeos/scripts/$(basename "$s")"
-  done
-
-  # Wayland session entry
-  sed 's|@BINDIR@|/usr/bin|g' scripts/lumeos-comp.desktop > "${pkgdir}/usr/share/wayland-sessions/lumeos-comp.desktop"
-  chmod 644 "${pkgdir}/usr/share/wayland-sessions/lumeos-comp.desktop"
-
-  # Desktop entries, D-Bus services & portals
-  for f in apps/lume-*/data/org.lumeos.*.desktop; do
-    install -Dm644 "$f" "${pkgdir}/usr/share/applications/$(basename "$f")"
-  done
-  for f in apps/lume-*/data/*.service; do
-    local base="$(basename "$f")"
-    if [[ "$base" == xdg-desktop-portal-*.service ]]; then
-      sed 's|%h/.local/bin/|/usr/bin/|g' "$f" > "${pkgdir}/usr/lib/systemd/user/${base}"
-      chmod 644 "${pkgdir}/usr/lib/systemd/user/${base}"
-    else
-      sed 's|%h/.local/bin/|/usr/bin/|g' "$f" > "${pkgdir}/usr/share/dbus-1/services/${base}"
-      chmod 644 "${pkgdir}/usr/share/dbus-1/services/${base}"
-    fi
-  done
-  install -Dm644 apps/lume-files/data/lume-files.portal "${pkgdir}/usr/share/xdg-desktop-portal/portals/lume-files.portal"
-  install -Dm644 apps/lume-files/data/lumeos-portals.conf "${pkgdir}/etc/xdg/xdg-desktop-portal/lumeos-portals.conf"
-
-  # Systemd user units (including lume-ui.slice)
-  for u in systemd/lume.slice systemd/lume-ui.slice systemd/lume-accent-sync.service systemd/lume-accent-sync.path systemd/lume-cosmic-theme.service systemd/lume-cosmic-theme.path; do
-    [[ -f "$u" ]] && sed 's|%h/.local/bin/|/usr/bin/|g' "$u" > "${pkgdir}/usr/lib/systemd/user/$(basename "$u")"
-  done
-
-  # Bundled default wallpaper & greeter helper assets
-  install -Dm644 assets/wallpapers/lume-default.jpg "${pkgdir}/usr/share/lumeos/wallpaper.jpg"
-  install -Dm755 scripts/greeter/lume-greeter-session "${bindir}/lume-greeter-session"
-  install -Dm755 scripts/greeter/install-greeter.sh "${pkgdir}/usr/share/lumeos/greeter/install-greeter.sh"
-  install -Dm644 scripts/greeter/config.toml "${pkgdir}/usr/share/lumeos/greeter/config.toml"
+  cd "${srcdir}/lume-comp"
+  install -Dm755 "${srcdir}/target/release/lume-comp" "${pkgdir}/usr/bin/lume-comp"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }
