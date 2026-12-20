@@ -556,7 +556,7 @@ elif [[ "$COMP_MODE" == "lume-comp" ]]; then
 fi
 
 WALL_FOUND=""
-for _w in /etc/lumeos/greeter-wallpaper /usr/local/share/lumeos/wallpaper.jpg /usr/share/lumeos/wallpaper.jpg "${XDG_DATA_HOME:-$HOME/.local/share}/lumeos/wallpaper.jpg"; do
+for _w in /usr/local/share/lumeos/wallpaper.jpg /usr/share/lumeos/wallpaper.jpg "${XDG_DATA_HOME:-$HOME/.local/share}/lumeos/wallpaper.jpg" /etc/lumeos/greeter-wallpaper; do
   if [[ -f "$_w" ]]; then
     WALL_FOUND="$_w"
     break

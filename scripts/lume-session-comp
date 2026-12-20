@@ -432,13 +432,13 @@ if [[ ( -z "$WALL" || ! -f "$WALL" ) && -f "$HOME/.config/lumeos/wallpaper" ]]; 
 fi
 if [[ -z "$WALL" || ! -f "$WALL" ]]; then
     for _sys_wall in \
-        /etc/lumeos/greeter-wallpaper \
         /usr/local/share/lumeos/wallpaper.jpg \
         /usr/local/share/lumeos/wallpaper.png \
         /usr/local/share/lumeos/wallpaper.webp \
         /usr/share/lumeos/wallpaper.jpg \
         /usr/share/lumeos/wallpaper.png \
-        /usr/share/lumeos/wallpaper.webp; do
+        /usr/share/lumeos/wallpaper.webp \
+        /etc/lumeos/greeter-wallpaper; do
         if [[ -f "$_sys_wall" ]]; then
             WALL="$_sys_wall"
             break
