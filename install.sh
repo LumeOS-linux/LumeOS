@@ -567,7 +567,7 @@ check_dependencies() {
   else
     check_dep "has_cmd swaybg || has_cmd cosmic-bg" \
       "swaybg" "swaybg" "swaybg" "swaybg"
-    check_dep "has_cmd swayidle || has_cmd hypridle" \
+    check_dep "has_cmd lume-idle || has_cmd swayidle" \
       "swayidle" "swayidle" "swayidle" "swayidle"
     check_dep "[[ -x /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 || -x /usr/lib/hyprpolkitagent/hyprpolkitagent || -x /usr/lib/polkit-kde-authentication-agent-1 || -x /usr/libexec/polkit-gnome-authentication-agent-1 ]]" \
       "polkit-agent" "polkit-gnome" "polkit-gnome" "policykit-1-gnome"

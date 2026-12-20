@@ -65,6 +65,15 @@ impl Logind {
             .ok()
     }
 
+    /// Always Active: the lid does not suspend while the fd is held.
+    pub async fn lid_block(&self) -> Option<OwnedFd> {
+        let mgr = self.manager().await.ok()?;
+        mgr.call::<_, _, OwnedFd>("Inhibit", &("handle-lid-switch", "lume-idle", "Always Active", "block"))
+            .await
+            .inspect_err(|e| eprintln!("lume-idle: lid lock: {e}"))
+            .ok()
+    }
+
     /// Someone holds a logind lock on "idle" (systemd-inhibit --what=idle).
     pub async fn idle_blocked(&self) -> bool {
         let Ok(mgr) = self.manager().await else { return false };

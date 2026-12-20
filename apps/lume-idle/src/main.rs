@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `lume-idle`: the LumeOS idle daemon (in place of hypridle / swayidle).
+//! `lume-idle`: the LumeOS idle daemon.
 //!
 //! - Timeouts from `~/.config/lumeos/idle.toml` (lock, screens off, suspend
 //!   on battery / plugged in, extra listeners), one `ext_idle_notification_v1`
 //!   each. The compositor holds them back while a surface inhibits idle
 //!   (`zwp_idle_inhibit_manager_v1`: video players, fullscreen games).
-//! - `org.freedesktop.ScreenSaver.Inhibit` (browsers, the bar's Always
-//!   Active) disarms every timeout; a logind "idle" lock skips the action.
+//! - `org.freedesktop.ScreenSaver.Inhibit` (browsers, video players)
+//!   disarms every timeout; a logind "idle" lock skips the action.
+//! - Always Active (`always_active` in `settings.json`, the bar's coffee
+//!   cup and Settings → Power) disarms every timeout too and keeps the lid
+//!   from suspending (logind `handle-lid-switch` lock), with or without the
+//!   bar running.
 //! - logind: the session's `Lock` runs the lock command; before sleep the
 //!   lock runs under a sleep delay lock, so the screen is locked before the
 //!   machine sleeps; after sleep the screens come back on.
-//! - The file is reloaded when it changes (Settings → Power writes it).
+//! - Both files are reloaded when they change and on SIGHUP (Settings →
+//!   Power writes `idle.toml` and then sends SIGHUP).
 //!
 //! Its own binary, not inside another daemon: it is the one process the
 //! session must keep alive for the screen to lock, so it carries nothing
@@ -59,8 +64,7 @@ fn minutes_ms(m: i64) -> u32 {
 }
 
 /// The notifications to ask for. With a battery and two different suspend
-/// timeouts there is one per source, each acting only on its source (what
-/// scripts/idle-suspend.sh did for hypridle).
+/// timeouts there is one per source, each acting only on its source.
 pub fn slots(cfg: &Config, has_battery: bool) -> Vec<Slot> {
     let i = cfg.idle;
     let mut v = Vec::new();
@@ -136,6 +140,9 @@ struct Daemon {
     wl: wl::Handle,
     logind: Option<logind::Logind>,
     inhibits: usize,
+    /// `always_active` in settings.json.
+    always_active: bool,
+    lid_block: Option<zbus::zvariant::OwnedFd>,
     screens_off: bool,
     lock_child: Option<Child>,
     sleep_delay: Option<zbus::zvariant::OwnedFd>,
@@ -143,7 +150,25 @@ struct Daemon {
 
 impl Daemon {
     fn inhibited(&self) -> bool {
-        self.inhibits > 0 && !self.cfg.ignore_dbus_inhibit
+        self.always_active || (self.inhibits > 0 && !self.cfg.ignore_dbus_inhibit)
+    }
+
+    /// Applies `always_active`: timeouts paused and the lid held, or both let go.
+    async fn set_always_active(&mut self, on: bool) {
+        if self.always_active == on {
+            return;
+        }
+        let was = self.inhibited();
+        self.always_active = on;
+        eprintln!("lume-idle: Always Active {}", if on { "on" } else { "off" });
+        self.lid_block = match (on, &self.logind) {
+            (true, Some(l)) => l.lid_block().await,
+            _ => None,
+        };
+        if was != self.inhibited() {
+            eprintln!("lume-idle: {}", if self.inhibited() { "inhibited: timeouts paused" } else { "no inhibits left: timeouts armed" });
+            self.arm();
+        }
     }
 
     fn arm(&self) {
@@ -253,12 +278,18 @@ impl Daemon {
     }
 }
 
+/// `always_active` in settings.json (missing or unreadable: off).
+fn always_active(settings: &Path) -> bool {
+    Store::open(settings.to_path_buf()).bool("always_active", false)
+}
+
 fn print_help() {
     println!(
         "lume-idle - LumeOS idle daemon (ext-idle-notify-v1)\n\n\
          USAGE:\n  lume-idle\n\n\
          Reads ~/.config/lumeos/idle.toml (created from ~/.config/hypr/hypridle.conf\n\
-         and settings.json the first time) and reloads it when it changes.\n\
+         and settings.json the first time) and reloads it when it changes or\n\
+         on SIGHUP. Always Active (always_active in settings.json) pauses it.\n\
          Owns org.freedesktop.ScreenSaver on the session bus for inhibits."
     );
 }
@@ -335,11 +366,25 @@ async fn main() {
         wl,
         logind,
         inhibits: 0,
+        always_active: false,
+        lid_block: None,
         screens_off: false,
         lock_child: None,
         sleep_delay,
     };
     d.set_config(cfg);
+    let settings = store::default_path();
+    d.set_always_active(always_active(&settings)).await;
+
+    let (set_tx, mut set_rx) = mpsc::unbounded_channel();
+    let watch_settings = settings.clone();
+    let _ = std::thread::Builder::new().name("lume-idle-settings".into()).spawn(move || {
+        if let Err(e) = lume_settings_core::watch::watch_file(&watch_settings, || {
+            let _ = set_tx.send(());
+        }) {
+            eprintln!("lume-idle: watching {}: {e}", watch_settings.display());
+        }
+    });
 
     loop {
         tokio::select! {
@@ -383,10 +428,19 @@ async fn main() {
                     Err(e) => eprintln!("lume-idle: {e}; keeping the previous settings"),
                 }
             }
+            Some(()) = set_rx.recv() => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                while set_rx.try_recv().is_ok() {}
+                d.set_always_active(always_active(&settings)).await;
+            }
             _ = hup.recv() => {
-                if let Ok(cfg) = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| idle::parse(&s)) {
-                    d.set_config(cfg);
+                eprintln!("lume-idle: SIGHUP: reloading");
+                match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| idle::parse(&s)) {
+                    Ok(cfg) if cfg != d.cfg => d.set_config(cfg),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("lume-idle: {e}; keeping the previous settings"),
                 }
+                d.set_always_active(always_active(&settings)).await;
             }
             _ = term.recv() => break,
             _ = int.recv() => break,

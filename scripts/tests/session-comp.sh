@@ -166,7 +166,7 @@ try:
 
         make_daemon("fake-polkit")
         make_daemon("swaybg")
-        make_daemon("hypridle")
+        make_daemon("lume-idle")
         make_daemon("lume-launcherd")
         make_daemon("lume-launcher-ui")
         bar_extra = ""
@@ -1178,7 +1178,7 @@ printf "%s\\n" "$1"
     ], f"unexpected swayidle fallback argv: {argv_fallback}"
     print("[OK] swayidle wires lock + before-sleep to lume-lock-session --now --detach when present and preserves fallback when absent")
 
-    # 11e. lume-idle wins over swayidle and hypridle; the old
+    # 11e. lume-idle wins over swayidle, hypridle is never started; the old
     #      ~/.config/hypr/wallpaper.conf is copied to ~/.config/lumeos once and
     #      the session reads the new one from then on.
     li_home = work / "lume_idle" / "home"
@@ -1220,7 +1220,12 @@ printf "%s\\n" "$1"
     subprocess.run([str(li_inner)], env=li_env, capture_output=True, text=True, timeout=5, check=True, preexec_fn=reset_signals)
     assert (li_rec / "swaybg").read_text().splitlines()[-1] == str(li_home / "new.jpg")
     assert (li_home / ".config" / "hypr" / "wallpaper.conf").read_text().startswith("wallpaper = ~/old.jpg")
-    print("[OK] lume-idle preferred over swayidle/hypridle; wallpaper.conf migrated to ~/.config/lumeos once")
+    # Without lume-idle and swayidle, hypridle is still never started.
+    (li_bin / "lume-idle").unlink()
+    (li_bin / "swayidle").unlink()
+    subprocess.run([str(li_inner)], env=li_env, capture_output=True, text=True, timeout=5, check=True, preexec_fn=reset_signals)
+    assert (li_rec / "idle").read_text().splitlines() == ["lume-idle "], (li_rec / "idle").read_text()
+    print("[OK] lume-idle preferred over swayidle; hypridle never started; wallpaper.conf migrated to ~/.config/lumeos once")
 
     # 11d. LUMEOS_SCRIPTS_DIR fallback to /usr/local/share/lumeos/scripts when ~/.local scripts absent
     sd_home = work / "scripts_dir" / "home"

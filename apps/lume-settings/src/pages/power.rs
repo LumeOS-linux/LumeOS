@@ -1,10 +1,12 @@
 //! Power (PowerPage.qml): the battery, the power profile, the idle
-//! timeouts (settings.json, written to ~/.config/lumeos/idle.toml for
-//! lume-idle), Always Active, and what the lid does.
+//! timeouts (`~/.config/lumeos/idle.toml`, which lume-idle runs), Always
+//! Active, and what the lid does.
 //!
-//! The profile, the lid action and whether an idle daemon runs are read once per
-//! visit; the battery, from /sys with no process, every 8 s while the page
-//! is on screen (the QML's refresh timer).
+//! The profile, the lid action, the timeouts and whether lume-idle runs are
+//! read once per visit; the battery, from /sys with no process, every 8 s
+//! while the page is on screen (the QML's refresh timer).
+
+use std::sync::LazyLock;
 
 use std::time::Duration;
 
@@ -25,11 +27,14 @@ pub struct Page {
     profile: String,
     lid_action: String,
     lid_closed: bool,
-    idle_daemon: bool,
+    lume_idle: bool,
+    idle: Idle,
     read: bool,
     /// Bumped on every timeout change: only the last one, 500 ms after,
     /// rewrites idle.toml (a held stepper button repeats).
     sync_gen: u64,
+    /// The last generation sent to idle.toml.
+    synced_gen: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -38,7 +43,8 @@ pub struct State {
     profile: String,
     lid_action: String,
     lid_closed: bool,
-    idle_daemon: bool,
+    lume_idle: bool,
+    idle: Idle,
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +53,7 @@ pub enum Msg {
     Tick,
     Battery(Option<Battery>, bool),
     Profile(&'static str),
-    Idle(&'static str, f32),
+    Idle(Field, f32),
     Sync(u64),
     AlwaysActive(bool),
     LidAction(usize),
@@ -56,14 +62,46 @@ pub enum Msg {
     Done,
 }
 
-fn read() -> Task<Msg> {
-    Task::future(async {
-        let s = tokio::task::spawn_blocking(|| State {
+/// One of the four timeouts of `idle.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Lock,
+    ScreenOff,
+    SuspendBattery,
+    SuspendAc,
+}
+
+impl Field {
+    fn set(self, idle: &mut Idle, minutes: i64) {
+        match self {
+            Field::Lock => idle.lock = minutes,
+            Field::ScreenOff => idle.dpms = minutes,
+            Field::SuspendBattery => idle.suspend_battery = minutes,
+            Field::SuspendAc => idle.suspend_ac = minutes,
+        }
+    }
+}
+
+static PT: LazyLock<bool> = LazyLock::new(|| {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
+        .is_some_and(|l| l.starts_with("pt"))
+});
+
+fn tr(pt: &'static str, en: &'static str) -> &'static str {
+    if *PT { pt } else { en }
+}
+
+fn read(store: lume_settings_core::store::Store) -> Task<Msg> {
+    Task::future(async move {
+        let s = tokio::task::spawn_blocking(move || State {
             battery: power::read_battery(),
             profile: power::profile(),
             lid_action: power::lid_action(),
             lid_closed: power::lid_closed(),
-            idle_daemon: power::idle_daemon_running(),
+            lume_idle: power::lume_idle_running(),
+            idle: power::read_idle(&store),
         })
         .await;
         match s {
@@ -80,8 +118,6 @@ fn background(f: impl FnOnce() + Send + 'static) -> Task<Msg> {
     })
 }
 
-const IDLE_KEYS: [(&str, i64); 4] = [("idle_lock", 5), ("idle_dpms", 6), ("idle_suspend_battery", 15), ("idle_suspend_ac", 0)];
-
 fn plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, bg: Color, border: Border) -> widget::Container<'a, M, cosmic::Theme> {
     widget::container(content).class(cosmic::style::Container::Custom(Box::new(move |_| {
         cosmic::iced::widget::container::Style { background: Some(Background::Color(bg)), border, ..Default::default() }
@@ -89,21 +125,23 @@ fn plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, bg: Color, border: Borde
 }
 
 impl Page {
-    pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
+    pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let page = Page {
             battery: None,
             profile: "balanced".into(),
             lid_action: "suspend".into(),
             lid_closed: false,
-            idle_daemon: true,
+            lume_idle: true,
+            idle: lume_settings_core::idle::DEFAULT_IDLE,
             read: false,
             sync_gen: 0,
+            synced_gen: 0,
         };
-        (page, read())
+        (page, read(ctx.store.clone()))
     }
 
-    pub fn shown(&mut self, _ctx: &Ctx) -> Task<Msg> {
-        read()
+    pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        read(ctx.store.clone())
     }
 
     fn on_battery(&self) -> bool {
@@ -117,7 +155,11 @@ impl Page {
                 self.profile = s.profile;
                 self.lid_action = s.lid_action;
                 self.lid_closed = s.lid_closed;
-                self.idle_daemon = s.idle_daemon;
+                self.lume_idle = s.lume_idle;
+                // A timeout still waiting to be written wins over the file.
+                if !self.read || self.sync_gen == self.synced_gen {
+                    self.idle = s.idle;
+                }
                 self.read = true;
             }
             Msg::Tick => {
@@ -140,8 +182,8 @@ impl Page {
                 self.profile = p.to_string();
                 return background(move || power::set_profile(p));
             }
-            Msg::Idle(key, minutes) => {
-                ctx.set(key, serde_json::json!(minutes.round() as i64));
+            Msg::Idle(field, minutes) => {
+                field.set(&mut self.idle, minutes.round() as i64);
                 self.sync_gen += 1;
                 let generation = self.sync_gen;
                 return Task::future(async move {
@@ -153,14 +195,19 @@ impl Page {
                 if generation != self.sync_gen {
                     return Task::none();
                 }
-                let idle = Idle::from_store(&ctx.store);
+                self.synced_gen = generation;
+                let idle = self.idle;
                 return background(move || {
                     if let Err(e) = power::sync_idle(idle) {
                         log::warn!("idle.toml: {e}");
                     }
                 });
             }
-            Msg::AlwaysActive(on) => ctx.set("always_active", serde_json::json!(on)),
+            Msg::AlwaysActive(on) => {
+                // lume-idle watches settings.json; the SIGHUP is the nudge.
+                ctx.set("always_active", serde_json::json!(on));
+                return background(power::reload_lume_idle);
+            }
             Msg::LidAction(i) => {
                 let Some(&action) = power::LID_ACTIONS.get(i) else { return Task::none() };
                 if self.lid_action == action {
@@ -172,7 +219,7 @@ impl Page {
                     let _ = tokio::task::spawn_blocking(move || power::set_lid_action(action)).await;
                     Msg::Done
                 })
-                .chain(read());
+                .chain(read(ctx.store.clone()));
             }
             Msg::TurnOffInternal(on) => ctx.set("turn_off_internal_on_lid", serde_json::json!(on)),
             Msg::LockOnLid(on) => ctx.set("lock_on_lid_close", serde_json::json!(on)),
@@ -379,7 +426,7 @@ impl Page {
 
         // ---- Idle
         let always = store.bool("always_active", false);
-        let idle = Idle::from_store(store);
+        let idle = self.idle;
         // Always Active disables the timeouts: their rows at 40 %.
         let faded = {
             let mut p = look.palette;
@@ -388,14 +435,14 @@ impl Page {
             p.card.bg = crate::look::mix(p.card.bg, look.card_bg, 0.4);
             Look { palette: p, ..look.clone() }
         };
-        let minutes = |key: &'static str, value: i64| -> Element<'a, Msg> {
+        let minutes = |field: Field, value: i64| -> Element<'a, Msg> {
             let v = value as f32;
             if always {
                 // No range, no step: both signs go out with the faded number.
-                let s = stepper(v, v..=v, 1.0, move |v| Msg::Idle(key, v), &faded).suffix(" min");
+                let s = stepper(v, v..=v, 1.0, move |v| Msg::Idle(field, v), &faded).suffix(" min");
                 return if value <= 0 { s.special_text("Never").view() } else { s.view() };
             }
-            stepper(v, 0.0..=240.0, 1.0, move |v| Msg::Idle(key, v), look).suffix(" min").special_text("Never").view()
+            stepper(v, 0.0..=240.0, 1.0, move |v| Msg::Idle(field, v), look).suffix(" min").special_text("Never").view()
         };
         let has_battery = self.battery.is_some();
         let alpha = if always { 0.4 } else { 1.0 };
@@ -408,14 +455,19 @@ impl Page {
                 .into()
         };
         let mut idle_rows: Vec<Element<'a, Msg>> = Vec::new();
-        if self.read && !self.idle_daemon {
-            let danger = look.palette.danger;
-            let warning = widget::row::with_children(vec![
-                glyph("exclamationmark_triangle_fill", 14.0, danger),
+        if self.read && !self.lume_idle {
+            // Neutral: nothing is broken, the timeouts are saved and apply
+            // as soon as lume-idle runs.
+            let subtle = look.fg_subtle;
+            let note = widget::row::with_children(vec![
+                glyph("moon_fill", 13.0, subtle),
                 text::<Msg>(
-                    "lume-idle is not running, so these timeouts do nothing yet. It starts with the LumeOS session (lume-session-comp).",
+                    tr(
+                        "O lume-idle não está rodando agora. Os tempos ficam salvos e passam a valer quando ele iniciar com a sessão do LumeOS.",
+                        "lume-idle isn't running right now. These timeouts are saved and take effect when it starts with the LumeOS session.",
+                    ),
                     11.0,
-                    danger,
+                    subtle,
                     Weight::Normal,
                 )
                 .width(Length::Fill)
@@ -425,9 +477,9 @@ impl Page {
             .align_y(Alignment::Center);
             idle_rows.push(
                 plate(
-                    warning,
-                    with_alpha(danger, 0.08),
-                    Border { radius: widgets::RADIUS_CTL.into(), width: 0.5, color: with_alpha(danger, 0.3) },
+                    note,
+                    with_alpha(look.fg, 0.04),
+                    Border { radius: widgets::RADIUS_CTL.into(), width: 0.5, color: look.card_edge },
                 )
                 .padding([6, 10])
                 .width(Length::Fill)
@@ -441,19 +493,19 @@ impl Page {
             Msg::AlwaysActive,
             look,
         ));
-        idle_rows.push(line("Lock screen after", None, minutes(IDLE_KEYS[0].0, idle.lock)));
-        idle_rows.push(line("Turn off display after", None, minutes(IDLE_KEYS[1].0, idle.dpms)));
+        idle_rows.push(line("Lock screen after", None, minutes(Field::Lock, idle.lock)));
+        idle_rows.push(line("Turn off display after", None, minutes(Field::ScreenOff, idle.dpms)));
         if has_battery {
             idle_rows.push(line(
                 "Suspend on battery",
                 in_use(self.on_battery()),
-                minutes(IDLE_KEYS[2].0, idle.suspend_battery),
+                minutes(Field::SuspendBattery, idle.suspend_battery),
             ));
         }
         idle_rows.push(line(
             if has_battery { "Suspend plugged in" } else { "Suspend after" },
             in_use(has_battery && !self.on_battery()),
-            minutes(IDLE_KEYS[3].0, idle.suspend_ac),
+            minutes(Field::SuspendAc, idle.suspend_ac),
         ));
         items.push(group("Idle Behavior", card(idle_rows, look), look));
 

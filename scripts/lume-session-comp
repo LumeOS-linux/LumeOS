@@ -513,7 +513,8 @@ fi
 
 # 3. Idle / suspend daemon (standard Wayland ext-idle-notify-v1): LumeOS's own
 #    lume-idle (timeouts from ~/.config/lumeos/idle.toml, ScreenSaver inhibits,
-#    logind Lock / PrepareForSleep), then swayidle; hypridle only as the last resort.
+#    logind Lock / PrepareForSleep), swayidle only when lume-idle is missing.
+#    hypridle belongs to the Hyprland preset and is never started here.
 if command -v lume-idle >/dev/null 2>&1; then
     _spawn "$LOGDIR/idle.log" lume-idle
 elif command -v swayidle >/dev/null 2>&1; then
@@ -540,8 +541,6 @@ elif command -v swayidle >/dev/null 2>&1; then
     else
         _spawn "$LOGDIR/idle.log" swayidle -w timeout 600 'loginctl lock-session'
     fi
-elif command -v hypridle >/dev/null 2>&1; then
-    _spawn "$LOGDIR/idle.log" hypridle
 fi
 
 # 4. Remaining core LumeOS daemons (isolated in lume-ui.slice, MemorySwapMax=0)
