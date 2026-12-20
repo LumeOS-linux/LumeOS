@@ -5023,3 +5023,192 @@ fn bench_btrfs_copy_context_reflink_cutoff() {
     assert!(res.is_ok(), "bench copy failed: {:?}", res.as_ref().err());
     println!("BENCH mode={mode} min={min_bytes} secs={:.3}", elapsed.as_secs_f64());
 }
+
+/// Manual randomized harness for a REAL `vfat` source (run on the test VM with
+/// `LUME_FAT_SRC` on a vfat mount and `LUME_FAT_DST` on another filesystem):
+/// files are saved right before each move, so their mtime sits in FAT's 2 s
+/// window, and then edited with the same size at cleanup time (in place, by
+/// atomic replace, in place with the old mtime put back) or in the middle of
+/// the copy. With `LUME_FAT_DROP=1` some rounds drop the inode cache before
+/// cleanup so vfat renumbers inodes. Prints one `FATROUND` summary line; an
+/// edit or an untouched file found nowhere is a loss.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn fat_real_random_edit_rounds() {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::io::{Seek, Write};
+    use std::rc::Rc;
+
+    let src_root = PathBuf::from(std::env::var("LUME_FAT_SRC").expect("LUME_FAT_SRC"));
+    let dst_root = PathBuf::from(std::env::var("LUME_FAT_DST").expect("LUME_FAT_DST"));
+    let rounds: u64 = std::env::var("LUME_FAT_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let mut seed: u64 = std::env::var("LUME_FAT_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let drop_caches = std::env::var("LUME_FAT_DROP").is_ok_and(|v| v == "1");
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Act {
+        None,
+        InPlace,
+        Replace,
+        InPlaceOldMtime,
+        MidCopy,
+    }
+    const SIZES: [usize; 4] = [4 * 1024, 64 * 1024, 1024 * 1024, 6 * 1024 * 1024];
+
+    let mut losses: HashMap<(Act, bool), u64> = HashMap::new();
+    let mut edits: HashMap<(Act, bool), u64> = HashMap::new();
+    let (mut false_keeps, mut errs, mut mid_fired, mut files_total) = (0u64, 0u64, 0u64, 0u64);
+
+    for round in 0..rounds {
+        let src = src_root.join(format!("r{round}"));
+        let dst = dst_root.join(format!("r{round}"));
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let k = 1 + (next() % 5) as usize;
+        // (path, original bytes, action, old file?)
+        let mut plan = Vec::new();
+        for i in 0..k {
+            let size = SIZES[(next() % SIZES.len() as u64) as usize];
+            let fill = (next() & 0xff) as u8;
+            let bytes: Vec<u8> = (0..size).map(|j| fill.wrapping_add((j % 251) as u8)).collect();
+            let p = src.join(format!("f{i}.bin"));
+            fs::write(&p, &bytes).unwrap();
+            let old = next() % 5 == 0;
+            if old {
+                let t = std::time::SystemTime::now() - std::time::Duration::from_secs(20);
+                fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(t))
+                    .unwrap();
+            }
+            let act = match next() % 6 {
+                0 | 1 => Act::None,
+                2 => Act::InPlace,
+                3 => Act::Replace,
+                4 => Act::InPlaceOldMtime,
+                _ => Act::MidCopy,
+            };
+            plan.push((p, bytes, act, old));
+        }
+        files_total += plan.len() as u64;
+        let edited: Rc<RefCell<HashMap<PathBuf, Vec<u8>>>> = Rc::default();
+        let dropped = Rc::new(std::cell::Cell::new(!(drop_caches && next() % 3 == 0)));
+        let plan_cb = plan.clone();
+        let edited_cb = edited.clone();
+        let mid_cb = Rc::new(std::cell::Cell::new(0u64));
+        let mid_out = mid_cb.clone();
+        let edit = move |path: &Path, orig: &[u8], act: Act, edited: &RefCell<HashMap<PathBuf, Vec<u8>>>| {
+            let mut new = orig.to_vec();
+            let off = new.len() / 3;
+            for b in &mut new[off..off + 16] {
+                *b = !*b;
+            }
+            let mtime = fs::metadata(path).unwrap().modified().unwrap();
+            match act {
+                Act::Replace => {
+                    let tmp = path.with_extension("swp");
+                    fs::write(&tmp, &new).unwrap();
+                    fs::rename(&tmp, path).unwrap();
+                }
+                _ => {
+                    let mut h = fs::OpenOptions::new().write(true).open(path).unwrap();
+                    h.seek(std::io::SeekFrom::Start(off as u64)).unwrap();
+                    h.write_all(&new[off..off + 16]).unwrap();
+                    if act == Act::InPlaceOldMtime {
+                        h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+                    }
+                }
+            }
+            edited.borrow_mut().insert(path.to_path_buf(), new);
+        };
+        let pairs: Vec<(PathBuf, PathBuf)> = plan
+            .iter()
+            .map(|(p, ..)| (p.clone(), dst.join(p.file_name().unwrap())))
+            .collect();
+        let res = run_compio(async {
+            let mut ctx = CopyContext::new(Controller::default()).on_progress(move |op, p| {
+                let Some((path, orig, act, _)) = plan_cb.iter().find(|(f, ..)| *f == op.from) else {
+                    return;
+                };
+                if edited_cb.borrow().contains_key(path) {
+                    return;
+                }
+                if op.is_cleanup {
+                    if !dropped.replace(true) {
+                        let _ = std::process::Command::new("sudo")
+                            .args(["-n", "sh", "-c", "echo 2 > /proc/sys/vm/drop_caches"])
+                            .status();
+                    }
+                    if *act != Act::None && *act != Act::MidCopy {
+                        edit(path, orig, *act, &edited_cb);
+                    } else if *act == Act::MidCopy {
+                        // Never fired mid-copy: edit in place at cleanup instead.
+                        edit(path, orig, Act::InPlace, &edited_cb);
+                    }
+                } else if *act == Act::MidCopy
+                    && p.current_bytes > 0
+                    && p.total_bytes.is_some_and(|t| p.current_bytes < t)
+                {
+                    mid_cb.set(mid_cb.get() + 1);
+                    edit(path, orig, Act::InPlace, &edited_cb);
+                }
+            });
+            ctx.recursive_copy_or_move(pairs, CopyMethod::Move { cross_device_copy: false })
+                .await
+        });
+        mid_fired += mid_out.get();
+        if res.is_err() {
+            errs += 1;
+        }
+        let edited = edited.borrow();
+        for (p, orig, act, old) in &plan {
+            let d = dst.join(p.file_name().unwrap());
+            let want = edited.get(p).unwrap_or(orig);
+            let on_src = fs::read(p).ok();
+            let on_dst = fs::read(&d).ok();
+            let found = on_src.as_deref() == Some(want.as_slice()) || on_dst.as_deref() == Some(want.as_slice());
+            if edited.contains_key(p) {
+                *edits.entry((*act, *old)).or_default() += 1;
+            }
+            if !found {
+                *losses.entry((*act, *old)).or_default() += 1;
+            } else if !edited.contains_key(p) && on_src.is_some() {
+                false_keeps += 1;
+            }
+        }
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+    let mut keys: Vec<_> = edits.keys().chain(losses.keys()).copied().collect();
+    keys.sort_by_key(|k| format!("{k:?}"));
+    keys.dedup();
+    let detail: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            format!(
+                "{:?}{}:{}/{}",
+                k.0,
+                if k.1 { "-old" } else { "" },
+                losses.get(k).copied().unwrap_or(0),
+                edits.get(k).copied().unwrap_or(0)
+            )
+        })
+        .collect();
+    let lost: u64 = losses.values().sum();
+    println!(
+        "FATROUND rounds={rounds} files={files_total} lost={lost} false_keeps={false_keeps} errs={errs} mid_copy_edits={mid_fired} lost/edited={}",
+        detail.join(",")
+    );
+}
