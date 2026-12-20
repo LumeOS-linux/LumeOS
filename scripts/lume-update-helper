@@ -1,0 +1,468 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# lume-update-helper — Polkit-compatible update checker & applier for LumeOS.
+#
+# Usage:
+#   lume-update-helper --check [--json] [--dry-run] [--cache-file PATH]
+#   lume-update-helper --apply [--include-firmware] [--dry-run]
+#   lume-update-helper --help
+#
+# Safety guarantees:
+#   - --check is strictly read-only (uses checkupdates, never pacman -Sy).
+#   - --apply refuses partial upgrades: always runs full `pacman -Syu --noconfirm`
+#     on Arch/CachyOS, wrapped in Snapper pre/post snapshots when available.
+#   - Firmware updates (fwupdmgr) run ONLY when --include-firmware is passed.
+
+set -euo pipefail
+
+MODE=""
+INCLUDE_FIRMWARE=0
+DRY_RUN=0
+OUTPUT_JSON=0
+CACHE_FILE=""
+
+usage() {
+  cat <<'EOF'
+Usage: lume-update-helper [OPTIONS]
+
+LumeOS Software Update helper for read-only update checks and privileged
+system upgrades via Polkit (pkexec).
+
+Modes (pick one):
+  --check               Read-only update check; writes cache JSON and prints summary
+  --apply               Apply full system + Flatpak updates (requires root / pkexec)
+
+Options:
+  --include-firmware    With --apply, also run fwupdmgr update -y
+  --dry-run             Show planned actions without modifying the system or cache
+  --json                With --check, print the JSON report to stdout
+  --cache-file PATH     Override cache JSON path (default: $XDG_CACHE_HOME/lumeos/update-status.json)
+  -h, --help            Show this help message and exit
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check)
+      if [[ -n "$MODE" && "$MODE" != "check" ]]; then
+        printf 'lume-update-helper: cannot combine --check and --apply\n' >&2
+        exit 2
+      fi
+      MODE="check"
+      ;;
+    --apply)
+      if [[ -n "$MODE" && "$MODE" != "apply" ]]; then
+        printf 'lume-update-helper: cannot combine --check and --apply\n' >&2
+        exit 2
+      fi
+      MODE="apply"
+      ;;
+    --include-firmware)
+      INCLUDE_FIRMWARE=1
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    --json)
+      OUTPUT_JSON=1
+      ;;
+    --cache-file)
+      if [[ $# -lt 2 ]]; then
+        printf 'lume-update-helper: --cache-file requires a path\n' >&2
+        exit 2
+      fi
+      CACHE_FILE="$2"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'lume-update-helper: unknown option: %s\n' "$1" >&2
+      printf 'Run "lume-update-helper --help" for usage.\n' >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+if [[ -z "$MODE" ]]; then
+  usage >&2
+  exit 2
+fi
+
+if [[ -z "$CACHE_FILE" ]]; then
+  CACHE_BASE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}"
+  CACHE_FILE="${CACHE_BASE}/lumeos/update-status.json"
+fi
+
+MODULES_DIR="${LUME_UPDATE_MODULES_DIR:-/usr/lib/modules}"
+REBOOT_FLAG="${LUME_UPDATE_REBOOT_FLAG:-/var/run/reboot-required}"
+SNAPPER_CONFIGS="${LUME_UPDATE_SNAPPER_CONFIGS:-/etc/snapper/configs}"
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
+detect_backend() {
+  if command -v checkupdates >/dev/null 2>&1 || command -v pacman >/dev/null 2>&1; then
+    printf 'pacman'
+  elif command -v apt-get >/dev/null 2>&1; then
+    printf 'apt'
+  elif command -v dnf >/dev/null 2>&1; then
+    printf 'dnf'
+  else
+    printf 'unknown'
+  fi
+}
+
+detect_snapper() {
+  command -v snapper >/dev/null 2>&1 || return 1
+  [[ -d "$SNAPPER_CONFIGS" ]] || return 1
+  if [[ -f "$SNAPPER_CONFIGS/root" ]]; then
+    return 0
+  fi
+  local first=""
+  for f in "$SNAPPER_CONFIGS"/*; do
+    if [[ -f "$f" ]]; then
+      first="$f"
+      break
+    fi
+  done
+  [[ -n "$first" ]]
+}
+
+detect_reboot_required() {
+  if [[ -e "$REBOOT_FLAG" ]]; then
+    return 0
+  fi
+  local rel="${LUME_UPDATE_UNAME_R:-$(uname -r 2>/dev/null || true)}"
+  [[ -n "$rel" && -d "$MODULES_DIR" ]] || return 1
+  if [[ -d "$MODULES_DIR/$rel" ]]; then
+    return 1
+  fi
+  local has_other=0
+  for d in "$MODULES_DIR"/*; do
+    if [[ -d "$d" ]]; then
+      has_other=1
+      break
+    fi
+  done
+  [[ "$has_other" -eq 1 ]]
+}
+
+classify_arch_pkg() {
+  local lower="${1,,}"
+  if [[ "$lower" == "lumeos" || "$lower" == "lume" || "$lower" == lume-* || "$lower" == lumeos-* ]]; then
+    printf 'lumeos'
+  else
+    printf 'system'
+  fi
+}
+
+format_item_json() {
+  local name="$1" cur="$2" new="$3" cat="$4" summary="$5"
+  printf '{"name":"%s","current_version":"%s","new_version":"%s","category":"%s","summary":"%s"}' \
+    "$(json_escape "$name")" \
+    "$(json_escape "$cur")" \
+    "$(json_escape "$new")" \
+    "$(json_escape "$cat")" \
+    "$(json_escape "$summary")"
+}
+
+join_json_array() {
+  local out="["
+  local first=1
+  local item
+  for item in "$@"; do
+    if [[ "$first" -eq 0 ]]; then
+      out+=","
+    fi
+    out+="$item"
+    first=0
+  done
+  out+="]"
+  printf '%s' "$out"
+}
+
+parse_fwupdmgr_json_items() {
+  local raw="$1"
+  [[ -n "$raw" ]] || { printf '[]'; return 0; }
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, re, sys
+raw = sys.stdin.read().strip()
+if not raw:
+    print("[]")
+    sys.exit(0)
+try:
+    data = json.loads(raw)
+except Exception:
+    print("[]")
+    sys.exit(0)
+out = []
+for dev in data.get("Devices") or []:
+    rels = dev.get("Releases") or []
+    if not rels:
+        continue
+    rel = rels[0]
+    new_ver = str(rel.get("Version") or "").strip()
+    if not new_ver:
+        continue
+    summary = str(rel.get("Summary") or rel.get("Description") or "")
+    summary = " ".join(re.sub(r"<[^>]+>", "", summary).split())
+    out.append({
+        "name": str(dev.get("Name") or "Device Firmware").strip() or "Device Firmware",
+        "current_version": str(dev.get("Version") or "").strip(),
+        "new_version": new_ver,
+        "category": "firmware",
+        "summary": summary,
+    })
+out.sort(key=lambda x: x["name"])
+print(json.dumps(out))
+' <<<"$raw"
+  else
+    printf '[]'
+  fi
+}
+
+run_check() {
+  local backend checked_at reboot_bool snapper_bool
+  backend="$(detect_backend)"
+  checked_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  local -a lumeos_items=()
+  local -a system_items=()
+  local -a flatpak_items=()
+  local -a warnings=()
+  local firmware_json="[]"
+  local firmware_count=0
+
+  if [[ "$backend" == "pacman" ]]; then
+    if command -v checkupdates >/dev/null 2>&1; then
+      local cu_out="" cu_rc=0
+      cu_out="$(checkupdates 2>/dev/null)" || cu_rc=$?
+      if [[ "$cu_rc" -eq 0 ]]; then
+        while IFS= read -r line; do
+          [[ -n "$line" && "$line" != \#* ]] || continue
+          if [[ "$line" =~ ^[[:space:]]*([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]*-\>[[:space:]]*([^[:space:]]+) ]]; then
+            local pkg="${BASH_REMATCH[1]}"
+            local old_v="${BASH_REMATCH[2]}"
+            local new_v="${BASH_REMATCH[3]}"
+            local cat
+            cat="$(classify_arch_pkg "$pkg")"
+            if [[ "$cat" == "lumeos" ]]; then
+              lumeos_items+=("$(format_item_json "$pkg" "$old_v" "$new_v" "lumeos" "")")
+            else
+              system_items+=("$(format_item_json "$pkg" "$old_v" "$new_v" "system" "")")
+            fi
+          fi
+        done <<<"$cu_out"
+      elif [[ "$cu_rc" -ne 2 ]]; then
+        warnings+=("\"$(json_escape "checkupdates exited with status ${cu_rc}.")\"")
+      fi
+    else
+      warnings+=("\"$(json_escape "pacman-contrib (checkupdates) is not installed; system updates were skipped.")\"")
+    fi
+  fi
+
+  if command -v flatpak >/dev/null 2>&1; then
+    local fp_out="" fp_rc=0
+    fp_out="$(flatpak remote-ls --updates --columns=application,version,branch 2>/dev/null)" || fp_rc=$?
+    if [[ "$fp_rc" -eq 0 && -n "$fp_out" ]]; then
+      while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        [[ "$line" == "Application ID"* ]] && continue
+        local app="" ver="" branch=""
+        if [[ "$line" == *$'\t'* ]]; then
+          IFS=$'\t' read -r app ver branch _ <<<"$line"
+        else
+          read -r app ver branch _ <<<"$line"
+          if [[ -z "$branch" && -n "$ver" ]]; then
+            branch="$ver"
+            ver=""
+          fi
+        fi
+        [[ -n "$app" ]] || continue
+        local new_v="${ver:-$branch}"
+        local summary=""
+        if [[ -n "$branch" ]]; then
+          summary="Branch ${branch}"
+        fi
+        flatpak_items+=("$(format_item_json "$app" "" "$new_v" "flatpak" "$summary")")
+      done <<<"$fp_out"
+    fi
+  fi
+
+  if command -v fwupdmgr >/dev/null 2>&1; then
+    local fw_out="" fw_rc=0
+    fw_out="$(fwupdmgr get-updates --json 2>/dev/null)" || fw_rc=$?
+    if [[ "$fw_rc" -eq 0 && -n "$fw_out" ]]; then
+      firmware_json="$(parse_fwupdmgr_json_items "$fw_out")"
+      if command -v python3 >/dev/null 2>&1; then
+        firmware_count="$(python3 -c 'import json,sys; print(len(json.loads(sys.stdin.read())))' <<<"$firmware_json" 2>/dev/null || printf '0')"
+      fi
+    fi
+  fi
+
+  if detect_reboot_required; then
+    reboot_bool="true"
+  else
+    reboot_bool="false"
+  fi
+
+  if detect_snapper; then
+    snapper_bool="true"
+  else
+    snapper_bool="false"
+  fi
+
+  local lumeos_json system_json flatpak_json warnings_json
+  lumeos_json="$(join_json_array "${lumeos_items[@]}")"
+  system_json="$(join_json_array "${system_items[@]}")"
+  flatpak_json="$(join_json_array "${flatpak_items[@]}")"
+  warnings_json="$(join_json_array "${warnings[@]}")"
+
+  local report_json
+  report_json="$(printf '{\n  "checked_at": "%s",\n  "backend": "%s",\n  "lumeos": %s,\n  "system": %s,\n  "flatpak": %s,\n  "firmware": %s,\n  "reboot_required": %s,\n  "snapper_available": %s,\n  "warnings": %s\n}\n' \
+    "$(json_escape "$checked_at")" \
+    "$(json_escape "$backend")" \
+    "$lumeos_json" \
+    "$system_json" \
+    "$flatpak_json" \
+    "$firmware_json" \
+    "$reboot_bool" \
+    "$snapper_bool" \
+    "$warnings_json")"
+
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    local cache_dir tmp_file
+    cache_dir="$(dirname "$CACHE_FILE")"
+    mkdir -p "$cache_dir"
+    tmp_file="${CACHE_FILE}.tmp.$$"
+    printf '%s' "$report_json" >"$tmp_file"
+    mv -f "$tmp_file" "$CACHE_FILE"
+  fi
+
+  if [[ "$OUTPUT_JSON" -eq 1 ]]; then
+    printf '%s' "$report_json"
+  else
+    local total=$(( ${#lumeos_items[@]} + ${#system_items[@]} + ${#flatpak_items[@]} + firmware_count ))
+    printf 'backend=%s total=%d lumeos=%d system=%d flatpak=%d firmware=%d reboot_required=%s snapper=%s checked_at=%s\n' \
+      "$backend" "$total" "${#lumeos_items[@]}" "${#system_items[@]}" "${#flatpak_items[@]}" "$firmware_count" \
+      "$reboot_bool" "$snapper_bool" "$checked_at"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      printf '[dry-run] cache file not written (%s)\n' "$CACHE_FILE"
+    fi
+  fi
+}
+
+run_cmd() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run]'
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@"
+}
+
+run_apply() {
+  if [[ "$DRY_RUN" -eq 0 && "${EUID:-$(id -u)}" -ne 0 && "${LUME_UPDATE_ASSUME_ROOT:-0}" != "1" ]]; then
+    printf 'lume-update-helper: --apply must be run as root (for example via pkexec).\n' >&2
+    exit 1
+  fi
+
+  local backend
+  backend="$(detect_backend)"
+  local pre_snap=""
+  local upgrade_rc=0
+
+  if [[ "$backend" == "pacman" ]]; then
+    if ! command -v pacman >/dev/null 2>&1; then
+      printf 'lume-update-helper: pacman not found.\n' >&2
+      exit 1
+    fi
+
+    if detect_snapper; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        run_cmd snapper create --type pre --print-number --cleanup-algorithm number --description "LumeOS Software Update"
+        pre_snap="dry-run-pre"
+        printf 'LUME_SNAPSHOT_PRE=%s\n' "$pre_snap"
+      else
+        printf 'Creating Snapper pre-upgrade snapshot...\n'
+        pre_snap="$(snapper create --type pre --print-number --cleanup-algorithm number --description "LumeOS Software Update" || true)"
+        pre_snap="$(printf '%s' "$pre_snap" | tr -d '[:space:]')"
+        if [[ -n "$pre_snap" ]]; then
+          printf 'LUME_SNAPSHOT_PRE=%s\n' "$pre_snap"
+        fi
+      fi
+    fi
+
+    # Never perform partial upgrades on Arch/CachyOS: always full pacman -Syu.
+    printf 'Running full system upgrade (pacman -Syu --noconfirm)...\n'
+    run_cmd pacman -Syu --noconfirm || upgrade_rc=$?
+
+    if [[ -n "$pre_snap" ]]; then
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        run_cmd snapper create --type post --pre-number "$pre_snap" --print-number --cleanup-algorithm number --description "LumeOS Software Update"
+        printf 'LUME_SNAPSHOT_POST=dry-run-post\n'
+      else
+        printf 'Creating Snapper post-upgrade snapshot...\n'
+        local post_snap=""
+        post_snap="$(snapper create --type post --pre-number "$pre_snap" --print-number --cleanup-algorithm number --description "LumeOS Software Update" || true)"
+        post_snap="$(printf '%s' "$post_snap" | tr -d '[:space:]')"
+        if [[ -n "$post_snap" ]]; then
+          printf 'LUME_SNAPSHOT_POST=%s\n' "$post_snap"
+        fi
+      fi
+    fi
+
+    if [[ "$upgrade_rc" -ne 0 ]]; then
+      printf 'lume-update-helper: pacman -Syu failed with status %d\n' "$upgrade_rc" >&2
+      exit "$upgrade_rc"
+    fi
+  else
+    printf 'lume-update-helper: unsupported system package backend: %s\n' "$backend" >&2
+    exit 1
+  fi
+
+  if command -v flatpak >/dev/null 2>&1; then
+    local remotes=""
+    remotes="$(flatpak remotes --columns=name 2>/dev/null || true)"
+    if [[ -n "${remotes//[[:space:]]/}" ]]; then
+      printf 'Updating Flatpak applications...\n'
+      run_cmd flatpak update -y
+    fi
+  fi
+
+  if [[ "$INCLUDE_FIRMWARE" -eq 1 ]]; then
+    if command -v fwupdmgr >/dev/null 2>&1; then
+      printf 'Updating device firmware (fwupdmgr)...\n'
+      local fw_rc=0
+      run_cmd fwupdmgr update -y || fw_rc=$?
+      # fwupdmgr returns 2 when there are no firmware updates to apply.
+      if [[ "$fw_rc" -ne 0 && "$fw_rc" -ne 2 ]]; then
+        printf 'lume-update-helper: fwupdmgr update failed with status %d\n' "$fw_rc" >&2
+        exit "$fw_rc"
+      fi
+    else
+      printf 'fwupdmgr not installed; skipping firmware update.\n'
+    fi
+  fi
+
+  printf 'LumeOS update complete.\n'
+}
+
+case "$MODE" in
+  check) run_check ;;
+  apply) run_apply ;;
+esac
