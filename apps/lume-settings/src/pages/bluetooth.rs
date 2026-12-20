@@ -27,7 +27,7 @@ use lume_shell_core::bluetooth::{self as shell_bt, Known};
 
 use super::Ctx;
 use crate::look::{Look, mix};
-use crate::widgets::{RADIUS_CTL, RADIUS_GROUP, card, card_pad, fill, group, label, page, small_button, switch, switch_row, text};
+use crate::widgets::{RADIUS_CTL, RADIUS_GROUP, card, card_pad, group, label, page, small_button, switch, switch_row, text};
 
 /// Upper bound waiting for BlueZ properties to reflect a completed action (Bluetooth.qml `settleWatchdog`).
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -791,14 +791,7 @@ impl Page {
             col = col.push(if i == 0 {
                 row
             } else {
-                cosmic::iced::widget::Stack::new()
-                    .push(row)
-                    .push(
-                        widget::container(fill(look.row_divider, Length::Fill, 1))
-                            .padding(Padding { left: 52.0, right: 12.0, ..Padding::ZERO })
-                            .width(Length::Fill),
-                    )
-                    .into()
+                crate::widgets::top_divider(row, 52.0, 12.0, look.row_divider)
             });
         }
         card_pad(col.width(Length::Fill), 2.0, look)

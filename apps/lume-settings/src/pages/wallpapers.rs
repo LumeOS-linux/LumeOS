@@ -63,7 +63,6 @@ pub struct Page {
     clock: (String, String),
     /// Paths currently queued for decoding so revisits do not duplicate work.
     pending: HashSet<PathBuf>,
-    hovered: Option<usize>,
     picking: bool,
     generation: Arc<AtomicU64>,
     sem: Arc<Semaphore>,
@@ -86,7 +85,6 @@ pub enum Msg {
     SelectWallpaper(String),
     Mode(usize),
     PerScheme(bool),
-    Hover(usize, bool),
     ActionDone { reload_status: bool, err: Option<String> },
     StateFileChanged,
 }
@@ -228,7 +226,6 @@ impl Page {
             preview_expanded: false,
             clock: ("09:41".into(), "Saturday, 12 December".into()),
             pending: HashSet::new(),
-            hovered: None,
             picking: false,
             generation,
             sem: Arc::new(Semaphore::new(DECODE_CONCURRENCY)),
@@ -260,7 +257,6 @@ impl Page {
 
     fn reset_gallery(&mut self) -> u64 {
         let next = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.hovered = None;
         self.pending.clear();
         next
     }
@@ -357,9 +353,6 @@ impl Page {
                 self.thumbs.retain(|p, _| keep.contains(p));
                 self.pending.retain(|p| keep.contains(p));
                 self.wallpapers = paths;
-                if self.hovered.is_some_and(|i| i >= self.wallpapers.len()) {
-                    self.hovered = None;
-                }
                 let mut tasks = Vec::new();
                 for path in &self.wallpapers {
                     if !self.thumbs.contains_key(path) && self.pending.insert(path.clone()) {
@@ -396,13 +389,6 @@ impl Page {
             Msg::PerScheme(on) => {
                 self.status.per_scheme = on;
                 return action_task(true, move || wallpapers::set_per_scheme(on));
-            }
-            Msg::Hover(idx, on) => {
-                if on {
-                    self.hovered = Some(idx);
-                } else if self.hovered == Some(idx) {
-                    self.hovered = None;
-                }
             }
             Msg::ActionDone { reload_status, err } => {
                 if let Some(e) = &err {
@@ -446,8 +432,8 @@ impl Page {
         let folder_glyph = widget::container(crate::icons::glyph("folder_fill", 13.5, look.fg_subtle))
             .center_y(field_h)
             .padding([0, 9]);
-        let field = Stack::new().push(folder_field).push(folder_glyph).width(Length::Fill).height(field_h);
-        let folder_row = widget::row::with_children(vec![field.into(), change_button((!self.picking).then_some(Msg::PickFolder), look)])
+        let field = crate::widgets::decorative_overlay(folder_field.into(), folder_glyph.into());
+        let folder_row = widget::row::with_children(vec![field, change_button((!self.picking).then_some(Msg::PickFolder), look)])
             .spacing(8)
             .align_y(Alignment::Center);
 
@@ -743,7 +729,7 @@ impl Page {
                 }
             })));
 
-        Stack::with_children(vec![bg, overlay, rim.into()])
+        Stack::with_children(vec![bg, crate::widgets::decorative_overlay(overlay, rim.into())])
             .width(width)
             .height(Length::Fixed(height))
             .into()
@@ -928,10 +914,9 @@ impl Page {
         card_pad(body, 14.0, look)
     }
 
-    fn tile<'a>(&'a self, idx: usize, path: &'a PathBuf, look: &Look) -> Element<'a, Msg> {
+    fn tile<'a>(&'a self, _idx: usize, path: &'a PathBuf, look: &Look) -> Element<'a, Msg> {
         let path_str = path.to_string_lossy();
         let is_current = self.status.current == path_str;
-        let is_hovered = self.hovered == Some(idx);
 
         let track_bg = look.palette.card.track;
         let base: Element<'a, Msg> = match self.thumbs.get(path).and_then(Option::as_ref) {
@@ -954,30 +939,6 @@ impl Page {
                 .into(),
         };
 
-        // Theme.border is transparent: the ring only shows on the current
-        // tile (accent, 1 px) and under the pointer (fgSubtle, a hairline).
-        let border_color = if is_current {
-            look.accent
-        } else if is_hovered {
-            look.fg_subtle
-        } else {
-            Color::TRANSPARENT
-        };
-        let border_width = if is_current { 1.0 } else { 0.5 };
-        let ring: Element<'a, Msg> = widget::container(widget::Space::new())
-            .width(Length::Fixed(TILE_W))
-            .height(Length::Fixed(TILE_H))
-            .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                cosmic::iced::widget::container::Style {
-                    background: None,
-                    border: Border { radius: RADIUS_ROW.into(), width: border_width, color: border_color },
-                    ..Default::default()
-                }
-            })))
-            .into();
-
-        let mut layers = vec![base, ring];
-
         // Top-left per-scheme badges (light / dark / both) and top-right current check.
         let mut left_badges: Vec<Element<'a, Msg>> = Vec::new();
         if self.status.per_scheme {
@@ -989,7 +950,7 @@ impl Page {
                 left_badges.push(badge("moon_fill", pill_bg, Color::WHITE));
             }
         }
-        if !left_badges.is_empty() || is_current {
+        let badges: Option<Element<'a, Msg>> = if !left_badges.is_empty() || is_current {
             let mut top_row = widget::row::with_capacity(3).align_y(Alignment::Center);
             if !left_badges.is_empty() {
                 top_row = top_row.push(widget::row::with_children(left_badges).spacing(4));
@@ -998,22 +959,28 @@ impl Page {
             if is_current {
                 top_row = top_row.push(badge("checkmark_alt", look.accent, Color::WHITE));
             }
-            layers.push(
+            Some(
                 widget::container(top_row)
                     .width(Length::Fixed(TILE_W))
                     .padding(6)
                     .into(),
-            );
-        }
+            )
+        } else {
+            None
+        };
 
-        let stack = Stack::with_children(layers)
-            .width(Length::Fixed(TILE_W))
-            .height(Length::Fixed(TILE_H));
+        // Theme.border is transparent: the ring only shows on the current
+        // tile (accent, 1 px) and under the pointer (fgSubtle, a hairline).
+        let framed = crate::widgets::tile_overlay(
+            base,
+            badges,
+            RADIUS_ROW,
+            is_current.then_some((1.0, look.accent)),
+            (0.5, look.fg_subtle),
+        );
 
-        widget::mouse_area(stack)
+        widget::mouse_area(framed)
             .interaction(mouse::Interaction::Pointer)
-            .on_enter(Msg::Hover(idx, true))
-            .on_exit(Msg::Hover(idx, false))
             .on_press(Msg::SelectWallpaper(path_str.into_owned()))
             .into()
     }
