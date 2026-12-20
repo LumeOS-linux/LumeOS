@@ -948,6 +948,10 @@ where
         if self.disabled {
             return;
         }
+        let was_captured = shell.is_event_captured();
+        if was_captured && matches!(event, Event::Keyboard(KeyEvent::KeyPressed { .. })) {
+            return;
+        }
         let state = tree.state.downcast_mut::<State>();
         let scrollbar_rect = state.scrollbar_rect.get();
         let mut terminal = self.terminal.lock().unwrap();
@@ -955,17 +959,6 @@ where
 
         let is_app_cursor = terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
         let is_mouse_mode = terminal.term.lock().mode().intersects(TermMode::MOUSE_MODE);
-        // lume: typing shows the cursor steadily and restarts its blink.
-        // Only request a redraw immediately when the cursor was dimmed; when
-        // already fully lit, let the PTY echo request the redraw so each
-        // keystroke commits once instead of twice.
-        if self.cursor_animation != CursorAnimation::Off
-            && state.is_focused
-            && matches!(event, Event::Keyboard(KeyEvent::KeyPressed { .. }))
-            && state.cursor_anim.key_pressed(Instant::now())
-        {
-            shell.request_redraw();
-        }
         match event {
             Event::Window(event) => match event {
                 cosmic::iced::window::Event::Focused => {
@@ -1115,44 +1108,42 @@ where
                 if let Some(escape_code) = escape_code {
                     terminal.input_scroll(escape_code);
                     shell.capture_event();
-
-                    return;
-                }
-
-                //Special handle Enter, Escape, Backspace and Tab as described in
-                //https://sw.kovidgoyal.net/kitty/keyboard-protocol/#legacy-key-event-encoding
-                //Also special handle Ctrl-_ to behave like xterm
-                let alt_prefix = if modifiers.alt() { "\x1B" } else { "" };
-                match named {
-                    Named::Backspace => {
-                        let code = if modifiers.control() { "\x08" } else { "\x7f" };
-                        terminal.input_scroll(format!("{alt_prefix}{code}").into_bytes());
-                        shell.capture_event();
-                    }
-                    Named::Enter => {
-                        terminal.input_scroll(format!("{}{}", alt_prefix, "\x0D").into_bytes());
-                        shell.capture_event();
-                    }
-                    Named::Escape => {
-                        //Escape with any modifier will cancel selection
-                        let had_selection = {
-                            let mut term = terminal.term.lock();
-                            term.selection.take().is_some()
-                        };
-                        if had_selection {
-                            terminal.needs_update = true;
-                        } else {
-                            terminal.input_scroll(format!("{}{}", alt_prefix, "\x1B").into_bytes());
+                } else {
+                    //Special handle Enter, Escape, Backspace and Tab as described in
+                    //https://sw.kovidgoyal.net/kitty/keyboard-protocol/#legacy-key-event-encoding
+                    //Also special handle Ctrl-_ to behave like xterm
+                    let alt_prefix = if modifiers.alt() { "\x1B" } else { "" };
+                    match named {
+                        Named::Backspace => {
+                            let code = if modifiers.control() { "\x08" } else { "\x7f" };
+                            terminal.input_scroll(format!("{alt_prefix}{code}").into_bytes());
+                            shell.capture_event();
                         }
-                        shell.capture_event();
-                    }
+                        Named::Enter => {
+                            terminal.input_scroll(format!("{}{}", alt_prefix, "\x0D").into_bytes());
+                            shell.capture_event();
+                        }
+                        Named::Escape => {
+                            //Escape with any modifier will cancel selection
+                            let had_selection = {
+                                let mut term = terminal.term.lock();
+                                term.selection.take().is_some()
+                            };
+                            if had_selection {
+                                terminal.needs_update = true;
+                            } else {
+                                terminal.input_scroll(format!("{}{}", alt_prefix, "\x1B").into_bytes());
+                            }
+                            shell.capture_event();
+                        }
 
-                    Named::Tab => {
-                        let code = if modifiers.shift() { "\x1b[Z" } else { "\x09" };
-                        terminal.input_scroll(format!("{alt_prefix}{code}").into_bytes());
-                        shell.capture_event();
+                        Named::Tab => {
+                            let code = if modifiers.shift() { "\x1b[Z" } else { "\x09" };
+                            terminal.input_scroll(format!("{alt_prefix}{code}").into_bytes());
+                            shell.capture_event();
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
@@ -1690,10 +1681,47 @@ where
             _ => (),
         }
 
+        // lume: typing shows the cursor steadily and restarts its blink, but
+        // only when this terminal itself accepted the key (never for keys
+        // already captured by a menu/overlay or left ignored as app shortcuts).
+        // Only request an immediate redraw when the cursor was dimmed; when
+        // already fully lit, let the PTY echo request the redraw so each
+        // keystroke commits once instead of twice.
+        if should_restart_cursor_blink(
+            self.cursor_animation,
+            state.is_focused,
+            was_captured,
+            shell.is_event_captured(),
+            event,
+        ) && state.cursor_anim.key_pressed(Instant::now())
+        {
+            shell.request_redraw();
+        }
+
         if terminal.needs_update {
             shell.request_redraw();
         }
     }
+}
+
+/// lume: decides whether an event handled by [`TerminalBox::update`] should
+/// restart the cursor's blink timer.
+fn should_restart_cursor_blink(
+    mode: CursorAnimation,
+    focused: bool,
+    was_captured: bool,
+    is_captured: bool,
+    event: &Event,
+) -> bool {
+    mode != CursorAnimation::Off
+        && focused
+        && !was_captured
+        && is_captured
+        && matches!(
+            event,
+            Event::Keyboard(KeyEvent::KeyPressed { .. })
+                | Event::InputMethod(input_method::Event::Commit(_))
+        )
 }
 
 fn get_hyperlink(
@@ -2116,7 +2144,36 @@ fn ss3(code: &str, modifiers: u8) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EdgeScrollDirection, accumulate_wheel_lines, edge_scroll_adjustment};
+    use super::{
+        CursorAnimation, EdgeScrollDirection, accumulate_wheel_lines, edge_scroll_adjustment,
+        should_restart_cursor_blink,
+    };
+
+    #[test]
+    fn cursor_blink_restarts_only_for_keys_consumed_by_the_terminal() {
+        use cosmic::iced::Event;
+        use cosmic::iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers, key::Code, key::Named, key::Physical};
+
+        let key = Event::Keyboard(KeyEvent::KeyPressed {
+            key: Key::Named(Named::Tab),
+            modified_key: Key::Named(Named::Tab),
+            physical_key: Physical::Code(Code::Tab),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+
+        // A key already captured by a menu/overlay must never restart the blink.
+        assert!(!should_restart_cursor_blink(CursorAnimation::Full, true, true, true, &key));
+        // A key left ignored (e.g. an app shortcut or bare modifier) must not restart the blink.
+        assert!(!should_restart_cursor_blink(CursorAnimation::Full, true, false, false, &key));
+        // Unfocused or animation-off terminal must not restart the blink.
+        assert!(!should_restart_cursor_blink(CursorAnimation::Full, false, false, true, &key));
+        assert!(!should_restart_cursor_blink(CursorAnimation::Off, true, false, true, &key));
+        // A fresh key actually consumed by the focused terminal restarts the blink.
+        assert!(should_restart_cursor_blink(CursorAnimation::Full, true, false, true, &key));
+    }
 
     #[test]
     fn wheel_lines_single_fractional_event_keeps_remainder() {
