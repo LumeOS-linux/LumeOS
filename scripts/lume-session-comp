@@ -3,6 +3,12 @@
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:$PATH"
+if [[ -z "${LUMEOS_SCRIPTS_DIR:-}" && ! -d "$HOME/.local/share/lumeos/scripts" ]]; then
+    _usr_local_scripts="${LUME_USR_LOCAL_SCRIPTS_DIR:-/usr/local/share/lumeos/scripts}"
+    if [[ -d "$_usr_local_scripts" ]]; then
+        export LUMEOS_SCRIPTS_DIR="$_usr_local_scripts"
+    fi
+fi
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=LumeOS
 export XDG_SESSION_DESKTOP=lumeos
@@ -105,28 +111,6 @@ JSONEOF
     rm -f "$_tmp_settings"
 fi
 
-# Run one-time first-boot user setup if installed (idempotent no-op once stamped)
-if [[ -n "${LUME_FIRSTBOOT_SETUP+x}" ]]; then
-    _firstboot_candidates=("$LUME_FIRSTBOOT_SETUP")
-else
-    _firstboot_candidates=(
-        "$(command -v lume-firstboot-setup 2>/dev/null || true)"
-        /usr/local/bin/lume-firstboot-setup
-        /usr/bin/lume-firstboot-setup
-    )
-fi
-for _fb in "${_firstboot_candidates[@]}"; do
-    if [[ -n "$_fb" && -x "$_fb" ]]; then
-        "$_fb" >/dev/null 2>&1 || true
-        break
-    fi
-done
-
-# Ensure COSMIC theme matches LumeOS settings.json
-if command -v lume-cosmic-theme >/dev/null 2>&1; then
-    lume-cosmic-theme >/dev/null 2>&1 || true
-fi
-
 # Resolve lume-comp binary
 COMP_BIN=""
 for c in "$HOME/.local/bin/lume-comp" "$(command -v lume-comp 2>/dev/null || true)"; do
@@ -145,6 +129,41 @@ fi
 if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "$XDG_RUNTIME_DIR" || -L "$XDG_RUNTIME_DIR" || ! -O "$XDG_RUNTIME_DIR" || ! -w "$XDG_RUNTIME_DIR" || -k "$XDG_RUNTIME_DIR" ]]; then
     echo "lume-session-comp: XDG_RUNTIME_DIR must be a private writable directory owned by the current user" >&2
     exit 1
+fi
+
+_SESSION_LOGDIR="$XDG_RUNTIME_DIR/lume-session"
+if [[ ! -e "$_SESSION_LOGDIR" && ! -L "$_SESSION_LOGDIR" ]]; then
+    mkdir -m 0700 "$_SESSION_LOGDIR"
+fi
+if [[ ! -d "$_SESSION_LOGDIR" || -L "$_SESSION_LOGDIR" || ! -O "$_SESSION_LOGDIR" || ! -w "$_SESSION_LOGDIR" ]]; then
+    echo "lume-session-comp: refusing unsafe log directory: $_SESSION_LOGDIR" >&2
+    exit 1
+fi
+chmod 0700 "$_SESSION_LOGDIR"
+
+# Run one-time first-boot user setup if installed and not yet stamped
+_firstboot_stamp="${XDG_STATE_HOME:-$HOME/.local/state}/lumeos/firstboot-v1.done"
+if [[ ! -f "$_firstboot_stamp" ]]; then
+    if [[ -n "${LUME_FIRSTBOOT_SETUP+x}" ]]; then
+        _firstboot_candidates=("$LUME_FIRSTBOOT_SETUP")
+    else
+        _firstboot_candidates=(
+            "$(command -v lume-firstboot-setup 2>/dev/null || true)"
+            /usr/local/bin/lume-firstboot-setup
+            /usr/bin/lume-firstboot-setup
+        )
+    fi
+    for _fb in "${_firstboot_candidates[@]}"; do
+        if [[ -n "$_fb" && -x "$_fb" ]]; then
+            "$_fb" >"$_SESSION_LOGDIR/firstboot.log" 2>&1 || true
+            break
+        fi
+    done
+fi
+
+# Ensure COSMIC theme matches LumeOS settings.json
+if command -v lume-cosmic-theme >/dev/null 2>&1; then
+    lume-cosmic-theme >/dev/null 2>&1 || true
 fi
 
 INNER="$XDG_RUNTIME_DIR/lume-session-comp-inner.sh"
@@ -487,14 +506,14 @@ elif command -v swayidle >/dev/null 2>&1; then
     _lock_cmd=""
     if [[ -n "${LUME_LOCK_SESSION+x}" ]]; then
         if [[ -n "$LUME_LOCK_SESSION" && -x "$LUME_LOCK_SESSION" ]]; then
-            printf -v _lock_cmd '%q --now' "$LUME_LOCK_SESSION"
+            printf -v _lock_cmd '%q --now --detach' "$LUME_LOCK_SESSION"
         fi
     elif command -v lume-lock-session >/dev/null 2>&1; then
-        _lock_cmd="lume-lock-session --now"
+        _lock_cmd="lume-lock-session --now --detach"
     else
         for _lc in /usr/local/bin/lume-lock-session /usr/bin/lume-lock-session; do
             if [[ -x "$_lc" ]]; then
-                _lock_cmd="${_lc} --now"
+                _lock_cmd="${_lc} --now --detach"
                 break
             fi
         done
@@ -655,7 +674,7 @@ _watch_ui_slice_fallbacks
 (
     dbus-update-activation-environment --systemd \
         WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
-        LUME_COMP_SOCK QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE \
+        LUME_COMP_SOCK LUMEOS_SCRIPTS_DIR QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE \
         QS_ICON_THEME XCURSOR_THEME XCURSOR_SIZE PATH 2>/dev/null || true
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user unset-environment HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
