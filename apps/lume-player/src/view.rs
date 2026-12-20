@@ -120,6 +120,7 @@ fn header(app: &App) -> Option<Element<'_, Message>> {
         widget::Space::new().width(TITLE_BALANCE).into(),
         lume_ui::lights::window_menu_button(dark, Message::WindowMenu),
         Message::Drag,
+        Message::ToggleMaximize,
     ))
 }
 
