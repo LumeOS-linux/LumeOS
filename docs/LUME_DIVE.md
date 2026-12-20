@@ -7,7 +7,9 @@
 ## 1. Design Principles
 
 1. **Compositor stays lean and crash-proof:** `lume-comp` never touches HTTP, LLMs, or MCP. It exposes only deterministic, low-latency OS primitives (control lease, logical-coordinate input injection, physical kill-switch, and window geometry).
-2. **Physical user always wins (<1 ms kill-switch):** Any physical `libinput` pointer motion above threshold, physical pointer button press, or double-`Esc` immediately revokes an active `Act` lease inside `lume-comp`, releases any synthetically held keys/buttons, and broadcasts `dive_aborted`.
+2. **Physical user always wins:** a physical double-`Esc` (two presses within 450 ms) or a session lock immediately revokes an active `Act` lease inside `lume-comp`, releases any synthetically held keys/buttons, and broadcasts `dive_aborted`. The daemon holds the lease from the start of every `Act` task, so this works while the model thinks or looks, not only after its first input.
+3. **Off until the user turns it on:** `lume-comp` lets the Dive act only when `$XDG_CONFIG_HOME/lumeos/dive.json` says `"enabled": true`; a missing, empty or invalid file, or one without the key, means off. Only the user turns it on, with "Control" in the HUD settings; nothing the model can call writes it. The daemon never creates the file.
+4. **The model opens only allowlisted apps:** `dive_open` takes no arguments and starts only a Lume app, a browser from a fixed list, or an alias the user saved; an address goes only to a browser, as `http(s)://host/...`.
 3. **3-tier Skydive-speed routing (100% subscription-only AI):**
    - **Tier 0 — Reflex (<20 ms, zero LLM):** unambiguous direct physical commands (`scroll to bottom/top`, `scroll down/up`) execute immediately in Rust with visible Skydive cursor feedback.
    - **Tier 1 — Fast Vision/Action (`gemini-4-hydrogen-low` / `haiku`, `effort: low`):** persistent conversation (`--conversation <id>`) with ~90% prompt-cache hit for clicks, visual UI interaction (`dive_see` + `dive_act_batch`), browsing, and launching apps.
@@ -64,14 +66,11 @@ Backward-compatible additions to `IpcRequest` / `WmEvent` (mirrored in `LumeOS/c
   - Schedules KMS redraws on affected outputs.
 - Broadcast events to all subscribed IPC clients:
   - `{"event":"dive_lease","active":bool,"mode":Option<"guide"|"act">,"lease_id":Option<u64>,"holder":Option<String>}`
-  - `{"event":"dive_aborted","lease_id":<u64>,"reason":"physical_pointer_motion"|"physical_pointer_button"|"double_escape"|"client_disconnected"|"manual_release"}`
+  - `{"event":"dive_aborted","lease_id":<u64>,"reason":"double_escape"|"session_locked"|"client_disconnected"|"manual_release"|"superseded"}`
 
 ### 3.2 Physical Kill-Switch (`lume-comp/src/input/mod.rs`)
 
-Whenever an `Act` lease is active, `State::process_input_event` inspects events whose `backend_id == InputBackendId::Normal`:
-1. **Physical pointer motion:** cumulative physical delta > `12.0` logical px within `250 ms` immediately revokes the lease (`physical_pointer_motion`).
-2. **Physical pointer button press:** immediate revocation (`physical_pointer_button`).
-3. **Physical double-`Esc`:** two physical `Escape` presses within `450 ms` immediately revokes the lease (`double_escape`).
+Whenever an `Act` lease is active, `State::process_input_event` inspects keyboard events whose `backend_id == InputBackendId::Normal`: two physical `Escape` presses within `450 ms` immediately revoke the lease (`double_escape`). Locking the session revokes it too (`session_locked`), and no lease is granted nor input accepted while locked. The physical mouse is not a kill-switch: the user's pointer is put back after each synthetic op instead.
 
 Revocation happens synchronously before processing further IPC ops, releases all synthetically held buttons/keys on the `Dive` input source, and emits `dive_aborted`.
 

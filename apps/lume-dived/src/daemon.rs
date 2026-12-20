@@ -137,7 +137,7 @@ pub(crate) struct SharedState {
     pub(crate) halt: Halt,
     /// One user of the lease at a time: take, send and give back happen under it.
     pub(crate) lease_gate: Arc<Mutex<()>>,
-    /// Counts the times the user stopped the Dive (a stop word, Stop, Esc twice, the mouse): what
+    /// Counts the times the user stopped the Dive (a stop word, Stop, Esc twice, the lock): what
     /// they said before a stop is not carried out after it.
     pub(crate) stops: u64,
     /// Wakes the overlay sweeper when an overlay with a new deadline arrives.
@@ -408,8 +408,8 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
     });
 }
 
-/// The compositor ended a lease. Only the user taking the controls back (Esc twice, the physical
-/// mouse, the lock screen) stops anything; the other reasons are bookkeeping of a lease, and only
+/// The compositor ended a lease. Only the user taking the controls back (Esc twice, the lock
+/// screen) stops anything; the other reasons are bookkeeping of a lease, and only
 /// the lease the daemon holds now is forgotten, never a newer one.
 fn on_lease_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason) {
     let ours = st.lease.as_ref().is_some_and(|l| l.lease_id() == lease_id);
