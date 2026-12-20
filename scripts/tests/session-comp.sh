@@ -255,6 +255,9 @@ try:
         )
     ]
     assert positions == sorted(positions), f"startup order changed: {positions}"
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not (rec / "dbus.log").is_file():
+        time.sleep(0.01)
     assert (rec / "dbus.log").is_file(), "fake dbus-update-activation-environment was not invoked"
     print("[OK] all 8 daemons + both cliphist watchers started in order and logged to $LOGDIR")
 
@@ -385,9 +388,20 @@ try:
     dropin.write_text("[Service]\nEnvironment=XDG_CURRENT_DESKTOP=CRASH_LEFTOVER\n")
     stale_tmp.write_text("partial")
 
+    dbus_fake = fbin / "dbus-update-activation-environment"
+    dbus_fake.write_text(
+        f"""#!/usr/bin/env bash
+sleep 0.2
+printf "dbus %s\\n" "$*" >> "{rec}/env_order.log"
+printf "%s\\n" "$*" >> "{rec}/dbus.log"
+exit 0
+"""
+    )
+    dbus_fake.chmod(0o755)
     systemctl_fake = fbin / "systemctl"
     systemctl_fake.write_text(
         f"""#!/usr/bin/env bash
+printf "systemctl %s\\n" "$*" >> "{rec}/env_order.log"
 printf "%s\\n" "$*" >> "{rec}/systemctl.log"
 case "$*" in
     "--user is-active --quiet xdg-desktop-portal-hyprland.service"|"--user is-active --quiet xdg-desktop-portal-gtk.service")
@@ -395,7 +409,7 @@ case "$*" in
     "--user is-active --quiet "*)
         exit 4 ;;
     "--user try-restart xdg-desktop-portal.service")
-        sleep 0.4
+        sleep 0.25
         printf "done\\n" > "{rec}/portal_restarted"
         exit 0 ;;
 esac
@@ -460,6 +474,8 @@ exit 0
         < sc_lines.index(stop_hypr)
         < sc_lines.index(restart_xdp)
     ), f"unexpected systemctl order: {sc_lines}"
+    env_order = (rec / "env_order.log").read_text().splitlines()
+    assert env_order[0].startswith("dbus --systemd "), f"dbus export must precede systemctl portal ops: {env_order}"
     assert (rec / "bar_hypr_env").read_text().strip() == "cmd= sig=", "Hyprland env leaked into lume-bar"
 
     proc.send_signal(signal.SIGTERM)
@@ -851,6 +867,69 @@ while True:
     assert_all_dead(pids, "same_launcherd")
     assert is_alive(same_proc.pid), "same-binary lume-launcherd was killed on session exit"
     print("[OK] same-binary lume-launcherd kept untouched, only 1 alive")
+
+    # 8. Single gsettings batch reads cursor-theme (with spaces), cursor-size,
+    #    icon-theme, and color-scheme in one call without leaking internal vars.
+    gs_home = work / "gs_batch" / "home"
+    gs_run = run_work / "gs_batch"
+    gs_bin = work / "gs_batch" / "bin"
+    gs_rec = work / "gs_batch" / "rec"
+    (gs_home / ".config" / "hypr").mkdir(parents=True)
+    gs_run.mkdir(parents=True)
+    gs_bin.mkdir(parents=True)
+    gs_rec.mkdir(parents=True)
+    (gs_home / "dark.jpg").write_bytes(b"dark")
+    (gs_home / "light.jpg").write_bytes(b"light")
+    (gs_home / ".config" / "hypr" / "wallpaper.conf").write_text(
+        "per_scheme = on\nwallpaper_dark = ~/dark.jpg\nwallpaper_light = ~/light.jpg\n"
+    )
+    gs_stub = gs_bin / "gsettings"
+    gs_stub.write_text(
+        f"""#!/usr/bin/env bash
+printf "%s\\n" "$*" >> "{gs_rec}/gsettings.calls"
+cat <<'OUT'
+org.gnome.desktop.interface color-scheme 'prefer-dark'
+org.gnome.desktop.interface cursor-size 32
+org.gnome.desktop.interface cursor-theme 'Bibata Modern Ice'
+org.gnome.desktop.interface icon-theme 'WhiteSur-yaru-dark'
+OUT
+"""
+    )
+    gs_stub.chmod(0o755)
+    comp_stub = gs_bin / "lume-comp"
+    comp_stub.write_text(
+        f"""#!/usr/bin/env bash
+printf "XCURSOR_THEME=%s\\nXCURSOR_SIZE=%s\\nQS_ICON_THEME=%s\\nBOOT_SCHEME=%s\\n" \
+    "$XCURSOR_THEME" "$XCURSOR_SIZE" "$QS_ICON_THEME" "${{_LUME_BOOT_COLOR_SCHEME:-}}" > "{gs_rec}/comp.env"
+printf "%s\\n" "$1"
+"""
+    )
+    comp_stub.chmod(0o755)
+    swaybg_stub = gs_bin / "swaybg"
+    swaybg_stub.write_text(
+        f"""#!/usr/bin/env bash
+printf "ARGS=%s\\nBOOT_SCHEME=%s\\n" "$*" "${{_LUME_BOOT_COLOR_SCHEME:-}}" > "{gs_rec}/swaybg.out"
+exit 0
+"""
+    )
+    swaybg_stub.chmod(0o755)
+    gs_env = {"HOME": str(gs_home), "XDG_RUNTIME_DIR": str(gs_run), "PATH": f"{gs_bin}:{sys_bin}"}
+    res = subprocess.run([str(script)], env=gs_env, capture_output=True, text=True, check=True)
+    gs_inner = Path(res.stdout.strip())
+    comp_env_txt = (gs_rec / "comp.env").read_text()
+    assert "XCURSOR_THEME=Bibata Modern Ice\n" in comp_env_txt, comp_env_txt
+    assert "XCURSOR_SIZE=32\n" in comp_env_txt, comp_env_txt
+    assert "QS_ICON_THEME=WhiteSur-yaru-dark\n" in comp_env_txt, comp_env_txt
+    run_gs_env = dict(gs_env)
+    run_gs_env["_LUME_BOOT_COLOR_SCHEME"] = "prefer-dark"
+    run_gs_env["LUME_POLKIT_AGENT"] = ""
+    subprocess.run([str(gs_inner)], env=run_gs_env, capture_output=True, text=True, timeout=5, check=True, preexec_fn=reset_signals)
+    gs_calls = (gs_rec / "gsettings.calls").read_text().splitlines()
+    assert gs_calls == ["list-recursively org.gnome.desktop.interface"], f"expected 1 batched gsettings call, got {gs_calls}"
+    swaybg_out = (gs_rec / "swaybg.out").read_text()
+    assert f"{gs_home}/dark.jpg" in swaybg_out, swaybg_out
+    assert "BOOT_SCHEME=\n" in swaybg_out, f"internal _LUME_BOOT_COLOR_SCHEME leaked: {swaybg_out}"
+    print("[OK] single batched gsettings call (spaces preserved, dark wallpaper selected, no env leak)")
 
     print("ALL SESSION TESTS PASSED")
 finally:
