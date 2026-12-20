@@ -25,17 +25,52 @@ const ROW_H: f32 = 26.0;
 const ROW_RADIUS: f32 = 7.0;
 const CARD_RIGHT_MARGIN: f32 = 12.0;
 const CARD_TOP: f32 = lume::HEADER_UNIFIED_H + 4.0;
+/// Top of the `xdg_popup` surface in main-window logical coordinates.
+/// A multiple of 4 so the compositor places the popup on an exact physical
+/// pixel boundary at 1.0, 1.25, 1.5 and 2.0 scale, matching the in-window
+/// subpixel phase of the menu card.
+const SURF_TOP: i32 = 8;
 /// Transparent margin around the menu card inside its own `xdg_popup` surface
 /// so the shadow (`blur_radius: 34`, `offset: (0, 14)`) and opening motion
-/// never clip. Right margin matches `CARD_RIGHT_MARGIN` so the popup stops at
-/// the window's right edge and tiling unconstrain never shifts it left.
+/// never clip. Width matches `38 + 250 + 12 = 300`, a multiple of 4 so
+/// physical widths are exact integers at 1.0, 1.25, 1.5 and 2.0 scale.
 const SHADOW_PAD_L: f32 = 38.0;
 const SHADOW_PAD_R: f32 = CARD_RIGHT_MARGIN;
-const SHADOW_PAD_T: f32 = 40.0;
+const MAX_PAD_T: f32 = (CARD_TOP + 1.0) - SURF_TOP as f32;
 const SHADOW_PAD_B: f32 = 52.0;
-/// Logical surface width (38 + 250 + 12 = 300, a multiple of 4 so physical
-/// widths are exact integers at 1.0, 1.25, 1.5 and 2.0 scale).
 const SURF_W: u32 = (SHADOW_PAD_L + MENU_W + SHADOW_PAD_R) as u32;
+
+/// `libcosmic`'s `ApplicationExt::view_main` wraps the window content in a
+/// 1 px border container when unmaximized and 0 px when maximized.
+pub(crate) fn window_frame_inset(maximized: bool) -> f32 {
+    if maximized { 0.0 } else { 1.0 }
+}
+
+/// Popup placement in main-window coordinates and the matching inner padding
+/// that puts the menu card on the exact same logical coordinate and physical
+/// subpixel phase as the in-window menu.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PopupPlacement {
+    pub surf_right: i32,
+    pub surf_top: i32,
+    pub pad_l: f32,
+    pub pad_r: f32,
+    pub pad_t: f32,
+}
+
+pub(crate) fn popup_placement(win_size: Size, maximized: bool) -> PopupPlacement {
+    let inset = window_frame_inset(maximized);
+    // Keep `surf_right` (and therefore `surf_left = surf_right - SURF_W`)
+    // even so `surf_left * scale` lands on an exact physical pixel at 1.5x
+    // without overflowing past the window's right edge.
+    let surf_right = ((win_size.width.floor() as i32) & !1).max(SURF_W as i32);
+    let surf_left = surf_right - SURF_W as i32;
+    let card_left = (win_size.width - inset - CARD_RIGHT_MARGIN - MENU_W).max(surf_left as f32);
+    let pad_l = (card_left - surf_left as f32).clamp(0.0, SURF_W as f32 - MENU_W);
+    let pad_r = (SURF_W as f32 - pad_l - MENU_W).max(0.0);
+    let pad_t = (CARD_TOP + inset - SURF_TOP as f32).max(0.0);
+    PopupPlacement { surf_right, surf_top: SURF_TOP, pad_l, pad_r, pad_t }
+}
 
 /// Exact logical height of the menu card for `pane_count` panes, taking the
 /// active UI text scale (`Style::Subheadline`) into account.
@@ -51,13 +86,13 @@ pub(crate) fn card_height(pane_count: usize) -> f32 {
 
 /// Logical `(width, height)` of the `xdg_popup` surface, both multiples of 4.
 pub(crate) fn popup_surface_size(pane_count: usize) -> (u32, u32) {
-    let raw_h = (SHADOW_PAD_T + card_height(pane_count) + SHADOW_PAD_B).ceil() as u32;
+    let raw_h = (MAX_PAD_T + card_height(pane_count) + SHADOW_PAD_B).ceil() as u32;
     let h = raw_h.div_ceil(4) * 4;
     (SURF_W, h)
 }
 
-/// Builds the `xdg_positioner` anchoring the menu card at the top-right of the
-/// main window (`right = 12`, `top = HEADER_UNIFIED_H + 4`).
+/// Builds the `xdg_positioner` anchoring the menu popup to the top-right of the
+/// main window without overflowing past its right edge.
 pub(crate) fn popup_positioner(
     win_size: Size,
     pane_count: usize,
@@ -68,24 +103,28 @@ pub(crate) fn popup_positioner(
     let (w, h) = popup_surface_size(pane_count);
     let wf = w as f32;
     let hf = h as f32;
-    let anchor_x = (win_size.width - CARD_RIGHT_MARGIN).round().max(MENU_W) as i32;
-    let anchor_y = CARD_TOP.round() as i32;
+    let place = popup_placement(win_size, false);
     // SlideY (2) | FlipY (8) = 10: preserve horizontal alignment in tiled
     // windows while still preventing the menu from going off-screen vertically.
     SctkPositioner {
         size: Some((w, h)),
         size_limits: iced::Limits::NONE.min_width(wf).max_width(wf).min_height(hf).max_height(hf),
-        anchor_rect: Rectangle { x: anchor_x, y: anchor_y, width: 1, height: 1 },
+        anchor_rect: Rectangle { x: place.surf_right, y: place.surf_top, width: 1, height: 1 },
         anchor: Anchor::TopLeft,
         gravity: Gravity::BottomLeft,
-        offset: (SHADOW_PAD_R as i32, -(SHADOW_PAD_T as i32)),
+        offset: (0, 0),
         constraint_adjustment: 10,
         reactive: true,
     }
 }
 
+pub(crate) fn popup_card_zone(win_size: Size, pane_count: usize, maximized: bool) -> Rectangle {
+    let place = popup_placement(win_size, maximized);
+    Rectangle::new(Point::new(place.pad_l, place.pad_t), Size::new(MENU_W, card_height(pane_count).ceil()))
+}
+
 /// Builds `SctkPopupSettings` anchoring the menu card at the exact position it
-/// had in the window (`right = 12`, `top = HEADER_UNIFIED_H + 4`).
+/// had in the window (`right = 12 + inset`, `top = HEADER_UNIFIED_H + 4 + inset`).
 ///
 /// Uses `grab: false` so clicks outside / on `⋯` drive the 110 ms close
 /// dissolve instead of an instant compositor dismiss, and restricts
@@ -96,15 +135,12 @@ pub(crate) fn popup_settings(
     popup_id: window::Id,
     win_size: Size,
     pane_count: usize,
+    maximized: bool,
 ) -> cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings {
     use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings;
 
-    let card_h = card_height(pane_count);
     let positioner = popup_positioner(win_size, pane_count);
-    let card_zone = Rectangle::new(
-        Point::new(SHADOW_PAD_L, SHADOW_PAD_T),
-        Size::new(MENU_W, card_h.ceil()),
-    );
+    let card_zone = popup_card_zone(win_size, pane_count, maximized);
     SctkPopupSettings {
         parent,
         id: popup_id,
@@ -278,13 +314,13 @@ fn menu_motion_params(p: f32, opening: bool, pane_count: usize) -> (f32, f32, Ve
 
 /// Builds the `lume_surface_motion_v1` pose equivalent to `widget::motion`
 /// around the menu card's center inside the popup surface.
-fn menu_surface_look(anim: Option<lume_ui::Anim>, pane_count: usize) -> SurfaceLook {
+fn menu_surface_look(anim: Option<lume_ui::Anim>, pane_count: usize, place: PopupPlacement) -> SurfaceLook {
     let (p, opening) = match anim {
         Some(a) => (a.value(), a.opening()),
         None => (1.0, true),
     };
     let (opacity, scale, offset) = menu_motion_params(p, opening, pane_count);
-    let origin = Point::new(SHADOW_PAD_L + MENU_W * 0.5, SHADOW_PAD_T + card_height(pane_count) * 0.5);
+    let origin = Point::new(place.pad_l + MENU_W * 0.5, place.pad_t + card_height(pane_count) * 0.5);
     SurfaceLook::new().opacity(opacity).scale(scale, origin).offset(offset)
 }
 
@@ -326,10 +362,12 @@ impl App {
             return Task::none();
         };
         let pane_count = self.pane_model.panes.panes.len();
-        let settings = popup_settings(parent, popup_id, self.win_size, pane_count);
+        let maximized = self.core.window.is_maximized;
+        let settings = popup_settings(parent, popup_id, self.win_size, pane_count, maximized);
         let open = cosmic::iced::platform_specific::shell::commands::popup::get_popup(settings);
         if motion::is_supported() {
-            let look = menu_surface_look(self.menu_anim, pane_count);
+            let place = popup_placement(self.win_size, maximized);
+            let look = menu_surface_look(self.menu_anim, pane_count, place);
             return Task::batch([open, motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard()]);
         }
         open
@@ -386,8 +424,9 @@ impl App {
             }
         };
 
+        let place = popup_placement(self.win_size, self.core.window.is_maximized);
         let positioned = widget::container(card)
-            .padding(Padding { top: SHADOW_PAD_T, right: SHADOW_PAD_R, bottom: 0.0, left: SHADOW_PAD_L })
+            .padding(Padding { top: place.pad_t, right: place.pad_r, bottom: 0.0, left: place.pad_l })
             .width(Length::Fill)
             .height(Length::Fill);
 
@@ -410,7 +449,8 @@ impl App {
         if motion::is_supported()
             && let Some(popup_id) = self.menu_popup
         {
-            let look = menu_surface_look(self.menu_anim, self.pane_model.panes.panes.len());
+            let place = popup_placement(self.win_size, self.core.window.is_maximized);
+            let look = menu_surface_look(self.menu_anim, self.pane_model.panes.panes.len(), place);
             return motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard();
         }
         Task::none()
@@ -911,39 +951,53 @@ mod tests {
     fn popup_geometry_matches_in_window_position_and_leaves_more_button_clickable() {
         let parent = window::Id::unique();
         let popup = window::Id::unique();
-        for win_size in [Size::new(1024.0, 768.0), Size::new(420.0, 220.0)] {
-            for pane_count in [1, 2] {
-                let settings = popup_settings(parent, popup, win_size, pane_count);
-                assert!(!settings.grab, "grab must stay false so the 110 ms close dissolve runs");
-                let (w, h) = settings.positioner.size.expect("explicit popup size");
-                assert_eq!(w % 4, 0, "surface width {w} must be a multiple of 4 for fractional scales");
-                assert_eq!(h % 4, 0, "surface height {h} must be a multiple of 4 for fractional scales");
+        for win_size in [Size::new(1024.0, 768.0), Size::new(1280.0, 762.0), Size::new(1023.0, 762.0), Size::new(420.0, 220.0)] {
+            for maximized in [false, true] {
+                let inset = window_frame_inset(maximized);
+                for pane_count in [1, 2] {
+                    let settings = popup_settings(parent, popup, win_size, pane_count, maximized);
+                    assert!(!settings.grab, "grab must stay false so the 110 ms close dissolve runs");
+                    let (w, h) = settings.positioner.size.expect("explicit popup size");
+                    assert_eq!(w % 4, 0, "surface width {w} must be a multiple of 4 for fractional scales");
+                    assert_eq!(h % 4, 0, "surface height {h} must be a multiple of 4 for fractional scales");
 
-                // Anchor::TopLeft + Gravity::BottomLeft places the surface's top-right
-                // at anchor_rect.top_left + offset.
-                let surf_right = settings.positioner.anchor_rect.x + settings.positioner.offset.0;
-                let surf_left = surf_right - w as i32;
-                let surf_top = settings.positioner.anchor_rect.y + settings.positioner.offset.1;
-                assert_eq!(surf_right, win_size.width.round() as i32, "must not overflow past window right edge");
-                assert!(surf_top >= 0, "popup top {surf_top} must stay inside the window");
+                    // Anchor::TopLeft + Gravity::BottomLeft places the surface's top-right
+                    // at anchor_rect.top_left + offset.
+                    let surf_right = settings.positioner.anchor_rect.x + settings.positioner.offset.0;
+                    let surf_left = surf_right - w as i32;
+                    let surf_top = settings.positioner.anchor_rect.y + settings.positioner.offset.1;
+                    assert!(surf_right <= win_size.width as i32, "must not overflow past window right edge");
+                    assert_eq!(surf_left % 2, 0, "surface left {surf_left} must stay even for exact 1.5x alignment");
+                    assert_eq!(surf_top % 4, 0, "surface top {surf_top} must be a multiple of 4");
+                    assert!(surf_top >= 0, "popup top {surf_top} must stay inside the window");
 
-                let zone = settings.input_zone.as_ref().expect("input_zone restricting hits to the card");
-                assert_eq!(zone.len(), 1);
-                let z = zone[0];
-                // Card position in main-window coordinates must match the in-window menu.
-                let card_left = surf_left as f32 + z.x;
-                let card_top = surf_top as f32 + z.y;
-                assert!((card_left - (win_size.width - CARD_RIGHT_MARGIN - MENU_W)).abs() < 0.5);
-                assert!((card_top - CARD_TOP).abs() < 0.5);
-                assert!((z.width - MENU_W).abs() < 0.5);
+                    let zone = settings.input_zone.as_ref().expect("input_zone restricting hits to the card");
+                    assert_eq!(zone.len(), 1);
+                    let z = zone[0];
+                    // Card position in main-window coordinates must match the in-window menu
+                    // (including libcosmic's 1 px view_main border inset when unmaximized).
+                    let card_left = surf_left as f32 + z.x;
+                    let card_top = surf_top as f32 + z.y;
+                    let expected_left = win_size.width - inset - CARD_RIGHT_MARGIN - MENU_W;
+                    let expected_top = CARD_TOP + inset;
+                    assert!(
+                        (card_left - expected_left).abs() < 1e-4,
+                        "win={win_size:?} max={maximized}: card_left {card_left} vs {expected_left}"
+                    );
+                    assert!(
+                        (card_top - expected_top).abs() < 1e-4,
+                        "win={win_size:?} max={maximized}: card_top {card_top} vs {expected_top}"
+                    );
+                    assert!((z.width - MENU_W).abs() < 1e-4);
 
-                // The `⋯` button center (win_w - 49, 22.5) must lie outside the popup's input_zone.
-                let more_in_popup = Point::new((win_size.width - 49.0) - surf_left as f32, 22.5 - surf_top as f32);
-                assert!(!z.contains(more_in_popup), "popup shadow margin must not intercept clicks on ⋯");
+                    // The `⋯` button center (win_w - 49, 22.5) must lie outside the popup's input_zone.
+                    let more_in_popup = Point::new((win_size.width - 49.0) - surf_left as f32, 22.5 - surf_top as f32);
+                    assert!(!z.contains(more_in_popup), "popup shadow margin must not intercept clicks on ⋯");
 
-                // The "Dividir à direita" row center (win_w - 137, 95) must lie inside the input_zone.
-                let split_in_popup = Point::new((win_size.width - 137.0) - surf_left as f32, 95.0 - surf_top as f32);
-                assert!(z.contains(split_in_popup), "menu row must lie inside popup input_zone");
+                    // The "Dividir à direita" row center (win_w - 137, 95) must lie inside the input_zone.
+                    let split_in_popup = Point::new((win_size.width - 137.0) - surf_left as f32, 95.0 - surf_top as f32);
+                    assert!(z.contains(split_in_popup), "menu row must lie inside popup input_zone");
+                }
             }
         }
     }
@@ -974,9 +1028,9 @@ mod tests {
             );
             // Bottom shadow extends offset.y (14) + blur_radius (34) = 48 px below the card.
             assert!(
-                SHADOW_PAD_T + sz.height + 48.0 <= surf_h as f32,
+                MAX_PAD_T + sz.height + 48.0 <= surf_h as f32,
                 "pane_count={pane_count}: bottom shadow clipped ({} + {} + 48 > {surf_h})",
-                SHADOW_PAD_T,
+                MAX_PAD_T,
                 sz.height
             );
         }
@@ -1032,13 +1086,14 @@ mod tests {
         assert!((s5 - 0.97).abs() < 1e-6);
 
         // Rest pose (anim = None): opacity 1.0, scale 1.0, offset 0 around card center.
-        let rest = menu_surface_look(None, 1);
+        let place = popup_placement(Size::new(1024.0, 762.0), false);
+        let rest = menu_surface_look(None, 1, place);
         assert_eq!(rest.opacity, Some(1.0));
         assert_eq!(rest.offset, Some(Vector::ZERO));
         let (rs, ro) = rest.scale.expect("scale");
         assert_eq!(rs, 1.0);
-        assert!((ro.x - (SHADOW_PAD_L + MENU_W * 0.5)).abs() < 1e-4);
-        assert!((ro.y - (SHADOW_PAD_T + card_height(1) * 0.5)).abs() < 1e-4);
+        assert!((ro.x - (place.pad_l + MENU_W * 0.5)).abs() < 1e-4);
+        assert!((ro.y - (place.pad_t + card_height(1) * 0.5)).abs() < 1e-4);
 
         // Close dissolve (p = 0.5): opacity = 0.5, scale = 0.9925, zero offset.
         let (cop, cs, coff) = menu_motion_params(0.5, false, 1);
