@@ -56,6 +56,34 @@ pub(crate) fn popup_surface_size(pane_count: usize) -> (u32, u32) {
     (SURF_W, h)
 }
 
+/// Builds the `xdg_positioner` anchoring the menu card at the top-right of the
+/// main window (`right = 12`, `top = HEADER_UNIFIED_H + 4`).
+pub(crate) fn popup_positioner(
+    win_size: Size,
+    pane_count: usize,
+) -> cosmic::iced::platform_specific::runtime::wayland::popup::SctkPositioner {
+    use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
+    use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPositioner;
+
+    let (w, h) = popup_surface_size(pane_count);
+    let wf = w as f32;
+    let hf = h as f32;
+    let anchor_x = (win_size.width - CARD_RIGHT_MARGIN).round().max(MENU_W) as i32;
+    let anchor_y = CARD_TOP.round() as i32;
+    // SlideY (2) | FlipY (8) = 10: preserve horizontal alignment in tiled
+    // windows while still preventing the menu from going off-screen vertically.
+    SctkPositioner {
+        size: Some((w, h)),
+        size_limits: iced::Limits::NONE.min_width(wf).max_width(wf).min_height(hf).max_height(hf),
+        anchor_rect: Rectangle { x: anchor_x, y: anchor_y, width: 1, height: 1 },
+        anchor: Anchor::TopLeft,
+        gravity: Gravity::BottomLeft,
+        offset: (SHADOW_PAD_R as i32, -(SHADOW_PAD_T as i32)),
+        constraint_adjustment: 10,
+        reactive: true,
+    }
+}
+
 /// Builds `SctkPopupSettings` anchoring the menu card at the exact position it
 /// had in the window (`right = 12`, `top = HEADER_UNIFIED_H + 4`).
 ///
@@ -69,27 +97,10 @@ pub(crate) fn popup_settings(
     win_size: Size,
     pane_count: usize,
 ) -> cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings {
-    use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
-    use cosmic::iced::platform_specific::runtime::wayland::popup::{SctkPopupSettings, SctkPositioner};
+    use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings;
 
-    let (w, h) = popup_surface_size(pane_count);
-    let wf = w as f32;
-    let hf = h as f32;
     let card_h = card_height(pane_count);
-    let anchor_x = (win_size.width - CARD_RIGHT_MARGIN).round().max(MENU_W) as i32;
-    let anchor_y = CARD_TOP.round() as i32;
-    // SlideY (2) | FlipY (8) = 10: preserve horizontal alignment in tiled
-    // windows while still preventing the menu from going off-screen vertically.
-    let positioner = SctkPositioner {
-        size: Some((w, h)),
-        size_limits: iced::Limits::NONE.min_width(wf).max_width(wf).min_height(hf).max_height(hf),
-        anchor_rect: Rectangle { x: anchor_x, y: anchor_y, width: 1, height: 1 },
-        anchor: Anchor::TopLeft,
-        gravity: Gravity::BottomLeft,
-        offset: (SHADOW_PAD_R as i32, -(SHADOW_PAD_T as i32)),
-        constraint_adjustment: 10,
-        reactive: true,
-    };
+    let positioner = popup_positioner(win_size, pane_count);
     let card_zone = Rectangle::new(
         Point::new(SHADOW_PAD_L, SHADOW_PAD_T),
         Size::new(MENU_W, card_h.ceil()),
@@ -103,6 +114,13 @@ pub(crate) fn popup_settings(
         close_with_children: false,
         input_zone: Some(vec![card_zone]),
     }
+}
+
+/// Builds the `xdg_popup.reposition` task for an already-open menu popup when
+/// the parent window changes size (maximize, restore, tile, or drag resize).
+pub(crate) fn reposition_popup_task(popup_id: window::Id, win_size: Size, pane_count: usize) -> Task<Message> {
+    let positioner = popup_positioner(win_size, pane_count);
+    cosmic::iced::platform_specific::shell::commands::popup::reposition(popup_id, positioner)
 }
 
 /// Transparent click-catcher placed over the main window in `layered` while
@@ -315,6 +333,11 @@ impl App {
             return Task::batch([open, motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard()]);
         }
         open
+    }
+
+    pub(crate) fn reposition_menu_popup(&self, popup_id: window::Id) -> Task<Message> {
+        let pane_count = self.pane_model.panes.panes.len();
+        reposition_popup_task(popup_id, self.win_size, pane_count)
     }
 
     pub(crate) fn sync_menu_popup_layout(&mut self) -> Task<Message> {
@@ -1022,5 +1045,31 @@ mod tests {
         assert!((cop - 0.5).abs() < 1e-6);
         assert!((cs - (0.985 + 0.0075)).abs() < 1e-6);
         assert_eq!(coff, Vector::ZERO);
+    }
+
+    #[test]
+    fn resizing_the_main_window_repositions_the_popup_instead_of_recreating_it() {
+        use cosmic::iced::futures::StreamExt;
+        use cosmic::iced::runtime::platform_specific::{self, wayland};
+        use cosmic::iced::runtime::{Action, task};
+
+        let popup_id = window::Id::unique();
+        let maximized = Size::new(1280.0, 762.0);
+        let task = reposition_popup_task(popup_id, maximized, 1);
+        let actions: Vec<_> = cosmic::iced::futures::executor::block_on(async {
+            task::into_stream(task).expect("reposition task stream").collect().await
+        });
+
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            Action::PlatformSpecific(platform_specific::Action::Wayland(wayland::Action::Popup(
+                wayland::popup::Action::Reposition { id, positioner },
+            ))) => {
+                assert_eq!(*id, popup_id);
+                let surf_right = positioner.anchor_rect.x + positioner.offset.0;
+                assert_eq!(surf_right, 1280, "repositioned popup must hug the maximized window's right edge");
+            }
+            _ => panic!("expected popup Reposition action, never get_popup with an existing id"),
+        }
     }
 }

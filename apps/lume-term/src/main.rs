@@ -2085,7 +2085,7 @@ impl App {
                 self.win_size = size;
                 let blur_task = self.sync_blur_region();
                 if changed && let Some(popup_id) = self.menu_popup {
-                    return Task::batch([blur_task, self.open_menu_popup(popup_id)]);
+                    return Task::batch([blur_task, self.reposition_menu_popup(popup_id)]);
                 }
                 return blur_task;
             }
