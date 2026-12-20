@@ -857,12 +857,50 @@ install_systemd_units() {
   fi
 }
 
+_mkdir_owned() {
+  local dir="$1" owner="$2" parent
+  if [[ -d "$dir" ]]; then
+    return 0
+  fi
+  parent="$(dirname "$dir")"
+  if [[ "$parent" != "$dir" ]]; then
+    _mkdir_owned "$parent" "$owner"
+  fi
+  mkdir -m 0755 "$dir"
+  if [[ -n "$owner" ]]; then
+    chown "$owner" "$dir"
+  fi
+}
+
 seed_default_config() {
   step "Ensuring LumeOS user configuration"
-  mkdir -p "${CONFIG_DIR}" "${CACHE_DIR}"
+  local target_config_dir="${CONFIG_DIR}"
+  local target_cache_dir="${CACHE_DIR}"
+  local target_owner=""
 
-  local settings_file="${CONFIG_DIR}/settings.json"
-  if [[ ! -f "$settings_file" ]]; then
+  if [[ $EUID -eq 0 ]]; then
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      local sudo_entry="" sudo_uid="" sudo_gid="" sudo_home=""
+      sudo_entry="$(getent passwd "${SUDO_USER}" 2>/dev/null || true)"
+      IFS=: read -r _ _ sudo_uid sudo_gid _ sudo_home _ <<< "$sudo_entry"
+      if [[ -z "$sudo_home" || "$sudo_home" == "/" || ! -d "$sudo_home" || -z "$sudo_uid" || -z "$sudo_gid" ]]; then
+        info "Could not resolve home directory for SUDO_USER=${SUDO_USER}; skipping user config seeding."
+        return 0
+      fi
+      target_config_dir="${sudo_home}/.config/lumeos"
+      target_cache_dir="${sudo_home}/.cache/lumeos"
+      target_owner="${sudo_uid}:${sudo_gid}"
+    else
+      info "Running as root without SUDO_USER; skipping user config seeding (lume-session-comp seeds on first login)."
+      return 0
+    fi
+  fi
+
+  _mkdir_owned "${target_config_dir}" "${target_owner}"
+  _mkdir_owned "${target_cache_dir}" "${target_owner}"
+
+  local settings_file="${target_config_dir}/settings.json"
+  if [[ ! -e "$settings_file" && ! -L "$settings_file" ]]; then
     cat > "$settings_file" <<'EOF'
 {
   "theme": "dark",
@@ -877,14 +915,22 @@ seed_default_config() {
   ]
 }
 EOF
+    chmod 0644 "$settings_file"
+    if [[ -n "$target_owner" ]]; then
+      chown "$target_owner" "$settings_file"
+    fi
     ok "created default ${settings_file}"
   else
     ok "existing ${settings_file} preserved"
   fi
 
-  local wall_file="${CONFIG_DIR}/wallpaper"
-  if [[ ! -f "$wall_file" && -f "${SHARE_DIR}/lumeos/wallpaper.jpg" ]]; then
+  local wall_file="${target_config_dir}/wallpaper"
+  if [[ ! -e "$wall_file" && ! -L "$wall_file" && -f "${SHARE_DIR}/lumeos/wallpaper.jpg" ]]; then
     printf '%s\n' "${SHARE_DIR}/lumeos/wallpaper.jpg" > "$wall_file"
+    chmod 0644 "$wall_file"
+    if [[ -n "$target_owner" ]]; then
+      chown "$target_owner" "$wall_file"
+    fi
     ok "seeded default wallpaper in ${wall_file}"
   fi
 }
