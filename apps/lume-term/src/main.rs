@@ -349,6 +349,8 @@ pub enum Message {
     PaneToggleMaximized,
     MenuToggle,
     MenuClose,
+    MenuFrame,
+    MenuPopupClosed(iced::window::Id),
     FromMenu(Box<Message>),
     Copy,
     CopyOrSigint,
@@ -364,7 +366,7 @@ pub enum Message {
     WindowFocused,
     /// The window lost the keyboard: a focus-out report for the terminals.
     WindowUnfocused,
-    WindowResized(iced::Size),
+    WindowResized(iced::window::Id, iced::Size),
     Drag,
     Lights(lume_ui::lights::Event),
     WindowMenu,
@@ -416,9 +418,12 @@ pub struct App {
     find_id: widget::Id,
     /// (current, total) for the find counter; total stops at FIND_COUNT_MAX.
     find_count: Option<(usize, usize)>,
-    /// Unified header `⋯` action menu state and open/close animation.
+    /// Unified header `⋯` action menu state, open/close animation, and its own
+    /// Wayland `xdg_popup` surface so animating it never redraws the terminal.
     menu: bool,
     menu_anim: Option<lume_ui::Anim>,
+    menu_popup: Option<iced::window::Id>,
+    menu_popup_multi_pane: bool,
     config_handler: Option<cosmic_config::Config>,
     /// The preferences dialog, when open, and its page.
     prefs: Option<prefs::Page>,
@@ -931,7 +936,7 @@ impl App {
             .into()
         };
 
-        let more_btn = header_icon_btn(lume::icons::more(), self.menu, chrome, Message::MenuToggle);
+        let more_btn = header_icon_btn(lume::icons::more(), self.menu_active(), chrome, Message::MenuToggle);
         let win_menu = lume_ui::lights::window_menu_button(chrome.is_dark, Message::WindowMenu);
         let right = widget::container(
             widget::row::with_children(vec![more_btn, win_menu])
@@ -1500,17 +1505,18 @@ impl Application for App {
 
     fn style(&self) -> Option<iced::theme::Style> {
         let theme = self.core.system_theme();
-        let chrome = self.chrome();
-        let background_color = if self.lume.opacity >= lume::MAX_OPACITY || chrome.bg.a >= 0.999 {
-            chrome.bg
-        } else {
-            Color::TRANSPARENT
-        };
+        // Transparent so the `⋯` menu `xdg_popup` clears transparent around its
+        // rounded card and shadow; the main window stays `.transparent(false)`
+        // and paints its own opaque `chrome.bg` on the root container.
         Some(iced::theme::Style {
-            background_color,
+            background_color: Color::TRANSPARENT,
             icon_color: theme.cosmic().on_bg_color().into(),
             text_color: theme.cosmic().on_bg_color().into(),
         })
+    }
+
+    fn on_close_requested(&self, id: iced::window::Id) -> Option<Message> {
+        (Some(id) != self.core.main_window_id()).then_some(Message::MenuPopupClosed(id))
     }
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
@@ -1556,6 +1562,8 @@ impl Application for App {
             find_count: None,
             menu: false,
             menu_anim: None,
+            menu_popup: None,
+            menu_popup_multi_pane: false,
             config_handler: flags.config_handler,
             prefs: None,
             font_names: Vec::new(),
@@ -1591,9 +1599,8 @@ impl Application for App {
     }
 
     fn on_escape(&mut self) -> Task<Message> {
-        if self.menu {
-            self.menu_set(false);
-            return self.focus_terminal();
+        if self.menu_active() {
+            return self.menu_set(false);
         }
         if self.prefs.is_some() {
             return self.prefs_update(prefs::PrefsMsg::Close);
@@ -1605,24 +1612,52 @@ impl Application for App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        if trace::on() && matches!(message, Message::Frame | Message::MenuToggle | Message::MenuClose) {
+        if trace::on()
+            && matches!(
+                message,
+                Message::Frame | Message::MenuFrame | Message::MenuToggle | Message::MenuClose | Message::MenuPopupClosed(_)
+            )
+        {
             let p = self.menu_anim.map(|a| a.value());
             trace::mark(format_args!("update {} menu {} anim {p:?}", message_tag(&message), self.menu));
         }
         let task = self.update_body(message);
+        let sync = self.sync_menu_popup_layout();
         self.track_tab();
-        task
+        Task::batch([task, sync])
+    }
+
+    fn view_window(&self, id: iced::window::Id) -> Element<'_, Message> {
+        if self.menu_popup == Some(id) {
+            if trace::on() {
+                trace::mark(format_args!("view popup anim {:?}", self.menu_anim.map(|a| a.value())));
+            }
+            return self.menu_popup_view(self.chrome());
+        }
+        widget::Space::new().into()
     }
 
     fn view(&self) -> Element<'_, Message> {
         if trace::on() && self.menu {
-            trace::mark(format_args!("view menu anim {:?}", self.menu_anim.map(|a| a.value())));
+            trace::mark(format_args!("view main menu anim {:?}", self.menu_anim.map(|a| a.value())));
         }
+        let chrome = self.chrome();
+        let root_bg = if self.lume.opacity >= lume::MAX_OPACITY || chrome.bg.a >= 0.999 {
+            Some(Background::Color(chrome.bg))
+        } else {
+            None
+        };
         let Some(tabs) = self.pane_model.active() else {
-            return widget::Space::new().width(Length::Fill).height(Length::Fill).into();
+            return widget::container(widget::Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+                    background: root_bg,
+                    ..Default::default()
+                })))
+                .into();
         };
         let now = std::time::Instant::now();
-        let chrome = self.chrome();
         let header = self.header_view(tabs, chrome, now);
         let panes = self.panes_view(chrome, now);
 
@@ -1645,8 +1680,9 @@ impl Application for App {
                 ..Default::default()
             })));
 
-        // Root stays transparent so both the unified topbar and the bottom
-        // status bar show real compositor frosted glass with the exact same tint.
+        // Root paints `chrome.bg` while opaque (the window's style clears
+        // transparent so the `⋯` menu popup gets transparent corners/shadow),
+        // and stays transparent when translucent so the glass bars show blur.
         let mut column = widget::column::with_capacity(3).push(header).push(content_surface);
         if self.lume.show_status_bar {
             column = column.push(self.status_bar_view(chrome));
@@ -1655,18 +1691,20 @@ impl Application for App {
             .width(Length::Fill)
             .height(Length::Fill)
             .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
-                background: None,
+                background: root_bg,
                 text_color: Some(chrome.fg),
                 icon_color: Some(chrome.fg_sec),
                 ..Default::default()
             })))
             .into();
 
-        // Frames only while something animates, each asked for within the
-        // frame before (`paced`), not told after it was drawn.
-        lume_ui::pace::paced(layered(root, self.menu.then(|| self.menu_view(chrome))), self.animating(now), |_| {
-            Message::Frame
-        })
+        // Frames only while something in the main window animates (the `⋯`
+        // menu is paced on its own `xdg_popup` surface).
+        lume_ui::pace::paced(
+            layered(root, self.menu_active().then(menu::menu_backdrop)),
+            self.animating(now),
+            |_| Message::Frame,
+        )
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1675,7 +1713,7 @@ impl Application for App {
         Subscription::batch([
             lume_ui::theme::subscription().map(Message::Look),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
-            event::listen_with(|event, status, _window| subscription_event_message(event, status)),
+            event::listen_with(|event, status, window| subscription_event_message(event, status, window)),
             Subscription::run_with(TypeId::of::<TermEvents>(), |_| {
                 stream::channel(100, |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
                     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1752,7 +1790,7 @@ fn should_dispatch_key(status: event::Status, modifiers: Modifiers, key: &Key) -
     )
 }
 
-fn subscription_event_message(event: Event, status: event::Status) -> Option<Message> {
+fn subscription_event_message(event: Event, status: event::Status, window: iced::window::Id) -> Option<Message> {
     match event {
         Event::Keyboard(KeyEvent::KeyPressed { key, physical_key, modifiers, .. })
             if should_dispatch_key(status, modifiers, &key) =>
@@ -1760,7 +1798,9 @@ fn subscription_event_message(event: Event, status: event::Status) -> Option<Mes
             Some(Message::Key(modifiers, physical_key, key))
         }
         Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
-        Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+        Event::Window(iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size)) => {
+            Some(Message::WindowResized(window, size))
+        }
         _ => None,
     }
 }
@@ -1910,20 +1950,26 @@ impl App {
                 return self.close_tab_in(pane, None);
             }
             Message::MenuToggle => {
-                let open = !self.menu;
-                self.menu_set(open);
-                if !open {
-                    return self.focus_terminal();
-                }
+                let open = !self.menu_active();
+                return self.menu_set(open);
             }
             Message::MenuClose => {
-                self.menu_set(false);
-                return self.focus_terminal();
+                return self.menu_set(false);
+            }
+            Message::MenuFrame => return self.menu_frame(),
+            Message::MenuPopupClosed(id) => {
+                if self.menu_popup == Some(id) {
+                    self.menu_popup = None;
+                    self.menu = false;
+                    self.menu_anim = None;
+                    return self.focus_terminal();
+                }
+                cosmic::iced::runtime::window::changed(None);
             }
             Message::FromMenu(inner) => {
-                self.menu = false;
-                self.menu_anim = None;
-                return self.update(*inner);
+                let close = self.menu_close_now();
+                let action = self.update(*inner);
+                return Task::batch([close, action]);
             }
             Message::PaneClicked(pane) => {
                 self.pane_model.set_focus(pane);
@@ -2026,11 +2072,22 @@ impl App {
             Message::WindowUnfocused => {
                 self.window_focused = false;
                 self.pane_model.unfocus_all_terminals();
-                return self.sync_blur_region();
+                let blur_task = self.sync_blur_region();
+                let menu_task = self.menu_set(false);
+                return Task::batch([blur_task, menu_task]);
             }
-            Message::WindowResized(size) => {
+            Message::WindowResized(id, size) => {
+                if self.core.main_window_id().is_some_and(|main_id| main_id != id) {
+                    cosmic::iced::runtime::window::changed(None);
+                    return Task::none();
+                }
+                let changed = self.win_size != size;
                 self.win_size = size;
-                return self.sync_blur_region();
+                let blur_task = self.sync_blur_region();
+                if changed && let Some(popup_id) = self.menu_popup {
+                    return Task::batch([blur_task, self.open_menu_popup(popup_id)]);
+                }
+                return blur_task;
             }
             Message::Drag => return self.drag(),
             Message::Lights(ev) => match self.lights.update(ev) {
@@ -2086,7 +2143,6 @@ impl App {
             Message::PrefsOpen => return self.prefs_open(prefs::Page::Appearance),
             Message::Frame => {
                 self.prefs_frame();
-                self.menu_frame();
                 if self.find_anim.is_some_and(|a| !a.running()) {
                     self.find_anim = None;
                 }
@@ -2102,13 +2158,14 @@ impl App {
         Task::none()
     }
 
-    /// Whether something in the window moves at `now`: the menu, the find
-    /// bar, the settings sheet or, with one pane, the tab pills.
+    /// Whether something in the main window moves at `now`: the find bar, the
+    /// settings sheet or, with one pane, the tab pills. The `⋯` menu runs on
+    /// its own `xdg_popup` surface so its frames do not wake the main window.
     fn animating(&self, now: std::time::Instant) -> bool {
         let pill_motion = self.lume.chrome_mode == ChromeMode::Tabs
             && self.pane_model.panes.panes.len() == 1
             && self.tab_motion.running(now);
-        self.prefs_anim.is_some() || self.find_anim.is_some() || self.menu_anim.is_some() || pill_motion
+        self.prefs_anim.is_some() || self.find_anim.is_some() || pill_motion
     }
 
     /// Tells the tab motion which tab is active now (only animates in Pill Tabs mode).
@@ -2153,8 +2210,10 @@ fn hairline_h<'a>(color: Color) -> Element<'a, Message> {
 fn message_tag(message: &Message) -> &'static str {
     match message {
         Message::Frame => "Frame",
+        Message::MenuFrame => "MenuFrame",
         Message::MenuToggle => "MenuToggle",
         Message::MenuClose => "MenuClose",
+        Message::MenuPopupClosed(_) => "MenuPopupClosed",
         _ => "other",
     }
 }
@@ -2602,7 +2661,7 @@ mod tests {
                 "plain typing ({mods:?}, {key:?}) must not dispatch when Captured"
             );
             assert!(
-                subscription_event_message(key_press_event(mods, key), event::Status::Captured)
+                subscription_event_message(key_press_event(mods, key), event::Status::Captured, iced::window::Id::RESERVED)
                     .is_none()
             );
         }
@@ -2628,7 +2687,7 @@ mod tests {
                 "shortcut ({mods:?}, {key:?}) must still dispatch when Captured (e.g. find input focused)"
             );
             assert!(matches!(
-                subscription_event_message(key_press_event(mods, key), event::Status::Captured),
+                subscription_event_message(key_press_event(mods, key), event::Status::Captured, iced::window::Id::RESERVED),
                 Some(Message::Key(..))
             ));
         }
@@ -2643,7 +2702,7 @@ mod tests {
         // Single KeyPressed with Ignored produces exactly one Message::Key.
         let pressed = key_press_event(ctrl_shift, key.clone());
         assert!(matches!(
-            subscription_event_message(pressed, event::Status::Ignored),
+            subscription_event_message(pressed, event::Status::Ignored, iced::window::Id::RESERVED),
             Some(Message::Key(m, _, k)) if m == ctrl_shift && k == key
         ));
 
@@ -2655,7 +2714,7 @@ mod tests {
             location: cosmic::iced::keyboard::Location::Standard,
             modifiers: ctrl_shift,
         });
-        assert!(subscription_event_message(released, event::Status::Ignored).is_none());
+        assert!(subscription_event_message(released, event::Status::Ignored, iced::window::Id::RESERVED).is_none());
     }
 
     #[test]
@@ -2689,5 +2748,21 @@ mod tests {
         assert!(set_monospace_family_if_changed(&mut fs, "Fira Code"));
         assert_eq!(fs.db().family_name(&Family::Monospace), "Fira Code");
         assert!(!set_monospace_family_if_changed(&mut fs, "Fira Code"));
+    }
+
+    #[test]
+    fn window_resize_and_open_events_carry_their_window_id() {
+        let popup_id = iced::window::Id::unique();
+        let sz = iced::Size::new(300.0, 380.0);
+        let opened = Event::Window(iced::window::Event::Opened { position: None, size: sz });
+        let resized = Event::Window(iced::window::Event::Resized(sz));
+        assert!(matches!(
+            subscription_event_message(opened, event::Status::Ignored, popup_id),
+            Some(Message::WindowResized(id, s)) if id == popup_id && s == sz
+        ));
+        assert!(matches!(
+            subscription_event_message(resized, event::Status::Ignored, popup_id),
+            Some(Message::WindowResized(id, s)) if id == popup_id && s == sz
+        ));
     }
 }
