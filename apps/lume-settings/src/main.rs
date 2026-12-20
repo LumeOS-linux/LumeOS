@@ -15,6 +15,7 @@
 //!   lume-settings --status    "shown <section>" of a running one
 
 mod color_picker;
+mod demo;
 #[cfg(test)]
 mod harness;
 mod icons;
