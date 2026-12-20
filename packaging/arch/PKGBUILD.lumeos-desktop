@@ -334,12 +334,12 @@ package() {
     fi
   done
 
+  # Note (A4): lume-lock.service is installed for optional opt-in use, but NOT
+  # enabled by default in 90-lumeos.preset (session swayidle is the sole active
+  # idle/lock listener to avoid duplicate lock handlers).
   {
     printf 'enable lume-accent-sync.path\n'
     printf 'enable lume-cosmic-theme.path\n'
-    if [[ -f "${unitdir}/lume-lock.service" ]]; then
-      printf 'enable lume-lock.service\n'
-    fi
     if [[ -f "${unitdir}/lume-update-check.timer" ]]; then
       printf 'enable lume-update-check.timer\n'
     fi

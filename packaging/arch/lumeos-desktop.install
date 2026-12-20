@@ -1,16 +1,26 @@
 # shellcheck shell=bash
 # Pacman install scriptlet for lumeos-desktop.
 
-_LUME_USER_UNITS=(
+# Units applied via /usr/lib/systemd/user-preset/90-lumeos.preset on post_install.
+# lume-lock.service is intentionally excluded (session swayidle is the sole
+# default lock listener; lume-lock.service remains installed for manual opt-in).
+_LUME_PRESET_UNITS=(
+  lume-accent-sync.path
+  lume-cosmic-theme.path
+  lume-update-check.timer
+)
+
+# All user units disabled globally on pre_remove (including opt-in lume-lock.service).
+_LUME_DISABLE_UNITS=(
   lume-accent-sync.path
   lume-cosmic-theme.path
   lume-lock.service
   lume-update-check.timer
 )
 
-_installed_user_units() {
+_installed_units_from() {
   local unit
-  for unit in "${_LUME_USER_UNITS[@]}"; do
+  for unit in "$@"; do
     if [[ -f "/usr/lib/systemd/user/${unit}" ]]; then
       printf '%s\n' "${unit}"
     fi
@@ -20,7 +30,7 @@ _installed_user_units() {
 _preset_user_units() {
   command -v systemctl >/dev/null 2>&1 || return 0
   local units=()
-  mapfile -t units < <(_installed_user_units)
+  mapfile -t units < <(_installed_units_from "${_LUME_PRESET_UNITS[@]}")
   if (( ${#units[@]} > 0 )); then
     systemctl --global preset "${units[@]}" >/dev/null 2>&1 || true
   fi
@@ -29,7 +39,7 @@ _preset_user_units() {
 _disable_user_units() {
   command -v systemctl >/dev/null 2>&1 || return 0
   local units=()
-  mapfile -t units < <(_installed_user_units)
+  mapfile -t units < <(_installed_units_from "${_LUME_DISABLE_UNITS[@]}")
   if (( ${#units[@]} > 0 )); then
     systemctl --global disable "${units[@]}" >/dev/null 2>&1 || true
   fi

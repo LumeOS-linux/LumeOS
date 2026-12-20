@@ -212,6 +212,13 @@ assert_grep 'systemctl --global disable' "${INSTALL_HOOK}" "install hook disable
 assert_not_grep 'chown.*lume-greeter' "${INSTALL_HOOK}" "install hook delegates greeter cache ownership to tmpfiles.d"
 assert_not_grep '>[[:space:]]*/etc/greetd/config\.toml' "${INSTALL_HOOK}" "install hook never overwrites /etc/greetd/config.toml"
 
+# Ensure _LUME_PRESET_UNITS does not include lume-lock.service (A4: opt-in only)
+if awk '/^_LUME_PRESET_UNITS=\(/,/^\)/' "${INSTALL_HOOK}" | grep -Ev '^[[:space:]]*#' | grep -Eq 'lume-lock\.service'; then
+  fail "_LUME_PRESET_UNITS must not preset lume-lock.service"
+else
+  ok "_LUME_PRESET_UNITS excludes opt-in lume-lock.service"
+fi
+
 # Ensure post_upgrade does not re-enable/preset user units (preserves admin overrides)
 if awk '/^post_upgrade\(\)/,/^}/' "${INSTALL_HOOK}" | grep -Ev '^[[:space:]]*#' | grep -Eq 'systemctl|_preset_user_units'; then
   fail "post_upgrade() must not re-enable/preset user units"
@@ -243,7 +250,7 @@ else
   fail "dry-run package() for PKGBUILD.lume-comp"
 fi
 
-# 3b. Dry-run package() for PKGBUILD.lumeos-desktop on unmodified repo tree (pre-F27/F28/F29 merge)
+# 3b. Dry-run package() for PKGBUILD.lumeos-desktop on unmodified repo tree (65da6f5)
 desk_base_src="${TMP_ROOT}/dry-desk-base-src"
 desk_base_pkg="${TMP_ROOT}/dry-desk-base-pkg"
 mkdir -p "${desk_base_src}/target/release" "${desk_base_pkg}"
@@ -259,12 +266,17 @@ if bash -c '
   source "$1"
   package
 ' _ "${PKG_DESKTOP}" "${desk_base_src}" "${desk_base_pkg}"; then
-  ok "dry-run package() for PKGBUILD.lumeos-desktop (base bc1a698 tree)"
+  ok "dry-run package() for PKGBUILD.lumeos-desktop (base 65da6f5 tree)"
   assert_grep '^enable lume-accent-sync\.path$' "${desk_base_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
     "base preset enables lume-accent-sync.path"
   assert_grep '^enable lume-cosmic-theme\.path$' "${desk_base_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
     "base preset enables lume-cosmic-theme.path"
-  if [[ ! -f "${REPO_ROOT}/data/xdg/lumeos-mimeapps.list" && -e "${desk_base_pkg}/etc/xdg/lumeos-mimeapps.list" ]]; then
+  assert_not_grep 'enable lume-lock\.service' "${desk_base_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
+    "base preset refuses enable lume-lock.service"
+  if [[ -f "${REPO_ROOT}/data/xdg/lumeos-mimeapps.list" ]]; then
+    assert_grep '^image/png=org\.lumeos\.Viewer\.desktop;$' "${desk_base_pkg}/etc/xdg/lumeos-mimeapps.list" \
+      "base tree packages real F28 lumeos-mimeapps.list + viewer fragment"
+  elif [[ -e "${desk_base_pkg}/etc/xdg/lumeos-mimeapps.list" ]]; then
     fail "base tree unexpectedly emitted hardcoded fallback lumeos-mimeapps.list"
   else
     ok "base tree has no diverging hardcoded mimeapps fallback"
@@ -435,8 +447,8 @@ if bash -c '
     "packaged lume-update-check.service invokes /usr/lib/lumeos/lume-update-helper --check"
   assert_grep '^d /var/cache/lume-greeter 0750 greeter greeter -$' "${desk_full_pkg}/usr/lib/tmpfiles.d/lume-greeter.conf" \
     "tmpfiles.d sets /var/cache/lume-greeter 0750 greeter:greeter"
-  assert_grep '^enable lume-lock\.service$' "${desk_full_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
-    "90-lumeos.preset enables lume-lock.service"
+  assert_not_grep 'enable lume-lock\.service' "${desk_full_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
+    "90-lumeos.preset refuses enable lume-lock.service (A4: opt-in only)"
   assert_grep '^enable lume-update-check\.timer$' "${desk_full_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
     "90-lumeos.preset enables lume-update-check.timer"
   assert_grep '^image/png=org\.lumeos\.Viewer\.desktop;$' "${desk_full_pkg}/etc/xdg/lumeos-mimeapps.list" \
