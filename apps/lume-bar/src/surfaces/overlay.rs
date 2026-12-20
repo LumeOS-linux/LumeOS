@@ -110,6 +110,14 @@ pub trait Overlay: Default + 'static {
     fn view_affected_by(&self, changed: &'static str) -> bool {
         Self::SERVICES.contains(&changed)
     }
+    /// Whether its layer on `output` shows anything a message or a service
+    /// may change. One that was empty before an event and still is has nothing
+    /// to draw for it, whatever its layers on the other displays do. An overlay
+    /// on one display at a time, with layers kept on the others, overrides this:
+    /// the frames of one display are not the others'.
+    fn draws_on(&self, _output: &str) -> bool {
+        true
+    }
     /// A service's new state was applied: `changed` is its field in
     /// services.rs (`audio`, `backlight`), its state `cx.shared.sv.<field>`;
     /// or "media", which has a channel of its own: `cx.shared.media`.
@@ -161,11 +169,21 @@ impl<O: Overlay> Default for OSlot<O> {
     }
 }
 
+/// What one layer of an overlay shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Showing {
+    pub(super) id: window::Id,
+    hidden: bool,
+    pub(super) draws: bool,
+}
+
 /// The host's side of an overlay slot.
 pub(super) trait AnyOverlay {
     fn windows(&self) -> &[OWin];
     fn piece(&self) -> Option<&'static str>;
     fn hide_under(&self) -> &'static [&'static str];
+    /// Each of its layers, and whether it shows anything.
+    fn showing(&self) -> Vec<Showing>;
     /// Brings its layers in line with what it wants (none unless `live`):
     /// made, moved, given their input, or destroyed. Also reports whether any
     /// existing layer flipped its `hidden` flag (requiring a view rebuild).
@@ -183,6 +201,13 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
 
     fn hide_under(&self) -> &'static [&'static str] {
         O::HIDE_UNDER
+    }
+
+    fn showing(&self) -> Vec<Showing> {
+        self.windows
+            .iter()
+            .map(|w| Showing { id: w.id, hidden: w.hidden, draws: !w.hidden && self.overlay.draws_on(&w.output) })
+            .collect()
     }
 
     fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> (Task<Message>, bool) {

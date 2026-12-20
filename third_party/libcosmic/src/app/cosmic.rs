@@ -800,6 +800,10 @@ impl<T: Application> Cosmic<T> {
                 }
             }
 
+            // lume: `WindowState` tells it here. Left unsaid, every window was drawn again for it.
+            #[cfg(wayland_platform)]
+            Action::WindowMaximized(..) => iced_runtime::window::changed(None),
+
             Action::WindowResize(id, width, height) => {
                 if self
                     .app
@@ -809,6 +813,10 @@ impl<T: Application> Cosmic<T> {
                 {
                     self.app.core_mut().set_window_width(width);
                     self.app.core_mut().set_window_height(height);
+                } else {
+                    // lume: the others have nothing to do with it. A bar, a dock and the overlays
+                    // of every display were all drawn again whenever one of them changed its size.
+                    iced_runtime::window::changed(Some(id));
                 }
 
                 self.app.on_window_resize(id, width, height);

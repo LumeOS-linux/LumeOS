@@ -42,6 +42,10 @@ impl Overlay for BrightnessOsd {
         changed == "backlight" && self.osd.is_shown()
     }
 
+    fn draws_on(&self, output: &str) -> bool {
+        self.osd.shown_on(output)
+    }
+
     fn outputs(&self) -> Vec<String> {
         self.osd.outputs()
     }

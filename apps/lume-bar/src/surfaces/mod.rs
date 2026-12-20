@@ -1092,12 +1092,35 @@ impl Registry {
             self.reach.extend(flipped);
             task = Task::batch([sync, task]);
         }
+        // As the last event left it, not as it is when this one comes: what
+        // fades is gone with the time, its last frame still on screen.
+        let showing = self.overlays.slots().iter().flat_map(|o| o.showing()).collect();
+        let before = std::mem::replace(&mut self.showing, showing);
         match std::mem::take(&mut self.reach) {
             Reach::Everything => window::all_changed(),
             Reach::Nothing => window::changed(None),
-            Reach::Only(names) => window::changed(self.windows_of(&names, bar)),
+            Reach::Only(names) => window::changed(self.windows_to_draw(&names, bar, &before)),
         }
         task
+    }
+
+    /// The windows that show any of `names`, but for the layers that had
+    /// nothing to show `before` the event and still have nothing. A redraw
+    /// commits the layer even when it looks the same, and that has its display
+    /// composed again: the dock sliding on one kept every display awake.
+    fn windows_to_draw(
+        &self,
+        names: &[&'static str],
+        bar: Option<window::Id>,
+        before: &[overlay::Showing],
+    ) -> Vec<window::Id> {
+        let mut ids = self.windows_of(names, bar);
+        for now in &self.showing {
+            if !now.draws && before.contains(now) {
+                ids.retain(|id| *id != now.id);
+            }
+        }
+        ids
     }
 
     /// The windows that show any of `names`.
@@ -2127,6 +2150,8 @@ macro_rules! surfaces {
             press: Press,
             /// How far the event in hand reaches.
             reach: Reach,
+            /// What each overlay's layers show since the last event.
+            showing: Vec<overlay::Showing>,
             /// Bumped on every placement/close so rapid sequential clicks drop
             /// stale in-flight bounds measurements.
             place_gen: u64,
@@ -2144,6 +2169,7 @@ macro_rules! surfaces {
                     pieces: Default::default(),
                     press: Press::default(),
                     reach: Reach::default(),
+                    showing: Vec::new(),
                     place_gen: 0,
                     overlays_ready: true,
                 }
@@ -2497,6 +2523,53 @@ mod popover_tests {
         assert!(!reg.overlays.fps.overlay.view_affected_by("sys"));
         assert!(!reg.overlays.display_identify.overlay.view_affected_by("hypr"));
         assert!(!reg.overlays.selector.overlay.view_affected_by("hypr"));
+    }
+
+    #[test]
+    fn an_overlay_draws_only_on_the_displays_it_shows_on() {
+        let (a, b) = (window::Id::unique(), window::Id::unique());
+        let mut reg = Registry::default();
+        // There are no displays here: the layers stay as they are.
+        reg.set_overlays_ready(false);
+        reg.overlays.dock.overlay = dock::Dock::up_for_test(&["DP-1", "DP-2"]);
+        reg.overlays.dock.windows =
+            vec![overlay::OWin::dummy_for_test(a, "DP-1", false), overlay::OWin::dummy_for_test(b, "DP-2", false)];
+        let (sv, media) = (Services::default(), core_media::State::default());
+        let drawn = |reg: &mut Registry, msg: dock::Msg| {
+            let shared = Shared {
+                look: Look::current(),
+                animations: true,
+                config: Default::default(),
+                sv: &sv,
+                media: &media,
+            };
+            let env = Env { bar: None, bar_window: None, focused: None, panel: WidgetId::unique(), screens: Vec::new() };
+            let _ = window::take_changed();
+            let _ = reg.handle(Event::Overlay(OverlayMsg::dock(msg)), &shared, env);
+            window::take_changed().expect("the dock's own windows")
+        };
+        let step = || dock::Msg::Step("DP-1".into(), None);
+
+        // Not drawn yet as far as it is known: all of them.
+        assert_eq!(drawn(&mut reg, step()), [a, b]);
+        // It slides on one display, the other one has nothing to draw.
+        assert_eq!(drawn(&mut reg, step()), [a]);
+        // The pointer comes to the other's strip: the wait begins, and ends.
+        assert_eq!(drawn(&mut reg, dock::Msg::Enter("DP-2".into())), [a, b]);
+        assert_eq!(drawn(&mut reg, step()), [a, b]);
+        assert_eq!(drawn(&mut reg, dock::Msg::Leave("DP-2".into())), [a, b]);
+        assert_eq!(drawn(&mut reg, step()), [a]);
+        // Gone since the last event, as what fades with the time: its last
+        // frame is still there to be taken off, once.
+        reg.overlays.dock.overlay.gone_for_test();
+        assert_eq!(drawn(&mut reg, step()), [a]);
+        assert_eq!(drawn(&mut reg, step()), []);
+        // Out from under a surface that had it hidden.
+        reg.overlays.dock.windows[1].hidden = true;
+        assert_eq!(drawn(&mut reg, step()), [b]);
+        reg.overlays.dock.windows[1].hidden = false;
+        assert_eq!(drawn(&mut reg, step()), [b]);
+        assert_eq!(drawn(&mut reg, step()), []);
     }
 
     #[test]
