@@ -451,9 +451,9 @@ impl HighlightState {
     pub fn step(&mut self, over: bool, selected: bool, locked: bool, now: Instant) -> bool {
         let over = over && !locked;
         if selected {
-            let changed = self.tween.take().is_some();
+            self.tween = None;
             self.hovered = over;
-            return changed;
+            return false;
         }
         if over != self.hovered {
             let current = self.hover_value(now);
