@@ -24,7 +24,6 @@ use crate::widget::{container, id_container, menu, nav_bar, popover, space};
 use apply::Apply;
 use iced::{Length, Subscription, theme, window};
 pub use settings::Settings;
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -138,6 +137,7 @@ pub fn run<App: Application>(settings: Settings, flags: App::Flags) -> iced::Res
     }
 
     let (settings, (mut core, flags), window_settings) = iced_settings::<App>(settings, flags);
+    let _fonts = iced::advanced::graphics::text::FinishPreload;
     #[cfg(not(feature = "multi-window"))]
     {
         core.main_window = Some(iced::window::Id::RESERVED);
@@ -264,6 +264,7 @@ where
         Ok(())
     } else {
         let (settings, (mut core, flags), window_settings) = iced_settings::<App>(settings, flags);
+    let _fonts = iced::advanced::graphics::text::FinishPreload;
         core.single_instance = true;
 
         #[cfg(not(feature = "multi-window"))]
@@ -909,11 +910,5 @@ const EMBEDDED_FONTS: &[&[u8]] = &[
 
 #[cold]
 fn preload_fonts() {
-    let mut font_system = iced::advanced::graphics::text::font_system()
-        .write()
-        .unwrap();
-
-    EMBEDDED_FONTS
-        .iter()
-        .for_each(move |font| font_system.load_font(Cow::Borrowed(font)));
+    iced::advanced::graphics::text::preload_fonts_async(EMBEDDED_FONTS);
 }
