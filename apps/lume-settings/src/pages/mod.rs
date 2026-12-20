@@ -21,12 +21,35 @@
 //! A page touches only its own file: registering it is one line below,
 //! already there for all of them.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use cosmic::Element;
 use cosmic::iced::{Subscription, Task};
 
 use crate::look::Look;
 use crate::sections::Section;
 use lume_settings_core::store::Store;
+
+/// Live `(offset, viewport_height)` of the outer `PAGE_SCROLL` `FastWheel`,
+/// mirrored via a zero-message `Cell` so virtualized pages can sync their
+/// active row window on frame 0 when returning to the page.
+#[derive(Debug, Clone, Default)]
+pub struct PageScroll(Rc<Cell<(f32, f32)>>);
+
+impl PageScroll {
+    pub fn get(&self) -> (f32, f32) {
+        self.0.get()
+    }
+
+    pub fn set(&self, offset: f32, viewport_h: f32) {
+        self.0.set((offset, viewport_h));
+    }
+
+    pub fn reset(&self) {
+        self.0.set((0.0, 0.0));
+    }
+}
 
 /// What every page may read (and write: the store).
 pub struct Ctx {
@@ -35,6 +58,8 @@ pub struct Ctx {
     /// Set by a page to send the window to another section (taken by the
     /// window after the page's update).
     pub goto: Option<Section>,
+    /// Live `(offset, viewport_height)` of `PAGE_SCROLL`.
+    pub page_scroll: PageScroll,
 }
 
 impl Ctx {
@@ -199,6 +224,16 @@ macro_rules! pages {
                         None => Subscription::none(),
                     },)*
                 }
+            }
+
+            #[cfg(test)]
+            pub(crate) fn applications(&self) -> Option<&applications::Page> {
+                self.applications.as_ref()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn shortcuts(&self) -> Option<&shortcuts::Page> {
+                self.shortcuts.as_ref()
             }
         }
     };

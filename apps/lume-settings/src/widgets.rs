@@ -126,6 +126,11 @@ pub fn group_title<'a, M: 'a>(title: &'a str, look: &Look) -> Element<'a, M> {
     group_title_owned(title.to_string(), look)
 }
 
+/// Logical height of [`group_title`] / [`group_title_owned`] at the current text scale.
+pub fn group_title_height() -> f32 {
+    TITLE_TOP + line_px(scaled_px(FONT_GROUP))
+}
+
 /// `group_title` for a title made at run time (LumeOS `.s-group-label`: 11 px semibold uppercase).
 pub fn group_title_owned<'a, M: 'a>(title: String, look: &Look) -> Element<'a, M> {
     widget::container(text::<M>(title.to_uppercase(), FONT_GROUP, look.fg_subtle, Weight::Semibold))
@@ -2631,5 +2636,447 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TileOverlay<'a, M> {
     ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
         let base_layout = layout.children().next().unwrap();
         self.children[0].as_widget_mut().overlay(&mut tree.children[0], base_layout, renderer, viewport, translation)
+    }
+}
+
+/// Zero-layer pass-through wrapper that mirrors the enclosing scrollable's
+/// `(offset, viewport_height)` into `spy` on every `update`/`draw` without
+/// emitting any messages.
+pub fn viewport_spy<'a, M: 'a>(content: Element<'a, M>, spy: crate::pages::PageScroll) -> Element<'a, M> {
+    Element::new(ViewportSpy { content, spy })
+}
+
+struct ViewportSpy<'a, M> {
+    content: Element<'a, M>,
+    spy: crate::pages::PageScroll,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for ViewportSpy<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let offset = (viewport.y - layout.bounds().y).max(0.0);
+        self.spy.set(offset, viewport.height.max(0.0));
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let offset = (viewport.y - layout.bounds().y).max(0.0);
+        self.spy.set(offset, viewport.height.max(0.0));
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// Zero-layer pass-through wrapper that mirrors `layout.bounds().y` into `cell`
+/// so a virtualized list knows its exact offset inside `PAGE_SCROLL`.
+pub fn bounds_y_spy<'a, M: 'a>(content: Element<'a, M>, cell: std::rc::Rc<std::cell::Cell<f32>>) -> Element<'a, M> {
+    Element::new(BoundsYSpy { content, cell })
+}
+
+struct BoundsYSpy<'a, M> {
+    content: Element<'a, M>,
+    cell: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for BoundsYSpy<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.cell.set(layout.bounds().y);
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.cell.set(layout.bounds().y);
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// Paints a 1 px hairline divider in the 1 px spacing gap immediately above
+/// `content` (`y = bounds.y - 1.0`), in the same GPU layer, so a `VirtualList`
+/// with `spacing(1.0)` matches a `Column` with interleaved 1 px `fill` dividers
+/// pixel-for-pixel.
+pub fn top_gap_divider<'a, M: 'a>(content: Element<'a, M>, color: Color) -> Element<'a, M> {
+    Element::new(TopGapDivider { content, color })
+}
+
+struct TopGapDivider<'a, M> {
+    content: Element<'a, M>,
+    color: Color,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopGapDivider<'a, M> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+        let b = layout.bounds();
+        let line = Rectangle { x: b.x, y: b.y - 1.0, width: b.width, height: 1.0 };
+        if b.width > 0.0 && line.intersects(viewport) {
+            renderer.fill_quad(
+                renderer::Quad { bounds: line, border: Border::default(), ..Default::default() },
+                Background::Color(self.color),
+            );
+        }
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// Zero-layer pass-through wrapper around a `Column` of group cards that tracks
+/// which group indices intersect `[viewport.y - overscan, viewport.y + viewport.height + overscan]`
+/// and publishes `on_change(first, end, rel_y, vh)` ONLY when that `(first, end)` range changes.
+pub fn group_window_spy<'a, M: 'a>(
+    content: Element<'a, M>,
+    top_cell: std::rc::Rc<std::cell::Cell<f32>>,
+    overscan: f32,
+    active: (usize, usize),
+    on_change: impl Fn(usize, usize, f32, f32) -> M + 'a,
+) -> Element<'a, M> {
+    Element::new(GroupWindowSpy {
+        content,
+        top_cell,
+        overscan,
+        active,
+        on_change: Box::new(on_change),
+    })
+}
+
+#[derive(Default)]
+struct GroupWindowState {
+    last_reported: Option<(usize, usize)>,
+}
+
+struct GroupWindowSpy<'a, M> {
+    content: Element<'a, M>,
+    top_cell: std::rc::Rc<std::cell::Cell<f32>>,
+    overscan: f32,
+    active: (usize, usize),
+    on_change: Box<dyn Fn(usize, usize, f32, f32) -> M + 'a>,
+}
+
+impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for GroupWindowSpy<'a, M> {
+    fn tag(&self) -> cosmic::iced::advanced::widget::tree::Tag {
+        cosmic::iced::advanced::widget::tree::Tag::of::<GroupWindowState>()
+    }
+
+    fn state(&self) -> cosmic::iced::advanced::widget::tree::State {
+        cosmic::iced::advanced::widget::tree::State::new(GroupWindowState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        let st = tree.state.downcast_mut::<GroupWindowState>();
+        if st.last_reported.is_some_and(|r| r != self.active) {
+            st.last_reported = None;
+        }
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let base_y = layout.bounds().y;
+        self.top_cell.set(base_y);
+        if viewport.height > 0.0 {
+            let vis_top = viewport.y - self.overscan;
+            let vis_bot = viewport.y + viewport.height + self.overscan;
+            let mut first = usize::MAX;
+            let mut end = 0usize;
+            for (i, child) in layout.children().enumerate() {
+                let b = child.bounds();
+                if b.y + b.height >= vis_top && b.y <= vis_bot {
+                    first = first.min(i);
+                    end = end.max(i + 1);
+                }
+            }
+            let wanted = if first == usize::MAX { (0, 0) } else { (first, end) };
+            let st = tree.state.downcast_mut::<GroupWindowState>();
+            if wanted != self.active && st.last_reported != Some(wanted) {
+                st.last_reported = Some(wanted);
+                let rel_y = (viewport.y - base_y).max(0.0);
+                shell.publish((self.on_change)(wanted.0, wanted.1, rel_y, viewport.height));
+            }
+        }
+        self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.top_cell.set(layout.bounds().y);
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: cosmic::iced::Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
     }
 }

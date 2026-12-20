@@ -180,7 +180,7 @@ impl Bench {
             select_popup: None,
             select_flush: 0,
             shortcut_recording: None,
-            ctx: Ctx { store, look, goto: None },
+            ctx: Ctx { store, look, goto: None, page_scroll: pages::PageScroll::default() },
             pages: Pages::default(),
             section,
             back: section.parent().into_iter().collect(),
@@ -938,4 +938,314 @@ fn pixel_parity_all_pages_light_and_dark() {
     if mode == "compare" {
         assert_eq!(total_mismatches, 0, "pixel parity failed with {total_mismatches} differing pixels");
     }
+}
+
+#[test]
+fn applications_virtual_list_scroll_search_tab_enter_and_return() {
+    let mut b = Bench::new(Section::Applications);
+    let apps = sample_apps(200);
+    let first_id = apps[0].id.clone();
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(apps))));
+    let stats = b.draw();
+    assert!(stats.merged_visible <= 7, "Applications must stay <= 7 layers, got {}", stats.merged_visible);
+
+    // 1. Only the visible slice + overscan is built (nowhere near 200).
+    let r0 = b.app.pages.applications().unwrap().visible_range();
+    assert_eq!(r0.start, 0);
+    assert!(r0.len() <= 24, "expected bounded virtual window for 200 apps, got {r0:?}");
+
+    // 2. Tab + Enter reaches and activates the first virtualized application row.
+    // Focus order: 1. sidebar search, 2. page search, 3. first app button.
+    b.focus_next();
+    b.focus_next();
+    b.focus_next();
+    let enter = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Enter),
+        modified_key: Key::Named(Named::Enter),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let (msgs, _) = b.send(enter);
+    assert!(
+        msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::Applications(pages::applications::Msg::Open(id))) if *id == first_id)),
+        "Tab x3 + Enter must open first application row ({first_id}), got {msgs:?}"
+    );
+    assert_eq!(b.app.pages.applications().unwrap().selected_id(), Some(first_id.as_str()));
+
+    // Return from detail back to list cleanly.
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Back)));
+    let _ = b.draw();
+    assert_eq!(b.app.pages.applications().unwrap().selected_id(), None);
+
+    // 3. Scroll far down: visible window advances cleanly while staying bounded.
+    b.cursor = mouse::Cursor::Available(Point::new(600.0, 420.0));
+    for _ in 0..8 {
+        let _ = b.send(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+        }));
+    }
+    b.now = Instant::now() + Duration::from_secs(2);
+    let _ = b.frame(16);
+    let _ = b.frame(16);
+    let (offset_scrolled, _) = b.app.ctx.page_scroll.get();
+    let r_scrolled = b.app.pages.applications().unwrap().visible_range();
+    assert!(offset_scrolled > 400.0, "expected Applications to scroll past 400 px, got {offset_scrolled}");
+    assert!(r_scrolled.start >= 5, "expected virtual window to advance with scroll, got {r_scrolled:?}");
+    assert!(r_scrolled.len() <= 24, "expected bounded virtual window after scroll, got {r_scrolled:?}");
+
+    // 4. Switch to another tall page (Shortcuts) and back: scroll position & visible range stay preserved.
+    let _ = b.app.update(Message::Select(Section::Shortcuts));
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(keybinds::lume_comp_defaults()))));
+    let _ = b.draw();
+    let _ = b.app.update(Message::Select(Section::Applications));
+    let r_returned = b.app.pages.applications().unwrap().visible_range();
+    let (offset_returned, _) = b.app.ctx.page_scroll.get();
+    assert!(
+        (offset_returned - offset_scrolled).abs() < 1.0,
+        "scroll position must survive visiting Shortcuts and returning: before={offset_scrolled} after={offset_returned}"
+    );
+    assert_eq!(
+        r_returned.start, r_scrolled.start,
+        "virtual range must stay synced immediately on return: before={r_scrolled:?} after={r_returned:?}"
+    );
+
+    // 5. Switch to a short page (About -> FastWheel clamps scroll to 0) and back:
+    // virtual range must immediately re-sync to row 0 (no blank top).
+    let _ = b.app.update(Message::Select(Section::About));
+    let _ = b.frame(16);
+    let _ = b.app.update(Message::Select(Section::Applications));
+    let r_after_short = b.app.pages.applications().unwrap().visible_range();
+    assert_eq!(r_after_short.start, 0, "returning after short page must sync virtual range to top, got {r_after_short:?}");
+
+    // 6. Search filters cleanly and clearing restores full list.
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Query("Application 199".into()))));
+    let _ = b.draw();
+    assert_eq!(b.app.pages.applications().unwrap().visible_range(), lume_ui::virtual_list::Range { start: 0, end: 1 });
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Query(String::new()))));
+    let _ = b.draw();
+    assert!(b.app.pages.applications().unwrap().visible_range().len() >= 10);
+}
+
+#[test]
+fn shortcuts_virtual_list_scroll_search_tab_enter_and_return() {
+    let mut b = Bench::new(Section::Shortcuts);
+    let defaults = keybinds::lume_comp_defaults();
+    let total_binds: usize = defaults.iter().map(|g| g.binds.len()).sum();
+    assert!(total_binds >= 50, "expected >= 50 default binds, got {total_binds}");
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(defaults))));
+    let stats = b.draw();
+    assert!(stats.merged_visible <= 7, "Shortcuts must stay <= 7 layers, got {}", stats.merged_visible);
+
+    // 1. Only visible group(s) and visible rows are built (far fewer than all 63 binds).
+    let built0 = b.app.pages.shortcuts().unwrap().built_row_count();
+    let grp0 = b.app.pages.shortcuts().unwrap().active_group_range();
+    assert!(built0 > 0 && built0 <= 24, "expected bounded built rows on Shortcuts, got {built0} (of {total_binds})");
+    assert!(grp0.0 == 0 && grp0.1 < 5, "off-screen groups must not be mounted at y=0, got {grp0:?}");
+
+    // 2. Tab + Enter reaches and activates a virtualized shortcut row's key recorder button.
+    // Focusable order:
+    //   1: sidebar search, 2: shortcuts search, 3: + New Shortcut, 4: Reset All (disabled, skipped) / Edit Lua?
+    //   Wait: walk Tab until Enter emits Msg::StartRecord!
+    let enter = || {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    // Skip sidebar search (1), page search (2), + New Shortcut (3), Reset All (4),
+    // and the 6 category pills (5..10) -> focus 11 lands on the first shortcut row pill!
+    for _ in 0..11 {
+        b.focus_next();
+    }
+    let (msgs, _) = b.send(enter());
+    assert!(
+        msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::StartRecord(_))))),
+        "Tab x11 + Enter must trigger StartRecord on first virtualized shortcut row, got {msgs:?}"
+    );
+    assert!(b.app.pages.shortcuts().unwrap().recording_id().is_some());
+    // Cancel recording with Escape.
+    let _ = b.send(Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Escape),
+        modified_key: Key::Named(Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+
+    // 3. Scroll deep down into later groups: earlier groups unmount, later groups mount, row count stays bounded.
+    b.cursor = mouse::Cursor::Available(Point::new(600.0, 420.0));
+    for _ in 0..12 {
+        let _ = b.send(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+        }));
+    }
+    b.now = Instant::now() + Duration::from_secs(2);
+    let _ = b.frame(16);
+    let _ = b.frame(16);
+    let (offset_scrolled, _) = b.app.ctx.page_scroll.get();
+    let grp_scrolled = b.app.pages.shortcuts().unwrap().active_group_range();
+    let built_scrolled = b.app.pages.shortcuts().unwrap().built_row_count();
+    assert!(offset_scrolled > 800.0, "expected Shortcuts to scroll past 800 px, got {offset_scrolled}");
+    assert!(grp_scrolled.0 >= 1, "expected group 0 to unmount after scrolling deep, got {grp_scrolled:?}");
+    assert!(built_scrolled > 0 && built_scrolled <= 36, "expected bounded built rows when scrolled, got {built_scrolled}");
+
+    // 4. Switch to Applications (tall) and return: scroll offset & active groups stay preserved on frame 0.
+    let _ = b.app.update(Message::Select(Section::Applications));
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(sample_apps(80)))));
+    let _ = b.draw();
+    let _ = b.app.update(Message::Select(Section::Shortcuts));
+    let grp_returned = b.app.pages.shortcuts().unwrap().active_group_range();
+    let (offset_returned, _) = b.app.ctx.page_scroll.get();
+    assert!(
+        (offset_returned - offset_scrolled).abs() < 1.0,
+        "scroll position must survive visiting Applications and returning: before={offset_scrolled} after={offset_returned}"
+    );
+    assert_eq!(grp_returned, grp_scrolled, "active groups must stay synced immediately on return");
+
+    // 5. Switch to short page (About) and return: re-syncs to group 0 cleanly.
+    let _ = b.app.update(Message::Select(Section::About));
+    let _ = b.frame(16);
+    let _ = b.app.update(Message::Select(Section::Shortcuts));
+    assert_eq!(b.app.pages.shortcuts().unwrap().active_group_range().0, 0);
+
+    // 6. Category filter and search filter work cleanly.
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::SelectCategory(pages::shortcuts::Category::Workspaces))));
+    let _ = b.draw();
+    let ws_built = b.app.pages.shortcuts().unwrap().built_row_count();
+    assert!(ws_built > 0 && ws_built <= 24, "expected Workspaces rows built, got {ws_built}");
+
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::SelectCategory(pages::shortcuts::Category::All))));
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Query("Close".into()))));
+    let _ = b.draw();
+    let search_built = b.app.pages.shortcuts().unwrap().built_row_count();
+    assert!(search_built >= 1 && search_built <= 10, "expected matching search rows for 'Close', got {search_built}");
+}
+
+fn make_bind_group(title: &str, tag: &str, count: usize) -> keybinds::BindGroup {
+    keybinds::BindGroup {
+        title: title.to_string(),
+        binds: (0..count)
+            .map(|i| keybinds::Bind {
+                keys: format!("Super + Alt + {tag}{i}"),
+                action: format!("{title} ({tag}) action {i:02}"),
+                flags: String::new(),
+                repeating: false,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn shortcuts_duplicate_non_adjacent_groups_settle_and_keep_all_rows() {
+    let is_group_range = |m: &Message| {
+        matches!(m, Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::GroupRange(..))))
+    };
+
+    // 1. Three sections A(20), B(1), A(22) scrolled so the first A is partially
+    //    above the viewport top while all three sections remain visible at once:
+    //    the two A lists want different ranges and must settle with zero endless GroupRange msgs.
+    let tall = vec![
+        make_bind_group("Section A", "A1", 20),
+        make_bind_group("Section B", "B", 1),
+        make_bind_group("Section A", "A2", 22),
+    ];
+    let mut b = Bench::new(Section::Shortcuts);
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(tall))));
+    let _ = b.draw();
+    b.cursor = mouse::Cursor::Available(Point::new(600.0, 420.0));
+    for _ in 0..10 {
+        let _ = b.send(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        }));
+    }
+    b.now = Instant::now() + Duration::from_secs(2);
+    // Allow layout + virtual lists to settle after the scroll stops.
+    let _ = b.frame(16);
+    let _ = b.frame(16);
+    let (offset_scrolled, _) = b.app.ctx.page_scroll.get();
+    let active = b.app.pages.shortcuts().unwrap().active_group_range();
+    assert!(
+        offset_scrolled > 500.0 && offset_scrolled < 950.0,
+        "expected mid-scroll with A1, B, A2 all visible, got offset={offset_scrolled} active={active:?}"
+    );
+    assert_eq!(active, (0, 3), "all three sections A, B, A must be visible at once (offset={offset_scrolled})");
+
+    let mut settled_group_range_msgs = 0usize;
+    let mut row_counts = Vec::new();
+    for _ in 0..8 {
+        let (msgs, _) = b.frame(16);
+        settled_group_range_msgs += msgs.iter().filter(|m| is_group_range(m)).count();
+        row_counts.push(b.app.pages.shortcuts().unwrap().built_row_count());
+    }
+    assert_eq!(
+        settled_group_range_msgs, 0,
+        "duplicate non-adjacent group titles must settle without endless GroupRange messages (built_row_counts={row_counts:?})"
+    );
+    assert!(
+        row_counts.iter().all(|&c| c == row_counts[0] && c >= 18),
+        "built row count must remain stable with both A sections intact, got {row_counts:?}"
+    );
+
+    // 2. Three sections A(6), B(1), A(2) all visible at y = 0:
+    //    both A sections must keep their own range and never drop rows on first draw.
+    let small = vec![
+        make_bind_group("Section A", "A1", 6),
+        make_bind_group("Section B", "B", 1),
+        make_bind_group("Section A", "A2", 2),
+    ];
+    let mut b0 = Bench::new(Section::Shortcuts);
+    let _ = b0.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(small))));
+    let _ = b0.draw();
+    assert_eq!(b0.app.pages.shortcuts().unwrap().active_group_range(), (0, 3));
+    assert_eq!(
+        b0.app.pages.shortcuts().unwrap().built_row_count(),
+        9,
+        "all 9 rows across A(6), B(1), A(2) must be built on initial draw"
+    );
+
+    // 3. Returning from another tall page preserves scroll offset & active groups without churning.
+    let _ = b.app.update(Message::Select(Section::Applications));
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(sample_apps(80)))));
+    let _ = b.draw();
+    let _ = b.app.update(Message::Select(Section::Shortcuts));
+    let _ = b.draw();
+    assert_eq!(b.app.pages.shortcuts().unwrap().active_group_range(), (0, 3));
+    let (offset_returned, _) = b.app.ctx.page_scroll.get();
+    assert!(
+        (offset_returned - offset_scrolled).abs() < 1.0,
+        "scroll offset must survive page round-trip: before={offset_scrolled} after={offset_returned}"
+    );
+    let _ = b.frame(16);
+    let mut after_return_msgs = 0usize;
+    for _ in 0..4 {
+        let (msgs, _) = b.frame(16);
+        after_return_msgs += msgs.iter().filter(|m| is_group_range(m)).count();
+    }
+    assert_eq!(after_return_msgs, 0, "returning to Shortcuts must not emit GroupRange churn");
+
+    // 4. Filtering and clearing preserves independent states across duplicate titles.
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Query("action 00".into()))));
+    let _ = b.frame(16);
+    let _ = b.frame(16);
+    assert_eq!(b.app.pages.shortcuts().unwrap().active_group_range(), (0, 3));
+    assert_eq!(b.app.pages.shortcuts().unwrap().built_row_count(), 3);
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Query(String::new()))));
+    let _ = b.frame(16);
+    let _ = b.frame(16);
+    let mut after_clear_msgs = 0usize;
+    for _ in 0..4 {
+        let (msgs, _) = b.frame(16);
+        after_clear_msgs += msgs.iter().filter(|m| is_group_range(m)).count();
+    }
+    assert_eq!(after_clear_msgs, 0, "clearing filter must settle cleanly");
 }

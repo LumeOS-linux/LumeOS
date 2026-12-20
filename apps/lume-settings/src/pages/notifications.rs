@@ -44,7 +44,7 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Mirror(Mirror),
+    Mirror(Mirror, Vec<(String, Option<PathBuf>)>),
     Dnd(bool),
     Width(f32),
     WidthDone,
@@ -73,6 +73,19 @@ fn read_mirror() -> Mirror {
     std::fs::read_to_string(mirror_path()).map(|r| parse_mirror(&r)).unwrap_or_default()
 }
 
+fn read_mirror_with_icons() -> (Mirror, Vec<(String, Option<PathBuf>)>) {
+    let m = read_mirror();
+    let icons = m.apps.iter().map(|a| (a.icon.clone(), crate::icons::resolve_app_icon_path(&a.icon))).collect();
+    (m, icons)
+}
+
+fn read_mirror_task() -> Task<Msg> {
+    Task::future(async {
+        let (m, icons) = tokio::task::spawn_blocking(read_mirror_with_icons).await.unwrap_or_default();
+        Msg::Mirror(m, icons)
+    })
+}
+
 fn mirror_changes() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     cosmic::iced::stream::channel(1, async |mut out| {
         use cosmic::iced::futures::SinkExt;
@@ -84,8 +97,8 @@ fn mirror_changes() -> impl cosmic::iced::futures::Stream<Item = Msg> {
             });
         });
         while rx.recv().await.is_some() {
-            let m = tokio::task::spawn_blocking(read_mirror).await.unwrap_or_default();
-            if out.send(Msg::Mirror(m)).await.is_err() {
+            let (m, icons) = tokio::task::spawn_blocking(read_mirror_with_icons).await.unwrap_or_default();
+            if out.send(Msg::Mirror(m, icons)).await.is_err() {
                 break;
             }
         }
@@ -112,18 +125,18 @@ fn known_apps(mirror: &Mirror, muted: &[String]) -> Vec<AppInfo> {
 
 impl Page {
     pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
-        (Page { mirror: Mirror::default(), icons: Vec::new(), width: None }, Task::done(Msg::Mirror(read_mirror())))
+        (Page { mirror: Mirror::default(), icons: Vec::new(), width: None }, read_mirror_task())
     }
 
     pub fn shown(&mut self, _ctx: &Ctx) -> Task<Msg> {
         self.width = None;
-        Task::done(Msg::Mirror(read_mirror()))
+        read_mirror_task()
     }
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
-            Msg::Mirror(m) => {
-                self.icons = m.apps.iter().map(|a| (a.icon.clone(), crate::icons::app_icon(&a.icon))).collect();
+            Msg::Mirror(m, icon_paths) => {
+                self.icons = icon_paths.into_iter().map(|(n, p)| (n, crate::icons::handle_from_path(p))).collect();
                 self.mirror = m;
             }
             Msg::Dnd(on) => {
@@ -156,7 +169,7 @@ impl Page {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, h)| h.clone())
-            .unwrap_or_else(|| crate::icons::app_icon(name))
+            .unwrap_or_else(|| crate::icons::handle_from_path(None))
     }
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {

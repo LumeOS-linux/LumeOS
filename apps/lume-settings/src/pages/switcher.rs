@@ -2129,6 +2129,7 @@ mod tests {
             store: Store::open(&path),
             look: Look::new(true, Color::from_rgb8(0x25, 0x63, 0xEB)),
             goto: None,
+            page_scroll: crate::pages::PageScroll::default(),
         };
         (ctx, dir)
     }
