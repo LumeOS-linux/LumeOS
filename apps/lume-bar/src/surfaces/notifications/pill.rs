@@ -943,17 +943,19 @@ fn right_color_swatch<'a, M: 'static>(fill: Color, look: &Look) -> Element<'a, M
 /// the centre. A tiny RGBA handle created once keeps a stable id and costs
 /// nothing to re-upload.
 pub mod shot_thumbs {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Mutex, OnceLock};
 
+    use cosmic::iced::runtime::image as image_cache;
     use cosmic::widget::image::Handle;
+    use lume_shell_core::notifications::{Image, Notification};
 
     /// Thumbnail side in physical px: the 42 px well at up to 2× scale.
     const SIDE: u32 = 96;
-    /// Pictures remembered (96 × 96 RGBA = 36 KiB each).
-    const KEEP: usize = 160;
+    /// Pictures remembered (matches `HISTORY_CAP`; 96 × 96 RGBA = 36 KiB each).
+    pub(super) const KEEP: usize = 50;
 
     enum Thumb {
         Pending,
@@ -962,9 +964,63 @@ pub mod shot_thumbs {
     }
 
     #[derive(Default)]
-    struct Cache {
+    pub(super) struct Cache {
         map: HashMap<PathBuf, Thumb>,
         order: VecDeque<PathBuf>,
+    }
+
+    impl Cache {
+        pub(super) fn prune(&mut self, live: &HashSet<PathBuf>) -> Vec<image_cache::Id> {
+            let mut evicted = Vec::new();
+            self.order.retain(|p| live.contains(p));
+            self.map.retain(|p, slot| {
+                if live.contains(p) {
+                    return true;
+                }
+                if let Thumb::Ready(h) = slot {
+                    evicted.push(h.id());
+                }
+                false
+            });
+            evicted
+        }
+
+        #[cfg(test)]
+        pub(super) fn insert_ready_for_test(&mut self, path: PathBuf, handle: Handle) {
+            self.map.insert(path.clone(), Thumb::Ready(handle));
+            self.order.push_back(path);
+            while self.order.len() > KEEP {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.map.len()
+        }
+    }
+
+    /// Resolves the screenshot file path for a notification, if it carries one.
+    pub fn path_for(n: &Notification) -> Option<PathBuf> {
+        let shot_path = n.shot_path();
+        if shot_path.is_empty() {
+            return None;
+        }
+        Some(match &n.image {
+            Image::File(p) => p.clone(),
+            _ => PathBuf::from(shot_path.strip_prefix("file://").unwrap_or(&shot_path)),
+        })
+    }
+
+    /// Drops cached thumbnails whose paths are not in `live` and returns the
+    /// evicted GPU image ids so the caller can pass them to `image_cache::evict`.
+    pub fn prune(live: &HashSet<PathBuf>) -> Vec<image_cache::Id> {
+        let Ok(mut c) = cache().lock() else {
+            return Vec::new();
+        };
+        c.prune(live)
     }
 
     fn cache() -> &'static Mutex<Cache> {
@@ -1334,5 +1390,27 @@ mod tests {
         insert_capped(&mut full, LOOKUP_CACHE_CAP, 0, 999);
         assert_eq!(full.len(), LOOKUP_CACHE_CAP);
         assert_eq!(full.get(&0), Some(&999));
+    }
+
+    #[test]
+    fn shot_thumbs_caps_at_history_limit_and_prunes_dead_paths() {
+        let mut cache = shot_thumbs::Cache::default();
+        let dummy = cosmic::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        for i in 0..(shot_thumbs::KEEP + 15) {
+            cache.insert_ready_for_test(PathBuf::from(format!("/tmp/shot-{i}.png")), dummy.clone());
+            assert!(cache.len() <= shot_thumbs::KEEP);
+        }
+        assert_eq!(cache.len(), shot_thumbs::KEEP);
+
+        // Pruning keeps only live paths and reports evicted GPU image ids.
+        let live = std::collections::HashSet::from([PathBuf::from(format!("/tmp/shot-{}.png", shot_thumbs::KEEP + 14))]);
+        let evicted = cache.prune(&live);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(evicted.len(), shot_thumbs::KEEP - 1);
+
+        // Pruning with an empty live set releases everything.
+        let evicted_rest = cache.prune(&std::collections::HashSet::new());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(evicted_rest.len(), 1);
     }
 }

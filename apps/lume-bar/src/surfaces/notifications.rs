@@ -11,11 +11,13 @@ mod deck;
 pub mod pill;
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate};
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Subscription, Vector};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::notifications::{self, Command, Group, Id, Notification, apps};
@@ -32,6 +34,8 @@ const HEADER_H: f32 = 30.0;
 const GROUP_HEADER_H: f32 = 28.0;
 const ROW_SPACING: f32 = 6.0;
 const WIDTH: f32 = pill::CARD_W + 2.0 * PAD_H;
+/// Idle grace window after closing before releasing screenshot thumbnails.
+const IDLE_EVICT_AFTER: Duration = Duration::from_secs(180);
 
 fn center_width(card_w: f32) -> f32 {
     card_w + 2.0 * PAD_H
@@ -66,6 +70,8 @@ pub enum Msg {
     CalSelect(u32),
     /// A screenshot thumbnail finished decoding (only redraws).
     ThumbReady,
+    /// Fires after `IDLE_EVICT_AFTER` closed to release screenshot thumbnails.
+    IdleEvict(u64),
 }
 
 #[derive(Default)]
@@ -86,6 +92,8 @@ pub struct NotificationCenter {
     cal_year: i32,
     cal_month: u32,
     cal_selected: Option<(i32, u32, u32)>,
+    open: bool,
+    idle_gen: u64,
 }
 
 /// The card's height on `screen` (NotificationCenter.qml `cardH`: the bar,
@@ -123,6 +131,8 @@ impl Surface for NotificationCenter {
     }
 
     fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
+        self.open = true;
+        self.idle_gen = self.idle_gen.wrapping_add(1);
         self.card_h = card_height(screen);
         let today = Local::now().date_naive();
         self.cal_year = today.year();
@@ -149,7 +159,26 @@ impl Surface for NotificationCenter {
             self.color_copied = None;
         }
         self.hovered = None;
-        Task::none()
+        // Prune screenshot thumbnails whose notifications have left history/toasts.
+        let live: HashSet<PathBuf> = shared
+            .notifications
+            .list
+            .iter()
+            .chain(shared.notifications.popups.iter().flat_map(|p| p.members.iter()))
+            .filter_map(|n| pill::shot_thumbs::path_for(n))
+            .collect();
+        let evicted = pill::shot_thumbs::prune(&live);
+        if evicted.is_empty() { Task::none() } else { image_cache::evict(evicted) }
+    }
+
+    fn on_close_task(&mut self) -> Task<Msg> {
+        self.open = false;
+        self.idle_gen = self.idle_gen.wrapping_add(1);
+        let gen = self.idle_gen;
+        cosmic::task::future(async move {
+            tokio::time::sleep(IDLE_EVICT_AFTER).await;
+            Msg::IdleEvict(gen)
+        })
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
@@ -345,6 +374,24 @@ impl Surface for NotificationCenter {
             }
             // The well keeps its size: nothing to remeasure, the message itself redraws.
             Msg::ThumbReady => return Task::none(),
+            Msg::IdleEvict(gen) => {
+                if !self.open && gen == self.idle_gen {
+                    let live: HashSet<PathBuf> = cx
+                        .shared
+                        .sv
+                        .notifications
+                        .popups
+                        .iter()
+                        .flat_map(|p| p.members.iter())
+                        .filter_map(|n| pill::shot_thumbs::path_for(n))
+                        .collect();
+                    let evicted = pill::shot_thumbs::prune(&live);
+                    if !evicted.is_empty() {
+                        return image_cache::evict(evicted);
+                    }
+                }
+                return Task::none();
+            }
         }
         cx.remeasure();
         Task::none()
