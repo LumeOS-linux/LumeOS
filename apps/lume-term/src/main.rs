@@ -18,6 +18,7 @@ mod menu;
 mod palettes;
 mod prefs;
 mod tab_dnd;
+mod trace;
 
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -1604,12 +1605,19 @@ impl Application for App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if trace::on() && matches!(message, Message::Frame | Message::MenuToggle | Message::MenuClose) {
+            let p = self.menu_anim.map(|a| a.value());
+            trace::mark(format_args!("update {} menu {} anim {p:?}", message_tag(&message), self.menu));
+        }
         let task = self.update_body(message);
         self.track_tab();
         task
     }
 
     fn view(&self) -> Element<'_, Message> {
+        if trace::on() && self.menu {
+            trace::mark(format_args!("view menu anim {:?}", self.menu_anim.map(|a| a.value())));
+        }
         let Some(tabs) = self.pane_model.active() else {
             return widget::Space::new().width(Length::Fill).height(Length::Fill).into();
         };
@@ -1668,6 +1676,9 @@ impl Application for App {
             || self.find_anim.is_some()
             || self.menu_anim.is_some()
             || pill_motion;
+        if trace::on() {
+            trace::mark(format_args!("subscription animating {animating}"));
+        }
         Subscription::batch([
             if animating { iced::window::frames().map(|_| Message::Frame) } else { Subscription::none() },
             lume_ui::theme::subscription().map(Message::Look),
@@ -2136,6 +2147,15 @@ fn hairline_h<'a>(color: Color) -> Element<'a, Message> {
             ..Default::default()
         })))
         .into()
+}
+
+fn message_tag(message: &Message) -> &'static str {
+    match message {
+        Message::Frame => "Frame",
+        Message::MenuToggle => "MenuToggle",
+        Message::MenuClose => "MenuClose",
+        _ => "other",
+    }
 }
 
 /// `base` with `top`, when there is one, as a layer above it (the `⋯` menu
