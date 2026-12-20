@@ -116,6 +116,18 @@ pub fn is_close_blocking_op(op: &Operation) -> bool {
     )
 }
 
+/// Returns `true` for errors that report incomplete rollback, preserved
+/// `.cosmic-bak-*` backups, or source items kept after copy/cleanup failure:
+/// those errors carry paths the user needs to read and must never auto-dismiss
+/// after `ERROR_TIMEOUT` (6 s).
+fn is_persistent_operation_error(err: &str) -> bool {
+    err.contains("could not be restored")
+        || err.contains("could not fully restore")
+        || err.contains("previous file saved at")
+        || err.contains("failed to remove")
+        || err.contains("changed after copy and was kept")
+}
+
 /// Footer status shown when a deferred close is waiting on active operations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CloseNotice {
@@ -854,9 +866,12 @@ impl Ops {
                     let affected = affected_by(&op.operation, &OperationSelection::default());
                     let errored = !op.controller.is_cancelled();
                     let task = if errored {
-                        if self.close_notice != CloseNotice::None {
-                            // Error aborted a deferred close: never auto-dismiss so
-                            // the user can read it even if they stepped away.
+                        if self.close_notice != CloseNotice::None
+                            || is_persistent_operation_error(&err)
+                        {
+                            // Error aborted a deferred close or left backup/source
+                            // items behind (incomplete rollback/cleanup): never
+                            // auto-dismiss so the user can read the exact paths.
                             self.show_persistent_error(err);
                             Task::none()
                         } else {
@@ -1996,5 +2011,33 @@ mod finder_names {
 
         ctrl2.set_finishing();
         assert!(ops.all_close_blocking_finishing());
+    }
+
+    #[test]
+    fn incomplete_rollback_error_stays_persistent_even_without_closing() {
+        let mut ops = Ops::new();
+        let ctrl1 = Controller::default();
+        let ctrl2 = Controller::default();
+        let op = Operation::Move {
+            paths: vec![PathBuf::from("/tmp/src/a.txt")],
+            to: PathBuf::from("/tmp/dst"),
+            cross_device_copy: false,
+        };
+        ops.pending.insert(1, PendingOp { operation: op.clone(), controller: ctrl1, progress: 0.4 });
+        ops.pending.insert(2, PendingOp { operation: op, controller: ctrl2, progress: 0.6 });
+
+        // CloseNotice is None (user just clicked Cancel in the progress panel):
+        // incomplete rollback error listing backup path must NOT auto-expire.
+        let (task_rb, done_rb) = ops.update(Event::Error(
+            1,
+            "Operation cancelled, but some items could not be restored: /tmp/dst/a.txt (previous file saved at /tmp/dst/a.cosmic-bak-1-0.txt)".into(),
+        ));
+        assert!(done_rb.unwrap().errored);
+        assert_eq!(task_rb.units(), 0, "incomplete rollback error must stay persistent until dismissed");
+
+        // Regular transient error without deferred close still uses ERROR_TIMEOUT.
+        let (task_normal, done_normal) = ops.update(Event::Error(2, "Permission denied".into()));
+        assert!(done_normal.unwrap().errored);
+        assert_eq!(task_normal.units(), 1, "ordinary error should still schedule auto-dismiss");
     }
 }
