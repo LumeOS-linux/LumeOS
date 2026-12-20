@@ -676,14 +676,13 @@ impl Page {
                 };
                 let border_w = if active { 1.5 } else { 1.0 };
 
-                let fg = look.fg;
                 let mk = move |bg: Color, edge: Color| {
-                    crate::widgets::flat_button_style(
-                        Some(bg),
-                        fg,
-                        Border { radius: 13.0.into(), width: border_w, color: edge },
-                        cosmic::iced::Shadow::default(),
-                    )
+                    let mut s = widget::button::Style::new();
+                    s.background = Some(Background::Color(bg));
+                    s.border_radius = 13.0.into();
+                    s.border_width = border_w;
+                    s.border_color = edge;
+                    s
                 };
 
                 let mini_well_bg = look.content_bg;
@@ -733,15 +732,15 @@ impl Page {
                 .align_x(Alignment::Center)
                 .width(Length::Fill);
 
-                crate::widgets::flat_button(container(inner).padding([10, 8]).width(Length::Fill))
+                widget::button::custom(container(inner).padding([10, 8]).width(Length::Fill))
+                    .padding(0)
                     .width(Length::FillPortion(1))
-                    .class(crate::widgets::flat_button_class(move |status| match status {
-                        cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
-                            mk(rest_bg, border_c)
-                        }
-                        cosmic::iced::widget::button::Status::Hovered => mk(hover_bg, hover_border),
-                        cosmic::iced::widget::button::Status::Pressed => mk(hover_bg, accent),
-                    }))
+                    .class(cosmic::style::Button::Custom {
+                        active: Box::new(move |_, _| mk(rest_bg, border_c)),
+                        disabled: Box::new(move |_| mk(rest_bg, border_c)),
+                        hovered: Box::new(move |_, _| mk(hover_bg, hover_border)),
+                        pressed: Box::new(move |_, _| mk(hover_bg, accent)),
+                    })
                     .on_press(Msg::SetStyle(style))
                     .into()
             })

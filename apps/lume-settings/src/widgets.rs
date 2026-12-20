@@ -517,62 +517,33 @@ pub fn value_row<'a, M: 'a>(label: impl Into<Cow<'a, str>> + 'a, value: impl Int
     .into()
 }
 
-/// Zero-layer button backed by `cosmic::iced::widget::button` (draws background,
-/// border and shadow in a single quad in the current layer, unlike libcosmic's
-/// `button::custom` which opens an unmergeable per-button layer for its border).
-pub fn flat_button<'a, M: Clone + 'a>(
-    content: impl Into<Element<'a, M>>,
-) -> cosmic::iced::widget::Button<'a, M, cosmic::Theme, cosmic::Renderer> {
-    cosmic::iced::widget::button(content).padding(0)
-}
-
-pub fn flat_button_style(
-    background: Option<Color>,
-    text_color: Color,
-    border: Border,
-    shadow: cosmic::iced::Shadow,
-) -> cosmic::iced::widget::button::Style {
-    cosmic::iced::widget::button::Style {
-        background: background.map(Background::Color),
-        text_color,
-        icon_color: Some(text_color),
-        border,
-        shadow,
-        snap: true,
-        ..Default::default()
-    }
-}
-
-pub fn flat_button_class(
-    f: impl Fn(cosmic::iced::widget::button::Status) -> cosmic::iced::widget::button::Style + 'static,
-) -> cosmic::theme::iced::Button {
-    cosmic::theme::iced::Button::Custom(Box::new(move |_, status| f(status)))
-}
-
-fn flat_fill_style(bg: Color, fg: Color, radius: f32) -> cosmic::iced::widget::button::Style {
-    flat_button_style(
-        Some(bg),
-        fg,
-        Border { radius: radius.into(), ..Default::default() },
-        cosmic::iced::Shadow::default(),
-    )
+fn button_style(bg: Color, fg: Color, radius: f32) -> widget::button::Style {
+    let mut s = widget::button::Style::new();
+    s.background = Some(Background::Color(bg));
+    s.border_radius = radius.into();
+    s.text_color = Some(fg);
+    s.icon_color = Some(fg);
+    s
 }
 
 /// A neutral borderless macOS Tahoe grey button on settings surfaces.
-pub fn button_class(look: &Look, radius: f32) -> cosmic::theme::iced::Button {
-    use cosmic::iced::widget::button::Status;
+pub fn button_class(look: &Look, radius: f32) -> cosmic::style::Button {
     let (rest, hover, pressed, fg) = (look.control_bg, look.control_hover, look.control_pressed, look.fg);
-    flat_button_class(move |status| match status {
-        Status::Active => flat_fill_style(rest, fg, radius),
-        Status::Hovered => flat_fill_style(hover, fg, radius),
-        Status::Pressed => flat_fill_style(pressed, fg, radius),
-        Status::Disabled => flat_fill_style(rest, Color { a: 0.4, ..fg }, radius),
-    })
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| button_style(rest, fg, radius)),
+        disabled: Box::new(move |_| {
+            let mut s = button_style(rest, fg, radius);
+            s.text_color = Some(Color { a: 0.4, ..fg });
+            s
+        }),
+        hovered: Box::new(move |_, _| button_style(hover, fg, radius)),
+        pressed: Box::new(move |_, _| button_style(pressed, fg, radius)),
+    }
 }
 
 /// A compact borderless neutral grey button (Expand preview, Change…, Forget, Apply…).
 pub fn small_button<'a, M: Clone + 'static>(label: &'a str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
-    flat_button(
+    widget::button::custom(
         widget::container(text::<M>(label, FONT_CTL, look.fg, Weight::Medium).wrapping(Wrapping::None))
             .height(ROW_CTL_H)
             .align_y(Vertical::Center),
@@ -601,18 +572,17 @@ pub fn page_spaced<'a, M: 'a>(blocks: Vec<Element<'a, M>>, spacing: f32) -> Elem
 /// A filled TextButton across the page (Copy system info): 34 px, the
 /// accent with its lighter outline, an 11 px label and a 12 px glyph after.
 pub fn wide_accent_button<'a, M: Clone + 'static>(label: &'a str, glyph: &str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
-    use cosmic::iced::widget::button::Status;
     let accent = look.accent;
     let hover = crate::look::mix(Color::WHITE, accent, 0.06);
     let pressed = crate::look::mix(Color::BLACK, accent, 0.11);
-    let edge = crate::look::mix(Color::WHITE, accent, 0.4);
     let style = move |bg: Color| {
-        flat_button_style(
-            Some(bg),
-            Color::WHITE,
-            Border { radius: RADIUS_CTL.into(), width: 0.5, color: edge },
-            cosmic::iced::Shadow::default(),
-        )
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(bg));
+        s.border_radius = RADIUS_CTL.into();
+        s.border_width = 0.5;
+        s.border_color = crate::look::mix(Color::WHITE, accent, 0.4);
+        s.text_color = Some(Color::WHITE);
+        s
     };
     let content = widget::row::with_children(vec![
         text::<M>(label, 11.0, Color::WHITE, Weight::Semibold).into(),
@@ -620,43 +590,49 @@ pub fn wide_accent_button<'a, M: Clone + 'static>(label: &'a str, glyph: &str, o
     ])
     .spacing(4)
     .align_y(Alignment::Center);
-    flat_button(widget::container(content).center(Length::Fill))
+    widget::button::custom(widget::container(content).center(Length::Fill))
         .width(Length::Fill)
         .height(34)
-        .class(flat_button_class(move |status| match status {
-            Status::Active | Status::Disabled => style(accent),
-            Status::Hovered => style(hover),
-            Status::Pressed => style(pressed),
-        }))
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(accent)),
+            disabled: Box::new(move |_| style(accent)),
+            hovered: Box::new(move |_, _| style(hover)),
+            pressed: Box::new(move |_, _| style(pressed)),
+        })
         .on_press_maybe(on_press)
         .into()
 }
 
 /// The accent button (Apply, Keep): white label on the accent.
 pub fn accent_button<'a, M: Clone + 'static>(label_text: &'a str, on_press: Option<M>, look: &Look) -> Element<'a, M> {
-    use cosmic::iced::widget::button::Status;
     let accent = look.accent;
     let hover = crate::look::mix(Color::WHITE, accent, 0.08);
     let pressed = crate::look::mix(Color::BLACK, accent, 0.12);
     let style = move |bg: Color, a: f32| {
-        flat_fill_style(Color { a, ..bg }, Color { a, ..Color::WHITE }, RADIUS_CTL)
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(Color { a, ..bg }));
+        s.border_radius = RADIUS_CTL.into();
+        s.text_color = Some(Color { a, ..Color::WHITE });
+        s
     };
     let fg = if on_press.is_some() { Color::WHITE } else { Color { a: 0.5, ..Color::WHITE } };
-    flat_button(
+    widget::button::custom(
         widget::container(text::<M>(label_text, FONT_CTL, fg, Weight::Semibold).wrapping(Wrapping::None))
             .height(ROW_CTL_H)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center)
             .padding([0.0, BUTTON_PAD_X]),
     )
-    .class(flat_button_class(move |status| match status {
-        Status::Active => style(accent, 1.0),
-        Status::Disabled => style(accent, 0.5),
-        Status::Hovered => style(hover, 1.0),
-        Status::Pressed => style(pressed, 1.0),
-    }))
-    .on_press_maybe(on_press)
-    .into()
+    .padding(0)
+    .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(accent, 1.0)),
+            disabled: Box::new(move |_| style(accent, 0.5)),
+            hovered: Box::new(move |_, _| style(hover, 1.0)),
+            pressed: Box::new(move |_, _| style(pressed, 1.0)),
+        })
+        .on_press_maybe(on_press)
+        .into()
 }
 
 /// The Tahoe pop-up, closed: no frame, the current option and, 6 after it,
@@ -952,9 +928,10 @@ pub fn list_row<'a, M: 'a>(content: Element<'a, M>, height: f32, first: bool, lo
 
 /// A compact fixed-size neutral grey control button (Disconnect 96 × 24, Forget 70 × 24).
 pub fn sized_button<'a, M: Clone + 'static>(label_text: &'a str, w: f32, h: f32, on_press: Option<M>, look: &Look) -> Element<'a, M> {
-    flat_button(widget::container(text::<M>(label_text, 12.0, look.fg, Weight::Normal)).center(Length::Fill))
+    widget::button::custom(widget::container(text::<M>(label_text, 12.0, look.fg, Weight::Normal)).center(Length::Fill))
         .width(w)
         .height(h)
+        .padding(0)
         .class(button_class(look, RADIUS_CTL))
         .on_press_maybe(on_press)
         .into()
@@ -1116,19 +1093,21 @@ impl<'a> TextButton<'a> {
             content = content.push(crate::icons::glyph(name, icon, fg));
         }
         let radius = self.radius.unwrap_or(RADIUS_ROW_CTL);
-        let style = move |bg: Color| flat_fill_style(bg, fg, radius);
-        let button = flat_button(
+        let style = move |bg: Color| button_style(bg, fg, radius);
+        let button = widget::button::custom(
             widget::container(content)
                 .height(height)
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center)
                 .padding([0.0, pad]),
         )
-        .class(flat_button_class(move |status| match status {
-            cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => style(rest),
-            cosmic::iced::widget::button::Status::Hovered => style(hover),
-            cosmic::iced::widget::button::Status::Pressed => style(pressed),
-        }))
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(rest)),
+            disabled: Box::new(move |_| style(rest)),
+            hovered: Box::new(move |_, _| style(hover)),
+            pressed: Box::new(move |_, _| style(pressed)),
+        })
         .on_press_maybe(on_press);
         button.into()
     }
@@ -1201,33 +1180,33 @@ pub fn segmented_control<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
             }
 
             let mk_btn = move |bg: Option<Color>, text_fg: Color| {
-                flat_button_style(
-                    bg,
-                    text_fg,
-                    Border { radius: RADIUS_SEGMENT_PILL.into(), ..Default::default() },
-                    cosmic::iced::Shadow::default(),
-                )
+                let mut s = widget::button::Style::new();
+                s.background = bg.map(Background::Color);
+                s.border_radius = RADIUS_SEGMENT_PILL.into();
+                s.text_color = Some(text_fg);
+                s.icon_color = Some(text_fg);
+                s
             };
-            let mut btn = flat_button(inner)
-                .class(flat_button_class(move |status| match status {
-                    cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
-                        mk_btn(None, fg)
-                    }
-                    cosmic::iced::widget::button::Status::Hovered => {
+            let mut btn = widget::button::custom(inner)
+                .padding(0)
+                .class(cosmic::style::Button::Custom {
+                    active: Box::new(move |_, _| mk_btn(None, fg)),
+                    disabled: Box::new(move |_| mk_btn(None, fg)),
+                    hovered: Box::new(move |_, _| {
                         if is_active {
                             mk_btn(None, fg_active)
                         } else {
                             mk_btn(Some(hover_bg), fg_active)
                         }
-                    }
-                    cosmic::iced::widget::button::Status::Pressed => {
+                    }),
+                    pressed: Box::new(move |_, _| {
                         if is_active {
                             mk_btn(None, fg_active)
                         } else {
                             mk_btn(Some(pressed_bg), fg_active)
                         }
-                    }
-                }))
+                    }),
+                })
                 .on_press(on_select(val));
             if full_width {
                 btn = btn.width(Length::FillPortion(1));
@@ -1324,26 +1303,17 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
         .align_y(Alignment::Center);
     if let (Some(clear), false) = (on_clear, value.is_empty()) {
         let hover = look.control_hover;
-        let round = move |bg: Option<Color>| {
-            flat_button_style(
-                bg,
-                Color::TRANSPARENT,
-                Border { radius: 9.0.into(), ..Default::default() },
-                cosmic::iced::Shadow::default(),
-            )
-        };
-        let button = flat_button(crate::icons::glyph("xmark", 12.0, look.fg_subtle))
+        let round = move |bg: Color| button_style(bg, Color::TRANSPARENT, 9.0);
+        let button = widget::button::custom(crate::icons::glyph("xmark", 12.0, look.fg_subtle))
             .width(18)
             .height(18)
             .padding(3)
-            .class(flat_button_class(move |status| match status {
-                cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
-                    round(None)
-                }
-                cosmic::iced::widget::button::Status::Hovered | cosmic::iced::widget::button::Status::Pressed => {
-                    round(Some(hover))
-                }
-            }))
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| round(Color::TRANSPARENT)),
+                disabled: Box::new(move |_| round(Color::TRANSPARENT)),
+                hovered: Box::new(move |_, _| round(hover)),
+                pressed: Box::new(move |_, _| round(hover)),
+            })
             .on_press(clear);
         row = row.push(button);
     }
@@ -1815,8 +1785,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for SvgPlate<'a, M> {
 }
 
 /// LumeOS circular icon button style (full pill radius + subtle 1 px glass edge).
-pub fn round_button_class(look: &Look, radius: f32) -> cosmic::theme::iced::Button {
-    use cosmic::iced::widget::button::Status;
+pub fn round_button_class(look: &Look, radius: f32) -> cosmic::style::Button {
     let (bg, hover, pressed, edge, fg) = (
         look.control_bg,
         look.control_hover,
@@ -1825,18 +1794,21 @@ pub fn round_button_class(look: &Look, radius: f32) -> cosmic::theme::iced::Butt
         look.fg,
     );
     let make = move |fill: Color, border_color: Color| {
-        flat_button_style(
-            Some(fill),
-            fg,
-            Border { radius: radius.into(), width: 1.0, color: border_color },
-            cosmic::iced::Shadow::default(),
-        )
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(fill));
+        s.border_radius = radius.into();
+        s.border_width = 1.0;
+        s.border_color = border_color;
+        s.text_color = Some(fg);
+        s.icon_color = Some(fg);
+        s
     };
-    flat_button_class(move |status| match status {
-        Status::Active | Status::Disabled => make(bg, edge),
-        Status::Hovered => make(hover, edge),
-        Status::Pressed => make(pressed, edge),
-    })
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| make(bg, edge)),
+        disabled: Box::new(move |_| make(bg, edge)),
+        hovered: Box::new(move |_, _| make(hover, edge)),
+        pressed: Box::new(move |_, _| make(pressed, edge)),
+    }
 }
 
 /// Animated 8-spoke macOS/LumeOS activity spinner (advance `step` every ~85 ms).

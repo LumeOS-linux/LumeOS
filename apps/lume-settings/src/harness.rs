@@ -149,6 +149,7 @@ struct LayerStats {
 
 struct Bench {
     app: App,
+    dark: bool,
     size: Size,
     scale: f32,
     renderer: cosmic::Renderer,
@@ -159,10 +160,14 @@ struct Bench {
 
 impl Bench {
     fn new(section: Section) -> Self {
+        Self::with_look(section, true)
+    }
+
+    fn with_look(section: Section, dark: bool) -> Self {
         let dir = sandbox();
         let mut store = Store::open(dir.join("settings.json"));
         store.allow_create();
-        let look = Look::new(true, Color::from_rgb8(0x25, 0x63, 0xEB));
+        let look = Look::new(dark, Color::from_rgb8(0x25, 0x63, 0xEB));
         let mut core = Core::default();
         core.window.content_container = false;
         core.window.show_headerbar = false;
@@ -191,6 +196,7 @@ impl Bench {
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
         Self {
             app,
+            dark,
             size: WINDOW_SIZE,
             scale: 1.5,
             renderer,
@@ -198,6 +204,10 @@ impl Bench {
             now: Instant::now(),
             cursor: mouse::Cursor::Unavailable,
         }
+    }
+
+    fn theme(&self) -> cosmic::Theme {
+        if self.dark { cosmic::theme::system_dark() } else { cosmic::theme::system_light() }
     }
 
     fn draw(&mut self) -> LayerStats {
@@ -210,7 +220,8 @@ impl Bench {
         );
         let ink = self.app.ctx.look.fg;
         let style = Style { icon_color: ink, text_color: ink, scale_factor: self.scale as f64 };
-        ui.draw(&mut self.renderer, &cosmic::theme::active(), &style, self.cursor);
+        let theme = self.theme();
+        ui.draw(&mut self.renderer, &theme, &style, self.cursor);
         self.cache = ui.into_cache();
 
         let cosmic::Renderer::Secondary(ts) = &mut self.renderer else {
@@ -259,6 +270,36 @@ impl Bench {
             text_layers,
             layers: visible,
         }
+    }
+
+    fn screenshot(&mut self) -> Vec<u8> {
+        self.scale = 1.0;
+        let _ = self.draw();
+        self.renderer.screenshot(
+            Size::new(self.size.width as u32, self.size.height as u32),
+            1.0,
+            Color::TRANSPARENT,
+        )
+    }
+
+    fn focus_next(&mut self) {
+        use cosmic::iced::core::widget::operation::{self, Operation, Outcome};
+        let id = self.app.win.expect("window id");
+        let mut ui = UserInterface::build(
+            self.app.view_window(id),
+            self.size,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let mut op: Box<dyn Operation<()>> = Box::new(operation::focusable::focus_next());
+        loop {
+            ui.operate(&self.renderer, op.as_mut());
+            match op.finish() {
+                Outcome::Chain(next) => op = next,
+                Outcome::None | Outcome::Some(()) => break,
+            }
+        }
+        self.cache = ui.into_cache();
     }
 
     fn send(&mut self, event: Event) -> (Vec<Message>, RedrawRequest) {
@@ -577,5 +618,318 @@ fn pages_stay_within_layer_budget_and_constant_with_list_size() {
             "{section:?} exceeded layer budget: {} > {max_layers}",
             st.merged_visible
         );
+    }
+}
+
+fn draw_element_layers(element: Element<'_, ()>, size: Size) -> Vec<SimLayer> {
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    let mut ui = UserInterface::build(element, size, Cache::default(), &mut renderer);
+    let style = Style { icon_color: Color::WHITE, text_color: Color::WHITE, scale_factor: 1.0 };
+    ui.draw(&mut renderer, &cosmic::theme::system_dark(), &style, mouse::Cursor::Unavailable);
+    let cosmic::Renderer::Secondary(ts) = &mut renderer else {
+        panic!("expected tiny-skia");
+    };
+    ts.layers()
+        .iter()
+        .map(|l| SimLayer {
+            bounds: l.bounds,
+            quads: l.quads.len(),
+            primitives: l.primitives.len(),
+            images: l.images.len(),
+            text: l.text.len(),
+        })
+        .collect()
+}
+
+#[test]
+fn libcosmic_button_layers_for_borderless_bordered_and_full_image() {
+    let size = Size::new(200.0, 120.0);
+    let mk_class = |border_w: f32, border_col: Color| {
+        let make = move || {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(Color::from_rgb(0.2, 0.2, 0.25)));
+            s.border_radius = 8.0.into();
+            s.border_width = border_w;
+            s.border_color = border_col;
+            s
+        };
+        cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| make()),
+            disabled: Box::new(move |_| make()),
+            hovered: Box::new(move |_, _| make()),
+            pressed: Box::new(move |_, _| make()),
+        }
+    };
+
+    // 1. Borderless button: 1 root layer (0 extra), 1 background quad.
+    let borderless: Element<'_, ()> = widget::button::custom(widget::text("Action"))
+        .padding([6, 12])
+        .class(mk_class(0.0, Color::WHITE))
+        .on_press(())
+        .into();
+    let l1 = draw_element_layers(borderless, size);
+    assert_eq!(l1.len(), 1, "borderless button must not open a layer: {l1:?}");
+    assert_eq!(l1[0].quads, 1);
+
+    // 2. Transparent border: 1 root layer (0 extra), 1 background quad.
+    let clear_border: Element<'_, ()> = widget::button::custom(widget::text("Action"))
+        .padding([6, 12])
+        .class(mk_class(2.0, Color::TRANSPARENT))
+        .on_press(())
+        .into();
+    let l2 = draw_element_layers(clear_border, size);
+    assert_eq!(l2.len(), 1, "transparent-border button must not open a layer: {l2:?}");
+    assert_eq!(l2[0].quads, 1);
+
+    // 3. Bordered button with padded content clearing the border: 1 root layer (0 extra), 2 quads (bg + border).
+    let bordered_padded: Element<'_, ()> = widget::button::custom(
+        widget::container(widget::text("Super + Q")).height(26.0).center_y(26.0).padding([0, 10]),
+    )
+    .padding(0)
+    .class(mk_class(1.0, Color::from_rgba(1.0, 1.0, 1.0, 0.2)))
+    .on_press(())
+    .into();
+    let l3 = draw_element_layers(bordered_padded, size);
+    assert_eq!(l3.len(), 1, "padded bordered button must draw border in same layer: {l3:?}");
+    assert_eq!(l3[0].quads, 2, "expected background quad + same-layer border quad");
+
+    // 4. Bordered button with full-bleed image touching the border: keeps 2nd layer above image.
+    let rgba = vec![120u8; 64 * 48 * 4];
+    let handle = widget::image::Handle::from_rgba(64, 48, rgba);
+    let full_img_custom: Element<'_, ()> = widget::button::custom(
+        widget::image(handle.clone()).width(64).height(48),
+    )
+    .padding(0)
+    .class(mk_class(2.0, Color::WHITE))
+    .on_press(())
+    .into();
+    let l4 = draw_element_layers(full_img_custom, size);
+    assert_eq!(l4.len(), 2, "full-bleed image button must keep border layer on top: {l4:?}");
+    assert_eq!(l4[0].images, 1);
+    assert_eq!(l4[1].quads, 1);
+
+    // 5. Variant::Image (`custom_image_button`) with visible border: keeps border layer on top.
+    let img_variant: Element<'_, ()> = widget::button::custom_image_button(
+        widget::image(handle).width(64).height(48),
+        None,
+    )
+    .padding(4)
+    .class(mk_class(2.0, Color::WHITE))
+    .on_press(())
+    .into();
+    let l5 = draw_element_layers(img_variant, size);
+    assert_eq!(l5.len(), 2, "Variant::Image button with border must keep border layer: {l5:?}");
+    assert_eq!(l5[1].quads, 1);
+}
+
+#[test]
+fn tab_and_enter_activates_button_in_settings() {
+    let mut b = Bench::new(Section::Shortcuts);
+    let defaults = keybinds::lume_comp_defaults();
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(defaults))));
+    let _ = b.draw();
+    assert!(!b.app.pages.has_modal(Section::Shortcuts));
+
+    // Focusable order on Shortcuts:
+    //   1. sidebar search input
+    //   2. shortcuts page search input
+    //   3. `+ New Shortcut` toolbar button
+    //   4. `Edit Lua` toolbar button
+    //   5..10. category pills (`All`, `Windows`, ...)
+    // Tab 3 times to land directly on `+ New Shortcut` (without hitting Enter
+    // on the sidebar search field, which triggers `Message::SearchSubmit`).
+    b.focus_next();
+    b.focus_next();
+    b.focus_next();
+    let enter = || {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let (msgs, _) = b.send(enter());
+    assert!(
+        msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::OpenNewModal)))),
+        "Tab x3 + Enter must activate `+ New Shortcut`, got {msgs:?}"
+    );
+    assert!(b.app.pages.has_modal(Section::Shortcuts), "`+ New Shortcut` modal should be open");
+
+    // Close modal and also verify Tab + Enter activates a bordered `category_pill` (`Windows`).
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::CloseNewModal)));
+    let _ = b.draw();
+    // From `+ New Shortcut` (3): Edit Lua (4), All (5), Windows (6).
+    b.focus_next();
+    b.focus_next();
+    b.focus_next();
+    let (msgs2, _) = b.send(enter());
+    assert!(
+        msgs2.iter().any(|m| matches!(
+            m,
+            Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::SelectCategory(
+                pages::shortcuts::Category::Windows
+            )))
+        )),
+        "Tab + Enter must activate bordered `Windows` category pill, got {msgs2:?}"
+    );
+}
+
+fn populate_for_pixel_check(bench: &mut Bench, section: Section) {
+    match section {
+        Section::Shortcuts => {
+            let _ = bench.app.update(Message::Page(PageMsg::Shortcuts(
+                pages::shortcuts::Msg::Read(keybinds::lume_comp_defaults()),
+            )));
+        }
+        Section::Applications => {
+            let _ = bench.app.update(Message::Page(PageMsg::Applications(
+                pages::applications::Msg::Read(sample_apps(60)),
+            )));
+        }
+        Section::Wallpapers => {
+            populate_wallpapers(bench, 16);
+        }
+        _ => {}
+    }
+}
+
+fn hash_rgba_128(pixels: &[u8], w: usize, skip_sb_bottom_fade: bool) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (px_idx, px) in pixels.chunks_exact(4).enumerate() {
+        if skip_sb_bottom_fade {
+            let x = px_idx % w;
+            let y = px_idx / w;
+            if x < SIDEBAR_W as usize && y >= 700 {
+                continue;
+            }
+        }
+        let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]) as u64;
+        h1 = (h1 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(v ^ (px_idx as u64));
+    }
+    (h1, h2)
+}
+
+#[test]
+fn pixel_parity_all_pages_light_and_dark() {
+    let px_dir = std::env::var("LUME_SETTINGS_PX_DIR").ok();
+    let mode = std::env::var("LUME_SETTINGS_PX_MODE").unwrap_or_default();
+    if let Some(ref dir) = px_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let mut total_mismatches = 0usize;
+    let w = WINDOW_SIZE.width as usize;
+
+    for dark in [true, false] {
+        let theme_tag = if dark { "dark" } else { "light" };
+        for info in sections::ALL {
+            let mut b = Bench::with_look(info.section, dark);
+            populate_for_pixel_check(&mut b, info.section);
+            let pixels = b.screenshot();
+            assert_eq!(pixels.len(), w * WINDOW_SIZE.height as usize * 4);
+            let (c1, c2) = hash_rgba_128(&pixels, w, true);
+            let (f1, f2) = hash_rgba_128(&pixels, w, false);
+            eprintln!("PX_HASH {:<16} content={c1:016x}{c2:016x} full={f1:016x}{f2:016x}", format!("{}-{theme_tag}", info.id));
+
+            if let Some(ref dir) = px_dir {
+                let path = PathBuf::from(dir).join(format!("{}-{theme_tag}.rgba", info.id));
+                if mode == "save" {
+                    std::fs::write(&path, &pixels).expect("write baseline rgba");
+                } else if mode == "compare" {
+                    let before = std::fs::read(&path).expect("read baseline rgba");
+                    assert_eq!(before.len(), pixels.len());
+                    let mut diff_outside_sb_fade = 0usize;
+                    let mut diff_inside_sb_fade = 0usize;
+                    let mut max_delta = 0u8;
+                    let mut box_min = (usize::MAX, usize::MAX);
+                    let mut box_max = (0usize, 0usize);
+                    for (px_idx, (a, c)) in before.chunks_exact(4).zip(pixels.chunks_exact(4)).enumerate() {
+                        if a != c {
+                            let x = px_idx % w;
+                            let y = px_idx / w;
+                            if x < SIDEBAR_W as usize && y >= 700 {
+                                diff_inside_sb_fade += 1;
+                            } else {
+                                diff_outside_sb_fade += 1;
+                                for k in 0..4 {
+                                    max_delta = max_delta.max(a[k].abs_diff(c[k]));
+                                }
+                                box_min.0 = box_min.0.min(x);
+                                box_min.1 = box_min.1.min(y);
+                                box_max.0 = box_max.0.max(x);
+                                box_max.1 = box_max.1.max(y);
+                            }
+                        }
+                    }
+                    if diff_outside_sb_fade > 0 {
+                        eprintln!(
+                            "PX_DIFF {}-{theme_tag}: outside_sb_fade={} max_delta={} bbox=({},{})..({},{}) inside_sb_fade={}",
+                            info.id, diff_outside_sb_fade, max_delta, box_min.0, box_min.1, box_max.0, box_max.1, diff_inside_sb_fade
+                        );
+                        total_mismatches += diff_outside_sb_fade;
+                    }
+                }
+            }
+        }
+
+        // Also hash/compare mid-scrolled sidebar (both top and bottom edge fades active -> 0 diff across entire 1100x720!).
+        let mut sb = Bench::with_look(Section::Applications, dark);
+        populate_for_pixel_check(&mut sb, Section::Applications);
+        sb.scale = 1.0;
+        let _ = sb.draw();
+        sb.cursor = mouse::Cursor::Available(Point::new(120.0, 420.0));
+        let _ = sb.send(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        }));
+        sb.now = Instant::now() + Duration::from_secs(2);
+        let _ = sb.frame(16);
+        let pixels = sb.screenshot();
+        let (f1, f2) = hash_rgba_128(&pixels, w, false);
+        eprintln!("PX_HASH {:<16} full={f1:016x}{f2:016x}", format!("_scrolled-{theme_tag}"));
+
+        if let Some(ref dir) = px_dir {
+            let path = PathBuf::from(dir).join(format!("_scrolled-sidebar-{theme_tag}.rgba"));
+            if mode == "save" {
+                std::fs::write(&path, &pixels).expect("write scrolled sidebar rgba");
+            } else if mode == "compare" {
+                let before = std::fs::read(&path).expect("read scrolled sidebar rgba");
+                let mut diff = 0usize;
+                let mut max_delta = 0u8;
+                let mut box_min = (usize::MAX, usize::MAX);
+                let mut box_max = (0usize, 0usize);
+                for (px_idx, (a, c)) in before.chunks_exact(4).zip(pixels.chunks_exact(4)).enumerate() {
+                    if a != c {
+                        let x = px_idx % w;
+                        let y = px_idx / w;
+                        diff += 1;
+                        for k in 0..4 {
+                            max_delta = max_delta.max(a[k].abs_diff(c[k]));
+                        }
+                        box_min.0 = box_min.0.min(x);
+                        box_min.1 = box_min.1.min(y);
+                        box_max.0 = box_max.0.max(x);
+                        box_max.1 = box_max.1.max(y);
+                    }
+                }
+                if diff > 0 {
+                    eprintln!(
+                        "PX_DIFF _scrolled-sidebar-{theme_tag}: diff={} max_delta={} bbox=({},{})..({},{})",
+                        diff, max_delta, box_min.0, box_min.1, box_max.0, box_max.1
+                    );
+                    total_mismatches += diff;
+                }
+            }
+        }
+    }
+
+    if mode == "compare" {
+        assert_eq!(total_mismatches, 0, "pixel parity failed with {total_mismatches} differing pixels");
     }
 }

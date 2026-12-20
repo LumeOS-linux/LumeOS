@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use cosmic::Element;
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Border, Color, Length, Shadow, Subscription, Task, mouse};
+use cosmic::iced::{Alignment, Background, Color, Length, Subscription, Task, mouse};
 use cosmic::widget;
 
 use super::Ctx;
@@ -192,14 +192,11 @@ impl Page {
             widget::container(label(t, 12.0, look.fg_subtle)).center_x(Length::Fill).padding([12, 0]).into()
         } else {
             let hover = look.control_hover;
-            let fg = look.fg;
             let row_style = move |bg: Option<Color>| {
-                widgets::flat_button_style(
-                    bg,
-                    fg,
-                    Border { radius: 9.0.into(), ..Default::default() }, // Theme.radiusRow
-                    Shadow::default(),
-                )
+                let mut s = widget::button::Style::new();
+                s.background = bg.map(Background::Color);
+                s.border_radius = 9.0.into(); // Theme.radiusRow
+                s
             };
             let mut col = widget::column::with_capacity(shown.len() * 2);
             for (i, e) in shown.into_iter().enumerate() {
@@ -218,17 +215,16 @@ impl Page {
                 .align_y(Alignment::Center);
                 // 45 px a row: the divider's pixel (blank above the first) and 44 px.
                 col = col.push(fill(if i == 0 { Color::TRANSPARENT } else { look.row_divider }, Length::Fill, 1)).push(
-                    widgets::flat_button(widget::container(row).center_y(44).width(Length::Fill))
+                    widget::button::custom(widget::container(row).center_y(44).width(Length::Fill))
+                        .padding(0)
                         .width(Length::Fill)
                         .on_press(Msg::Open(e.id.clone()))
-                        .class(widgets::flat_button_class(move |status| match status {
-                            cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
-                                row_style(None)
-                            }
-                            cosmic::iced::widget::button::Status::Hovered | cosmic::iced::widget::button::Status::Pressed => {
-                                row_style(Some(hover))
-                            }
-                        })),
+                        .class(cosmic::style::Button::Custom {
+                            active: Box::new(move |_, _| row_style(None)),
+                            disabled: Box::new(move |_| row_style(None)),
+                            hovered: Box::new(move |_, _| row_style(Some(hover))),
+                            pressed: Box::new(move |_, _| row_style(Some(hover))),
+                        }),
                 );
             }
             col.into()

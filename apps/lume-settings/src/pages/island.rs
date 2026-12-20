@@ -5,7 +5,7 @@
 
 use cosmic::Element;
 use cosmic::iced::font::Weight;
-use cosmic::iced::{Alignment, Border, Color, Event, Length, Point, Subscription, Task, event, mouse};
+use cosmic::iced::{Alignment, Background, Border, Color, Event, Length, Point, Subscription, Task, event, mouse};
 use cosmic::widget::{self, container, mouse_area};
 use serde_json::json;
 
@@ -421,32 +421,30 @@ impl Page {
                 let fg_active = look.fg;
                 let hover = look.control_hover;
                 let mk = move |h: bool| {
-                    crate::widgets::flat_button_style(
-                        if active {
-                            Some(bg)
-                        } else if h {
-                            Some(hover)
-                        } else {
-                            None
-                        },
-                        if active || h { fg_active } else { fg },
-                        Border { radius: 6.0.into(), ..Default::default() },
-                        cosmic::iced::Shadow::default(),
-                    )
+                    let mut s = widget::button::Style::new();
+                    s.border_radius = 6.0.into();
+                    s.background = if active {
+                        Some(Background::Color(bg))
+                    } else if h {
+                        Some(Background::Color(hover))
+                    } else {
+                        None
+                    };
+                    s.text_color = Some(if active || h { fg_active } else { fg });
+                    s
                 };
-                crate::widgets::flat_button(
+                widget::button::custom(
                     container(text::<Msg>(label, 12.0, fg, if active { Weight::Semibold } else { Weight::Normal }))
                         .padding([4, 10])
                         .align_y(Alignment::Center),
                 )
-                .class(crate::widgets::flat_button_class(move |status| match status {
-                    cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
-                        mk(false)
-                    }
-                    cosmic::iced::widget::button::Status::Hovered | cosmic::iced::widget::button::Status::Pressed => {
-                        mk(true)
-                    }
-                }))
+                .padding(0)
+                .class(cosmic::style::Button::Custom {
+                    active: Box::new(move |_, _| mk(false)),
+                    disabled: Box::new(move |_| mk(false)),
+                    hovered: Box::new(move |_, _| mk(true)),
+                    pressed: Box::new(move |_, _| mk(true)),
+                })
                 .on_press(Msg::ToggleModule(id))
                 .into()
             })

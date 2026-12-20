@@ -275,12 +275,13 @@ impl PickerState {
             .align_y(Alignment::Center);
 
         // 5. Cancel / Apply buttons (Apply tinted with live color!)
-        let cancel_btn = widgets::flat_button(
+        let cancel_btn = widget::button::custom(
             widget::container(text::<M>("Cancel", 13.0, look.fg, Weight::Medium))
                 .center_x(Length::Fill)
                 .center_y(32),
         )
         .width(Length::Fill)
+        .padding(0)
         .class(widgets::button_class(look, RADIUS_CTL))
         .on_press(map(PickerMsg::Cancel));
 
@@ -289,26 +290,25 @@ impl PickerState {
         let hover_live = mix(Color::WHITE, live, 0.08);
         let press_live = mix(Color::BLACK, live, 0.12);
         let live_style = move |bg: Color| {
-            widgets::flat_button_style(
-                Some(bg),
-                apply_fg,
-                Border { radius: RADIUS_CTL.into(), ..Default::default() },
-                Shadow::default(),
-            )
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(bg));
+            s.border_radius = RADIUS_CTL.into();
+            s.text_color = Some(apply_fg);
+            s
         };
-        let apply_btn = widgets::flat_button(
+        let apply_btn = widget::button::custom(
             widget::container(text::<M>("Apply", 13.0, apply_fg, Weight::Semibold))
                 .center_x(Length::Fill)
                 .center_y(32),
         )
         .width(Length::Fill)
-        .class(widgets::flat_button_class(move |status| match status {
-            cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => {
-                live_style(live)
-            }
-            cosmic::iced::widget::button::Status::Hovered => live_style(hover_live),
-            cosmic::iced::widget::button::Status::Pressed => live_style(press_live),
-        }))
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| live_style(live)),
+            disabled: Box::new(move |_| live_style(live)),
+            hovered: Box::new(move |_, _| live_style(hover_live)),
+            pressed: Box::new(move |_, _| live_style(press_live)),
+        })
         .on_press(map(PickerMsg::Apply));
 
         let buttons = widget::row::with_children(vec![cancel_btn.into(), apply_btn.into()])

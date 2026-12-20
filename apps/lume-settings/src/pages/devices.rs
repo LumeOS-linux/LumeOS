@@ -1714,14 +1714,13 @@ fn transport_card<'a>(
     let border_col = if selected { accent } else { look.card_edge };
     let border_w = if selected { 1.25 } else { 1.0 };
 
-    let fg = look.fg;
     let mk = move |bg: Color| {
-        crate::widgets::flat_button_style(
-            Some(bg),
-            fg,
-            Border { radius: 10.0.into(), width: border_w, color: border_col },
-            Shadow::default(),
-        )
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(bg));
+        s.border_radius = 10.0.into();
+        s.border_width = border_w;
+        s.border_color = border_col;
+        s
     };
 
     let content = widget::column::with_children(vec![
@@ -1731,12 +1730,15 @@ fn transport_card<'a>(
     .spacing(3)
     .width(Length::Fill);
 
-    crate::widgets::flat_button(widget::container(content).padding([9, 10]).width(Length::Fill))
+    widget::button::custom(widget::container(content).padding([9, 10]).width(Length::Fill))
+        .padding(0)
         .width(Length::FillPortion(1))
-        .class(crate::widgets::flat_button_class(move |status| match status {
-            cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => mk(bg_rest),
-            cosmic::iced::widget::button::Status::Hovered | cosmic::iced::widget::button::Status::Pressed => mk(bg_hover),
-        }))
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| mk(bg_rest)),
+            disabled: Box::new(move |_| mk(bg_rest)),
+            hovered: Box::new(move |_, _| mk(bg_hover)),
+            pressed: Box::new(move |_, _| mk(bg_hover)),
+        })
         .on_press(on_press)
         .into()
 }
@@ -1750,7 +1752,7 @@ fn status_banner<'a>(banner: &'a StatusBanner, look: &Look) -> Element<'a, Msg> 
     };
     let edge = Color { a: 0.35, ..tone };
 
-    let dismiss = crate::widgets::flat_button(
+    let dismiss = widget::button::custom(
         symbol(sym::XMARK, 11.0, Weight::Medium).class(cosmic::style::Text::Color(look.fg_subtle)),
     )
     .padding([2, 6])
@@ -1864,27 +1866,27 @@ fn modal_sheet_btn<'a>(
     };
     let alpha = if enabled { 1.0 } else { 0.45 };
     let style = move |bg: Color, a: f32| {
-        crate::widgets::flat_button_style(
-            Some(Color { a: bg.a * a, ..bg }),
-            Color { a: fg.a * a, ..fg },
-            Border { radius: 999.0.into(), ..Default::default() },
-            Shadow::default(),
-        )
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(Color { a: bg.a * a, ..bg }));
+        s.border_radius = 999.0.into();
+        s.text_color = Some(Color { a: fg.a * a, ..fg });
+        s
     };
     let weight = if primary { Weight::Semibold } else { Weight::Medium };
     let content = widget::container(text::<Msg>(label_text, 13.0, Color { a: fg.a * alpha, ..fg }, weight))
         .width(Length::Fill)
         .height(32)
         .center(Length::Fill);
-    crate::widgets::flat_button(content)
+    widget::button::custom(content)
         .width(Length::Fill)
         .height(32)
-        .class(crate::widgets::flat_button_class(move |status| match status {
-            cosmic::iced::widget::button::Status::Active => style(rest, alpha),
-            cosmic::iced::widget::button::Status::Disabled => style(rest, 0.45),
-            cosmic::iced::widget::button::Status::Hovered => style(hover, alpha),
-            cosmic::iced::widget::button::Status::Pressed => style(pressed, alpha),
-        }))
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(rest, alpha)),
+            disabled: Box::new(move |_| style(rest, 0.45)),
+            hovered: Box::new(move |_, _| style(hover, alpha)),
+            pressed: Box::new(move |_, _| style(pressed, alpha)),
+        })
         .on_press_maybe(on_press)
         .into()
 }

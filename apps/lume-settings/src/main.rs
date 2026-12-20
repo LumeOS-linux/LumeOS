@@ -678,10 +678,9 @@ impl App {
             .align_y(Alignment::Center);
         if !self.query.is_empty() {
             row = row.push(
-                widgets::flat_button(symbol(sym::XMARK_CIRCLE_FILL, 13.0, Weight::Normal).class(cosmic::style::Text::Color(subtle)))
-                    .class(widgets::flat_button_class(move |_| {
-                        widgets::flat_button_style(None, subtle, Border::default(), iced::Shadow::default())
-                    }))
+                widget::button::custom(symbol(sym::XMARK_CIRCLE_FILL, 13.0, Weight::Normal).class(cosmic::style::Text::Color(subtle)))
+                    .padding(0)
+                    .class(cosmic::style::Button::Text)
                     .on_press(Message::Query(String::new())),
             );
         }

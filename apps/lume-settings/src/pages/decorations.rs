@@ -888,7 +888,7 @@ impl Page {
         for e in Self::exceptions(ctx) {
             let (act, inact) = ((e.active * 100.0).round() as f32, (e.inactive * 100.0).round() as f32);
             let (c1, c2, c3) = (e.class.clone(), e.class.clone(), e.class.clone());
-            let remove = widgets::flat_button(widget::icon::from_name("window-close-symbolic").size(14))
+            let remove = widget::button::custom(widget::icon::from_name("window-close-symbolic").size(14))
                 .padding(6)
                 .on_press(Msg::RemoveException(c3))
                 .class(widgets::button_class(look, 7.0));

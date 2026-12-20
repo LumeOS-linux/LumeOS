@@ -1156,21 +1156,20 @@ fn filled_button<'a>(label: &'a str, bg: Color, on_press: Option<Msg>) -> Elemen
     let hover = mix(Color::WHITE, bg, 0.08);
     let pressed = mix(Color::BLACK, bg, 0.14);
     let make = move |fill: Color, alpha: f32| {
-        crate::widgets::flat_button_style(
-            Some(Color { a: alpha, ..fill }),
-            Color { a: alpha, ..Color::WHITE },
-            Border { radius: RADIUS_CTL.into(), ..Default::default() },
-            cosmic::iced::Shadow::default(),
-        )
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(Color { a: alpha, ..fill }));
+        s.border_radius = RADIUS_CTL.into();
+        s.text_color = Some(Color { a: alpha, ..Color::WHITE });
+        s
     };
-    crate::widgets::flat_button(text::<Msg>(label, 12.0, Color::WHITE, Weight::Semibold).wrapping(Wrapping::None))
+    widget::button::custom(text::<Msg>(label, 12.0, Color::WHITE, Weight::Semibold).wrapping(Wrapping::None))
         .padding([6, 14])
-        .class(crate::widgets::flat_button_class(move |status| match status {
-            cosmic::iced::widget::button::Status::Active => make(bg, 1.0),
-            cosmic::iced::widget::button::Status::Disabled => make(bg, 0.45),
-            cosmic::iced::widget::button::Status::Hovered => make(hover, 1.0),
-            cosmic::iced::widget::button::Status::Pressed => make(pressed, 1.0),
-        }))
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| make(bg, 1.0)),
+            disabled: Box::new(move |_| make(bg, 0.45)),
+            hovered: Box::new(move |_, _| make(hover, 1.0)),
+            pressed: Box::new(move |_, _| make(pressed, 1.0)),
+        })
         .on_press_maybe(on_press)
         .into()
 }

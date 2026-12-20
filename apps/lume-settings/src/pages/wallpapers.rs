@@ -778,26 +778,41 @@ impl Page {
                 cosmic::iced::Shadow::default()
             };
             let make = move |bg: Option<Color>| {
-                crate::widgets::flat_button_style(
-                    bg,
-                    ink,
-                    Border { radius: 8.0.into(), width: if active { 1.0 } else { 0.0 }, color: border_col },
-                    shadow,
-                )
+                let mut s = widget::button::Style::new();
+                s.background = bg.map(Background::Color);
+                s.border_radius = 8.0.into();
+                s.border_width = if active { 1.0 } else { 0.0 };
+                s.border_color = border_col;
+                s.text_color = Some(ink);
+                s.icon_color = Some(ink);
+                s
             };
-            crate::widgets::flat_button(
+            let btn = widget::button::custom(
                 widget::container(widget::row::with_children(parts).spacing(5).align_y(Alignment::Center))
                     .height(25)
                     .padding([0, 12])
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
             )
+            .padding(0)
             .on_press(Msg::PreviewMode(lock))
-            .class(crate::widgets::flat_button_class(move |status| match status {
-                cosmic::iced::widget::button::Status::Active | cosmic::iced::widget::button::Status::Disabled => make(pill_bg),
-                cosmic::iced::widget::button::Status::Hovered | cosmic::iced::widget::button::Status::Pressed => make(hover_bg),
-            }))
-            .into()
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| make(pill_bg)),
+                disabled: Box::new(move |_| make(pill_bg)),
+                hovered: Box::new(move |_, _| make(hover_bg)),
+                pressed: Box::new(move |_, _| make(hover_bg)),
+            });
+            if active {
+                widget::container(btn)
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                        border: Border { radius: 8.0.into(), ..Default::default() },
+                        shadow,
+                        ..Default::default()
+                    })))
+                    .into()
+            } else {
+                btn.into()
+            }
         };
 
         let track_bg = if dark {
