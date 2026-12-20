@@ -52,20 +52,29 @@ The socket carries every keystroke typed for the device, so:
 
 - The compositor listens only while `universal.json` exists (inotify on the
   directory; no timer), and removes the socket when it goes away.
+  `lume-universal unlink` of the last device removes the file.
 - Only inside `$XDG_RUNTIME_DIR`, only if that directory is the user's and
   mode 0700; never a shared fallback such as `/tmp` (on either side). The
-  socket is bound with umask 0177: it is born 0600.
+  socket is made 0600 right after it is bound (inside that 0700 directory
+  nobody else can reach it meanwhile; no process-wide umask).
 - One client. A second one is refused; it never replaces the first.
 - Both ends check `SO_PEERCRED`: same uid, and the executable of the other
   end is `lumed`/`lume-universal` (compositor side) or `lume-comp` (daemon
   side). `LUME_UNIVERSAL_PEER_EXE` / `LUME_UNIVERSAL_COMP_EXE` add full paths
-  for test benches. Same-uid code could still replace `~/.local/bin/lumed`;
-  this check keeps out everything else.
+  for test benches. The executable is checked **by name only**: this keeps
+  out other users (the uid) and stray programs of the same user, not the
+  same user on purpose; a copy of any program named `lumed` passes. Against
+  the same uid, what guards the keyboard is the rest of this list: one
+  client that is never replaced, the opt-in file, and the bar.
 - Every number is range-checked (link 1..=16, resist 8..=2000, frac finite
   in 0..=1, output name 1..=64 printable chars, at most 8 links). A bad frame
   drops the daemon.
 - While a device has the keyboard, the compositor draws a 3 px bar in the
   accent colour along the armed edge; no client can draw or hide it.
+- A screen lock, a VT switch (also Ctrl+Alt+F1..F12 typed while away) and a
+  surface that takes the keyboard (a password prompt) bring control back at
+  once; under a lock or a prompt the keyboard goes to it, never back to the
+  app that had it.
 
 ## Compositor socket
 

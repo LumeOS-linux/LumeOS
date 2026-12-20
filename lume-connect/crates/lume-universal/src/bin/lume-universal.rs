@@ -130,8 +130,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Unlink { serial } => {
             let mut cfg = Config::load(&opts.config)?;
             cfg.devices.retain(|d| d.serial != serial);
-            cfg.save(&opts.config)?;
-            println!("saved {}; {}", opts.config.display(), reload_running());
+            if cfg.devices.is_empty() {
+                // No file, no socket: the compositor stops listening (opt-in).
+                match std::fs::remove_file(&opts.config) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+                println!("removed {}; {}", opts.config.display(), reload_running());
+            } else {
+                cfg.save(&opts.config)?;
+                println!("saved {}; {}", opts.config.display(), reload_running());
+            }
         }
     }
     Ok(())
