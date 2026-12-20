@@ -10,7 +10,6 @@ import android.util.Log
 import android.widget.Toast
 import org.json.JSONObject
 import java.io.File
-import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.Socket
@@ -39,11 +38,15 @@ internal class Carried(
 ) {
     private val done = files.associate { it.index to CountDownLatch(1) }
     private val ok = ConcurrentHashMap<Int, Boolean>()
+    /** Released: nothing more is fetched or served, the copies are gone. */
+    @Volatile private var released = false
+    /** The connection of the file being fetched (closed by [release]). */
+    @Volatile private var fetching: Socket? = null
 
     fun cached(index: Int): File = File(File(dir, index.toString()), files[index].name)
 
     /** The complete copy of `index`, or null while it is still coming (or failed). */
-    fun complete(index: Int): File? = cached(index).takeIf { ok[index] == true }
+    fun complete(index: Int): File? = cached(index).takeIf { ok[index] == true && !released }
 
     /** Waits for the copy; null if it failed or took longer than [timeoutS]. */
     fun await(index: Int, timeoutS: Long): File? {
@@ -57,14 +60,14 @@ internal class Carried(
         return done.values.all { it.await(maxOf(0, end - System.nanoTime()), TimeUnit.NANOSECONDS) }
     }
 
-    /** Opens the bytes of `index` straight from the computer. */
-    fun stream(index: Int): InputStream {
+    /** A connection that receives the bytes of `index` from the computer. */
+    private fun open(index: Int): Socket {
         val s = Socket(InetAddress.getLoopbackAddress(), port)
         s.getOutputStream().write(
             (JSONObject().put("t", "get").put("token", token).put("index", index).toString() + "\n")
                 .toByteArray()
         )
-        return s.getInputStream()
+        return s
     }
 
     /** Copies every file to the cache, one after the other, off the main thread. */
@@ -72,24 +75,53 @@ internal class Carried(
         Thread({
             for (f in files) {
                 val out = cached(f.index)
-                val good = runCatching {
+                val good = !released && runCatching {
                     out.parentFile?.mkdirs()
                     var n = 0L
-                    stream(f.index).use { input ->
-                        out.outputStream().use { o -> n = input.copyTo(o, 64 * 1024) }
+                    open(f.index).use { s ->
+                        fetching = s
+                        if (released) error("released")
+                        s.getInputStream().use { input ->
+                            out.outputStream().use { o -> n = input.copyTo(o, 64 * 1024) }
+                        }
                     }
                     n == f.size
-                }.getOrElse { Log.w(TAG, "fetch ${f.index} failed", it); false }
+                }.getOrElse { if (!released) Log.w(TAG, "fetch ${f.index} failed", it); false }
+                fetching = null
+                // No half copy stays behind.
+                if (!good) out.delete()
                 ok[f.index] = good
                 done[f.index]?.countDown()
             }
+            // A release that raced the last write.
+            if (released) dir.deleteRecursively()
         }, "lume-universal-fetch").start()
+    }
+
+    /**
+     * The drag is over here: the fetch stops, the provider no longer knows it, the copies
+     * go. Delivered, cancelled, saved or expired: every drag ends with this.
+     */
+    fun release() {
+        if (released) return
+        released = true
+        all.remove(id)
+        runCatching { fetching?.close() }
+        done.values.forEach { it.countDown() }
+        dir.deleteRecursively()
+        Log.i(TAG, "drag $id released")
+    }
+
+    /** [release] in [ms] (a dropped drag's copies, for the app that took them). */
+    fun releaseAfter(ms: Long) {
+        releaser.postDelayed({ release() }, ms)
     }
 
     companion object {
         /** Drags of this process by id (the provider looks them up). */
         val all = ConcurrentHashMap<String, Carried>()
         private val random = java.security.SecureRandom()
+        private val releaser = Handler(Looper.getMainLooper())
 
         fun create(context: Context, token: String, port: Int, files: List<CarriedFile>): Carried {
             val root = File(context.cacheDir, "universal")

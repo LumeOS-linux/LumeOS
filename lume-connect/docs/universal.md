@@ -160,6 +160,9 @@ follow the pointer past the edge, as on macOS:
    deadline); the daemon revokes it too when the drag is reset, cancelled or
    saved in Download. An unclaimed token expires in 20 s, any token in 10 min,
    and a revoked one stops the reads in progress.
+   The copies (`cacheDir/universal/<id>`) go when the drag ends: at once if it
+   was cancelled, failed, expired or saved in Download (fetching stops, half
+   copies are deleted), two minutes after a drop an app took.
 3. **No app took them**, or Lume Connect is not there, or the drag has a
    folder, or the button came up before the app was ready: they are saved in
    Download (the app through MediaStore; the daemon with `adb push`, never

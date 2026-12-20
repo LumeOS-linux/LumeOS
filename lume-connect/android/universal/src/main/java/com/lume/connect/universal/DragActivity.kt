@@ -76,15 +76,21 @@ class DragActivity : Activity() {
         root.removeCallbacks(inputFallback)
         val oldLink = link
         val old = carried
-        if (old != null && ended && !cancelling) {
-            // Dropped already: its copies finish (its token with them), then it goes.
+        if (old != null && (delivered || saving)) {
+            // Dropped already: its copies finish (its token with them), then it goes;
+            // delivered copies stay a while for the app that took them, a save releases
+            // its own.
             Thread({
                 old.awaitAll(FETCH_WAIT_S)
                 oldLink?.close()
             }, "lume-universal-delivered").start()
+            if (delivered) old.releaseAfter(DELIVERED_KEEP_MS)
         } else {
+            old?.release()
             oldLink?.close()
         }
+        delivered = false
+        saving = false
         link = null
         carried = null
         cancelling = false
@@ -132,6 +138,15 @@ class DragActivity : Activity() {
 
     override fun onDestroy() {
         main.removeCallbacks(giveUp)
+        // Delivered: kept a while for the app that took the drop; being saved: the save
+        // releases it; anything else (cancelled, failed, expired, closed): gone now.
+        carried?.let { c ->
+            when {
+                delivered -> c.releaseAfter(DELIVERED_KEEP_MS)
+                saving -> {}
+                else -> c.release()
+            }
+        }
         link?.close()
         super.onDestroy()
     }
@@ -152,6 +167,10 @@ class DragActivity : Activity() {
 
     /** The Android drag is over; the window stays only until the copies are done. */
     private var ended = false
+    /** An app took the drop. */
+    private var delivered = false
+    /** No app took it: being saved in Downloads. */
+    private var saving = false
 
     private val giveUp = Runnable {
         if (dragging || ended || isFinishing) return@Runnable
@@ -206,14 +225,19 @@ class DragActivity : Activity() {
                     // Its bridge token lives as long as this window (the link): it goes
                     // once the copies are complete, not before.
                     // Only if no newer drag has taken the window meanwhile.
-                    accepted && c != null -> Thread({
-                        c.awaitAll(FETCH_WAIT_S)
-                        main.post { if (carried === c) finish() }
-                    }, "lume-universal-delivered").start()
+                    accepted && c != null -> {
+                        delivered = true
+                        Thread({
+                            c.awaitAll(FETCH_WAIT_S)
+                            main.post { if (carried === c) finish() }
+                        }, "lume-universal-delivered").start()
+                    }
                     !accepted && c != null && !cancelling -> {
+                        saving = true
                         val l = link
                         saveToDownloads(this, c) { names ->
                             l?.send(JSONObject().put("t", "saved").put("names", org.json.JSONArray(names)))
+                            c.release()
                             main.post { if (carried === c) finish() }
                         }
                     }
@@ -241,6 +265,7 @@ class DragActivity : Activity() {
                 cancelling = true
                 if (dragging) root.cancelDragAndDrop()
                 dragging = false
+                carried?.release()
                 link?.send(JSONObject().put("t", "cancelled"))
                 finish()
             }
@@ -299,6 +324,8 @@ class DragActivity : Activity() {
     private companion object {
         const val INPUT_FALLBACK_MS = 800L
         const val GIVE_UP_MS = 8_000L
+        /** A dropped drag's copies stay this long for the app that took them. */
+        const val DELIVERED_KEEP_MS = 120_000L
     }
 
     /** A rounded chip with the file name (or the count) under the pointer. */
