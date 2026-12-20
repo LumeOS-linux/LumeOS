@@ -956,11 +956,14 @@ where
         let is_app_cursor = terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
         let is_mouse_mode = terminal.term.lock().mode().intersects(TermMode::MOUSE_MODE);
         // lume: typing shows the cursor steadily and restarts its blink.
+        // Only request a redraw immediately when the cursor was dimmed; when
+        // already fully lit, let the PTY echo request the redraw so each
+        // keystroke commits once instead of twice.
         if self.cursor_animation != CursorAnimation::Off
             && state.is_focused
             && matches!(event, Event::Keyboard(KeyEvent::KeyPressed { .. }))
+            && state.cursor_anim.key_pressed(Instant::now())
         {
-            state.cursor_anim.key_pressed(Instant::now());
             shell.request_redraw();
         }
         match event {
@@ -1021,7 +1024,8 @@ where
             }) if state.is_focused && named == modified_named => {
                 for key_bind in self.key_binds.keys() {
                     if key_bind.matches(*modifiers, &Key::Named(*named), Some(physical_key)) {
-                        shell.capture_event();
+                        // Leave Ignored so the app's shortcut listener handles it,
+                        // while typing keys sent to the PTY stay Captured.
                         return;
                     }
                 }
@@ -1136,7 +1140,7 @@ where
                             term.selection.take().is_some()
                         };
                         if had_selection {
-                            terminal.update();
+                            terminal.needs_update = true;
                         } else {
                             terminal.input_scroll(format!("{}{}", alt_prefix, "\x1B").into_bytes());
                         }
@@ -1209,8 +1213,8 @@ where
             }) if state.is_focused => {
                 for key_bind in self.key_binds.keys() {
                     if key_bind.matches(*modifiers, key, Some(physical_key)) {
-                        shell.capture_event();
-
+                        // Leave Ignored so the app's shortcut listener handles it,
+                        // while typing keys sent to the PTY stay Captured.
                         return;
                     }
                 }

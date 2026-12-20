@@ -1570,8 +1570,10 @@ impl Application for App {
             if animating { iced::window::frames().map(|_| Message::Frame) } else { Subscription::none() },
             lume_ui::theme::subscription().map(Message::Look),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
-            event::listen_with(|event, _status, _window| match event {
-                Event::Keyboard(KeyEvent::KeyPressed { key, physical_key, modifiers, .. }) => {
+            event::listen_with(|event, status, _window| match event {
+                Event::Keyboard(KeyEvent::KeyPressed { key, physical_key, modifiers, .. })
+                    if status == event::Status::Ignored =>
+                {
                     Some(Message::Key(modifiers, physical_key, key))
                 }
                 Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),

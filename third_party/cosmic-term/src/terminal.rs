@@ -247,6 +247,19 @@ impl Metadata {
     }
 }
 
+fn scroll_term_if_needed<T: EventListener>(term: &mut Term<T>, scroll: TerminalScroll) -> bool {
+    let old_offset = term.grid().display_offset();
+    // Avoid emitting a spurious MouseCursorDirty wakeup when already at the
+    // bottom (e.g. input_scroll on every keystroke) or on a zero delta.
+    if (matches!(scroll, TerminalScroll::Bottom) && old_offset == 0)
+        || matches!(scroll, TerminalScroll::Delta(0))
+    {
+        return false;
+    }
+    term.scroll_display(scroll);
+    term.grid().display_offset() != old_offset
+}
+
 pub struct Terminal {
     pub context_menu: Option<MenuState>,
     pub metadata_set: IndexSet<Metadata>,
@@ -530,7 +543,8 @@ impl Terminal {
     }
 
     pub fn scroll(&self, scroll: TerminalScroll) {
-        self.term.lock().scroll_display(scroll);
+        let mut term = self.term.lock();
+        scroll_term_if_needed(&mut term, scroll);
     }
 
     pub fn scroll_to(&self, ratio: f32) {
@@ -1327,5 +1341,56 @@ impl Drop for Terminal {
             scrolling_history: 0,
             ..Default::default()
         });
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+    use alacritty_terminal::{term::Config as TermConfig, vte::ansi::Processor};
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn scroll_bottom_at_zero_offset_skips_spurious_wakeup() {
+        struct CountingListener(Arc<AtomicUsize>);
+        impl EventListener for CountingListener {
+            fn send_event(&self, _event: Event) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let events = Arc::new(AtomicUsize::new(0));
+        let size = Size {
+            width: 80 * 8,
+            height: 24 * 16,
+            cell_width: 8.0,
+            cell_height: 16.0,
+        };
+        let mut term = Term::new(
+            TermConfig::default(),
+            &size,
+            CountingListener(events.clone()),
+        );
+        let mut parser: Processor = Processor::new();
+        for i in 0..60 {
+            parser.advance(&mut term, format!("line {i}\r\n").as_bytes());
+        }
+        events.store(0, Ordering::Relaxed);
+
+        // Already at bottom (display_offset == 0): must not emit MouseCursorDirty.
+        assert!(!scroll_term_if_needed(&mut term, TerminalScroll::Bottom));
+        assert_eq!(events.load(Ordering::Relaxed), 0);
+        assert!(!scroll_term_if_needed(&mut term, TerminalScroll::Delta(0)));
+        assert_eq!(events.load(Ordering::Relaxed), 0);
+
+        // Scrolling up into scrollback and back to bottom works normally.
+        assert!(scroll_term_if_needed(&mut term, TerminalScroll::Delta(5)));
+        assert_eq!(term.grid().display_offset(), 5);
+        assert!(events.load(Ordering::Relaxed) >= 1);
+
+        events.store(0, Ordering::Relaxed);
+        assert!(scroll_term_if_needed(&mut term, TerminalScroll::Bottom));
+        assert_eq!(term.grid().display_offset(), 0);
+        assert!(events.load(Ordering::Relaxed) >= 1);
     }
 }
