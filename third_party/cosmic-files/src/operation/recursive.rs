@@ -1000,7 +1000,7 @@ impl Context {
     ) -> Result<OpFlow, OperationError> {
         let failures = rollback_journal(rollback_log, self.assume_unstable_inodes, &self.controller);
         if !failures.is_empty() {
-            return Err(OperationError::from_err(
+            return Err(OperationError::incomplete(
                 format_rollback_failures(
                     "Operation cancelled, but some items could not be restored",
                     &failures,
@@ -1021,7 +1021,7 @@ impl Context {
     ) -> OperationError {
         let failures = rollback_journal(rollback_log, self.assume_unstable_inodes, &self.controller);
         if !failures.is_empty() {
-            OperationError::from_err(
+            OperationError::incomplete(
                 format!(
                     "{base_err}; {}",
                     format_rollback_failures("could not fully restore destination", &failures)
@@ -1454,7 +1454,7 @@ impl Context {
             );
             rollback_log.clear();
         } else if cleanup_failed > 0 {
-            return Err(OperationError::from_err(
+            return Err(OperationError::incomplete(
                 format!(
                     "Moved files to destination, but failed to remove {cleanup_failed} source item(s): {}",
                     first_cleanup_err.unwrap_or_default()

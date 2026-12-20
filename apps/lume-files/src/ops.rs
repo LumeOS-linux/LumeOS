@@ -120,18 +120,6 @@ pub fn is_close_blocking_op(op: &Operation) -> bool {
     )
 }
 
-/// Returns `true` for errors that report incomplete rollback, preserved
-/// `.cosmic-bak-*` backups, or source items kept after copy/cleanup failure:
-/// those errors carry paths the user needs to read and must never auto-dismiss
-/// after `ERROR_TIMEOUT` (6 s).
-fn is_persistent_operation_error(err: &str) -> bool {
-    err.contains("could not be restored")
-        || err.contains("could not fully restore")
-        || err.contains("previous file saved at")
-        || err.contains("failed to remove")
-        || err.contains("changed after copy and was kept")
-}
-
 /// Honest status line for a running operation:
 /// - `"Finishing…"` ONLY once the operation has entered `ControllerState::Finishing`
 ///   (past the point of no return — never mid-copy during periodic `Syncing`!).
@@ -199,7 +187,10 @@ pub enum Event {
     /// Non-visual forward activity (e.g. synced file, rollback step, removed entry).
     Activity(u64),
     Complete(u64, OperationSelection),
-    Error(u64, String),
+    /// `(op_id, message, persistent)` — `persistent` is set from the typed
+    /// `OperationError::is_incomplete()` flag so incomplete rollback/cleanup
+    /// errors stay visible regardless of message wording or translation.
+    Error(u64, String, bool),
     Cancel(u64),
     DismissError(u64),
     ReplacePrompt(ReplacePrompt),
@@ -369,7 +360,12 @@ impl Ops {
 
     pub fn set_close_notice(&mut self, notice: CloseNotice) {
         if self.close_notice != notice {
+            let leaving_cancelling = matches!(self.close_notice, CloseNotice::Cancelling { .. })
+                && !matches!(notice, CloseNotice::Cancelling { .. });
             self.close_notice = notice;
+            if leaving_cancelling {
+                self.errors.retain(|(_, msg)| msg != CANCELLING_REFUSAL_NOTICE);
+            }
             self.sync_reveal(None);
         }
     }
@@ -666,6 +662,7 @@ impl Ops {
                     .send(Message::Op(Event::Error(
                         id,
                         "File operation worker is unavailable".into(),
+                        false,
                     )))
                     .await;
                 return;
@@ -719,8 +716,8 @@ impl Ops {
                     res = &mut done_rx => {
                         let event = match res {
                             Ok(Ok(selection)) => Event::Complete(id, selection),
-                            Ok(Err(err)) => Event::Error(id, err.to_string()),
-                            Err(_) => Event::Error(id, "Operation stopped unexpectedly".into()),
+                            Ok(Err(err)) => Event::Error(id, err.to_string(), err.is_incomplete()),
+                            Err(_) => Event::Error(id, "Operation stopped unexpectedly".into(), false),
                         };
                         let _ = out_tx.send(Message::Op(event)).await;
                         break;
@@ -855,6 +852,7 @@ impl Ops {
                         .send(Message::Op(Event::Error(
                             id,
                             "File operation worker is unavailable".into(),
+                            false,
                         )))
                         .await;
                     return;
@@ -873,8 +871,8 @@ impl Ops {
                         res = &mut done_rx => {
                             let event = match res {
                                 Ok(Ok(selection)) => Event::Complete(id, selection),
-                                Ok(Err(err)) => Event::Error(id, err.to_string()),
-                                Err(_) => Event::Error(id, "Operation stopped unexpectedly".into()),
+                                Ok(Err(err)) => Event::Error(id, err.to_string(), err.is_incomplete()),
+                                Err(_) => Event::Error(id, "Operation stopped unexpectedly".into(), false),
                             };
                             let _ = out_tx.send(Message::Op(event)).await;
                             break;
@@ -928,7 +926,7 @@ impl Ops {
                     );
                 }
             }
-            Event::Error(id, err) => {
+            Event::Error(id, err, persistent) => {
                 if let Some(op) = self.pending.remove(&id) {
                     self.sync_reveal(None);
                     let affected = affected_by(&op.operation, &OperationSelection::default());
@@ -936,11 +934,11 @@ impl Ops {
                     let task = if errored {
                         if self.close_notice != CloseNotice::None
                             || op.persist_error
-                            || is_persistent_operation_error(&err)
+                            || persistent
                         {
                             // Error aborted a deferred close, belonged to a
-                            // `Cancel & Close` batch, or left backup/source
-                            // items behind (incomplete rollback/cleanup): never
+                            // `Cancel & Close` batch, or carried the typed
+                            // `OperationErrorType::Incomplete` flag: never
                             // auto-dismiss so the user can read the exact paths.
                             self.show_persistent_error(err);
                             Task::none()
@@ -1970,7 +1968,7 @@ mod finder_names {
         assert!(!ops.front_is_close_while_busy());
 
         // Completing a cancelled op must report `errored: false`.
-        let (_, done) = ops.update(Event::Error(1, "Cancelled".into()));
+        let (_, done) = ops.update(Event::Error(1, "Cancelled".into(), false));
         let done = done.expect("completion info");
         assert!(!done.errored);
         assert!(!ops.has_close_blocking_operations());
@@ -2056,12 +2054,22 @@ mod finder_names {
 
         // Defect 2 (round 2): a real error aborting a deferred close produces a
         // persistent error banner (Task::none — no 6 s auto-dismiss timer).
-        let (err_task, done) = ops.update(Event::Error(7, "rollback incomplete".into()));
+        let (err_task, done) = ops.update(Event::Error(7, "rollback incomplete".into(), true));
         assert!(done.unwrap().errored);
         assert_eq!(ops.errors.len(), 1);
         assert_eq!(ops.errors[0].1, "rollback incomplete");
         assert_eq!(err_task.units(), 0, "error aborting deferred close must not auto-expire");
         assert!(ops.close_blocking_progress_signature().is_empty());
+
+        // Leaving Cancelling mode clears any lingering refusal notice.
+        ops.set_close_notice(CloseNotice::Cancelling { stalled: false });
+        let _ = ops.refuse_while_cancelling();
+        assert!(ops.error_messages().contains(&CANCELLING_REFUSAL_NOTICE));
+        ops.set_close_notice(CloseNotice::None);
+        assert!(
+            !ops.error_messages().contains(&CANCELLING_REFUSAL_NOTICE),
+            "refusal notice must clear once Cancelling mode ends"
+        );
     }
 
     #[test]
@@ -2110,18 +2118,29 @@ mod finder_names {
         ops.insert_test_op(2, op.clone(), ctrl2, 0.6);
 
         // CloseNotice is None (user just clicked Cancel in the progress panel):
-        // incomplete rollback error listing backup path must NOT auto-expire.
+        // typed `persistent = true` (from `OperationErrorType::Incomplete`) stays
+        // persistent regardless of message text or translation!
         let (task_rb, done_rb) = ops.update(Event::Error(
             1,
-            "Operation cancelled, but some items could not be restored: /tmp/dst/a.txt (previous file saved at /tmp/dst/a.cosmic-bak-1-0.txt)".into(),
+            "Operação incompleta — mensagem traduzida sem frases em inglês".into(),
+            true,
         ));
         assert!(done_rb.unwrap().errored);
-        assert_eq!(task_rb.units(), 0, "incomplete rollback error must stay persistent until dismissed");
+        assert_eq!(task_rb.units(), 0, "typed incomplete error must stay persistent regardless of text");
 
-        // Regular transient error without deferred close still uses ERROR_TIMEOUT.
-        let (task_normal, done_normal) = ops.update(Event::Error(2, "Permission denied".into()));
+        // Regular transient error (`persistent = false`) schedules auto-dismiss
+        // even if its text happens to mention English words from old matchers.
+        let (task_normal, done_normal) = ops.update(Event::Error(
+            2,
+            "could not be restored (ordinary non-typed error)".into(),
+            false,
+        ));
         assert!(done_normal.unwrap().errored);
-        assert_eq!(task_normal.units(), 1, "ordinary error should still schedule auto-dismiss");
+        assert_eq!(
+            task_normal.units(),
+            1,
+            "persistence must be decided by type, not string matching"
+        );
 
         // Defect 4: TWO operations failing after `Cancel & Close`: the first error
         // clears `close_notice` to None, yet the SECOND error from the same
@@ -2136,13 +2155,13 @@ mod finder_names {
         ctrl3.set_state(cosmic_files::operation::ControllerState::Failed);
         ctrl4.set_state(cosmic_files::operation::ControllerState::Failed);
 
-        let (t1, d1) = ops.update(Event::Error(3, "Permission denied".into()));
+        let (t1, d1) = ops.update(Event::Error(3, "Permission denied".into(), false));
         assert!(d1.unwrap().errored);
         assert_eq!(t1.units(), 0, "first error in Cancel & Close must be persistent");
         // App resets close_notice to None after the first error aborts closing.
         ops.set_close_notice(CloseNotice::None);
 
-        let (t2, d2) = ops.update(Event::Error(4, "No space left on device".into()));
+        let (t2, d2) = ops.update(Event::Error(4, "No space left on device".into(), false));
         assert!(d2.unwrap().errored);
         assert_eq!(
             t2.units(),

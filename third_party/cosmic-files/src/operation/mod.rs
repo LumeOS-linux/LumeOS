@@ -226,7 +226,7 @@ async fn copy_or_move(
                             }
                         }
                         if !failures.is_empty() {
-                            return Err(OperationError::from_err(
+                            return Err(OperationError::incomplete(
                                 recursive::format_rollback_failures(
                                     "Operation cancelled, but some items could not be restored",
                                     &failures,
@@ -571,9 +571,13 @@ pub enum Operation {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OperationErrorType {
     Generic(String),
+    /// Rollback or source cleanup was incomplete (e.g. leftover `.cosmic-bak-*`
+    /// backups or unremoved source entries); UI must keep this error visible
+    /// until the user explicitly dismisses it.
+    Incomplete(String),
     PasswordRequired,
 }
 #[derive(Clone, Debug)]
@@ -604,6 +608,22 @@ impl OperationError {
         }
     }
 
+    /// Creates a typed incomplete-rollback / incomplete-cleanup error that
+    /// carries user-actionable paths and must not auto-dismiss in the UI.
+    pub fn incomplete<T: ToString>(err: T, controller: &Controller) -> Self {
+        controller.set_state(ControllerState::Failed);
+
+        Self {
+            kind: OperationErrorType::Incomplete(err.to_string()),
+        }
+    }
+
+    /// Returns `true` when this error marks an incomplete rollback or source
+    /// cleanup (decided by type, independent of message wording/translation).
+    pub const fn is_incomplete(&self) -> bool {
+        matches!(self.kind, OperationErrorType::Incomplete(_))
+    }
+
     pub fn from_kind(kind: OperationErrorType, controller: &Controller) -> Self {
         controller.set_state(ControllerState::Failed);
         Self { kind }
@@ -621,7 +641,7 @@ impl std::error::Error for OperationError {}
 impl std::fmt::Display for OperationError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
-            OperationErrorType::Generic(s) => s.fmt(f),
+            OperationErrorType::Generic(s) | OperationErrorType::Incomplete(s) => s.fmt(f),
             OperationErrorType::PasswordRequired => f.write_str("Password required"),
         }
     }

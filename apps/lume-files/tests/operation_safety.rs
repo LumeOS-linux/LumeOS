@@ -4109,6 +4109,10 @@ fn vfat_source_cleanup_removes_unchanged_source_after_inode_change_but_keeps_edi
         res_edit.is_err(),
         "edited source on vfat/exfat must still fail cleanup and stay intact"
     );
+    assert!(
+        res_edit.err().unwrap().is_incomplete(),
+        "incomplete source cleanup must carry typed OperationErrorType::Incomplete"
+    );
     assert_eq!(fs::read(&s_keep).unwrap(), b"edited-after-copy-longer");
     assert_eq!(fs::read(&d_keep).unwrap(), b"original-10");
 
@@ -4194,6 +4198,10 @@ fn restored_inodes_preserves_same_size_same_mtime_edit_in_intra_batch_replace() 
     assert!(
         res_edit.is_err(),
         "rollback must report failure instead of silently deleting edited twin.txt"
+    );
+    assert!(
+        res_edit.err().unwrap().is_incomplete(),
+        "incomplete rollback must carry typed OperationErrorType::Incomplete"
     );
     assert_eq!(
         fs::read(&dst_twin).unwrap(),
