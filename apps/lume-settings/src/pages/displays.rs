@@ -150,8 +150,12 @@ pub struct Page {
     current: Vec<Monitor>,
     /// What the page shows and edits.
     pending: Vec<Monitor>,
-    /// Live Hyprland monitor list for the Dock topology & edge-zone canvas.
+    /// Live Hyprland monitor list for the Dock topology & edge-zone canvas
+    /// (what it draws of them: `drawn_only`).
     hypr_monitors: Vec<hypr::Monitor>,
+    /// The topology draws the focused display (the Dock tab, the Dock on
+    /// the active display): a focus change is a change to the page.
+    follow_focus: bool,
     selected: usize,
     /// The next read replaces `pending` even if Hyprland did not change.
     force_reload: bool,
@@ -257,19 +261,37 @@ fn read() -> Task<Msg> {
     })
 }
 
+/// The monitors as the page draws them: the workspace each shows, and the
+/// one with the focus, are not drawn (the focus is, only on the Dock tab with
+/// the Dock on the active display: `follow_focus`), so they are left out and
+/// a change in them is no change to the page.
+fn drawn_only(monitors: &mut [hypr::Monitor], follow_focus: bool) {
+    for m in monitors {
+        m.active_workspace = Default::default();
+        m.special_workspace = Default::default();
+        if !follow_focus {
+            m.focused = false;
+        }
+    }
+}
+
 /// The monitors as lume-comp publishes them. Its state changes with every
-/// focus and window change too; only a change in the monitors reaches the
-/// page, so a page at rest is not woken. The stream lives as long as the
-/// subscription: leaving the page ends it, and its connection.
-fn lume_comp_monitors() -> impl cosmic::iced::futures::Stream<Item = Msg> {
-    cosmic::iced::stream::channel(1, async |mut out| {
+/// focus, workspace and window change too; only a change in what the page
+/// draws (`drawn_only`: modes, places, scales, mirrors) reaches it, so a
+/// page at rest, shown or not, is not woken. The stream lives as long as
+/// the subscription: leaving the page ends it, and its connection.
+fn lume_comp_monitors(follow_focus: &bool) -> impl cosmic::iced::futures::Stream<Item = Msg> + use<> {
+    let follow_focus = *follow_focus;
+    cosmic::iced::stream::channel(1, async move |mut out| {
         use cosmic::iced::futures::SinkExt;
         let mut rx = monitors::lume_wm::lume_comp::subscribe();
         let mut last: Option<(Vec<Monitor>, Vec<hypr::Monitor>)> = None;
         while rx.changed().await.is_ok() {
             let now = {
                 let wm = rx.borrow_and_update();
-                (monitors::monitors_from_wm(&wm), hypr::state_from_wm(&wm).monitors)
+                let mut hm = hypr::state_from_wm(&wm).monitors;
+                drawn_only(&mut hm, follow_focus);
+                (monitors::monitors_from_wm(&wm), hm)
             };
             if last.as_ref() == Some(&now) {
                 continue;
@@ -391,6 +413,7 @@ impl Page {
             current: Vec::new(),
             pending: Vec::new(),
             hypr_monitors: Vec::new(),
+            follow_focus: false,
             selected: 0,
             force_reload: true,
             canvas_w: Cell::new(600.0),
@@ -424,10 +447,11 @@ impl Page {
         (p, read())
     }
 
-    pub fn shown(&mut self, _ctx: &Ctx) -> Task<Msg> {
+    pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         if OPEN_DOCK_TAB.swap(false, Ordering::Relaxed) {
             self.tab = DisplaysTab::DockAndEdges;
         }
+        self.follow_focus = self.draws_focus(ctx);
         self.read_bluelight();
         if self.confirming {
             return read();
@@ -624,7 +648,17 @@ impl Page {
         later(1000, Msg::Countdown(self.confirm_gen))
     }
 
+    fn draws_focus(&self, ctx: &Ctx) -> bool {
+        self.tab == DisplaysTab::DockAndEdges && DockConfig::from_store(&ctx.store).display_mode == DockDisplayMode::Active
+    }
+
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
+        let task = self.update_page(msg, ctx);
+        self.follow_focus = self.draws_focus(ctx);
+        task
+    }
+
+    fn update_page(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
             Msg::SelectTab(tab) => {
                 self.tab = tab;
@@ -639,7 +673,8 @@ impl Page {
                     self.force_reload = false;
                     self.reload();
                 }
-                if let Some(hm) = hypr_monitors {
+                if let Some(mut hm) = hypr_monitors {
+                    drawn_only(&mut hm, self.draws_focus(ctx));
                     self.hypr_monitors = hm;
                     self.sync_monitor_labels();
                 }
@@ -2014,14 +2049,15 @@ impl Page {
             });
             return Subscription::batch([release, keys]);
         }
-        if self.drag.is_some() || self.dock_edge_drag.is_some() {
-            return release;
-        }
         // lume-comp pushes its state on every change, so the page hears a
-        // mode, scale or mirror change made elsewhere without asking. Hyprland
-        // emits no event for one: re-read (over the socket, no process) every 2 s.
+        // mode, scale or mirror change made elsewhere without asking; the
+        // stream stays through a drag (a read then leaves the drag alone), so
+        // a drag does not connect again. Hyprland emits no event for one:
+        // re-read (over the socket, no process) every 2 s, but not mid-drag.
         let changes = if hypr::is_lume_comp() {
-            Subscription::run(lume_comp_monitors)
+            Subscription::run_with(self.follow_focus, lume_comp_monitors)
+        } else if self.drag.is_some() || self.dock_edge_drag.is_some() {
+            return release;
         } else {
             cosmic::iced::time::every(Duration::from_secs(2)).map(|_| Msg::Refresh)
         };
