@@ -26,6 +26,7 @@ impl Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     General,
+    Updates,
     Appearance,
     Wallpapers,
     Motion,
@@ -80,6 +81,7 @@ pub const ALL: &[Info] = &[
     Info { section: Devices, id: "devices", label: "Connected Devices", group: Connect, keywords: &["devices", "lume connect", "phone", "tablet", "android", "clipsync", "syncthing", "earbuds", "continuity", "sync"], symbolic: "devices/symbolic/phone-symbolic.svg", sf: "iphone", tint: 0x14B8A6 },
     Info { section: Power, id: "power", label: "Power", group: Connect, keywords: &["battery", "suspend", "sleep", "idle", "screen off", "energy"], symbolic: "apps/symbolic/org.gnome.Settings-power-symbolic.svg", sf: "battery.100percent", tint: 0x22C55E },
     Info { section: General, id: "general", label: "General", group: System, keywords: &["system", "about", "storage", "date", "time", "applications", "default apps", "login"], symbolic: "apps/symbolic/preferences-system-details-symbolic.svg", sf: "gearshape.fill", tint: 0x64748B },
+    Info { section: Updates, id: "updates", label: "Software Update", group: System, keywords: &["update", "updates", "upgrade", "software", "pacman", "flatpak", "firmware", "snapper", "reboot", "packages"], symbolic: "apps/symbolic/system-software-update-symbolic.svg", sf: "arrow.down.circle", tint: 0x0284C7 },
     Info { section: Appearance, id: "appearance", label: "Appearance", group: System, keywords: &["theme", "color", "font", "icon", "cursor", "dark", "accent", "animations"], symbolic: "apps/symbolic/org.gnome.Settings-appearance-symbolic.svg", sf: "circle.lefthalf.filled", tint: 0x6366F1 },
     Info { section: Multitasking, id: "multitasking", label: "Desktop", group: System, keywords: &["desktop", "topbar", "bar", "workspaces", "dwindle", "split", "layout", "virtual desktops", "pinned"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "desktopcomputer", tint: 0x5E5CE6 },
     Info { section: Dock, id: "dock", label: "Dock", group: System, keywords: &["dock", "launchpad", "app grid", "all apps", "autohide", "magnification", "minimize", "icon size", "preview", "favorites"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "menubar.dock.rectangle", tint: 0x3B82F6 },
@@ -116,6 +118,7 @@ impl Section {
             "windows" | "focus" => "decorations",
             "lume-connect" | "syncthing" | "cross-device" => "devices",
             "desktop" => "multitasking",
+            "software-update" | "software-updates" | "update" => "updates",
             other => other,
         };
         ALL.iter().find(|i| i.id == id).map(|i| i.section)
@@ -180,6 +183,8 @@ mod tests {
         assert_eq!(Section::from_id("default-apps"), Some(Section::Defaults));
         assert_eq!(Section::from_id("desktop"), Some(Section::Multitasking));
         assert_eq!(Section::from_id("dock"), Some(Section::Dock));
+        assert_eq!(Section::from_id("updates"), Some(Section::Updates));
+        assert_eq!(Section::from_id("software-update"), Some(Section::Updates));
     }
 
     #[test]

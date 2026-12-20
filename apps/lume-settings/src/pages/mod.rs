@@ -244,6 +244,7 @@ macro_rules! pages {
 
 pages! {
     General => general,
+    Updates => updates,
     Appearance => appearance,
     Wallpapers => wallpapers,
     Motion => motion,
