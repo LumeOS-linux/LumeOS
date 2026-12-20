@@ -27,7 +27,7 @@ impl LayerShellHandler for SctkState {
             None => return,
         };
 
-        self.close_popups(layer.surface.wl_surface());
+        _ = self.close_popups(layer.surface.wl_surface());
         self.forget_surface(layer.id, layer.surface.wl_surface());
 
         self.sctk_events.push(SctkEvent::LayerSurfaceEvent {

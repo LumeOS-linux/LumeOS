@@ -161,6 +161,10 @@ pub enum SctkEvent {
     },
 
     SubsurfaceEvent(SubsurfaceEventVariant),
+    /// lume: the popups of a window that closes were all `Done`. It is
+    /// destroyed when the last one to hold it lets go, which is to be after
+    /// them: the protocol kills an app that leaves a popup without a parent.
+    PopupsClosed(Arc<dyn winit::window::Window>),
     NewOutput {
         id: WlOutput,
         info: Option<OutputInfo>,
@@ -1192,6 +1196,13 @@ impl SctkEvent {
                     PopupEventVariant::ScaleFactorChanged(..) => {}
                 }
             }
+            // The clipboard's thread is the last to let go of a popup, so the
+            // window takes the same way, behind it.
+            SctkEvent::PopupsClosed(window) => clipboard
+                .register_dnd_destination(
+                    DndSurface(Arc::new(Box::new(window))),
+                    Vec::new(),
+                ),
             SctkEvent::NewOutput { id, info } => events.push((
                 None,
                 iced_runtime::core::Event::PlatformSpecific(

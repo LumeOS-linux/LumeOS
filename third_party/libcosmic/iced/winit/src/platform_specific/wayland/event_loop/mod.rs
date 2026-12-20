@@ -159,10 +159,10 @@ impl SctkEventLoop {
                                     .iter()
                                     .position(|window| id == window.id)
                                 {
-                                    // Before the window itself is let go.
                                     let surface = state.windows[pos]
                                         .wl_surface(&state.connection);
-                                    state.close_popups(&surface);
+                                    let had_popups =
+                                        state.close_popups(&surface);
                                     let w = state.windows.remove(pos);
                                     state.frame_status.retain(|surface, _| {
                                         winit::window::WindowId::from_raw(
@@ -183,6 +183,11 @@ impl SctkEventLoop {
                                         );
                                         send_event(&state.events_sender, &state.proxy,
                                             SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
+                                        );
+                                    }
+                                    if had_popups {
+                                        send_event(&state.events_sender, &state.proxy,
+                                            SctkEvent::PopupsClosed(w.window)
                                         );
                                     }
                                 }

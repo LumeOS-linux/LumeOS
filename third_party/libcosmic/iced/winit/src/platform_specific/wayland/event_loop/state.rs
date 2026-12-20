@@ -1219,7 +1219,7 @@ impl SctkState {
                         platform_specific::wayland::layer_surface::Action::Destroy(id) => {
                             self.forget_pending(id);
                             if let Some(surface) = self.layer_surfaces.iter().find(|l| l.id == id).map(|l| l.surface.wl_surface().clone()) {
-                                self.close_popups(&surface);
+                                _ = self.close_popups(&surface);
                             }
                             if let Some(i) = self.layer_surfaces.iter().position(|l| l.id == id) {
                                 let l = self.layer_surfaces.remove(i);
@@ -1952,10 +1952,15 @@ impl SctkState {
 
     /// lume: closes every popup opened from a surface that is about to go, the
     /// last of each chain first. The program asked for none of it.
-    pub(crate) fn close_popups(&mut self, parent: &WlSurface) {
-        for popup in self.popmgr.opened_from(parent) {
-            _ = self.destroy_popup(popup, false, core::window::Id::NONE);
+    ///
+    /// Whether there was any: they are destroyed once the program lets go of
+    /// their windows, after the `Done` of each, and the parent is to follow.
+    pub(crate) fn close_popups(&mut self, parent: &WlSurface) -> bool {
+        let popups = self.popmgr.opened_from(parent);
+        for popup in &popups {
+            _ = self.destroy_popup(*popup, false, core::window::Id::NONE);
         }
+        !popups.is_empty()
     }
 
     /// `asked` is the surface the program speaks of: the others go with it.
