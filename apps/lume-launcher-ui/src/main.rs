@@ -1408,6 +1408,7 @@ enum Message {
     WindowDrawn(window::Id),
     SurfaceFocused(window::Id),
     SurfaceUnfocused(window::Id),
+    SurfaceClosed(window::Id),
     Dismiss,
     Nop,
     Frame,
@@ -1523,11 +1524,8 @@ impl Application for Launcher {
                     Event::Window(window::Event::Focused) => Some(Message::SurfaceFocused(id)),
                     Event::Window(window::Event::Unfocused) => Some(Message::SurfaceUnfocused(id)),
                     Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                        event::wayland::Event::Layer(event::wayland::LayerEvent::Focused, _, layer_id),
-                    )) => Some(Message::SurfaceFocused(layer_id)),
-                    Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                        event::wayland::Event::Layer(event::wayland::LayerEvent::Unfocused, _, layer_id),
-                    )) => Some(Message::SurfaceUnfocused(layer_id)),
+                        event::wayland::Event::Layer(ev, _, layer_id),
+                    )) => map_layer_event(ev, layer_id),
                     _ => None,
                 })
             } else if self.warm.is_some() {
@@ -1536,6 +1534,9 @@ impl Application for Launcher {
                 // `listen_raw` receives `RedrawRequested` after the frame draws.
                 event::listen_raw(|event, _, id| match event {
                     Event::Window(window::Event::RedrawRequested(_)) => Some(Message::WarmFrame(id)),
+                    Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                        event::wayland::Event::Layer(event::wayland::LayerEvent::Done, _, layer_id),
+                    )) => Some(Message::SurfaceClosed(layer_id)),
                     _ => None,
                 })
             } else {
@@ -1892,6 +1893,16 @@ impl Application for Launcher {
             Message::SurfaceUnfocused(id) => {
                 if self.window == Some(id) && self.surface_focused {
                     return self.hide();
+                }
+                Task::none()
+            }
+            Message::SurfaceClosed(id) => {
+                if self.warm == Some(id) {
+                    self.warm = None;
+                    self.warm_started_at = None;
+                }
+                if self.window == Some(id) {
+                    return self.close_now();
                 }
                 Task::none()
             }
@@ -4505,5 +4516,71 @@ mod tests {
         assert!(warm.window.is_some() && !warm.window_drawn);
         let _ = warm.update(Message::Ipc("hide".into()));
         assert!(warm.window.is_none(), "explicit hide must work before first draw");
+    }
+
+    #[test]
+    fn compositor_done_cleans_current_surface_and_ignores_stale_or_warm() {
+        let (mut app, _) = Launcher::init(Core::default(), false);
+        let _ = app.update(Message::BackendConnected);
+
+        // 1. Compositor closes the `warm` surface -> clears warm, next toggle opens cleanly.
+        let _ = app.update(Message::Ipc("warm".into()));
+        let warm_id = app.warm.expect("warm surface");
+        let done_warm = map_layer_event(event::wayland::LayerEvent::Done, warm_id)
+            .expect("LayerEvent::Done must map to SurfaceClosed");
+        let _ = app.update(done_warm.clone());
+        assert!(app.warm.is_none(), "warm surface must clear on Done");
+        assert!(app.window.is_none());
+
+        // 2. Compositor closes the main window BEFORE first draw (`!window_drawn`):
+        //    previously left `window` stuck with `!window_drawn` so toggle became a no-op.
+        let _ = app.update(Message::Ipc("toggle".into()));
+        let id1 = app.window.expect("toggle after warm Done must open");
+        assert!(!app.window_drawn);
+        let done_id1 = map_layer_event(event::wayland::LayerEvent::Done, id1).unwrap();
+        let _ = app.update(done_id1.clone());
+        assert!(app.window.is_none(), "Done before first draw must clear current window");
+        assert!(!app.window_drawn);
+
+        // Next toggle opens a fresh surface right away.
+        let _ = app.update(Message::Ipc("toggle".into()));
+        let id2 = app.window.expect("next toggle must reopen after Done");
+        assert_ne!(id1, id2);
+
+        // 3. Stale Done from old window or warm surface must not close the active window.
+        let _ = app.update(done_id1);
+        let _ = app.update(done_warm);
+        assert_eq!(app.window, Some(id2), "stale Done must be ignored");
+
+        // 4. Compositor closes the active window AFTER first draw -> next toggle opens immediately.
+        let _ = app.update(Message::WindowDrawn(id2));
+        assert!(app.window_drawn);
+        let done_id2 = map_layer_event(event::wayland::LayerEvent::Done, id2).unwrap();
+        let _ = app.update(done_id2);
+        assert!(app.window.is_none(), "Done after draw must clear current window");
+        assert!(!app.window_drawn);
+
+        let _ = app.update(Message::Ipc("toggle".into()));
+        let id3 = app.window.expect("toggle after post-draw Done must open immediately");
+        assert_ne!(id2, id3);
+
+        // 5. App-initiated close followed immediately by reopen: delayed Done for old id
+        //    must not close the newly reopened window.
+        let _ = app.update(Message::Ipc("close".into()));
+        assert!(app.window.is_none());
+        let _ = app.update(Message::Ipc("toggle".into()));
+        let id4 = app.window.expect("reopen right after self-close");
+        assert_ne!(id3, id4);
+        let delayed_self_done = map_layer_event(event::wayland::LayerEvent::Done, id3).unwrap();
+        let _ = app.update(delayed_self_done);
+        assert_eq!(app.window, Some(id4), "delayed Done from self-close must not close reopened window");
+    }
+}
+
+fn map_layer_event(ev: event::wayland::LayerEvent, id: window::Id) -> Option<Message> {
+    match ev {
+        event::wayland::LayerEvent::Focused => Some(Message::SurfaceFocused(id)),
+        event::wayland::LayerEvent::Unfocused => Some(Message::SurfaceUnfocused(id)),
+        event::wayland::LayerEvent::Done => Some(Message::SurfaceClosed(id)),
     }
 }

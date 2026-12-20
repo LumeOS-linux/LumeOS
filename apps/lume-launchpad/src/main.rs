@@ -394,6 +394,7 @@ pub enum Message {
     IdleExitCheck(u64),
     WarmDone,
     WindowDrawn(window::Id),
+    SurfaceClosed(window::Id),
     Dismiss,
     /// The Launchpad has faded out.
     Hidden,
@@ -583,6 +584,9 @@ impl Application for Launchpad {
                 Event::Window(window::Event::Rescaled(scale)) => {
                     Some(Message::WindowRescaled(id, scale))
                 }
+                Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    event::wayland::Event::Layer(ev, _, layer_id),
+                )) => map_layer_event(ev, layer_id),
                 _ => None,
             }),
         ])
@@ -1455,6 +1459,16 @@ impl Launchpad {
             Message::WindowDrawn(id) => {
                 if self.window == Some(id) {
                     self.window_drawn = true;
+                }
+                Task::none()
+            }
+
+            Message::SurfaceClosed(id) => {
+                if self.warm == Some(id) {
+                    self.warm = None;
+                }
+                if self.window == Some(id) {
+                    return self.finish_hide();
                 }
                 Task::none()
             }
@@ -3243,5 +3257,69 @@ mod tests {
         assert!(anim.window.is_some() && !anim.window_drawn);
         let _ = anim.on_message(Message::Ipc("hide".into()));
         assert!(anim.window.is_none(), "explicit hide before draw must close immediately");
+    }
+
+    #[test]
+    fn compositor_done_cleans_current_surface_and_ignores_stale_or_warm() {
+        let (mut app, _) = Launchpad::init(Core::default(), false);
+        let _ = app.on_message(Message::BackendConnected);
+
+        // 1. Compositor closes the `warm` surface -> clears warm, next toggle opens cleanly.
+        let warm_id = app.warm.expect("warm surface");
+        let done_warm = map_layer_event(event::wayland::LayerEvent::Done, warm_id)
+            .expect("LayerEvent::Done must map to SurfaceClosed");
+        let _ = app.on_message(done_warm.clone());
+        assert!(app.warm.is_none(), "warm surface must clear on Done");
+        assert!(app.window.is_none());
+
+        // 2. Compositor closes the main window BEFORE first draw (`!window_drawn`):
+        //    previously left `window` stuck with `!window_drawn` so toggle became a no-op.
+        let _ = app.on_message(Message::Ipc("toggle".into()));
+        let id1 = app.window.expect("toggle after warm Done must open");
+        assert!(!app.window_drawn);
+        let done_id1 = map_layer_event(event::wayland::LayerEvent::Done, id1).unwrap();
+        let _ = app.on_message(done_id1.clone());
+        assert!(app.window.is_none(), "Done before first draw must clear current window");
+        assert!(!app.window_drawn);
+
+        // Next toggle opens a fresh surface right away.
+        let _ = app.on_message(Message::Ipc("toggle".into()));
+        let id2 = app.window.expect("next toggle must reopen after Done");
+        assert_ne!(id1, id2);
+
+        // 3. Stale Done from old window or warm surface must not close the active window.
+        let _ = app.on_message(done_id1);
+        let _ = app.on_message(done_warm);
+        assert_eq!(app.window, Some(id2), "stale Done must be ignored");
+
+        // 4. Compositor closes the active window AFTER first draw -> next toggle opens immediately.
+        let _ = app.on_message(Message::WindowDrawn(id2));
+        assert!(app.window_drawn);
+        let done_id2 = map_layer_event(event::wayland::LayerEvent::Done, id2).unwrap();
+        let _ = app.on_message(done_id2);
+        assert!(app.window.is_none(), "Done after draw must clear current window");
+        assert!(!app.window_drawn);
+
+        let _ = app.on_message(Message::Ipc("toggle".into()));
+        let id3 = app.window.expect("toggle after post-draw Done must open immediately");
+        assert_ne!(id2, id3);
+
+        // 5. App-initiated close followed immediately by reopen: delayed Done for old id
+        //    must not close the newly reopened window.
+        let _ = app.on_message(Message::Ipc("close".into()));
+        assert!(app.window.is_none());
+        let _ = app.on_message(Message::Ipc("toggle".into()));
+        let id4 = app.window.expect("reopen right after self-close");
+        assert_ne!(id3, id4);
+        let delayed_self_done = map_layer_event(event::wayland::LayerEvent::Done, id3).unwrap();
+        let _ = app.on_message(delayed_self_done);
+        assert_eq!(app.window, Some(id4), "delayed Done from self-close must not close reopened window");
+    }
+}
+
+fn map_layer_event(ev: event::wayland::LayerEvent, id: window::Id) -> Option<Message> {
+    match ev {
+        event::wayland::LayerEvent::Done => Some(Message::SurfaceClosed(id)),
+        _ => None,
     }
 }
