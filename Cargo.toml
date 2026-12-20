@@ -10,6 +10,7 @@ members = [
     "crates/plume-core",
     "apps/lume-bar",
     "apps/lume-calc",
+    "apps/lume-desktop",
     "apps/lume-cosmic-theme",
     "apps/lume-edit",
     "apps/lume-files",
