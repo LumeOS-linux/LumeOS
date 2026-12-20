@@ -372,7 +372,7 @@ impl Clipboard {
             Msg::Activate(i) => {
                 let row = i.unwrap_or(self.selected);
                 if let Some(it) = self.filtered_item(row) {
-                    spawn_detached("printf %s \"$1\" | cliphist decode | wl-copy", &it.raw);
+                    spawn_detached_stdin("cliphist decode | wl-copy", it.raw.as_bytes());
                     cx.close();
                 }
             }
@@ -1209,10 +1209,11 @@ fn delete_task(raw: String) -> Task<Msg> {
     })
 }
 
-/// `sh -c <script> sh <arg>`, detached: wl-copy must outlive the popup, and
-/// a restart of the bar.
-fn spawn_detached(script: &str, arg: &str) {
-    lume_shell_core::detached::launch("sh", ["-c", script, "sh", arg]);
+/// `sh -c <script>` fed via an unlinked `0600` stdin file in `app.slice`:
+/// wl-copy outlives the popup and bar restarts without putting clipboard data
+/// on argv or systemd unit descriptions.
+fn spawn_detached_stdin(script: &str, input: &[u8]) {
+    lume_shell_core::detached::launch_with_input("sh", ["-c", script], input);
 }
 
 fn hairline<'a>(look: &Look, inset: f32) -> Element<'a, Msg> {

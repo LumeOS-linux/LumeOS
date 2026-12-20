@@ -925,11 +925,11 @@ exec "$@"
         pids = wait_for_pids(rec / "pids.log", 8)
         srun_lines = (rec / "srun.log").read_text().splitlines()
         assert len(srun_lines) == 3, f"expected 3 systemd-run calls, got {srun_lines}"
-        assert srun_lines[0] == "--user --scope --slice=lume-ui.slice --collect --quiet -- lume-bar lume-bar", (
+        assert srun_lines[0] == "--user --scope --slice=lume-ui.slice --collect --quiet --description=lume-bar -- lume-bar lume-bar", (
             f"lume-bar must enter lume-ui.slice first, got {srun_lines}"
         )
-        assert any("--slice=lume-ui.slice" in l and "lume-launcher-ui" in l for l in srun_lines[1:])
-        assert any("--slice=lume-ui.slice" in l and "lume-launcherd" in l for l in srun_lines[1:])
+        assert any("--slice=lume-ui.slice" in l and "--description=lume-launcher-ui" in l and "lume-launcher-ui" in l for l in srun_lines[1:])
+        assert any("--slice=lume-ui.slice" in l and "--description=" in l and "lume-launcherd" in l for l in srun_lines[1:])
         for p, desc in pids:
             assert ppid_of(p) == proc.pid, f"PPid mismatch for {desc}: {ppid_of(p)} != {proc.pid}"
         proc.send_signal(sig)

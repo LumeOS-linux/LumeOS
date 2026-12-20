@@ -1753,6 +1753,7 @@ impl Launchpad {
         }
 
         // Reload live config, theme, font scale, dock pins, and monitor geometry.
+        lume_shell_core::detached::warm();
         self.config = LaunchpadConfig::read();
         self.animations_enabled = lume_ui::anim::shell_animations();
         self.look = Look::read(&self.config);
@@ -3076,7 +3077,11 @@ fn spawn(args: &[&str]) {
 }
 
 fn copy_clipboard(text: &str) {
-    lume_shell_core::detached::launch("sh", ["-c", "printf %s \"$1\" | wl-copy", "sh", text]);
+    copy_clipboard_with("wl-copy", text);
+}
+
+fn copy_clipboard_with(program: &str, text: &str) {
+    lume_shell_core::detached::launch_with_input(program, [] as [&str; 0], text.as_bytes());
 }
 
 #[cfg(test)]
@@ -3122,7 +3127,7 @@ mod tests {
         let out = std::env::temp_dir().join(format!("lume-launchpad-spawn-{}.cg", std::process::id()));
         let _ = std::fs::remove_file(&out);
         let out_str = out.to_string_lossy().into_owned();
-        spawn(&["sh", "-c", "cat /proc/self/cgroup > \"$1\"", "sh", &out_str]);
+        spawn(&["sh", "-c", "sleep 0.5; cat /proc/self/cgroup > \"$1\"", "sh", &out_str]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while (!out.exists() || std::fs::metadata(&out).is_ok_and(|m| m.len() == 0))
             && std::time::Instant::now() < deadline
@@ -3134,6 +3139,60 @@ mod tests {
         assert!(!cg.is_empty(), "launchpad spawn did not run");
         if lume_shell_core::detached::has_user_manager() {
             assert!(cg.contains("/app.slice/") && !cg.contains("/lume-ui.slice/"), "launchpad leaked cgroup: {cg}");
+        }
+    }
+
+    #[test]
+    fn copy_clipboard_handles_one_megabyte_via_stdin_without_leaking_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-launchpad-clip-1mb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_bytes = dir.join("clip.bin");
+        let out_meta = dir.join("meta.txt");
+        let fake = dir.join("fake-wl-copy");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncat > '{bytes}'\nsleep 0.5\ntr '\\0' ' ' < /proc/self/cmdline > '{meta}'\nprintf '\\n' >> '{meta}'\ncat /proc/self/cgroup >> '{meta}'\n",
+                bytes = out_bytes.display(),
+                meta = out_meta.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let marker = format!(
+            "lume-launchpad-secret-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let mut big = String::with_capacity(1024 * 1024);
+        big.push_str(&marker);
+        while big.len() < 1024 * 1024 {
+            big.push('y');
+        }
+
+        copy_clipboard_with(&fake.to_string_lossy(), &big);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!out_meta.exists() || std::fs::metadata(&out_meta).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let got = std::fs::read_to_string(&out_bytes).unwrap_or_default();
+        let meta = std::fs::read_to_string(&out_meta).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(got.len(), 1024 * 1024, "1 MiB copy truncated to {} bytes", got.len());
+        assert_eq!(got, big);
+        assert!(!meta.contains(&marker), "copied secret appeared in /proc/PID/cmdline: {meta:?}");
+        if lume_shell_core::detached::has_user_manager() {
+            assert!(meta.contains("/app.slice/") && !meta.contains("/lume-ui.slice/"), "wl-copy cgroup: {meta:?}");
         }
     }
 }

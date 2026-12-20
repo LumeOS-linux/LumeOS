@@ -350,7 +350,7 @@ mod tests {
         let out = dir.join("cg");
         std::fs::write(
             &fake,
-            format!("#!/usr/bin/env bash\nprintf '%s\\n' \"$1\" > '{}'\ncat /proc/self/cgroup >> '{}'\n", out.display(), out.display()),
+            format!("#!/usr/bin/env bash\nsleep 0.5\nprintf '%s\\n' \"$1\" > '{}'\ncat /proc/self/cgroup >> '{}'\n", out.display(), out.display()),
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -2,29 +2,29 @@
 //! leaves behind.
 //!
 //! The capture ends with a `wl-copy` that forks and stays, serving the
-//! clipboard, and that keeps the stderr it inherited. Two things follow:
+//! clipboard, and that keeps the stderr it inherited. Three things follow:
 //!
 //! - its output must not be a pipe read to the end: `Command::output()` always
 //!   makes stdout and stderr pipes (a `Stdio::null()` asked for is overridden),
 //!   and the end only comes when that wl-copy dies, at the next copy. Here they
 //!   are files, read once the command itself has ended;
-//! - it must not be in the bar's cgroup: the unit's `KillMode=control-group`
-//!   ends all of it when the bar restarts, the clipboard's image included. A
-//!   process group does not leave the cgroup; a transient scope does;
+//! - it must not be in the bar's cgroup (`lume-ui.slice`, `MemorySwapMax=0`):
+//!   the unit's `KillMode=control-group` ends all of it when the bar restarts,
+//!   and user apps must keep normal swap in `app.slice`. We move the forked
+//!   child before `execve` via a direct persistent `zbus` `StartTransientUnit`
+//!   call (no `/usr/bin/systemd-run` spawn overhead, fixed `Description` equal
+//!   to the program basename so no user paths/URLs/clipboard text ever reach
+//!   the journal);
 //! - it must take nothing else of the bar's: what it leaves may live for hours,
 //!   and a descriptor it kept (a logind inhibitor's) would hold that for as long.
 
 use std::fs::File;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Seek};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Default slice for user applications and helper commands (normal swap).
-pub const APP_SLICE: &str = "app.slice";
-
-/// Slice for LumeOS desktop shell UI helpers (`MemorySwapMax=0`, no `MemoryMax`).
-pub const UI_SLICE: &str = "lume-ui.slice";
+pub use lume_settings_core::app_slice::{APP_SLICE, UI_SLICE, has_user_manager, unit_description, warm};
 
 /// How a command ended, and what it had written by then.
 #[derive(Debug)]
@@ -56,48 +56,9 @@ fn read_back(mut file: File) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Whether the user's systemd is there to own a scope.
-pub fn has_user_manager() -> bool {
-    runtime_dir().join("systemd/private").exists()
-}
-
-/// systemd-run gave up before running the command.
-fn scope_failed(done: &io::Result<Finished>) -> bool {
-    match done {
-        Ok(f) => !f.status.success() && (f.stderr.starts_with("Failed to connect to") || f.stderr.starts_with("Failed to start transient")),
-        Err(_) => true,
-    }
-}
-
-fn scope_args<'a>(slice: &str, program: &'a str, args: &[&'a str]) -> Vec<String> {
-    let mut all = Vec::with_capacity(args.len() + 7);
-    all.push("--user".to_string());
-    all.push("--scope".to_string());
-    all.push(format!("--slice={slice}"));
-    all.push("--collect".to_string());
-    all.push("--quiet".to_string());
-    all.push("--".to_string());
-    all.push(program.to_string());
-    all.extend(args.iter().map(|a| (*a).to_string()));
-    all
-}
-
-fn scope_os_args(slice: &str, program: &str, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
-    let mut all: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 7);
-    all.push("--user".into());
-    all.push("--scope".into());
-    all.push(format!("--slice={slice}").into());
-    all.push("--collect".into());
-    all.push("--quiet".into());
-    all.push("--".into());
-    all.push(program.into());
-    all.extend(args.iter().cloned());
-    all
-}
-
 /// Runs `program` in a transient scope inside `APP_SLICE` (`app.slice`), with
 /// `input` on its stdin, and returns when IT ends, whatever it leaves running.
-/// Without a user systemd (or if the scope is refused) it runs as a plain child.
+/// Without a user systemd it runs as a plain child.
 pub async fn run(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
     run_in_slice(APP_SLICE, program, args, input).await
 }
@@ -105,33 +66,16 @@ pub async fn run(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finis
 /// Runs `program` in a transient scope inside `slice` (e.g. `APP_SLICE` or
 /// `UI_SLICE`), with `input` on its stdin, returning when IT ends.
 pub async fn run_in_slice(slice: &str, program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
-    if has_user_manager() {
-        let owned = scope_args(slice, program, args);
-        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        let done = spawn("systemd-run", &refs, input).await;
-        if !scope_failed(&done) {
-            return done;
-        }
-        eprintln!("detached: no scope in {slice} for {program}, running it inside the caller's: {done:?}");
-    }
-    spawn(program, args, input).await
-}
-
-/// close_range(2)'s flag: mark the range close-on-exec instead of closing it
-/// now. Closing at once would also close the pipe std uses to tell an exec that
-/// failed (a missing program): the child then aborts instead of an Err.
-const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
-
-/// Only stdin, stdout and stderr cross the exec.
-fn only_stdio(cmd: &mut tokio::process::Command) {
-    // SAFETY: close_range(2) is async-signal-safe and allocates nothing; an
-    // old kernel without it leaves the CLOEXEC ones to the exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
-            Ok(())
-        });
-    }
+    let stdin = lume_settings_core::app_slice::anonymous_stdin(input)?;
+    let (out, err) = (anonymous()?, anonymous()?);
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(stdin)
+        .stdout(out.try_clone()?)
+        .stderr(err.try_clone()?);
+    let mut child = lume_settings_core::app_slice::spawn_tokio_in_slice(slice, &mut cmd, program)?;
+    let status = child.wait().await?;
+    Ok(Finished { status, stdout: read_back(out), stderr: read_back(err) })
 }
 
 /// Starts `program` in its own transient scope inside `APP_SLICE` (`app.slice`)
@@ -142,7 +86,19 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    launch_in_slice(APP_SLICE, program, args);
+    launch_in_slice_with_input(APP_SLICE, program, args, &[]);
+}
+
+/// Starts `program` in `APP_SLICE` with `input` passed on stdin via an unlinked
+/// `0600` anonymous file (never on argv or unit `Description`) and returns at
+/// once. Use this for clipboard writes (`wl-copy`, `cliphist decode | wl-copy`)
+/// and any other command carrying user content.
+pub fn launch_with_input<I, S>(program: &str, args: I, input: &[u8])
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    launch_in_slice_with_input(APP_SLICE, program, args, input);
 }
 
 /// Starts `program` in its own transient scope inside `slice` and returns at
@@ -154,25 +110,45 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
+    launch_in_slice_with_input(slice, program, args, &[]);
+}
+
+/// Starts `program` in `slice` with `input` passed via an unlinked `0600` stdin
+/// file and returns at once.
+///
+/// Spawns `program` on a background thread (so `fork()` of a large GPU/UI
+/// process never blocks the UI thread's surface hide/unmap) and asynchronously
+/// moves the launched process tree into `slice` via direct D-Bus
+/// `StartTransientUnit` with a fixed `Description` once startup settles.
+pub fn launch_in_slice_with_input<I, S>(slice: &str, program: &str, args: I, input: &[u8])
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
     let slice = slice.to_string();
     let program = program.to_string();
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let input = input.to_vec();
     let spawned = std::thread::Builder::new().name("lume-launch".into()).spawn(move || {
-        let done = if has_user_manager() {
-            let all = scope_os_args(&slice, &program, &args);
-            let done = launch_blocking("systemd-run".as_ref(), &all);
-            if scope_failed(&done) {
-                eprintln!("detached: no scope in {slice} for {program}, launching it inside the caller's: {done:?}");
-                launch_blocking(program.as_ref(), &args)
-            } else {
-                done
+        let stdin = match lume_settings_core::app_slice::anonymous_stdin(&input) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("detached: {} stdin: {err}", unit_description(&program));
+                return;
             }
-        } else {
-            launch_blocking(program.as_ref(), &args)
         };
-        match done {
-            Ok(f) if f.status.success() => {}
-            other => eprintln!("detached: {program} {args:?}: {other:?}"),
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&args).stdin(stdin).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = match lume_settings_core::app_slice::spawn_std_then_move(&slice, &mut cmd, &program) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("detached: {}: {err}", unit_description(&program));
+                return;
+            }
+        };
+        match child.wait() {
+            Ok(st) if st.success() => {}
+            other => eprintln!("detached: {} exited: {other:?}", unit_description(&program)),
         }
     });
     if let Err(err) = spawned {
@@ -183,7 +159,8 @@ where
 /// Starts a short-lived CLI handoff (e.g. `lume-launcher-ui --open`) as a
 /// transient user service in `slice` without blocking for the target to exit,
 /// so the calling CLI process can exit right away without killing a launch
-/// thread. Falls back to `setsid -f` when systemd --user is unavailable.
+/// thread. Uses a fixed `--description` equal to the program basename.
+/// Falls back to `setsid -f` when systemd --user is unavailable.
 pub fn start_transient_in_slice<I, S>(slice: &str, program: &str, args: I)
 where
     I: IntoIterator<Item = S>,
@@ -191,9 +168,11 @@ where
 {
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
     if has_user_manager() {
+        let desc = unit_description(program);
         let ok = std::process::Command::new("systemd-run")
             .args(["--user", "--collect", "--quiet", "--no-block"])
             .arg(format!("--slice={slice}"))
+            .arg(format!("--description={desc}"))
             .arg("--")
             .arg(program)
             .args(&args)
@@ -216,50 +195,6 @@ where
         .status();
 }
 
-fn launch_blocking(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<Finished> {
-    use std::os::unix::process::CommandExt;
-    let err = anonymous()?;
-    let mut cmd = std::process::Command::new(program);
-    // SAFETY: as in `only_stdio`.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
-            Ok(())
-        });
-    }
-    let status = cmd
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(err.try_clone()?)
-        .process_group(0)
-        .status()?;
-    Ok(Finished { status, stdout: String::new(), stderr: read_back(err) })
-}
-
-async fn spawn(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
-    let stdin = if input.is_empty() {
-        Stdio::null()
-    } else {
-        let mut file = anonymous()?;
-        file.write_all(input)?;
-        file.rewind()?;
-        file.into()
-    };
-    let (out, err) = (anonymous()?, anonymous()?);
-    let mut cmd = tokio::process::Command::new(program);
-    only_stdio(&mut cmd);
-    let status = cmd
-        .args(args)
-        .stdin(stdin)
-        .stdout(out.try_clone()?)
-        .stderr(err.try_clone()?)
-        .process_group(0)
-        .status()
-        .await?;
-    Ok(Finished { status, stdout: read_back(out), stderr: read_back(err) })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,12 +208,34 @@ mod tests {
         let _ = std::process::Command::new("kill").arg(pid.trim()).status();
     }
 
+    async fn spawn_plain(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
+        let stdin = lume_settings_core::app_slice::anonymous_stdin(input)?;
+        let (out, err) = (anonymous()?, anonymous()?);
+        let mut cmd = tokio::process::Command::new(program);
+        // SAFETY: `close_range` with `CLOSE_RANGE_CLOEXEC` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 1u32 << 2);
+                Ok(())
+            });
+        }
+        let status = cmd
+            .args(args)
+            .stdin(stdin)
+            .stdout(out.try_clone()?)
+            .stderr(err.try_clone()?)
+            .process_group(0)
+            .status()
+            .await?;
+        Ok(Finished { status, stdout: read_back(out), stderr: read_back(err) })
+    }
+
     #[tokio::test]
     async fn a_child_left_behind_does_not_hold_the_end() {
         for scoped in [false, true] {
             let args = ["-c", LEAVES_A_CHILD];
             let done = tokio::time::timeout(Duration::from_secs(8), async {
-                if scoped { run("sh", &args, b"").await } else { spawn("sh", &args, b"").await }
+                if scoped { run("sh", &args, b"").await } else { spawn_plain("sh", &args, b"").await }
             })
             .await
             .expect("held by the child left behind")
@@ -296,7 +253,6 @@ mod tests {
     #[tokio::test]
     async fn output_is_held_by_the_child_left_behind() {
         let mut cmd = tokio::process::Command::new("sh");
-        only_stdio(&mut cmd);
         cmd.args(["-c", "sleep 3 >/dev/null &"]).stdin(Stdio::null()).stderr(Stdio::null());
         assert!(tokio::time::timeout(Duration::from_secs(1), cmd.output()).await.is_err());
     }
@@ -307,7 +263,9 @@ mod tests {
         let (read_end, write_end) = std::io::pipe().unwrap();
         let leaked = rustix::io::dup(&write_end).unwrap(); // dup drops CLOEXEC
         let fd = std::os::fd::AsRawFd::as_raw_fd(&leaked);
-        let done = spawn("sh", &["-c", &format!("[ -e /proc/self/fd/{fd} ] && echo open || echo closed")], b"").await.unwrap();
+        let done = run("sh", &["-c", &format!("[ -e /proc/self/fd/{fd} ] && echo open || echo closed")], b"")
+            .await
+            .unwrap();
         assert_eq!(done.stdout, "closed\n");
         drop((read_end, write_end, leaked));
     }
@@ -353,7 +311,7 @@ mod tests {
         } else {
             launch("sh", ["-c".as_ref(), script.as_ref(), "sh".as_ref(), mark.as_os_str()]);
         }
-        // The launch thread starts systemd-run; leave it the time to.
+        // The launch thread starts the scope; leave it the time to.
         std::thread::sleep(Duration::from_millis(800));
     }
 
@@ -376,7 +334,7 @@ mod tests {
     /// A program that is not there is an error, not a child that aborted.
     #[tokio::test]
     async fn a_missing_program_is_an_error() {
-        let err = spawn("lume-no-such-program", &[], b"").await.unwrap_err();
+        let err = run("lume-no-such-program", &[], b"").await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
@@ -401,14 +359,73 @@ mod tests {
     }
 
     #[test]
-    fn scope_args_select_explicit_slice() {
-        let app = scope_args(APP_SLICE, "firefox", &["--new-window"]);
-        assert!(app.contains(&"--slice=app.slice".to_string()), "{app:?}");
-        assert_eq!(app.last().map(String::as_str), Some("--new-window"));
+    fn launch_with_input_handles_one_megabyte_without_leaking_to_cmdline_or_journal() {
+        let dir = std::env::temp_dir().join(format!("lume-detached-1mb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_bytes = dir.join("received.bin");
+        let out_meta = dir.join("meta.txt");
+        let fake = dir.join("fake-wl-copy");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncat > '{bytes}'\nsleep 0.5\ntr '\\0' ' ' < /proc/self/cmdline > '{meta}'\nprintf '\\n' >> '{meta}'\ncat /proc/self/cgroup >> '{meta}'\n",
+                bytes = out_bytes.display(),
+                meta = out_meta.display(),
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let ui = scope_os_args(UI_SLICE, "lume-settings", &["power".into()]);
-        assert!(ui.iter().any(|a| a == "--slice=lume-ui.slice"), "{ui:?}");
-        assert_eq!(ui.last().and_then(|s| s.to_str()), Some("power"));
+        let marker = format!(
+            "lume-secret-clip-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let mut payload = Vec::with_capacity(1024 * 1024);
+        payload.extend_from_slice(marker.as_bytes());
+        while payload.len() < 1024 * 1024 {
+            payload.push(b'A' + (payload.len() % 26) as u8);
+        }
+        assert_eq!(payload.len(), 1024 * 1024);
+
+        launch_with_input(&fake.to_string_lossy(), [] as [&str; 0], &payload);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!out_meta.exists() || std::fs::metadata(&out_meta).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let got = std::fs::read(&out_bytes).unwrap_or_default();
+        let meta = std::fs::read_to_string(&out_meta).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(got.len(), 1024 * 1024, "1 MiB stdin payload truncated: got {} bytes", got.len());
+        assert_eq!(got, payload, "1 MiB stdin payload mismatch");
+        assert!(!meta.contains(&marker), "copied secret leaked into /proc/PID/cmdline: {meta:?}");
+        if has_user_manager() {
+            assert!(meta.contains("/app.slice/"), "wl-copy must land in app.slice: {meta:?}");
+            assert!(!meta.contains("/lume-ui.slice/"), "wl-copy leaked into lume-ui.slice: {meta:?}");
+            if let Ok(out) = std::process::Command::new("systemctl")
+                .args(["--user", "list-units", "--all", "--no-legend", "--no-pager"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(!text.contains(&marker), "secret marker leaked into systemctl list-units");
+            }
+            if let Ok(out) = std::process::Command::new("journalctl")
+                .args(["--user", "-n", "200", "--no-pager"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(!text.contains(&marker), "secret marker leaked into journalctl --user");
+            }
+        }
     }
 
     #[tokio::test]
@@ -428,7 +445,7 @@ mod tests {
         let mark = runtime_dir().join(format!("lume-slice-escape-{}.cgroup", std::process::id()));
         let _ = std::fs::remove_file(&mark);
         let status = std::process::Command::new("systemd-run")
-            .args(["--user", "--scope", "--slice=lume-ui.slice", "--collect", "--quiet"])
+            .args(["--user", "--scope", "--slice=lume-ui.slice", "--collect", "--quiet", "--description=test-ui"])
             .arg(format!("--setenv=LUME_SLICE_MARK={}", mark.display()))
             .arg("--")
             .arg(&exe)
@@ -457,7 +474,7 @@ mod tests {
         let Some(mark) = std::env::var_os("LUME_SLICE_MARK") else { return };
         let self_cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         assert!(self_cg.contains("/lume-ui.slice/"), "caller not in lume-ui.slice: {self_cg}");
-        launch("sh", ["-c".as_ref(), "cat /proc/self/cgroup > \"$1\"".as_ref(), "sh".as_ref(), mark.as_os_str()]);
+        launch("sh", ["-c".as_ref(), "sleep 0.5; cat /proc/self/cgroup > \"$1\"".as_ref(), "sh".as_ref(), mark.as_os_str()]);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while (!std::path::Path::new(&mark).exists()
             || std::fs::metadata(&mark).is_ok_and(|m| m.len() == 0))

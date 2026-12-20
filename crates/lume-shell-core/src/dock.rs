@@ -1036,7 +1036,7 @@ mod tests {
                 name: "Test User App".into(),
                 icon: String::new(),
                 startup_class: String::new(),
-                exec: format!("cat /proc/self/cgroup > '{}'", out.display()),
+                exec: format!("sleep 0.5; cat /proc/self/cgroup > '{}'", out.display()),
                 no_display: false,
             })),
             windows: Vec::new(),

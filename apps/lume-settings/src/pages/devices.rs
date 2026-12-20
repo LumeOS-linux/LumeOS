@@ -2075,7 +2075,7 @@ mod slice_tests {
         let out = std::env::temp_dir().join(format!("lume-settings-scrcpy-{}.cg", std::process::id()));
         let _ = std::fs::remove_file(&out);
         let out_str = out.to_string_lossy().into_owned();
-        launch_screen_mirror("sh", &["-c", "cat /proc/self/cgroup > \"$1\"", "sh", &out_str])
+        launch_screen_mirror("sh", &["-c", "sleep 0.5; cat /proc/self/cgroup > \"$1\"", "sh", &out_str])
             .await
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

@@ -3,7 +3,7 @@
 //! no UI, so the shell (lume-bar) can reuse what it must enforce once the
 //! QML shell is gone.
 
-pub(crate) mod app_slice;
+pub mod app_slice;
 pub mod apps;
 pub mod audio;
 pub mod bluetooth;

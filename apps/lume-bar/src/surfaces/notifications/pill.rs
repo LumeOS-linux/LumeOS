@@ -136,9 +136,10 @@ pub fn card_height(n: &Notification) -> f32 {
     card_inner_height(n) + CLOSE_OVERHANG
 }
 
-/// Runs `wl-copy -- <text>` detached so the clipboard owner outlives the click.
+/// Runs `wl-copy` in `app.slice` with `text` on an unlinked `0600` stdin file
+/// so copied notification text (e.g. OTP codes) never appears in argv or journal.
 pub fn copy_text(text: &str) {
-    spawn_detached("wl-copy", ["--", text]);
+    lume_shell_core::detached::launch_with_input("wl-copy", [] as [&str; 0], text.as_bytes());
 }
 
 /// Launches `program` in a detached session with null stdio, without waiting for it.

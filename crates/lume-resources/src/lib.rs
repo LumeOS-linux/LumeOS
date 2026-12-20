@@ -1446,7 +1446,7 @@ mod tests {
         let out = dir.join("term.cg");
         std::fs::write(
             &fake_term,
-            format!("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" > '{}'\ncat /proc/self/cgroup >> '{}'\n", out.display(), out.display()),
+            format!("#!/usr/bin/env bash\nsleep 0.5\nprintf '%s\\n' \"$*\" > '{}'\ncat /proc/self/cgroup >> '{}'\n", out.display(), out.display()),
         )
         .unwrap();
         std::fs::set_permissions(&fake_term, std::fs::Permissions::from_mode(0o755)).unwrap();

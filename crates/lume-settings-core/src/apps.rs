@@ -254,7 +254,7 @@ mod tests {
             "sh",
             &[
                 std::ffi::OsStr::new("-c"),
-                std::ffi::OsStr::new("cat /proc/self/cgroup > \"$1\""),
+                std::ffi::OsStr::new("sleep 0.5; cat /proc/self/cgroup > \"$1\""),
                 std::ffi::OsStr::new("sh"),
                 out.as_os_str(),
             ],

@@ -13,5 +13,5 @@ serde_json = { version = "1", features = ["preserve_order"] }
 log = "0.4"
 inotify = { version = "0.11", default-features = false }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["sync", "time", "rt"] }
+tokio = { version = "1", features = ["sync", "time", "rt", "net"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

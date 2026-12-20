@@ -738,7 +738,7 @@ mod tests {
             "false",
             &[],
             "sh",
-            &["-c", "cat /proc/self/cgroup > \"$1\"", "sh", &out_str],
+            &["-c", "sleep 0.5; cat /proc/self/cgroup > \"$1\"", "sh", &out_str],
         )
         .await;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

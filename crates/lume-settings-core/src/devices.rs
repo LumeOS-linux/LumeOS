@@ -239,21 +239,24 @@ fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), Stri
     // wl-copy forks a long-lived background daemon that serves the selection and
     // inherits stderr; piping stderr + wait_with_output() would block until the
     // next clipboard copy replaces it.
-    let capture_stderr =
-        Path::new(program).file_name().and_then(|s| s.to_str()) != Some("wl-copy");
-    let mut cmd = if capture_stderr {
-        let mut c = Command::new(program);
-        c.args(args);
-        c
-    } else {
-        // wl-copy forks a resident server: place it in app.slice so clipboard
-        // buffers do not sit inside lume-ui.slice.
-        crate::app_slice::command(program, args).map_err(|e| format!("{program}: {e}"))?
-    };
-    let mut child = cmd
+    let is_wl_copy = Path::new(program).file_name().and_then(|s| s.to_str()) == Some("wl-copy");
+    if is_wl_copy {
+        // Place wl-copy in app.slice with an unlinked 0600 stdin file so
+        // clipboard contents never touch argv, unit Description, or pipe buffers.
+        let mut child = crate::app_slice::spawn_with_input(program, args, data)
+            .map_err(|e| format!("{program}: {e}"))?;
+        let status = child.wait().map_err(|e| format!("{program}: {e}"))?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{program} exited with {status}"))
+        };
+    }
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() })
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{program}: {e}"))?;
     if let Some(mut stdin) = child.stdin.take()
@@ -263,25 +266,16 @@ fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), Stri
         let _ = child.wait();
         return Err(format!("{program} write: {e}"));
     }
-    if capture_stderr {
-        let out = child.wait_with_output().map_err(|e| format!("{program}: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(if stderr.is_empty() {
-                format!("{program} exited with {}", out.status)
-            } else {
-                stderr
-            })
-        }
+    let out = child.wait_with_output().map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        Ok(())
     } else {
-        let status = child.wait().map_err(|e| format!("{program}: {e}"))?;
-        if status.success() {
-            Ok(())
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("{program} exited with {}", out.status)
         } else {
-            Err(format!("{program} exited with {status}"))
-        }
+            stderr
+        })
     }
 }
 
@@ -1209,7 +1203,7 @@ mod tests {
         let out = std::env::temp_dir().join(format!("lume-devices-open-{}.cg", std::process::id()));
         let _ = std::fs::remove_file(&out);
         let out_str = out.to_string_lossy().into_owned();
-        spawn_reaped("sh", &["-c", "cat /proc/self/cgroup > \"$1\"", "sh", &out_str]).unwrap();
+        spawn_reaped("sh", &["-c", "sleep 0.5; cat /proc/self/cgroup > \"$1\"", "sh", &out_str]).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while (!out.exists() || std::fs::metadata(&out).is_ok_and(|m| m.len() == 0))
             && std::time::Instant::now() < deadline

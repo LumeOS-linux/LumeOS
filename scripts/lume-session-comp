@@ -363,11 +363,12 @@ _spawn_ui() {
     shift
     if [[ -n "$SYSTEMD_RUN" && -S "${XDG_RUNTIME_DIR:-}/systemd/private" ]]; then
         local -x SYSTEMD_BUS_TIMEOUT="${LUME_UI_SLICE_BUS_TIMEOUT:-500ms}"
+        local desc="${1##*/}"
         _UI_ARG_OFF+=("${#_UI_ARGV[@]}")
         _UI_ARG_LEN+=("$#")
         _UI_ARGV+=("$@")
         _UI_LOGS+=("$log")
-        _spawn "$log" "$SYSTEMD_RUN" --user --scope --slice=lume-ui.slice --collect --quiet -- "$@"
+        _spawn "$log" "$SYSTEMD_RUN" --user --scope --slice=lume-ui.slice --collect --quiet --description="$desc" -- "$@"
         _UI_PIDS+=("${SESSION_PIDS[-1]}")
     else
         _spawn "$log" "$@"
