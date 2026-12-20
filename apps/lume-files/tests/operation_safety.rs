@@ -2048,9 +2048,20 @@ fn round2_randomized_6000_rounds_zero_loss_exact_cancel_and_retry_empties_source
 
         let is_move = rng.chance(2, 3);
         let cross_device_copy = is_move && rng.chance(1, 3);
-        let inject_mid_cancel = rng.chance(1, 5);
-        let cancel_on_step = 1 + rng.gen_range(6);
-        let inject_cleanup_err = !is_root && is_move && !cross_device_copy && rng.chance(1, 20);
+        let inject_dst_inplace_edit = rng.chance(1, 10);
+        let inject_src_inplace_edit = is_move && !cross_device_copy && cross_dev && rng.chance(1, 5);
+        let inject_mid_cancel = rng.chance(1, 5) || (inject_dst_inplace_edit && rng.chance(2, 3));
+        let cancel_on_step = if inject_dst_inplace_edit {
+            2 + rng.gen_range(5)
+        } else {
+            1 + rng.gen_range(6)
+        };
+        let inject_cleanup_err = !is_root
+            && is_move
+            && !cross_device_copy
+            && !inject_dst_inplace_edit
+            && !inject_src_inplace_edit
+            && rng.chance(1, 20);
 
         // Pre-choose a deterministic answer schedule for prompts in this round.
         let mut answers = Vec::with_capacity(16);
@@ -2070,6 +2081,15 @@ fn round2_randomized_6000_rounds_zero_loss_exact_cancel_and_retry_empties_source
         let dst_before = snapshot_tree(&dst_root);
         let all_tokens_before = collect_tokens(&[&src_before, &dst_before]);
         let dst_tokens_before = collect_tokens(&[&dst_before]);
+        let src_tokens_before = collect_tokens(&[&src_before]);
+        let injected_edits: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let overwritten_orig_tokens: Arc<std::sync::Mutex<BTreeSet<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let dst_edited_inplace = Arc::new(AtomicBool::new(false));
+        let src_edited_inplace = Arc::new(AtomicBool::new(false));
+        let delivered_files: Arc<std::sync::Mutex<Vec<(PathBuf, PathBuf)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
 
         // Run round 1, tracking exactly which tokens were explicitly authorized
         // for replacement (pre-existing vs intra-batch).
@@ -2116,8 +2136,12 @@ fn round2_randomized_6000_rounds_zero_loss_exact_cancel_and_retry_empties_source
         };
 
         // Use Operation::perform for standard Move/Copy paths, or direct
-        // CopyContext when testing mid-op progress cancel / cleanup error.
-        let op_res = if inject_mid_cancel || inject_cleanup_err {
+        // CopyContext when testing mid-op progress cancel / cleanup error / in-place edits.
+        let op_res = if inject_mid_cancel
+            || inject_cleanup_err
+            || inject_dst_inplace_edit
+            || inject_src_inplace_edit
+        {
             let ctrl_cb = controller.clone();
             let ctrl_run = controller.clone();
             let step_counter = Arc::new(AtomicUsize::new(0));
@@ -2137,10 +2161,103 @@ fn round2_randomized_6000_rounds_zero_loss_exact_cancel_and_retry_empties_source
             let allow_pre_cb = allow_replace_preexisting.clone();
             let allow_intra_cb = allow_replace_intrabatch.clone();
             let dst_tok_cb = dst_tokens_before.clone();
+            let src_tok_cb = src_tokens_before.clone();
+            let edits_cb = injected_edits.clone();
+            let orig_overwritten_cb = overwritten_orig_tokens.clone();
+            let dst_edit_flag = dst_edited_inplace.clone();
+            let src_edit_flag = src_edited_inplace.clone();
+            let deliv_cb = delivered_files.clone();
+            // Count how many source files map to each destination path so we only
+            // inject in-place dst edits on targets without a later intra-batch overwrite.
+            fn count_dest_files(
+                cur: &Path,
+                fp: &Path,
+                tp: &Path,
+                counts: &mut std::collections::HashMap<PathBuf, usize>,
+            ) {
+                let Ok(meta) = fs::symlink_metadata(cur) else { return };
+                if meta.is_file() {
+                    let rel = cur.strip_prefix(fp).unwrap();
+                    let dst_p = if rel.as_os_str().is_empty() {
+                        tp.to_path_buf()
+                    } else {
+                        tp.join(rel)
+                    };
+                    *counts.entry(dst_p).or_insert(0) += 1;
+                } else if meta.is_dir() {
+                    if let Ok(rd) = fs::read_dir(cur) {
+                        for ent in rd.flatten() {
+                            count_dest_files(&ent.path(), fp, tp, counts);
+                        }
+                    }
+                }
+            }
+            let mut dest_multiplicity: std::collections::HashMap<PathBuf, usize> =
+                std::collections::HashMap::new();
+            for (fp, tp) in &pairs {
+                count_dest_files(fp, fp, tp, &mut dest_multiplicity);
+            }
             compio_rt.block_on(async move {
                 let mut ctx = CopyContext::new(ctrl_run);
                 ctx = ctx
                     .on_progress(move |op, _prog| {
+                        // Look at previously processed ops that have already landed at `to`.
+                        let prev_pairs: Vec<(PathBuf, PathBuf)> =
+                            deliv_cb.lock().unwrap().clone();
+                        if inject_dst_inplace_edit && !dst_edit_flag.load(Ordering::SeqCst) {
+                            for (_src_p, dst_p) in &prev_pairs {
+                                if dest_multiplicity.get(dst_p).copied().unwrap_or(0) == 1
+                                    && fs::symlink_metadata(dst_p).is_ok_and(|m| m.is_file())
+                                    && let Ok(old_bytes) = fs::read(dst_p)
+                                    && src_tok_cb.contains(&old_bytes)
+                                {
+                                    let marker = format!("INPLACE-DST-EDIT-r{round}").into_bytes();
+                                    if let Ok(mut f) = fs::OpenOptions::new()
+                                        .write(true)
+                                        .truncate(true)
+                                        .open(dst_p)
+                                    {
+                                        use std::io::Write;
+                                        if f.write_all(&marker).is_ok() {
+                                            orig_overwritten_cb.lock().unwrap().insert(old_bytes);
+                                            edits_cb.lock().unwrap().push(marker);
+                                            dst_edit_flag.store(true, Ordering::SeqCst);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if inject_src_inplace_edit
+                            && !src_edit_flag.load(Ordering::SeqCst)
+                        {
+                            for (src_p, dst_p) in &prev_pairs {
+                                if fs::symlink_metadata(src_p).is_ok_and(|m| m.is_file())
+                                    && fs::symlink_metadata(dst_p).is_ok_and(|m| m.is_file())
+                                    && let Ok(old_bytes) = fs::read(src_p)
+                                    && src_tok_cb.contains(&old_bytes)
+                                    && fs::read(dst_p)
+                                        .ok()
+                                        .is_some_and(|b| b == old_bytes)
+                                {
+                                    let marker = format!("INPLACE-SRC-EDIT-r{round}").into_bytes();
+                                    if let Ok(mut f) = fs::OpenOptions::new()
+                                        .write(true)
+                                        .truncate(true)
+                                        .open(src_p)
+                                    {
+                                        use std::io::Write;
+                                        if f.write_all(&marker).is_ok() {
+                                            orig_overwritten_cb.lock().unwrap().insert(old_bytes);
+                                            edits_cb.lock().unwrap().push(marker);
+                                            src_edit_flag.store(true, Ordering::SeqCst);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if op.is_cleanup {
                             cleanup_seen_flag.store(true, Ordering::SeqCst);
                             if inject_cleanup_err && !lock_flag.swap(true, Ordering::SeqCst) {
@@ -2149,11 +2266,16 @@ fn round2_randomized_6000_rounds_zero_loss_exact_cancel_and_retry_empties_source
                                     fs::Permissions::from_mode(0o555),
                                 );
                             }
-                        } else if inject_mid_cancel {
-                            let s = step_cb.fetch_add(1, Ordering::SeqCst) + 1;
-                            if s == cancel_on_step {
-                                mid_cancel_flag.store(true, Ordering::SeqCst);
-                                ctrl_cb.cancel();
+                        } else {
+                            if fs::symlink_metadata(&op.from).is_ok_and(|m| m.is_file()) {
+                                deliv_cb.lock().unwrap().push((op.from.clone(), op.to.clone()));
+                            }
+                            if inject_mid_cancel {
+                                let s = step_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                                if s == cancel_on_step {
+                                    mid_cancel_flag.store(true, Ordering::SeqCst);
+                                    ctrl_cb.cancel();
+                                }
                             }
                         }
                     })
@@ -2222,37 +2344,75 @@ fn round2_randomized_6000_rounds_zero_loss_exact_cancel_and_retry_empties_source
 
         let src_after = snapshot_tree(&src_root);
         let dst_after = snapshot_tree(&dst_root);
-        assert_no_temp_leftovers(&dst_after, round, "after-op");
+        let did_dst_edit = dst_edited_inplace.load(Ordering::SeqCst);
+        let did_src_edit = src_edited_inplace.load(Ordering::SeqCst);
+        if !did_dst_edit {
+            assert_no_temp_leftovers(&dst_after, round, "after-op");
+        } else {
+            for rel in dst_after.keys() {
+                let name = rel.file_name().unwrap().to_string_lossy();
+                assert!(
+                    !name.contains(".cosmic-tmp-"),
+                    "round {round} (after-op): stray .cosmic-tmp- {rel:?}"
+                );
+            }
+        }
 
         // Invariant 2: cancelling (or failing) before the point of no return
-        // must leave the destination identical to before the operation.
+        // must leave the destination identical to before the operation — OR,
+        // if an external in-place edit happened to a delivered file, rollback
+        // MUST preserve that edit and return Err (never silent Ok).
         let cancelled_before_cleanup = (dialog_cancelled.load(Ordering::SeqCst)
             || mid_cancelled_before_cleanup.load(Ordering::SeqCst))
             && !cleanup_seen.load(Ordering::SeqCst);
         let stopped_before_cleanup =
             cancelled_before_cleanup || (op_res.is_err() && !cleanup_seen.load(Ordering::SeqCst));
         if stopped_before_cleanup {
-            assert_eq!(
-                dst_after, dst_before,
-                "round {round}: destination changed after pre-cleanup stop (is_move={is_move}, cross_dev={cross_dev}, res={op_res:?})"
+            if did_dst_edit {
+                assert!(
+                    op_res.is_err(),
+                    "round {round}: rollback over in-place dst edit returned Ok instead of Err!"
+                );
+            } else {
+                assert_eq!(
+                    dst_after, dst_before,
+                    "round {round}: destination changed after pre-cleanup stop (is_move={is_move}, cross_dev={cross_dev}, res={op_res:?})"
+                );
+            }
+        }
+        if did_src_edit && cleanup_seen.load(Ordering::SeqCst) {
+            assert!(
+                op_res.is_err(),
+                "round {round}: cleanup over in-place src edit returned Ok instead of Err!"
             );
         }
 
-        // Invariant 1: no unique content may vanish unless a Replace was
-        // explicitly given for that exact target (or for its category via
-        // Apply-to-all, and never when rolled back before cleanup).
+        // Invariant 1 (plus in-place edit invariant): no unique content AND NO
+        // external in-place edit may ever vanish!
         let tokens_after = collect_tokens(&[&src_after, &dst_after]);
+        for edit_tok in injected_edits.lock().unwrap().iter() {
+            assert!(
+                tokens_after.contains(edit_tok),
+                "round {round}: IN-PLACE EDIT LOST! token={:?} (is_move={is_move}, cross_dev={cross_dev}, dst_edit={did_dst_edit}, src_edit={did_src_edit}, res={op_res:?})",
+                String::from_utf8_lossy(edit_tok)
+            );
+        }
         let explicitly_replaced = replaced_tokens.lock().unwrap();
         let allow_pre = allow_replace_preexisting.load(Ordering::SeqCst);
         let allow_intra = allow_replace_intrabatch.load(Ordering::SeqCst);
+        let overwritten_orig = overwritten_orig_tokens.lock().unwrap();
         for tok in &all_tokens_before {
             if tokens_after.contains(tok) {
                 continue;
             }
-            let authorized = !stopped_before_cleanup
-                && (explicitly_replaced.contains(tok)
-                    || (allow_pre && dst_tokens_before.contains(tok))
-                    || (allow_intra && !dst_tokens_before.contains(tok)));
+            // If an external editor intentionally overwrote this exact token in place
+            // during this test round, its replacement token is verified above.
+            let overwritten_by_injected_edit = overwritten_orig.contains(tok);
+            let authorized = overwritten_by_injected_edit
+                || (!stopped_before_cleanup
+                    && (explicitly_replaced.contains(tok)
+                        || (allow_pre && dst_tokens_before.contains(tok))
+                        || (allow_intra && !dst_tokens_before.contains(tok))));
             assert!(
                 authorized,
                 "round {round}: unauthorized content loss! token={:?} (is_move={is_move}, cross_dev={cross_dev}, allow_pre={allow_pre}, allow_intra={allow_intra}, res={op_res:?})",
@@ -2263,7 +2423,11 @@ fn round2_randomized_6000_rounds_zero_loss_exact_cancel_and_retry_empties_source
         // Invariant 3: retrying a stopped non-cross_device_copy Move with
         // Replace(true) must completely empty the remaining source paths
         // (unless a legitimate file-vs-dir collision exists).
-        if is_move && !cross_device_copy && (cancelled_before_cleanup || op_res.is_err()) {
+        if is_move
+            && !cross_device_copy
+            && !did_dst_edit
+            && (cancelled_before_cleanup || op_res.is_err())
+        {
             let remaining_paths: Vec<PathBuf> = op_paths
                 .iter()
                 .filter(|p| fs_safe_exists(p))
@@ -2862,8 +3026,9 @@ fn round3_defect7_and_8_non_utf8_filename_prompts_replace_and_preserves_backup_n
     let bak = unique_backup_path(&dst_dir.join(raw_name));
     let bak_name = bak.file_name().unwrap();
     assert!(
-        bak_name.as_bytes().starts_with(b"relat\xe9rio-\xff.pdf.cosmic-bak-"),
-        "expected recognizable non-UTF-8 prefix, got {:?}",
+        bak_name.as_bytes().starts_with(b"relat\xe9rio-\xff.cosmic-bak-")
+            && bak_name.as_bytes().ends_with(b".pdf"),
+        "expected recognizable non-UTF-8 prefix and preserved .pdf extension, got {:?}",
         bak_name
     );
     assert!(fs_safe::is_own_backup_name(bak_name));
@@ -3010,4 +3175,512 @@ fn round3_controller_activity_advances_in_sync_rollback_cleanup_and_permanent_de
         "PermanentlyDelete of 25 files + 2 dirs should bump activity >= 27, got {}",
         ctrl_del.activity()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn round4_defect1_six_cases_plus_hardlink_ctime_and_quick_moves() {
+    use std::io::Write;
+
+    let (dev_a, dev_b) = two_device_tempdirs("r4-d1-inplace");
+
+    fn edit_in_place(path: &Path, content: &[u8]) {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .expect("open for in-place edit");
+        f.write_all(content).unwrap();
+        f.flush().unwrap();
+    }
+
+    // Helper for Cases 1–7: delivers `f0.txt` (with or without Replace), edits
+    // `dst/f0.txt` IN PLACE (same inode) when the second file `f1.txt` triggers
+    // Cancel, and verifies the edit is preserved and Err is returned.
+    let run_case = |label: &'static str,
+                    src_root: &Path,
+                    dst_root: &Path,
+                    method: CopyMethod,
+                    with_replace: bool,
+                    preserve_size_and_mtime: bool| {
+        let s = src_root.join(format!("{label}_src"));
+        let d = dst_root.join(format!("{label}_dst"));
+        fs::create_dir_all(&s).unwrap();
+        fs::create_dir_all(&d).unwrap();
+
+        fs::write(s.join("f0.txt"), b"AAAA-new-0\n").unwrap();
+        fs::write(s.join("f1.txt"), b"BBBB-new-1\n").unwrap();
+        // Always pre-populate f1.txt in dst so on_replace fires cleanly right
+        // after f0.txt has already been delivered to dst/f0.txt.
+        fs::write(d.join("f1.txt"), b"OLD-1\n").unwrap();
+        if with_replace {
+            fs::write(d.join("f0.txt"), b"OLD-0\n").unwrap();
+        }
+
+        let pairs = vec![
+            (s.join("f0.txt"), d.join("f0.txt")),
+            (s.join("f1.txt"), d.join("f1.txt")),
+        ];
+        let edited_bytes: Vec<u8> = if preserve_size_and_mtime {
+            b"ZZZZ-new-0\n".to_vec() // exact same 11-byte length as "AAAA-new-0\n"
+        } else {
+            b"USER-INPLACE-EDIT-MUST-SURVIVE!\n".to_vec()
+        };
+        let d_cb = d.clone();
+        let edit_cb = edited_bytes.clone();
+        let res = run_compio(async {
+            let mut ctx = CopyContext::new(Controller::default()).on_replace(move |op, _| {
+                let to_name = op.to.file_name().unwrap().to_string_lossy().into_owned();
+                let ans = if to_name == "f0.txt" {
+                    ReplaceResult::Replace(false)
+                } else {
+                    let target = d_cb.join("f0.txt");
+                    assert!(
+                        target.exists(),
+                        "{label}: f0.txt should already be delivered before f1.txt conflict"
+                    );
+                    let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+                    let orig_ino = fs::symlink_metadata(&target).unwrap().ino();
+                    if preserve_size_and_mtime {
+                        // Advance past Linux's coarse filesystem timestamp tick (~4 ms)
+                        // so `write` + `set_times` produces a distinct `st_ctime`.
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    edit_in_place(&target, &edit_cb);
+                    if preserve_size_and_mtime {
+                        // Restore exact nanosecond mtime so ONLY `ctime` differs!
+                        let f = fs::OpenOptions::new().write(true).open(&target).unwrap();
+                        f.set_times(fs::FileTimes::new().set_modified(orig_mtime))
+                            .unwrap();
+                    }
+                    assert_eq!(
+                        fs::symlink_metadata(&target).unwrap().ino(),
+                        orig_ino,
+                        "{label}: test must edit the exact same inode in place"
+                    );
+                    ReplaceResult::Cancel
+                };
+                Box::pin(async move { ans })
+            });
+            ctx.recursive_copy_or_move(pairs, method).await
+        });
+
+        let Err(err) = res else {
+            panic!("{label}: cancelling after in-place edit MUST return Err (never silent Ok)");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("f0.txt"),
+            "{label}: error must mention f0.txt, got: {msg}"
+        );
+        assert_eq!(
+            fs::read(d.join("f0.txt")).expect("edited dst/f0.txt was deleted!"),
+            edited_bytes,
+            "{label}: in-place edit to delivered dst/f0.txt was lost!"
+        );
+        if with_replace {
+            assert!(
+                msg.contains(".cosmic-bak-"),
+                "{label}: Replace error must cite saved .cosmic-bak- path, got: {msg}"
+            );
+            let baks: Vec<_> = fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".cosmic-bak-"))
+                .collect();
+            assert_eq!(baks.len(), 1, "{label}: old file backup must be preserved");
+            assert_eq!(fs::read(baks[0].path()).unwrap(), b"OLD-0\n");
+        }
+        assert_eq!(fs::read(d.join("f1.txt")).unwrap(), b"OLD-1\n");
+    };
+
+    // Reviewer's 6 cases:
+    run_case("c1_same_copy_norep", dev_a.path(), dev_a.path(), CopyMethod::Copy, false, false);
+    run_case("c2_same_copy_rep", dev_a.path(), dev_a.path(), CopyMethod::Copy, true, false);
+    run_case("c3_xdev_copy_norep", dev_a.path(), dev_b.path(), CopyMethod::Copy, false, false);
+    run_case("c4_xdev_copy_rep", dev_a.path(), dev_b.path(), CopyMethod::Copy, true, false);
+    run_case("c5_xdev_move_norep", dev_a.path(), dev_b.path(), CopyMethod::Move { cross_device_copy: false }, false, false);
+    run_case("c6_xdev_move_rep", dev_a.path(), dev_b.path(), CopyMethod::Move { cross_device_copy: false }, true, false);
+
+    // Case 7: Same-disk Move with Replace (hard link) + in-place edit + Cancel:
+    run_case("c7_same_move_rep", dev_a.path(), dev_a.path(), CopyMethod::Move { cross_device_copy: false }, true, false);
+
+    // Case 8: Same byte size AND exact nanosecond-preserved mtime on copied file -> caught via ctime!
+    run_case("c8_copy_same_size_same_mtime_ctime", dev_a.path(), dev_b.path(), CopyMethod::Copy, true, true);
+
+    // Case 9: `quick_moves` of a directory: editing a file INSIDE the moved
+    // folder before Cancel returns the entire folder to origin WITH the edit intact.
+    let qd_src = dev_a.path().join("c9_qd_src");
+    let qd_dst = dev_a.path().join("c9_qd_dst");
+    fs::create_dir_all(qd_src.join("folder")).unwrap();
+    fs::create_dir_all(&qd_dst).unwrap();
+    fs::write(qd_src.join("folder/note.txt"), b"orig-note\n").unwrap();
+    fs::write(qd_src.join("conflict.txt"), b"new-conflict\n").unwrap();
+    fs::write(qd_dst.join("conflict.txt"), b"old-conflict\n").unwrap();
+    let qd_dst_cb = qd_dst.clone();
+    let (res_qd, _) = run_operation(
+        Operation::Move {
+            paths: vec![qd_src.join("folder"), qd_src.join("conflict.txt")],
+            to: qd_dst.clone(),
+            cross_device_copy: false,
+        },
+        move |_, _, _| {
+            edit_in_place(&qd_dst_cb.join("folder/note.txt"), b"EDITED-INSIDE-MOVED-DIR\n");
+            ReplaceResult::Cancel
+        },
+    );
+    assert!(res_qd.is_ok(), "quick-moved folder should return cleanly with its edits: {res_qd:?}");
+    assert!(!qd_dst.join("folder").exists());
+    assert_eq!(
+        fs::read(qd_src.join("folder/note.txt")).unwrap(),
+        b"EDITED-INSIDE-MOVED-DIR\n",
+        "edit made inside quick-moved folder must survive rollback intact"
+    );
+
+    // Case 10: `quick_moves` of a single file edited in-place before Cancel:
+    // rollback refuses to yank the edited file away and returns Err.
+    let qf_src = dev_a.path().join("c10_qf_src");
+    let qf_dst = dev_a.path().join("c10_qf_dst");
+    fs::create_dir_all(&qf_src).unwrap();
+    fs::create_dir_all(&qf_dst).unwrap();
+    fs::write(qf_src.join("solo.txt"), b"orig-solo\n").unwrap();
+    fs::write(qf_src.join("conflict.txt"), b"new-c\n").unwrap();
+    fs::write(qf_dst.join("conflict.txt"), b"old-c\n").unwrap();
+    let qf_dst_cb = qf_dst.clone();
+    let (res_qf, _) = run_operation(
+        Operation::Move {
+            paths: vec![qf_src.join("solo.txt"), qf_src.join("conflict.txt")],
+            to: qf_dst.clone(),
+            cross_device_copy: false,
+        },
+        move |_, _, _| {
+            edit_in_place(&qf_dst_cb.join("solo.txt"), b"EDITED-QUICK-MOVED-FILE\n");
+            ReplaceResult::Cancel
+        },
+    );
+    assert!(
+        res_qf.is_err(),
+        "cancelling after editing a quick-moved single file in place must return Err"
+    );
+    assert_eq!(
+        fs::read(qf_dst.join("solo.txt")).unwrap(),
+        b"EDITED-QUICK-MOVED-FILE\n",
+        "edited quick-moved single file must be preserved"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn round4_defect1_source_edited_after_copy_or_replaced_before_cleanup() {
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+
+    let (dev_a, dev_b) = two_device_tempdirs("r4-d1-src-cleanup");
+
+    // 1. Cross-disk Move: source files edited in-place AFTER copy and BEFORE
+    //    cleanup (both size/mtime change AND same-size + exact preserved mtime)
+    //    MUST NOT be deleted during cleanup; unmodified file IS removed; Err reported.
+    let src = dev_a.path().join("xdev_src/pack");
+    let dst = dev_b.path().join("xdev_dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("a_edit_size.txt"), b"v1-size\n").unwrap();
+    fs::write(src.join("b_same_mtime.txt"), b"v1-same-len\n").unwrap();
+    fs::write(src.join("c_clean.txt"), b"v1-clean\n").unwrap();
+
+    let edited_once = Arc::new(AtomicBool::new(false));
+    let edited_cb = edited_once.clone();
+    let src_cb = src.clone();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default()).on_progress(move |op, _| {
+            if op.is_cleanup && !edited_cb.swap(true, Ordering::SeqCst) {
+                // Edit `a_edit_size.txt` in-place (changes size + mtime).
+                let p_a = src_cb.join("a_edit_size.txt");
+                let mut fa = fs::OpenOptions::new().write(true).truncate(true).open(&p_a).unwrap();
+                fa.write_all(b"v2-SOURCE-EDIT-LONGER!\n").unwrap();
+                fa.flush().unwrap();
+
+                // Edit `b_same_mtime.txt` in-place keeping EXACT size & nanosecond mtime (tests ctime!).
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                let p_b = src_cb.join("b_same_mtime.txt");
+                let orig_mtime = fs::metadata(&p_b).unwrap().modified().unwrap();
+                let mut fb = fs::OpenOptions::new().write(true).truncate(true).open(&p_b).unwrap();
+                fb.write_all(b"v2-same-len\n").unwrap();
+                fb.flush().unwrap();
+                fb.set_times(fs::FileTimes::new().set_modified(orig_mtime)).unwrap();
+            }
+        });
+        ctx.recursive_copy_or_move(
+            vec![(src.clone(), dst.join("pack"))],
+            CopyMethod::Move { cross_device_copy: false },
+        )
+        .await
+    });
+    let Err(err) = res else {
+        panic!("cleanup over modified source files MUST return Err");
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("failed to remove 2 source item(s)"),
+        "expected 2 kept source items in error, got: {msg}"
+    );
+    assert_eq!(fs::read(src.join("a_edit_size.txt")).unwrap(), b"v2-SOURCE-EDIT-LONGER!\n");
+    assert_eq!(fs::read(src.join("b_same_mtime.txt")).unwrap(), b"v2-same-len\n");
+    assert!(!src.join("c_clean.txt").exists(), "unmodified source file should still be cleaned up");
+    assert_eq!(fs::read(dst.join("pack/c_clean.txt")).unwrap(), b"v1-clean\n");
+
+    // 2. Same-disk Move where `src/a.txt` is replaced with a NEW inode before
+    //    cleanup (so `same_inode` becomes false) and a symlink `src/link` is
+    //    replaced with a real file before cleanup: NEITHER may be deleted!
+    let s2 = dev_a.path().join("same_src/pack");
+    let d2 = dev_a.path().join("same_dst");
+    fs::create_dir_all(&s2).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::write(s2.join("a.txt"), b"orig-a\n").unwrap();
+    symlink("target-1", s2.join("link")).unwrap();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_cb = swapped.clone();
+    let s2_cb = s2.clone();
+    let res2 = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default()).on_progress(move |op, _| {
+            if op.is_cleanup && !swapped_cb.swap(true, Ordering::SeqCst) {
+                // Atomically replace `s2/a.txt` with a brand-new inode.
+                let tmp_a = s2_cb.join(".new_a");
+                fs::write(&tmp_a, b"BRAND-NEW-SRC-A\n").unwrap();
+                fs::rename(&tmp_a, s2_cb.join("a.txt")).unwrap();
+                // Replace symlink `s2/link` with a regular file.
+                let tmp_l = s2_cb.join(".new_l");
+                fs::write(&tmp_l, b"PRECIOUS-FILE-OVER-LINK\n").unwrap();
+                fs::rename(&tmp_l, s2_cb.join("link")).unwrap();
+            }
+        });
+        ctx.recursive_copy_or_move(
+            vec![(s2.clone(), d2.join("pack"))],
+            CopyMethod::Move { cross_device_copy: false },
+        )
+        .await
+    });
+    assert!(res2.is_err(), "cleanup over replaced source file/symlink must return Err");
+    assert_eq!(fs::read(s2.join("a.txt")).unwrap(), b"BRAND-NEW-SRC-A\n");
+    assert_eq!(fs::read(s2.join("link")).unwrap(), b"PRECIOUS-FILE-OVER-LINK\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn round4_defect2_quick_moves_rollback_error_is_bounded() {
+    let root = TempDir::new("r4-d2-qmoves");
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    // 600 files on same disk so `copy_or_move` processes them in its `quick_moves` loop.
+    let paths: Vec<PathBuf> = (0..600)
+        .map(|i| {
+            let p = src.join(format!("photo_{i:04}.jpg"));
+            fs::write(&p, format!("pic-{i}")).unwrap();
+            p
+        })
+        .collect();
+
+    let ctrl = Controller::default();
+    let ctrl_watch = ctrl.clone();
+    let src_watch = src.clone();
+    let dst_watch = dst.clone();
+
+    // Pause once >= 120 quick moves landed in `dst`, recreate their names in `src`
+    // to block rollback of all 120+ moved items, then cancel while still in `quick_moves`.
+    let watcher = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let count = fs::read_dir(&dst_watch).map(|rd| rd.count()).unwrap_or(0);
+            if count >= 120 {
+                ctrl_watch.pause();
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                if let Ok(rd) = fs::read_dir(&dst_watch) {
+                    for ent in rd.flatten() {
+                        let _ = fs::write(src_watch.join(ent.file_name()), b"blocker");
+                    }
+                }
+                ctrl_watch.cancel();
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                ctrl_watch.cancel();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+
+    let res = run_compio(async {
+        let (tx, _rx) = futures_mpsc::channel::<BackendMessage>(8);
+        let msg_tx = Arc::new(tokio::sync::Mutex::new(tx));
+        Operation::Move {
+            paths,
+            to: dst.clone(),
+            cross_device_copy: false,
+        }
+        .perform(&msg_tx, ctrl.clone())
+        .await
+    });
+    watcher.join().unwrap();
+
+    let err = res.expect_err("blocked quick_moves rollback must return Err");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Operation cancelled, but some items could not be restored ("),
+        "Defect 2: quick_moves rollback must use format_rollback_failures, got: {msg}"
+    );
+    assert!(
+        msg.contains("(+") && msg.contains(" more)"),
+        "Defect 2: quick_moves rollback must summarize excess items with (+N more), got: {msg}"
+    );
+    assert!(
+        msg.len() < 1500,
+        "Defect 2: quick_moves rollback error was unbounded ({} bytes)",
+        msg.len()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn round4_defect4_cancel_during_final_sync_rolls_back_before_finishing() {
+    let root = TempDir::new("r4-d4-sync-cancel");
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    let pairs: Vec<_> = (0..5)
+        .map(|i| {
+            let n = format!("v{i}.bin");
+            fs::write(src.join(&n), format!("new-video-{i}\n")).unwrap();
+            fs::write(dst.join(&n), format!("old-video-{i}\n")).unwrap();
+            (src.join(&n), dst.join(&n))
+        })
+        .collect();
+
+    // 1. Copy + Replace cancelled inside final `sync` (batch 0): must roll back
+    //    all 5 files to old content and return Cancelled (never Ok / Finishing).
+    let ctrl_copy = Controller::default();
+    let res_copy = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl_copy.clone())
+            .cancel_on_flush_batch(0)
+            .on_replace(|_, _| Box::pin(async { ReplaceResult::Replace(true) }));
+        ctx.recursive_copy_or_move(pairs.clone(), CopyMethod::Copy)
+            .await
+    });
+    assert!(
+        res_copy.is_err() && ctrl_copy.is_cancelled(),
+        "Defect 4 (Copy): cancel during final sync must roll back and return Cancelled, is_err={} state={:?}",
+        res_copy.is_err(),
+        ctrl_copy.state()
+    );
+    for i in 0..5 {
+        assert_eq!(
+            fs::read_to_string(dst.join(format!("v{i}.bin"))).unwrap(),
+            format!("old-video-{i}\n")
+        );
+    }
+    assert!(
+        fs::read_dir(&dst)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".cosmic-bak-")),
+        "zero .cosmic-bak- leftovers after cancel during final sync"
+    );
+
+    // 2. Cross-device Move + Replace cancelled inside final `sync` (before cleanup):
+    //    must roll back destination and leave source intact (never enter Finishing).
+    let (dev_a, dev_b) = two_device_tempdirs("r4-d4-move-sync");
+    let ms = dev_a.path().join("s");
+    let md = dev_b.path().join("d");
+    fs::create_dir_all(&ms).unwrap();
+    fs::create_dir_all(&md).unwrap();
+    fs::write(ms.join("movie.mp4"), b"new-movie\n").unwrap();
+    fs::write(md.join("movie.mp4"), b"old-movie\n").unwrap();
+    let ctrl_move = Controller::default();
+    let res_move = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl_move.clone())
+            .cancel_on_flush_batch(0)
+            .on_replace(|_, _| Box::pin(async { ReplaceResult::Replace(false) }));
+        ctx.recursive_copy_or_move(
+            vec![(ms.join("movie.mp4"), md.join("movie.mp4"))],
+            CopyMethod::Move { cross_device_copy: false },
+        )
+        .await
+    });
+    assert!(
+        res_move.is_err() && ctrl_move.is_cancelled(),
+        "Defect 4 (Move): cancel during final sync must roll back before cleanup, is_err={} state={:?}",
+        res_move.is_err(),
+        ctrl_move.state()
+    );
+    assert_eq!(fs::read(ms.join("movie.mp4")).unwrap(), b"new-movie\n");
+    assert_eq!(fs::read(md.join("movie.mp4")).unwrap(), b"old-movie\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn round4_defect5_backup_name_preserves_extension_and_own_name_check() {
+    use cosmic_files::operation::fs_safe;
+    use cosmic_files::operation::recursive::unique_backup_path;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = Path::new("/tmp/bak-ext-test");
+    let pid = std::process::id();
+
+    // Standard extension: IMG_0228.jpg -> IMG_0228.cosmic-bak-<pid>-<seq>.jpg
+    let jpg = unique_backup_path(&dir.join("IMG_0228.jpg"));
+    let jpg_name = jpg.file_name().unwrap();
+    let jpg_s = jpg_name.to_str().unwrap();
+    assert!(
+        jpg_s.starts_with(&format!("IMG_0228.cosmic-bak-{pid}-")) && jpg_s.ends_with(".jpg"),
+        "expected marker before .jpg, got {jpg_s}"
+    );
+    assert!(fs_safe::is_own_backup_name(jpg_name));
+
+    // No extension: README -> README.cosmic-bak-<pid>-<seq>
+    let no_ext = unique_backup_path(&dir.join("README"));
+    let no_ext_name = no_ext.file_name().unwrap();
+    assert!(
+        no_ext_name
+            .to_str()
+            .unwrap()
+            .starts_with(&format!("README.cosmic-bak-{pid}-"))
+    );
+    assert!(fs_safe::is_own_backup_name(no_ext_name));
+
+    // Dotfile without extension: .bashrc -> .bashrc.cosmic-bak-<pid>-<seq>
+    let dot = unique_backup_path(&dir.join(".bashrc"));
+    let dot_name = dot.file_name().unwrap();
+    assert!(
+        dot_name
+            .to_str()
+            .unwrap()
+            .starts_with(&format!(".bashrc.cosmic-bak-{pid}-"))
+    );
+    assert!(fs_safe::is_own_backup_name(dot_name));
+
+    // Long filename with extension stays <= 240 bytes AND preserves `.jpg`.
+    let long_jpg = format!("{}.jpg", "a".repeat(250));
+    let long_bak = unique_backup_path(&dir.join(&long_jpg));
+    let long_name = long_bak.file_name().unwrap();
+    assert!(long_name.as_bytes().len() <= 240);
+    assert!(long_name.to_str().unwrap().ends_with(".jpg"));
+    assert!(fs_safe::is_own_backup_name(long_name));
+
+    // Reject foreign PID and arbitrary trailing segments.
+    assert!(!fs_safe::is_own_backup_name(OsStr::new(&format!(
+        "IMG_0228.cosmic-bak-{}-0.jpg",
+        pid.wrapping_add(1)
+    ))));
+    assert!(!fs_safe::is_own_backup_name(OsStr::new(&format!(
+        "IMG_0228.cosmic-bak-{pid}-0.jpg.extra"
+    ))));
+    assert!(!fs_safe::is_own_backup_name(OsStr::new(&format!(
+        "IMG_0228.cosmic-bak-{pid}-abc.jpg"
+    ))));
 }

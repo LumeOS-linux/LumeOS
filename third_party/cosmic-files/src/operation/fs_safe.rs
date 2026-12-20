@@ -12,7 +12,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Platform entry identity (`lstat` device, inode, file type, size, and mtime on Unix).
+/// Platform entry identity (`lstat` device, inode, file type, size, mtime, and optional ctime on Unix).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryId {
     pub dev: u64,
@@ -21,12 +21,53 @@ pub struct EntryId {
     pub size: u64,
     pub mtime_sec: i64,
     pub mtime_nsec: i64,
+    /// Optional change time `(tv_sec, tv_nsec)`. Checked when present so even
+    /// an in-place edit that preserves both byte size and `mtime` is detected;
+    /// cleared via [`Self::without_ctime`] on paths whose `ctime` is changed by
+    /// our own subsequent `rename` / `hard_link` / multi-link `unlink`.
+    pub ctime: Option<(i64, i64)>,
 }
 
 impl EntryId {
-    /// Strict `(dev, ino)` match (always required for user-visible destination names).
+    /// Strict `(dev, ino)` match.
     pub const fn same_dev_ino(self, other: Self) -> bool {
         self.dev == other.dev && self.ino == other.ino
+    }
+
+    /// Returns `true` when this entry is a directory.
+    pub const fn is_dir(self) -> bool {
+        #[cfg(unix)]
+        {
+            self.file_type == libc::S_IFDIR
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Returns a copy with `ctime` cleared (for entries whose `ctime` is
+    /// legitimately changed by our own `rename`, `hard_link`, or sibling unlink).
+    pub const fn without_ctime(mut self) -> Self {
+        self.ctime = None;
+        self
+    }
+
+    /// Strict identity + content-metadata match (`dev`, `ino`, `file_type`,
+    /// `size`, `mtime` with nanoseconds, and `ctime` when recorded on both).
+    /// Prevents rollback or source cleanup from ever deleting a file that was
+    /// edited in place on the same inode.
+    pub const fn same_exact_content(self, other: Self) -> bool {
+        let ctime_ok = match (self.ctime, other.ctime) {
+            (Some(a), Some(b)) => a.0 == b.0 && a.1 == b.1,
+            _ => true,
+        };
+        self.same_dev_ino(other)
+            && self.file_type == other.file_type
+            && self.size == other.size
+            && self.mtime_sec == other.mtime_sec
+            && self.mtime_nsec == other.mtime_nsec
+            && ctime_ok
     }
 
     /// Fallback metadata match (same device, file type, byte size, and mtime)
@@ -50,8 +91,17 @@ pub const fn is_unstable_inode_magic(fs_magic: u64) -> bool {
     fs_magic == MSDOS_SUPER_MAGIC || fs_magic == EXFAT_SUPER_MAGIC
 }
 
-/// Returns `true` when `name` ends with `.cosmic-bak-<this_pid>-<digits>`,
-/// meaning it is an operation-private backup created by the current process.
+/// Validates a short ASCII alphanumeric extension body (1..=16 bytes, no dots)
+/// preserved after `.cosmic-bak-<pid>-<seq>` (e.g. `jpg` in `IMG_0228.cosmic-bak-123-0.jpg`).
+pub(crate) fn is_valid_backup_ext_body(ext_body: &[u8]) -> bool {
+    !ext_body.is_empty()
+        && ext_body.len() <= 16
+        && ext_body.iter().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Returns `true` when `name` contains `.cosmic-bak-<this_pid>-<digits>`
+/// either at the end (`README.cosmic-bak-<pid>-<seq>`) or immediately before a
+/// preserved extension (`IMG_0228.cosmic-bak-<pid>-<seq>.jpg`).
 pub fn is_own_backup_name(name: &std::ffi::OsStr) -> bool {
     let marker = format!(".cosmic-bak-{}-", std::process::id());
     #[cfg(unix)]
@@ -72,19 +122,29 @@ pub fn is_own_backup_name(name: &std::ffi::OsStr) -> bool {
         return false;
     };
     let tail = &bytes[pos + needle.len()..];
-    !tail.is_empty() && tail.iter().all(|b| b.is_ascii_digit())
+    match tail.iter().position(|&b| b == b'.') {
+        None => !tail.is_empty() && tail.iter().all(|b| b.is_ascii_digit()),
+        Some(dot) => {
+            let seq = &tail[..dot];
+            let ext_body = &tail[dot + 1..];
+            !seq.is_empty()
+                && seq.iter().all(|b| b.is_ascii_digit())
+                && is_valid_backup_ext_body(ext_body)
+        }
+    }
 }
 
 /// Checks whether an operation-private backup entry still matches `expected`:
-/// exact `(dev, ino)` everywhere, plus `(dev, file_type, size, mtime)` on
-/// `vfat`/`exfat` when the filename belongs to this process's `.cosmic-bak-<pid>-<seq>`.
+/// exact `(dev, ino, file_type, size, mtime)` everywhere, plus
+/// `(dev, file_type, size, mtime)` on `vfat`/`exfat` when the filename belongs
+/// to this process's `.cosmic-bak-<pid>-<seq>`.
 pub const fn entry_matches_backup(
     actual: EntryId,
     expected: EntryId,
     unstable_inode_fs: bool,
     own_backup_name: bool,
 ) -> bool {
-    if actual.same_dev_ino(expected) {
+    if actual.same_dev_ino(expected) && actual.same_metadata_signature(expected) {
         return true;
     }
     unstable_inode_fs && own_backup_name && actual.same_metadata_signature(expected)
@@ -103,6 +163,7 @@ pub fn entry_id(path: &Path) -> Option<EntryId> {
             size: meta.size(),
             mtime_sec: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
+            ctime: Some((meta.ctime(), meta.ctime_nsec())),
         })
     }
     #[cfg(not(unix))]
@@ -110,6 +171,28 @@ pub fn entry_id(path: &Path) -> Option<EntryId> {
         let _ = path;
         None
     }
+}
+
+/// Reads `(EntryId, nlink)` directly from an already-open Unix file descriptor
+/// via `fstat`, immune to concurrent path swaps.
+#[cfg(unix)]
+pub fn entry_id_from_fd(fd: std::os::unix::io::RawFd) -> Option<(EntryId, u64)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    Some((
+        EntryId {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            file_type: (st.st_mode & libc::S_IFMT) as u32,
+            size: st.st_size as u64,
+            mtime_sec: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime: Some((st.st_ctime as i64, st.st_ctime_nsec as i64)),
+        },
+        st.st_nlink as u64,
+    ))
 }
 
 /// Returns `true` if any directory entry exists at `path`, including a broken
@@ -229,6 +312,7 @@ fn stat_entry_at(entry: &DirEntry) -> Option<EntryStat> {
                     size: stx.stx_size,
                     mtime_sec: stx.stx_mtime.tv_sec,
                     mtime_nsec: i64::from(stx.stx_mtime.tv_nsec),
+                    ctime: Some((stx.stx_ctime.tv_sec, i64::from(stx.stx_ctime.tv_nsec))),
                 },
                 is_dir,
                 nlink: u64::from(stx.stx_nlink),
@@ -259,6 +343,7 @@ fn stat_entry_at(entry: &DirEntry) -> Option<EntryStat> {
             size: st.st_size as u64,
             mtime_sec: st.st_mtime as i64,
             mtime_nsec: st.st_mtime_nsec as i64,
+            ctime: Some((st.st_ctime as i64, st.st_ctime_nsec as i64)),
         },
         is_dir,
         nlink: st.st_nlink as u64,
@@ -284,7 +369,7 @@ fn check_duplicate_hard_link_fds(
         return false;
     }
     if let Some(exp) = expected_rem
-        && !rs.id.same_dev_ino(exp)
+        && !rs.id.same_exact_content(exp)
     {
         return false;
     }
@@ -341,10 +426,10 @@ pub fn is_same_entry_alias(from: &Path, to: &Path) -> bool {
     same_inode(from, to) && !is_safe_duplicate_hard_link(from, to)
 }
 
-/// Unlinks `remove` via its parent directory fd only if it still refers to
-/// `expected` by strict `(dev, ino)` identity (shrinking the check-to-unlink
-/// window and eliminating parent-dir symlink TOCTOU). Returns `true` if the
-/// entry was unlinked.
+/// Unlinks `remove` via its parent directory fd only if it still matches
+/// `expected` by strict `(dev, ino, file_type, size, mtime, ctime?)` identity
+/// (never deleting an entry that was edited in place on the same inode or
+/// swapped by a concurrent writer). Returns `true` if the entry was unlinked.
 pub fn unlink_if_entry_id(remove: &Path, expected: EntryId) -> bool {
     #[cfg(unix)]
     {
@@ -356,7 +441,7 @@ pub fn unlink_if_entry_id(remove: &Path, expected: EntryId) -> bool {
         let Some(st) = stat_entry_at(&entry) else {
             return false;
         };
-        if st.is_dir || !st.id.same_dev_ino(expected) {
+        if st.is_dir || !st.id.same_exact_content(expected) {
             return false;
         }
         unsafe { libc::unlinkat(entry.dirfd.as_raw_fd(), entry.name.as_ptr(), 0) == 0 }
@@ -435,15 +520,28 @@ pub fn unlink_duplicate_hard_link(
     }
 }
 
-/// Moves `from` to `to` without overwriting only if `from` still has `expected`
-/// strict `(dev, ino)` identity. Returns `Ok(true)` if moved, `Ok(false)` if
-/// `from` changed or vanished, or `Err` on rename failure.
+/// Moves `from` to `to` without overwriting only if `from` still matches
+/// `expected`:
+/// - for directories: strict `(dev, ino, file_type)` so a quick-moved folder
+///   returns intact together with any edits made inside it;
+/// - for non-directories: strict `same_exact_content` (`dev`, `ino`,
+///   `file_type`, `size`, `mtime`, and `ctime?`) so an in-place edited file is
+///   never silently moved away from under the editor.
+/// Returns `Ok(true)` if moved, `Ok(false)` if `from` changed or vanished, or
+/// `Err` on rename failure.
 pub fn rename_noreplace_if_entry_id(
     from: &Path,
     to: &Path,
     expected: EntryId,
 ) -> io::Result<bool> {
-    if !entry_id(from).is_some_and(|actual| actual.same_dev_ino(expected)) {
+    let matches = entry_id(from).is_some_and(|actual| {
+        if expected.is_dir() {
+            actual.same_dev_ino(expected) && actual.file_type == expected.file_type
+        } else {
+            actual.same_exact_content(expected)
+        }
+    });
+    if !matches {
         return Ok(false);
     }
     rename_noreplace(from, to)?;

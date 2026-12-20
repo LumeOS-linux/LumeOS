@@ -79,28 +79,88 @@ pub(crate) fn unique_staging_path(dest: &Path) -> PathBuf {
     dir.join(out)
 }
 
+fn truncate_bytes_raw(bytes: &[u8], max_bytes: usize) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        if bytes.len() <= max_bytes {
+            return OsString::from_vec(bytes.to_vec());
+        }
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return OsString::from(truncate_utf8_bytes(s, max_bytes));
+        }
+        OsString::from_vec(bytes[..max_bytes].to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        let raw = String::from_utf8_lossy(bytes);
+        OsString::from(truncate_utf8_bytes(&raw, max_bytes))
+    }
+}
+
+fn split_name_extension_bytes(bytes: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(dot) = bytes.iter().rposition(|&b| b == b'.')
+        && dot > 0
+        && fs_safe::is_valid_backup_ext_body(&bytes[dot + 1..])
+    {
+        return (&bytes[..dot], &bytes[dot..]);
+    }
+    (bytes, &[])
+}
+
 /// Adjacent visible backup path for an existing destination entry being
-/// replaced: keeps the original filename up front (no added leading dot,
-/// preserving non-UTF-8 bytes verbatim) so if the process is killed
-/// mid-operation the replaced file remains recognizable in the same folder.
+/// replaced: keeps the original filename up front and preserves any short file
+/// extension at the end (`IMG_0228.cosmic-bak-<pid>-<seq>.jpg`, preserving
+/// non-UTF-8 bytes verbatim) so if the process is killed mid-operation the
+/// replaced file remains recognizable and directly openable in the same folder.
 pub fn unique_backup_path(dest: &Path) -> PathBuf {
     let dir = dest.parent().unwrap_or(Path::new("."));
     let pid = std::process::id();
     let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
     let suffix = format!(".cosmic-bak-{pid}-{seq}");
-    let max_prefix = 240usize.saturating_sub(suffix.len());
-    let prefix = dest
-        .file_name()
-        .map(|n| truncate_name_bytes(n, max_prefix))
-        .unwrap_or_default();
     let mut out = OsString::new();
-    if prefix.is_empty() {
-        out.push("file");
-    } else {
-        out.push(prefix);
+    match dest.file_name() {
+        Some(name) if !name.is_empty() => {
+            #[cfg(unix)]
+            let raw_bytes = {
+                use std::os::unix::ffi::OsStrExt;
+                name.as_bytes()
+            };
+            #[cfg(not(unix))]
+            let owned = name.to_string_lossy();
+            #[cfg(not(unix))]
+            let raw_bytes = owned.as_bytes();
+
+            let (stem_bytes, ext_bytes) = split_name_extension_bytes(raw_bytes);
+            let max_stem = 240usize.saturating_sub(suffix.len() + ext_bytes.len());
+            let stem = truncate_bytes_raw(stem_bytes, max_stem);
+            if stem.is_empty() {
+                out.push("file");
+            } else {
+                out.push(stem);
+            }
+            out.push(&suffix);
+            if !ext_bytes.is_empty() {
+                out.push(truncate_bytes_raw(ext_bytes, ext_bytes.len()));
+            }
+        }
+        _ => {
+            out.push("file");
+            out.push(&suffix);
+        }
     }
-    out.push(&suffix);
     dir.join(out)
+}
+
+#[cfg(unix)]
+fn file_entry_id(file: &compio::fs::File) -> Option<(fs_safe::EntryId, u64)> {
+    use std::os::fd::AsRawFd;
+    fs_safe::entry_id_from_fd(file.as_raw_fd())
+}
+
+#[cfg(not(unix))]
+fn file_entry_id(_file: &compio::fs::File) -> Option<(fs_safe::EntryId, u64)> {
+    None
 }
 
 fn record_preserved_ancestors(
@@ -144,6 +204,17 @@ enum RollbackEntry {
     CreatedDir { path: PathBuf },
 }
 
+impl RollbackEntry {
+    fn set_new_id(&mut self, id: Option<fs_safe::EntryId>) {
+        match self {
+            Self::CreatedNew { new_id, .. }
+            | Self::Replaced { new_id, .. }
+            | Self::MovedDirect { new_id, .. } => *new_id = id,
+            Self::CreatedDir { .. } => {}
+        }
+    }
+}
+
 struct ReplaceBackup {
     path: PathBuf,
     id: Option<fs_safe::EntryId>,
@@ -151,19 +222,21 @@ struct ReplaceBackup {
 
 /// Atomically publishes `staged` at `to`. When `replace_existing` is true, any
 /// pre-existing entry at `to` is first moved to an adjacent recognizable backup
-/// path (`<name>.cosmic-bak-<pid>-<seq>`) via `rename_noreplace` and only
-/// deleted once the entire operation passes the point of no return.
+/// path (`<stem>.cosmic-bak-<pid>-<seq>[.<ext>]`) via `rename_noreplace` and
+/// only deleted once the entire operation passes the point of no return.
 ///
 /// Captures `staged`'s entry id BEFORE renaming into `to` so a concurrent
 /// writer replacing `to` right after the rename can never have its file
-/// misidentified as ours during rollback.
+/// misidentified as ours during rollback. Callers without an open fd pass
+/// `pre_id = None` (clearing `ctime`, since `rename` updates `ctime`).
 fn publish_staged_with_backup(
     staged: &Path,
     to: &Path,
     replace_existing: bool,
     move_source: Option<PathBuf>,
+    pre_id: Option<fs_safe::EntryId>,
 ) -> std::io::Result<(RollbackEntry, Option<ReplaceBackup>)> {
-    let new_id = fs_safe::entry_id(staged);
+    let new_id = pre_id.or_else(|| fs_safe::entry_id(staged).map(|id| id.without_ctime()));
     if !replace_existing {
         fs_safe::rename_noreplace(staged, to)?;
         return Ok((
@@ -178,7 +251,10 @@ fn publish_staged_with_backup(
 
     let backup = unique_backup_path(to);
     let backup_info = match fs_safe::rename_noreplace(to, &backup) {
-        Ok(()) => Some((backup.clone(), fs_safe::entry_id(&backup))),
+        Ok(()) => Some((
+            backup.clone(),
+            fs_safe::entry_id(&backup).map(|id| id.without_ctime()),
+        )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
@@ -228,7 +304,7 @@ fn rename_direct_with_backup(
     to: &Path,
     replace_existing: bool,
 ) -> std::io::Result<(RollbackEntry, Option<ReplaceBackup>)> {
-    let new_id = fs_safe::entry_id(from);
+    let new_id = fs_safe::entry_id(from).map(|id| id.without_ctime());
     if !replace_existing {
         fs_safe::rename_noreplace(from, to)?;
         return Ok((
@@ -244,7 +320,10 @@ fn rename_direct_with_backup(
 
     let backup = unique_backup_path(to);
     let backup_info = match fs_safe::rename_noreplace(to, &backup) {
-        Ok(()) => Some((backup.clone(), fs_safe::entry_id(&backup))),
+        Ok(()) => Some((
+            backup.clone(),
+            fs_safe::entry_id(&backup).map(|id| id.without_ctime()),
+        )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
@@ -304,6 +383,11 @@ fn rollback_journal(
         controller.set_phase(ControllerPhase::RollingBack);
     }
     let mut failures = Vec::new();
+    // Inodes we ourselves just renamed back via `restore_backup_to_dest`
+    // (from an intra-batch Replace). That rename legitimately updates `ctime`
+    // on the inode, so an earlier entry for the same `(dev, ino)` still checks
+    // `(dev, ino, file_type, size, mtime)` strictly while ignoring `ctime`.
+    let mut restored_inodes: HashSet<(u64, u64)> = HashSet::new();
     for entry in entries.drain(..).rev() {
         controller.bump_activity();
         match entry {
@@ -315,11 +399,18 @@ fn rollback_journal(
                 if !fs_safe::path_exists_no_follow(&to) {
                     continue;
                 }
+                let expected = new_id.map(|id| {
+                    if restored_inodes.contains(&(id.dev, id.ino)) {
+                        id.without_ctime()
+                    } else {
+                        id
+                    }
+                });
                 let removed = if let Some(ref src) = move_source {
-                    fs_safe::unlink_duplicate_hard_link(src, &to, new_id)
-                } else if let Some(id) = new_id {
-                    // Strict inode match on user-visible destination name: on
-                    // doubt (even on vfat/exfat), do not delete and report.
+                    fs_safe::unlink_duplicate_hard_link(src, &to, expected)
+                } else if let Some(id) = expected {
+                    // Strict identity + content metadata match on user-visible
+                    // destination name: on doubt, do not delete and report.
                     fs_safe::unlink_if_entry_id(&to, id)
                 } else {
                     false
@@ -335,19 +426,33 @@ fn rollback_journal(
                 backup_id,
                 move_source,
             } => {
+                let expected = new_id.map(|id| {
+                    if restored_inodes.contains(&(id.dev, id.ino)) {
+                        id.without_ctime()
+                    } else {
+                        id
+                    }
+                });
                 let to_cleared = if !fs_safe::path_exists_no_follow(&to) {
                     true
                 } else if let Some(ref src) = move_source {
-                    fs_safe::unlink_duplicate_hard_link(src, &to, new_id)
-                } else if let Some(id) = new_id {
-                    // Strict inode match on user-visible destination name: on
-                    // doubt, keep the destination file and report the backup.
+                    fs_safe::unlink_duplicate_hard_link(src, &to, expected)
+                } else if let Some(id) = expected {
+                    // Strict identity + content metadata match on user-visible
+                    // destination name: on doubt, keep it and report the backup.
                     fs_safe::unlink_if_entry_id(&to, id)
                 } else {
                     false
                 };
                 if to_cleared {
-                    if !restore_backup_to_dest(&backup, &to, backup_id, assume_unstable_inodes) {
+                    if restore_backup_to_dest(&backup, &to, backup_id, assume_unstable_inodes) {
+                        if let Some(bid) = backup_id {
+                            restored_inodes.insert((bid.dev, bid.ino));
+                        }
+                        if let Some(cur) = fs_safe::entry_id(&to) {
+                            restored_inodes.insert((cur.dev, cur.ino));
+                        }
+                    } else {
                         failures.push(format!(
                             "{} (previous file saved at {})",
                             to.display(),
@@ -368,8 +473,15 @@ fn rollback_journal(
                 backup,
                 new_id,
             } => {
-                // Strict inode match on user-visible destination name.
-                let moved_back = match new_id {
+                let expected = new_id.map(|id| {
+                    if restored_inodes.contains(&(id.dev, id.ino)) {
+                        id.without_ctime()
+                    } else {
+                        id
+                    }
+                });
+                // Strict identity + content metadata match on user-visible destination name.
+                let moved_back = match expected {
                     Some(id) => fs_safe::rename_noreplace_if_entry_id(&to, &from, id)
                         .unwrap_or(false),
                     None => fs_safe::rename_noreplace(&to, &from).is_ok(),
@@ -382,14 +494,21 @@ fn rollback_journal(
                             from.display()
                         ));
                     }
-                    if let Some((bak, bak_id)) = backup
-                        && !restore_backup_to_dest(&bak, &to, bak_id, assume_unstable_inodes)
-                    {
-                        failures.push(format!(
-                            "{} (previous file saved at {})",
-                            to.display(),
-                            bak.display()
-                        ));
+                    if let Some((bak, bak_id)) = backup {
+                        if restore_backup_to_dest(&bak, &to, bak_id, assume_unstable_inodes) {
+                            if let Some(bid) = bak_id {
+                                restored_inodes.insert((bid.dev, bid.ino));
+                            }
+                            if let Some(cur) = fs_safe::entry_id(&to) {
+                                restored_inodes.insert((cur.dev, cur.ino));
+                            }
+                        } else {
+                            failures.push(format!(
+                                "{} (previous file saved at {})",
+                                to.display(),
+                                bak.display()
+                            ));
+                        }
                     }
                 } else if let Some((bak, _)) = backup {
                     failures.push(format!(
@@ -421,7 +540,7 @@ fn rollback_journal(
     failures
 }
 
-fn format_rollback_failures(prefix: &str, failures: &[String]) -> String {
+pub(super) fn format_rollback_failures(prefix: &str, failures: &[String]) -> String {
     const MAX_SHOWN: usize = 5;
     let shown = failures
         .iter()
@@ -578,6 +697,8 @@ pub struct Context {
     /// Test-only flush batch failure injection (0-based batch index).
     flush_batch_count: Cell<usize>,
     fail_flush_on_batch: Option<usize>,
+    /// Test-only cancellation triggered during a given 0-based `flush` call.
+    cancel_on_flush_batch: Option<usize>,
     /// Test-only override to exercise vfat/exfat unstable-inode fallback on tmpfs/ext4.
     assume_unstable_inodes: bool,
 }
@@ -610,6 +731,7 @@ impl Context {
             initial_rollback: Vec::new(),
             flush_batch_count: Cell::new(0),
             fail_flush_on_batch: None,
+            cancel_on_flush_batch: None,
             assume_unstable_inodes: false,
         }
     }
@@ -619,6 +741,14 @@ impl Context {
     #[doc(hidden)]
     pub fn fail_flush_on_batch(mut self, batch_index: usize) -> Self {
         self.fail_flush_on_batch = Some(batch_index);
+        self
+    }
+
+    /// Test helper: cancels `self.controller` inside the given 0-based `flush`
+    /// call (simulating a user clicking Cancel during the final `sync`).
+    #[doc(hidden)]
+    pub fn cancel_on_flush_batch(mut self, batch_index: usize) -> Self {
+        self.cancel_on_flush_batch = Some(batch_index);
         self
     }
 
@@ -815,6 +945,7 @@ impl Context {
                     }
                 };
 
+                let mut initial_source_id = None;
                 let kind = if file_type.is_dir() {
                     OpKind::Mkdir
                 } else if file_type.is_file() {
@@ -823,6 +954,7 @@ impl Context {
                         Method::Move { cross_device_copy } => OpKind::Move { cross_device_copy },
                     }
                 } else if file_type.is_symlink() {
+                    initial_source_id = fs_safe::entry_id(&from).map(|id| id.without_ctime());
                     let target = match fs::read_link(&from) {
                         Ok(t) => t,
                         Err(err) => {
@@ -848,6 +980,7 @@ impl Context {
                         normal: Cell::new(false),
                         cleanup: Cell::new(false),
                     }),
+                    source_id: Rc::new(Cell::new(initial_source_id)),
                     is_cleanup: false,
                 };
                 if matches!(entry_method, Method::Move { .. })
@@ -904,7 +1037,6 @@ impl Context {
                 current_bytes: 0,
                 total_bytes: None,
             };
-            (self.on_progress)(&op, &progress);
 
             if op.is_cleanup && !cleanup_started {
                 if !(dirty_fds.is_empty() && dirty_dirs.is_empty()) {
@@ -912,6 +1044,14 @@ impl Context {
                         dirty_fds.clear();
                         return Err(self.rollback_on_err(&mut rollback_log, err.to_string()));
                     }
+                }
+                // Check cancellation AFTER the final `sync` finishes and BEFORE
+                // passing the point of no return (`set_finishing()`).
+                if let Err(s) = self.controller.check().await {
+                    dirty_fds.clear();
+                    self.op_sel.selected.clear();
+                    self.op_sel.ignored.clear();
+                    return self.rollback_on_cancel(&mut rollback_log, Some(s));
                 }
                 // Commit point (point of no return): all destination entries
                 // are in place and synced. Enter the non-cancellable finishing
@@ -925,6 +1065,8 @@ impl Context {
                 rollback_log.clear();
                 cleanup_started = true;
             }
+
+            (self.on_progress)(&op, &progress);
 
             self.controller.bump_activity();
 
@@ -1053,6 +1195,14 @@ impl Context {
                 dirty_fds.clear();
                 return Err(self.rollback_on_err(&mut rollback_log, err.to_string()));
             }
+            // Honor cancellation requested while the final `sync` was in flight
+            // before crossing the point of no return (`set_finishing()`).
+            if let Err(s) = self.controller.check().await {
+                dirty_fds.clear();
+                self.op_sel.selected.clear();
+                self.op_sel.ignored.clear();
+                return self.rollback_on_cancel(&mut rollback_log, Some(s));
+            }
             // Commit point for operations without source cleanup (Copy,
             // cross-device Move in copy mode, etc.).
             self.controller.set_finishing();
@@ -1117,6 +1267,9 @@ impl Context {
         }
         let prev_phase = self.controller.phase();
         self.controller.set_phase(ControllerPhase::Syncing);
+        if self.cancel_on_flush_batch == Some(batch) {
+            self.controller.cancel();
+        }
         let res = sync_to_disk_with_controller(fds, Some(&self.controller))
             .await
             .map_err(|e| OperationError::from_err(e, &self.controller));
@@ -1230,6 +1383,10 @@ pub struct Op {
     pub from: PathBuf,
     pub to: PathBuf,
     pub skipped: Rc<Skip>,
+    /// Source entry identity captured while reading/linking `from`, shared with
+    /// the paired `OpKind::Remove` cleanup op so source files edited during or
+    /// after copy are never silently deleted during cleanup.
+    source_id: Rc<Cell<Option<fs_safe::EntryId>>>,
     pub is_cleanup: bool,
 }
 
@@ -1246,6 +1403,7 @@ impl Op {
             //TODO: it is strange to have `to` here
             to: self.to.clone(),
             skipped: self.skipped.clone(),
+            source_id: self.source_id.clone(),
             is_cleanup: true,
         })
     }
@@ -1294,6 +1452,8 @@ impl Op {
                 // after a cleanup failure) and the user accepted Replace, the
                 // destination already holds the exact file; leave `self.to`
                 // untouched and let the cleanup phase unlink `self.from`.
+                let src_id = fs_safe::entry_id(&self.from).map(|id| id.without_ctime());
+                self.source_id.set(src_id);
                 if replace_existing && fs_safe::is_safe_duplicate_hard_link(&self.from, &self.to) {
                     return Ok(OpResult::continue_with(None));
                 }
@@ -1305,7 +1465,6 @@ impl Op {
                 } else {
                     self.to.clone()
                 };
-                let src_id = fs_safe::entry_id(&self.from);
                 match compio::fs::hard_link(&self.from, &link_target).await {
                     Ok(()) => {
                         if replace_existing {
@@ -1313,7 +1472,7 @@ impl Op {
                             let dst = self.to.clone();
                             let src = self.from.clone();
                             let pub_res = compio::runtime::spawn_blocking(move || {
-                                publish_staged_with_backup(&staged, &dst, true, Some(src))
+                                publish_staged_with_backup(&staged, &dst, true, Some(src), src_id)
                             })
                             .await
                             .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -1422,7 +1581,21 @@ impl Op {
                         .into());
                     }
                 } else {
-                    compio::fs::remove_file(&self.from).await?;
+                    let expected = self.source_id.get();
+                    let rem = self.from.clone();
+                    let removed = compio::runtime::spawn_blocking(move || match expected {
+                        Some(id) => fs_safe::unlink_if_entry_id(&rem, id),
+                        None => false,
+                    })
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+                    if !removed && fs_safe::path_exists_no_follow(&self.from) {
+                        return Err(std::io::Error::other(format!(
+                            "source file {} changed after copy and was kept",
+                            self.from.display()
+                        ))
+                        .into());
+                    }
                 }
             }
             OpKind::Rmdir => {
@@ -1459,7 +1632,7 @@ impl Op {
                 let staged = link_path.clone();
                 let dst = self.to.clone();
                 let pub_res = compio::runtime::spawn_blocking(move || {
-                    publish_staged_with_backup(&staged, &dst, replace_existing, None)
+                    publish_staged_with_backup(&staged, &dst, replace_existing, None, None)
                 })
                 .await
                 .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -1548,6 +1721,8 @@ impl Op {
             }
         };
 
+        let from_pre = file_entry_id(&from_file);
+
         let mut to_file = match to_file_open_result {
             Ok(file) => file,
             Err(why) => {
@@ -1557,7 +1732,7 @@ impl Op {
                     || matches!(why.kind(), std::io::ErrorKind::Unsupported)
                 {
                     return self
-                        .gio_file_copy(ctx, progress, replace_existing)
+                        .gio_file_copy_tracked(ctx, progress, replace_existing)
                         .await
                         .map(|()| OpResult::continue_with(None))
                         .map_err(Into::into);
@@ -1608,7 +1783,7 @@ impl Op {
                             self.from.display()
                         );
                         return self
-                            .gio_file_copy(ctx, progress, replace_existing)
+                            .gio_file_copy_tracked(ctx, progress, replace_existing)
                             .await
                             .map(|()| OpResult::continue_with(None))
                             .map_err(Into::into);
@@ -1631,7 +1806,7 @@ impl Op {
                     _ = compio::fs::remove_file(&write_path).await;
                     // XXX: Needs updating for flushing data to disk.
                     return self
-                        .gio_file_copy(ctx, progress, replace_existing)
+                        .gio_file_copy_tracked(ctx, progress, replace_existing)
                         .await
                         .map(|_| OpResult::continue_with(None))
                         .map_err(Into::into);
@@ -1672,6 +1847,25 @@ impl Op {
 
         ctx.buf = buf_in;
 
+        // Verify source file did not change while we were reading it and record
+        // its identity for source cleanup (`OpKind::Remove`). Single-link files
+        // retain `ctime` so even same-size + preserved-mtime edits to the source
+        // before cleanup are detected; multi-link files clear `ctime` because
+        // unlinking a sibling hard link in the same batch legitimately updates `ctime`.
+        let from_post = file_entry_id(&from_file);
+        let verified_src = match (from_pre, from_post) {
+            (Some((pre_id, _)), Some((post_id, nlink))) if pre_id.same_exact_content(post_id) => {
+                Some(if nlink <= 1 {
+                    post_id
+                } else {
+                    post_id.without_ctime()
+                })
+            }
+            _ => None,
+        };
+        self.source_id.set(verified_src);
+        _ = from_file.close().await;
+
         if let Some(metadata) = metadata.as_ref() {
             let mut times = fs::FileTimes::new();
             if let Ok(time) = metadata.modified() {
@@ -1696,14 +1890,16 @@ impl Op {
             }
         }
 
+        let to_pre = file_entry_id(&to_file).map(|(id, _)| id);
         let src = write_path.clone();
         let dst = self.to.clone();
+        let pre_no_ctime = to_pre.map(|id| id.without_ctime());
         let publish_res = compio::runtime::spawn_blocking(move || {
-            publish_staged_with_backup(&src, &dst, replace_existing, None)
+            publish_staged_with_backup(&src, &dst, replace_existing, None, pre_no_ctime)
         })
         .await
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-        let (entry, bak) = match publish_res {
+        let (mut entry, bak) = match publish_res {
             Ok(pair) => pair,
             Err(why) => {
                 _ = to_file.close().await;
@@ -1719,8 +1915,39 @@ impl Op {
                     .map_err(Into::into);
             }
         };
+        // Capture post-rename `ctime` directly from our still-open `to_file` fd
+        // (immune to concurrent path swaps at `self.to`). Only adopt it when
+        // `(dev, ino, type, size, mtime)` still match `to_pre`, so any edit
+        // made right after rename (even preserving size + mtime) prevents
+        // rollback from deleting the user's file.
+        if let (Some(pre), Some((post, _))) = (to_pre, file_entry_id(&to_file))
+            && post.same_dev_ino(pre)
+            && post.same_metadata_signature(pre)
+        {
+            entry.set_new_id(Some(post));
+        }
 
         Ok(OpResult::continue_journaled(Some(to_file), entry, bak))
+    }
+
+    #[cfg(feature = "gvfs")]
+    async fn gio_file_copy_tracked(
+        &self,
+        ctx: &mut Context,
+        progress: Progress,
+        replace_existing: bool,
+    ) -> Result<(), GioCopyError> {
+        let gio_pre = fs_safe::entry_id(&self.from).map(|id| id.without_ctime());
+        let res = self.gio_file_copy(ctx, progress, replace_existing).await;
+        if res.is_ok() {
+            let gio_post = fs_safe::entry_id(&self.from).map(|id| id.without_ctime());
+            let kept = match (gio_pre, gio_post) {
+                (Some(a), Some(b)) if a.same_exact_content(b) => Some(b),
+                _ => None,
+            };
+            self.source_id.set(kept);
+        }
+        res
     }
 
     /// Fallback mechanism in the event that unsupported I/O error errors occur.

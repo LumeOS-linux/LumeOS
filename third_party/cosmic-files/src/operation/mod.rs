@@ -227,9 +227,9 @@ async fn copy_or_move(
                         }
                         if !failures.is_empty() {
                             return Err(OperationError::from_err(
-                                format!(
-                                    "Operation cancelled, but some items could not be restored: {}",
-                                    failures.join("; ")
+                                recursive::format_rollback_failures(
+                                    "Operation cancelled, but some items could not be restored",
+                                    &failures,
                                 ),
                                 &controller,
                             ));
@@ -249,7 +249,7 @@ async fn copy_or_move(
                     let from_c = from.clone();
                     let dest_c = dest.clone();
                     let rename_res = compio::runtime::spawn_blocking(move || {
-                        let src_id = fs_safe::entry_id(&from_c);
+                        let src_id = fs_safe::entry_id(&from_c).map(|id| id.without_ctime());
                         fs_safe::rename_noreplace(&from_c, &dest_c)?;
                         Ok::<Option<fs_safe::EntryId>, std::io::Error>(src_id)
                     })
