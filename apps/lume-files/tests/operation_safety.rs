@@ -3945,12 +3945,12 @@ fn chunk_sync_device_policy_classifies_removable_slow_and_fast_targets() {
     assert!(!fs_safe::is_always_chunk_fs_magic(0x9123_683e));
     assert!(!fs_safe::is_always_chunk_fs_magic(0x5846_5342));
 
-    // Throughput probe threshold (150 MiB/s for a 32 MiB chunk ≈ 213 ms).
-    let chunk = 32 * 1024 * 1024u64;
-    assert!(fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(65))); // ~492 MiB/s NVMe
-    assert!(fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(200))); // ~160 MiB/s SSD
-    assert!(!fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(320))); // ~100 MiB/s HDD
-    assert!(!fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(3200))); // ~10 MiB/s USB/throttled
+    // Throughput probe threshold (150 MiB/s for a 16 MiB chunk ≈ 106.7 ms).
+    let chunk = 16 * 1024 * 1024u64;
+    assert!(fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(32))); // ~500 MiB/s NVMe
+    assert!(fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(100))); // ~160 MiB/s SSD
+    assert!(!fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(160))); // ~100 MiB/s HDD
+    assert!(!fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(1600))); // ~10 MiB/s USB/throttled
 
     // Sysfs USB / MMC path detection (catches USB enclosures even with removable == 0).
     assert!(fs_safe::is_removable_sysfs_realpath(Path::new(

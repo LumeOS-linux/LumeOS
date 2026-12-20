@@ -27,11 +27,12 @@ use walkdir::WalkDir;
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Default per-chunk data flush interval (32 MiB) for large streaming copies.
+/// Default per-chunk data flush interval (16 MiB) for large streaming copies.
 /// Bounds dirty page buildup on slow removable drives so progress reflects
-/// real disk writes, cancellation reacts within a single chunk, and
-/// `CloseStallTracker` receives periodic liveness without hurting fast NVMe.
-pub const CHUNK_SYNC_BYTES: u64 = 32 * 1024 * 1024;
+/// real disk writes, cancellation reacts within ~1.6 s at 10 MB/s (~3.2 s at
+/// 5 MB/s, safely under the 6 s normal stall threshold), and `CloseStallTracker`
+/// receives frequent liveness without hurting fast NVMe.
+pub const CHUNK_SYNC_BYTES: u64 = 16 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 enum ReflinkOutcome {
