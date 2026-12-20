@@ -634,9 +634,14 @@ impl Daemon {
                 info!(%serial, "the device is dragging the files");
             }
             ApkEvent::Failed(why) => {
+                // The app is gone (it closes on a failure): the drop goes to
+                // Download, now if it already happened, or when it does.
                 warn!(%serial, why, "the device could not drag the files");
-                if let Some((_, files)) = a.pending.take() {
-                    save_in_download(serial, files);
+                if let Some(mut a) = d.apk.take() {
+                    if let Some((_, files)) = a.pending.take() {
+                        save_in_download(serial, files);
+                    }
+                    a.close(self.bridge.as_ref());
                 }
             }
             ApkEvent::Ended { accepted } => {

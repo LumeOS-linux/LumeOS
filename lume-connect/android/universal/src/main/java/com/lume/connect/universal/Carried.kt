@@ -12,6 +12,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.OutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -63,12 +64,19 @@ internal class Carried(
 
     /** A connection that receives the bytes of `index` from the computer. */
     private fun open(index: Int): Socket {
-        val s = Socket(InetAddress.getLoopbackAddress(), port)
-        s.getOutputStream().write(
-            (JSONObject().put("t", "get").put("token", token).put("index", index).toString() + "\n")
-                .toByteArray()
-        )
-        return s
+        val s = Socket()
+        try {
+            s.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), CONNECT_TIMEOUT_MS)
+            s.soTimeout = READ_TIMEOUT_MS
+            s.getOutputStream().write(
+                (JSONObject().put("t", "get").put("token", token).put("index", index).toString() + "\n")
+                    .toByteArray()
+            )
+            return s
+        } catch (e: Exception) {
+            runCatching { s.close() }
+            throw e
+        }
     }
 
     /** Copies every file to the cache, one after the other, off the main thread. */
@@ -123,6 +131,9 @@ internal class Carried(
         val all = ConcurrentHashMap<String, Carried>()
         private val random = java.security.SecureRandom()
         private val releaser = Handler(Looper.getMainLooper())
+        private const val CONNECT_TIMEOUT_MS = 5_000
+        /** No byte for this long: the fetch fails (the computer stops a stalled reader too). */
+        private const val READ_TIMEOUT_MS = 30_000
 
         fun create(context: Context, token: String, port: Int, files: List<CarriedFile>): Carried {
             val root = File(context.cacheDir, "universal")

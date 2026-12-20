@@ -14,7 +14,7 @@
             android:theme="@style/Theme.LumeUniversal.Drag"
             android:excludeFromRecents="true"
             android:launchMode="singleTask"
-            android:taskAffinity="com.lume.connect.universal"
+            android:taskAffinity="${applicationId}.universal"
             android:noHistory="false"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density" />

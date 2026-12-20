@@ -207,7 +207,9 @@ class DragActivity : Activity() {
             moveTaskToBack(true)
             link?.send(JSONObject().put("t", "dragging"))
         } else {
+            // Not left covering the screen: the desktop saves the files on release.
             link?.send(JSONObject().put("t", "failed").put("why", "startDragAndDrop refused"))
+            finish()
         }
     }
 

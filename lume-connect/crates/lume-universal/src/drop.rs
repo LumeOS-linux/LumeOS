@@ -304,7 +304,7 @@ pub async fn save_to_downloads(serial: &str, files: &[FileMeta]) -> Result<Vec<S
             .args(["-s", serial, "shell", "am", "broadcast", "-a"])
             .arg("android.intent.action.MEDIA_SCANNER_SCAN_FILE")
             .arg("-d")
-            .arg(sh_quote(&format!("file://{dest}")))
+            .arg(sh_quote(&file_uri(&dest)))
             .output()
             .await;
         taken.insert(name.to_lowercase());
@@ -316,6 +316,19 @@ pub async fn save_to_downloads(serial: &str, files: &[FileMeta]) -> Result<Vec<S
     };
     notify(serial, &text).await;
     Ok(saved)
+}
+
+/// `file://` URI of a device path (`#`, `?`, `%`, spaces and the rest encoded).
+pub fn file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// A notification from the shell user (no app needed on the device).
@@ -941,6 +954,14 @@ mod tests {
         assert_eq!(safe_name("..."), "arquivo");
         assert_eq!(safe_name("a\nb"), "a_b");
         assert!(safe_name(&"é".repeat(300)).len() <= 200);
+    }
+
+    #[test]
+    fn scanned_paths_are_encoded() {
+        assert_eq!(
+            file_uri("/sdcard/Download/a #1?50% é.pdf"),
+            "file:///sdcard/Download/a%20%231%3F50%25%20%C3%A9.pdf"
+        );
     }
 
     #[test]
