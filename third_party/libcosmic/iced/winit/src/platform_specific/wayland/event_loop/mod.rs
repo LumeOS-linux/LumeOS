@@ -46,7 +46,7 @@ use cctk::{
     },
 };
 use raw_window_handle::HasDisplayHandle;
-use smithay_clipboard::reader::Reader;
+use smithay_clipboard::reader::{self, Reader};
 use state::{FrameStatus, SctkWindow, send_event};
 use std::{
     cell::Cell,
@@ -75,9 +75,9 @@ pub struct SctkEventLoop {
 
 /// lume: hands the clipboards what comes in for them, so that they do not wake
 /// up for all the rest.
-struct ClipboardReader(Reader);
+struct HandOver;
 
-impl calloop::EventSource for ClipboardReader {
+impl calloop::EventSource for HandOver {
     type Event = ();
     type Metadata = ();
     type Ret = ();
@@ -88,7 +88,7 @@ impl calloop::EventSource for ClipboardReader {
     fn before_sleep(
         &mut self,
     ) -> calloop::Result<Option<(calloop::Readiness, calloop::Token)>> {
-        self.0.hand_over();
+        reader::hand_over();
 
         Ok(None)
     }
@@ -172,7 +172,7 @@ impl SctkEventLoop {
         let keep_open = KeepOpen(display);
 
         // lume: before any clipboard is made.
-        let clipboards = ClipboardReader(Reader::new());
+        let reader = Reader::new();
 
         let (action_tx, action_rx) = calloop::channel::channel();
         let res: std::thread::JoinHandle<Result<(), Error>> =
@@ -180,6 +180,7 @@ impl SctkEventLoop {
                 // The first of all, so that it is the last to be dropped: the
                 // rest is destroyed on the display.
                 let _keep_open = keep_open;
+                let _reader = reader;
                 let connection = connection;
                 let is_over = Rc::new(Cell::new(false));
 
@@ -425,7 +426,7 @@ impl SctkEventLoop {
                 // After the source above: it gets ready to read first.
                 _ = event_loop
                     .handle()
-                    .insert_source(clipboards, |_, _, _| {})
+                    .insert_source(HandOver, |_, _, _| {})
                     .unwrap();
 
                 let (viewporter_state, fractional_scaling_manager) =

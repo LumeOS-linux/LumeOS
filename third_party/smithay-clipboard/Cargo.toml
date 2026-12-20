@@ -23,15 +23,6 @@ wayland-backend = { version = "0.3.3", default_features = false, features = [
 ] }
 raw-window-handle = { version = "0.6", optional = true }
 
-[dev-dependencies]
-dirs = "5.0.1"
-sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false, features = [
-    "calloop",
-    "xkbcommon",
-] }
-thiserror = "1.0.57"
-url = "2.5.0"
-
 [features]
 default = ["dlopen", "dnd", "rwh-6"]
 rwh-6 = ["raw-window-handle"]
