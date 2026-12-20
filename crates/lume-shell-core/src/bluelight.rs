@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use lume_settings_core::store::{self, Store};
-use lume_settings_core::watch as file_watch;
+use crate::file_watch;
 use serde_json::{Map, Number, Value};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
@@ -304,19 +304,7 @@ pub fn spawn() -> watch::Receiver<State> {
     let (tx, rx) = watch::channel(State::default());
     let path = default_path();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let watch_path = path.clone();
-    if let Err(err) = std::thread::Builder::new()
-        .name("lume-bluelight".into())
-        .spawn(move || {
-            if let Err(e) = file_watch::watch_file(&watch_path, || {
-                let _ = ev_tx.send(());
-            }) {
-                log::warn!("bluelight: watching {}: {e}", watch_path.display());
-            }
-        })
-    {
-        log::warn!("bluelight: watcher thread failed: {err}");
-    }
+    tokio::spawn(file_watch::watch_to_channel("bluelight", path.clone(), ev_tx, || ()));
 
     tokio::spawn(async move {
         let mut st = Store::open(&path);

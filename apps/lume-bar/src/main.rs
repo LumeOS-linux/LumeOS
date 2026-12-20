@@ -638,26 +638,17 @@ fn touch_gesture_stream() -> impl cosmic::iced::futures::Stream<Item = Message> 
     })
 }
 
-/// Zero-polling inotify watcher on `~/.config/lumeos/settings.json` so
+/// Zero-polling async inotify watcher on `~/.config/lumeos/settings.json` so
 /// topbar & Dynamic Island settings apply live the instant they are written.
 fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        std::thread::Builder::new()
-            .name("lume-bar-settings".into())
-            .spawn(move || {
-                let path = lume_settings_core::store::default_path();
-                let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
-                    // Parsed here, on the watcher's thread: `SettingsChanged`
-                    // only picks it up.
-                    settings::reload();
-                    let _ = tx.send(());
-                });
-            })
-            .ok();
+        let path = lume_settings_core::store::default_path();
+        tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-bar-settings", path, tx, || ()));
         while rx.recv().await.is_some() {
             while rx.try_recv().is_ok() {}
+            let _ = tokio::task::spawn_blocking(settings::reload).await;
             if out.send(Message::SettingsChanged).await.is_err() {
                 return;
             }
@@ -665,22 +656,15 @@ fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// Zero-polling inotify watcher on `~/.config/hypr/wallpaper.conf` so Tahoe
+/// Zero-polling async inotify watcher on `~/.config/hypr/wallpaper.conf` so Tahoe
 /// adaptive ink updates the instant the user switches wallpapers.
 fn wallpaper_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        std::thread::Builder::new()
-            .name("lume-bar-wallpaper".into())
-            .spawn(move || {
-                let home = std::env::var("HOME").unwrap_or_default();
-                let path = std::path::PathBuf::from(home).join(".config/hypr/wallpaper.conf");
-                let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
-                    let _ = tx.send(());
-                });
-            })
-            .ok();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = PathBuf::from(home).join(".config/hypr/wallpaper.conf");
+        tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-bar-wallpaper", path, tx, || ()));
         while rx.recv().await.is_some() {
             while rx.try_recv().is_ok() {}
             if out.send(Message::WallpaperChanged).await.is_err() {

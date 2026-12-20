@@ -29,6 +29,7 @@ pub mod display_profiles;
 pub mod dock;
 pub mod edid;
 pub mod fan;
+pub mod file_watch;
 pub mod focus;
 pub mod fps;
 pub mod hypr;

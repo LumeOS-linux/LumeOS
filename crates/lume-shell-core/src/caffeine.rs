@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use lume_settings_core::store::{self, Store};
-use lume_settings_core::watch as file_watch;
+use crate::file_watch;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
@@ -51,19 +51,7 @@ pub fn spawn() -> watch::Receiver<State> {
     }
     let path = store::default_path();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let watch_path = path.clone();
-    if let Err(err) = std::thread::Builder::new()
-        .name("lume-caffeine".into())
-        .spawn(move || {
-            if let Err(e) = file_watch::watch_file(&watch_path, || {
-                let _ = ev_tx.send(());
-            }) {
-                log::warn!("caffeine: watching {}: {e}", watch_path.display());
-            }
-        })
-    {
-        log::warn!("caffeine: watcher thread failed: {err}");
-    }
+    tokio::spawn(file_watch::watch_to_channel("caffeine", path.clone(), ev_tx, || ()));
 
     tokio::spawn(async move {
         let mut st = Store::open(&path);

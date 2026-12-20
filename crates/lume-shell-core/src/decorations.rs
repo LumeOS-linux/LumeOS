@@ -29,7 +29,7 @@ use lume_settings_core::decorations as deco;
 use lume_settings_core::hypr_input;
 use lume_settings_core::multitasking;
 use lume_settings_core::store::{self, Store};
-use lume_settings_core::watch as file_watch;
+use crate::file_watch;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::{mpsc, watch};
@@ -137,26 +137,13 @@ pub fn spawn() -> watch::Receiver<State> {
     }
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     *INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(in_tx.clone());
-    watch_file_thread("lume-deco-settings", store::default_path(), in_tx.clone(), || Input::Settings);
-    watch_file_thread("lume-deco-theme", mode_file(), in_tx.clone(), || Input::Theme);
+    tokio::spawn(file_watch::watch_to_channel("decorations", store::default_path(), in_tx.clone(), || Input::Settings));
+    tokio::spawn(file_watch::watch_to_channel("decorations", mode_file(), in_tx.clone(), || Input::Theme));
     if !hypr::is_lume_comp() {
         tokio::spawn(watch_reloads(in_tx));
     }
     tokio::spawn(run(tx, in_rx));
     rx
-}
-
-fn watch_file_thread(name: &str, path: PathBuf, tx: mpsc::UnboundedSender<Input>, input: fn() -> Input) {
-    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
-        if let Err(e) = file_watch::watch_file(&path, || {
-            let _ = tx.send(input());
-        }) {
-            log::warn!("decorations: watching {}: {e}", path.display());
-        }
-    });
-    if let Err(e) = spawned {
-        log::warn!("decorations: {name} thread: {e}");
-    }
 }
 
 async fn run(tx: watch::Sender<State>, mut inputs: mpsc::UnboundedReceiver<Input>) {
