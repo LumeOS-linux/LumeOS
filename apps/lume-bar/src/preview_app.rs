@@ -88,7 +88,7 @@ pub fn usage() -> String {
 
 pub fn run(flags: Flags) -> cosmic::iced::Result {
     lume_shell_core::observer::set();
-    let settings = lume_ui::settings(Settings::default().size(flags.size).exit_on_close(true));
+    let settings = lume_ui::settings(Settings::default().size(flags.size).exit_on_close(true).load_driver_ahead(false));
     cosmic::app::run::<Preview>(settings, flags)
 }
 
