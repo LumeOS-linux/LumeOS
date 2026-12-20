@@ -91,7 +91,7 @@ wait_for_lines() {
 # host lockers (like /usr/bin/hyprlock) or host swayidle/gdbus unintentionally.
 COREBIN="$SANDBOX/corebin"
 mkdir -p "$COREBIN"
-for tool in bash sh awk cat chmod dirname basename env flock id kill mkdir mktemp mv printf python3 readlink rm setsid sleep sort stat timeout true false; do
+for tool in bash sh awk cat chmod date dirname basename env flock id kill mkdir mktemp mv printf python3 readlink rm setsid sleep sort stat timeout true false; do
     tpath=$(type -P "$tool" 2>/dev/null || true)
     if [[ -n "$tpath" ]]; then
         ln -sf "$tpath" "$COREBIN/$tool"
@@ -439,9 +439,9 @@ if [[ -s "$HUNG_PID_FILE" ]]; then
     fi
 fi
 
-# 7c. Compositor sends ext_session_lock_v1.finished() -> MUST FAIL closed
+# 7c. Compositor sends ext_session_lock_v1.finished() (both legacy and libwayland 1.26) -> MUST FAIL closed
 make_fake_bin "$T6/bin" finished-locker '
-printf "[100.001] {Default Queue} ext_session_lock_v1#9.finished()\n" >&2
+printf "[19:49:52.250435] {Default Queue} ext_session_lock_v1#9.finished()\n" >&2
 sleep 5
 '
 rc=0
@@ -450,12 +450,12 @@ env -i PATH="$T6/bin:$COREBIN" HOME="$T6/home" XDG_CONFIG_HOME="$T6/home/.config
     LUME_LOCK_READY_TIMEOUT=0.5 LUME_LOCK_NO_SYSTEMD_SCOPE=1 \
     "$SCRIPT" --now --detach >/dev/null 2>&1 || rc=$?
 if (( rc != 0 )); then
-    pass "A1: compositor finished() rejection fails closed"
+    pass "B2: compositor finished() rejection (libwayland 1.26 format) fails closed"
 else
-    fail "A1: finished() rejection MUST NOT return 0"
+    fail "B2: finished() rejection MUST NOT return 0"
 fi
 
-# 7d. Primary crashes -> automatic fallback to secondary + zero keystroke logging in lock.log
+# 7d. Primary crashes -> automatic fallback to secondary (legacy format) + B1 deny-by-default zero stderr leak
 T6F="$SANDBOX/t6f"
 mkdir -p "$T6F/bin" "$T6F/home/.config" "$T6F/run"
 FALLBACK_RELEASE="$T6F/release"
@@ -469,7 +469,8 @@ make_fake_bin "$T6F/bin" hyprlock "
 if [[ \"\${1:-}\" == \"--help\" ]]; then exit 0; fi
 printf '[123.456] {Default Queue} ext_session_lock_v1#12.locked()\n' >&2
 printf '[123.457] {Default Queue} wl_keyboard#5.key(1, 2, 30, 1)\n' >&2
-printf 'hyprlock real diagnostic line\n' >&2
+printf '[19:49:52.250435] {Default Queue} wl_keyboard#13.key(99, 100, 31, 1)\n' >&2
+printf 'untagged-wayland-debug-stderr-secret\n' >&2
 i=0
 while [[ ! -f \"$FALLBACK_RELEASE\" && \$i -lt 200 ]]; do
     sleep 0.02
@@ -479,14 +480,82 @@ exit 0
 "
 rc=0
 run_isolated "$T6F/bin" "$T6F/home" "$T6F/run" "" --now --detach || rc=$?
-assert_eq "A1/A3: crashing primary falls back to working secondary locker" "$rc" "0"
+assert_eq "A1/A3/B2: crashing primary falls back to secondary (legacy [123.456] locked)" "$rc" "0"
 sleep 0.1
 log_body=$(cat "$T6F/run/lume-session/lock.log" 2>/dev/null || true)
-assert_contains "A1: lock.log captures crashing primary stderr" "$log_body" "swaylock simulated crash"
-assert_contains "A1: lock.log captures real secondary stderr" "$log_body" "hyprlock real diagnostic line"
-assert_not_contains "security: lock.log NEVER persists wl_keyboard WAYLAND_DEBUG traces" "$log_body" "wl_keyboard"
+assert_contains "A1: lock.log captures crashing --ready-fd primary stderr" "$log_body" "swaylock simulated crash"
+assert_contains "A1: lock.log records confirmed fallback lock" "$log_body" "locked via hyprlock"
+assert_not_contains "B1: lock.log has 0 wl_keyboard entries (legacy + 1.26)" "$log_body" "wl_keyboard"
+assert_not_contains "B1: WAYLAND_DEBUG mode denies by default (0 locker stderr lines persisted)" "$log_body" "untagged-wayland-debug-stderr-secret"
 : > "$FALLBACK_RELEASE"
 sleep 0.15
+
+# 7e. B1/B2: libwayland 1.26 real [HH:MM:SS.us] {Default Queue} format with keys before & after locked()
+T6W="$SANDBOX/t6w"
+mkdir -p "$T6W/bin" "$T6W/home/.config" "$T6W/run"
+WL126_RELEASE="$T6W/release"
+_RELEASE_FILES+=("$WL126_RELEASE")
+make_fake_bin "$T6W/bin" custom-wl126 "
+printf '[19:49:52.100001] {Default Queue}  -> ext_session_lock_manager_v1#11.lock(new id ext_session_lock_v1#3)\n' >&2
+printf '[19:49:52.150002] {Default Queue} wl_keyboard#13.key(1, 200, 30, 1)\n' >&2
+printf '[19:49:52.250435] {Default Queue} ext_session_lock_v1#3.locked()\n' >&2
+printf '[19:49:52.300003] {Default Queue} wl_keyboard#13.key(2, 250, 31, 1)\n' >&2
+printf '[123.456] wl_keyboard#5.key(3, 260, 32, 1)\n' >&2
+i=0
+while [[ ! -f \"$WL126_RELEASE\" && \$i -lt 200 ]]; do
+    sleep 0.02
+    i=\$((i + 1))
+done
+exit 0
+"
+rc=0
+env -i PATH="$T6W/bin:$COREBIN" HOME="$T6W/home" XDG_CONFIG_HOME="$T6W/home/.config" \
+    XDG_RUNTIME_DIR="$T6W/run" LUME_LOCKER="$T6W/bin/custom-wl126" \
+    LUME_LOCK_READY_TIMEOUT=1.0 LUME_LOCK_NO_SYSTEMD_SCOPE=1 \
+    "$SCRIPT" --now --detach || rc=$?
+assert_eq "B2: libwayland 1.26 [HH:MM:SS.us] {Default Queue} locked() confirmed with rc 0" "$rc" "0"
+sleep 0.1
+wl126_log=$(cat "$T6W/run/lume-session/lock.log" 2>/dev/null || true)
+assert_contains "B2: lock.log records confirmed custom lock" "$wl126_log" "locked via custom"
+assert_not_contains "B1: 0 wl_keyboard lines in lock.log under libwayland 1.26 + legacy" "$wl126_log" "wl_keyboard"
+assert_not_contains "B1: 0 protocol lines in lock.log under libwayland 1.26" "$wl126_log" "Default Queue"
+: > "$WL126_RELEASE"
+sleep 0.15
+
+# 7f. B3: missing locker and missing python3 both log to lock.log and notify critically
+T6B3="$SANDBOX/t6b3"
+mkdir -p "$T6B3/bin-nolock" "$T6B3/bin-nopy" "$T6B3/home/.config" "$T6B3/run1" "$T6B3/run2"
+B3_NOTIFY1="$T6B3/notify1.log"
+B3_NOTIFY2="$T6B3/notify2.log"
+make_fake_bin "$T6B3/bin-nolock" notify-send "printf '%s\n' \"\$*\" >> \"$B3_NOTIFY1\""
+rc=0
+run_isolated "$T6B3/bin-nolock" "$T6B3/home" "$T6B3/run1" "" --now >/dev/null 2>&1 || rc=$?
+if (( rc != 0 )); then
+    pass "B3: missing locker exits non-zero"
+else
+    fail "B3: missing locker should exit non-zero"
+fi
+assert_contains "B3: missing locker writes LOCK FAILED to lock.log" "$(cat "$T6B3/run1/lume-session/lock.log" 2>/dev/null || true)" "LOCK FAILED"
+assert_contains "B3: missing locker sends critical notification" "$(cat "$B3_NOTIFY1" 2>/dev/null || true)" "-u critical"
+
+# Build corebin without python3 to test B3 missing python3 branch
+for tool in bash sh awk cat chmod date dirname basename env flock id kill mkdir mktemp mv printf readlink rm setsid sleep sort stat timeout true false; do
+    tpath=$(type -P "$tool" 2>/dev/null || true)
+    [[ -n "$tpath" ]] && ln -sf "$tpath" "$T6B3/bin-nopy/$tool"
+done
+make_fake_bin "$T6B3/bin-nopy" swaylock 'exit 0'
+make_fake_bin "$T6B3/bin-nopy" notify-send "printf '%s\n' \"\$*\" >> \"$B3_NOTIFY2\""
+rc=0
+env -i PATH="$T6B3/bin-nopy" HOME="$T6B3/home" XDG_CONFIG_HOME="$T6B3/home/.config" \
+    XDG_RUNTIME_DIR="$T6B3/run2" LUME_SYSTEM_WALLPAPER_DIRS="" \
+    "$SCRIPT" --now >/dev/null 2>&1 || rc=$?
+if (( rc != 0 )); then
+    pass "B3: missing python3 exits non-zero"
+else
+    fail "B3: missing python3 should exit non-zero"
+fi
+assert_contains "B3: missing python3 writes LOCK FAILED to lock.log" "$(cat "$T6B3/run2/lume-session/lock.log" 2>/dev/null || true)" "python3"
+assert_contains "B3: missing python3 sends critical notification" "$(cat "$B3_NOTIFY2" 2>/dev/null || true)" "-u critical"
 
 # ---------------------------------------------------------------------------
 # 8. A1 / A7 / A11: --ready-fd confirmation, concurrent flock, post-lock kill -9 relaunch
