@@ -70,9 +70,24 @@ class DragActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // A new drag while an old one is still here: the old one is over.
+        // A new drag while an old one is still here: the old one is over, and nothing of
+        // it may reach the new one (its list, a "ready" for it, its fallback timer).
         if (dragging) root.cancelDragAndDrop()
-        link?.close()
+        root.removeCallbacks(inputFallback)
+        val oldLink = link
+        val old = carried
+        if (old != null && ended && !cancelling) {
+            // Dropped already: its copies finish (its token with them), then it goes.
+            Thread({
+                old.awaitAll(FETCH_WAIT_S)
+                oldLink?.close()
+            }, "lume-universal-delivered").start()
+        } else {
+            oldLink?.close()
+        }
+        link = null
+        carried = null
+        cancelling = false
         dragging = false
         ended = false
         ready = false
@@ -93,11 +108,12 @@ class DragActivity : Activity() {
             // own hover over this window proves it is ours; a pointer at rest gets
             // the benefit of the doubt after a while.
             waiting = true
-            root.postDelayed({ inputIsOurs("no hover, timed out") }, INPUT_FALLBACK_MS)
+            root.postDelayed(inputFallback, INPUT_FALLBACK_MS)
         }
     }
 
     private var waiting = false
+    private val inputFallback = Runnable { inputIsOurs("no hover, timed out") }
 
     private fun inputIsOurs(why: String) {
         if (focused) return
@@ -189,13 +205,17 @@ class DragActivity : Activity() {
                 when {
                     // Its bridge token lives as long as this window (the link): it goes
                     // once the copies are complete, not before.
+                    // Only if no newer drag has taken the window meanwhile.
                     accepted && c != null -> Thread({
                         c.awaitAll(FETCH_WAIT_S)
-                        main.post { finish() }
+                        main.post { if (carried === c) finish() }
                     }, "lume-universal-delivered").start()
-                    !accepted && c != null && !cancelling -> saveToDownloads(this, c) { names ->
-                        link?.send(JSONObject().put("t", "saved").put("names", org.json.JSONArray(names)))
-                        main.post { finish() }
+                    !accepted && c != null && !cancelling -> {
+                        val l = link
+                        saveToDownloads(this, c) { names ->
+                            l?.send(JSONObject().put("t", "saved").put("names", org.json.JSONArray(names)))
+                            main.post { if (carried === c) finish() }
+                        }
                     }
                     else -> finish()
                 }
