@@ -12,8 +12,11 @@
 //! - Requests arrive on the QML app's socket (link.rs), so the pill reaches
 //!   this app unchanged.
 //! - The window is fixed-size (the view's rows are fixed), so Hyprland floats
-//!   it. Title "Monitor", app id org.lumeos.Monitor. No window controls: the
-//!   compositor's title bar has them; its close (Super+Q) only hides.
+//!   it. Title "Monitor", app id org.lumeos.Monitor. The window's frame is
+//!   the app's, as in the other LumeOS apps: a strip on top with the traffic
+//!   lights and the window menu's `⌄` (`lume_ui::header_bar_framed`). Its
+//!   close, as the compositor's (Super+Q), only hides; the zoom does nothing
+//!   on a window of one size.
 
 mod link;
 
@@ -39,9 +42,10 @@ use link::Verb;
 const APP_ID: &str = "org.lumeos.Monitor";
 /// monitor-app.qml `pad`: the view's margin inside the window.
 const PAD: f32 = 14.0;
-/// monitor-app.qml: 528 + 2 * pad by the view's height (814) + 2 * pad.
+/// monitor-app.qml: 528 + 2 * pad by the view's height (814) + 2 * pad, and
+/// the strip with the window's frame over it.
 const WIDTH: f32 = DEFAULT_WIDTH + 2.0 * PAD;
-const HEIGHT: f32 = FIXED_HEIGHT + DEFAULT_LIST_HEIGHT + 2.0 * PAD;
+const HEIGHT: f32 = lume_ui::framed::STRIP_H + FIXED_HEIGHT + DEFAULT_LIST_HEIGHT + 2.0 * PAD;
 /// monitor-app.qml `warmHold`: how long `warm` keeps the sampler on.
 const WARM_HOLD: Duration = Duration::from_millis(1500);
 
@@ -162,12 +166,16 @@ enum Message {
     /// (ResourcesView.scopeKey).
     Type(String),
     View(resources::Msg),
+    Lights(lume_ui::lights::Event),
+    WindowMenu,
+    Drag,
     Noop,
 }
 
 struct App {
     core: Core,
     look: Palette,
+    lights: lume_ui::lights::State,
     resources: Resources,
     /// The sampler, while the window is up or a warm hold lasts.
     handle: Option<HandleBox>,
@@ -206,6 +214,7 @@ impl cosmic::Application for App {
         let mut app = App {
             core,
             look: on_content(lume_ui::theme::current()),
+            lights: lume_ui::lights::State::default(),
             resources: Resources::new(),
             handle: None,
             epoch: 0,
@@ -238,15 +247,15 @@ impl cosmic::Application for App {
         }
         let content = self.resources.view(&self.snap, &self.windows, &self.look, DEFAULT_LIST_HEIGHT).map(Message::View);
         let bg = content_bg(&self.look);
-        container(content)
+        let body = container(content)
             .padding(PAD)
             .width(Length::Fill)
             .height(Length::Fill)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(Background::Color(bg)),
                 ..Default::default()
-            })))
-            .into()
+            })));
+        cosmic::widget::column::with_children(vec![self.header(), body.into()]).into()
     }
 
     /// The window is gone (libcosmic calls this on the surface's end): the
@@ -321,9 +330,26 @@ impl cosmic::Application for App {
                 log::debug!("focus {id:?}: {focused}");
                 if self.win == Some(id) {
                     self.focused = focused;
+                    self.lights.update(lume_ui::lights::Event::Focus(focused));
                 }
                 Task::none()
             }
+            Message::Lights(event) => match self.lights.update(event) {
+                // Resident: the close hides, as the compositor's does.
+                Some(lume_ui::lights::Light::Close) => self.hide(),
+                Some(lume_ui::lights::Light::Minimize) => {
+                    self.lights.hovered = false;
+                    lume_ui::lights::minimize();
+                    Task::none()
+                }
+                // One size only: nothing to zoom to.
+                Some(lume_ui::lights::Light::Zoom) | None => Task::none(),
+            },
+            Message::WindowMenu => {
+                lume_ui::lights::window_menu();
+                Task::none()
+            }
+            Message::Drag => self.core.drag(self.win),
             Message::CloseRequested(id) => {
                 if self.win == Some(id) {
                     self.hide()
@@ -394,6 +420,24 @@ impl cosmic::Application for App {
 }
 
 impl App {
+    /// The strip on top: the lights, the title in the window's middle and the
+    /// window menu's `⌄`. A double-click does nothing (one size only).
+    fn header(&self) -> Element<'_, Message> {
+        let title = container(lume_ui::text::emphasized("Monitor", lume_ui::text::Style::Title3))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .clip(true);
+        lume_ui::header_bar_framed(
+            lume_ui::lights::view(self.lights, self.look.dark, Message::Lights),
+            cosmic::widget::Space::new().width(0.0).into(),
+            title.into(),
+            cosmic::widget::Space::new().width(lume_ui::framed::TITLE_BALANCE).into(),
+            lume_ui::lights::window_menu_button(self.look.dark, Message::WindowMenu),
+            Message::Drag,
+            Message::Noop,
+        )
+    }
+
     /// Shows the window, or raises it when it is up but not in use.
     fn show(&mut self) -> Task<Message> {
         if self.win.is_some() {
@@ -411,7 +455,7 @@ impl App {
             min_size: Some(size),
             max_size: Some(size),
             resizable: false,
-            // No frame of our own: Hyprland's title bar (hyprbars) is the window's.
+            // The frame is the strip's (header): no server-side one.
             decorations: false,
             transparent: false,
             exit_on_close_request: false,
@@ -423,6 +467,7 @@ impl App {
         });
         self.win = Some(id);
         self.focused = false;
+        self.lights = lume_ui::lights::State::default();
         link::SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         self.look = on_content(lume_ui::theme::current());
         self.snap.error.clear();
@@ -646,4 +691,23 @@ fn window_events() -> Subscription<Message> {
         }
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HEIGHT, WIDTH};
+    use lume_resources::{DEFAULT_LIST_HEIGHT, FIXED_HEIGHT};
+    use lume_ui::framed;
+    use lume_ui::tokens::header::SPACING;
+
+    #[test]
+    fn the_strip_sits_over_the_whole_view_and_leaves_the_title_room() {
+        // The view keeps its full height under the strip: no row is cut.
+        assert!(HEIGHT - framed::STRIP_H >= FIXED_HEIGHT + DEFAULT_LIST_HEIGHT);
+        // The title, alone in the middle, has room for "Monitor" in Title3
+        // between the lights' side and the balanced `⌄` side.
+        let side = framed::LEFT + framed::LIGHTS_SLOT + 2.0 * SPACING;
+        assert!(framed::TITLE_BALANCE >= 0.0);
+        assert!(WIDTH - 2.0 * side >= 200.0, "{}", WIDTH - 2.0 * side);
+    }
 }
