@@ -202,23 +202,23 @@ impl Mode {
     }
     fn chip_label(self) -> &'static str {
         match self {
-            Mode::Apps => "Aplicativos",
-            Mode::Running => "Janelas",
-            Mode::Files => "Arquivos",
+            Mode::Apps => "Apps",
+            Mode::Running => "Windows",
+            Mode::Files => "Files",
         }
     }
     fn placeholder(self) -> &'static str {
         match self {
-            Mode::Apps => "Buscar aplicativos, / arquivos ou ? janelas...",
-            Mode::Running => "Filtrar janelas abertas no Hyprland...",
-            Mode::Files => "Buscar arquivos ou caminho (~/...)...",
+            Mode::Apps => "Search apps, / files or ? windows...",
+            Mode::Running => "Filter open windows...",
+            Mode::Files => "Search files or path (~/...)...",
         }
     }
     fn empty(self) -> &'static str {
         match self {
-            Mode::Apps => "Nenhum aplicativo encontrado",
-            Mode::Running => "Nenhuma janela aberta",
-            Mode::Files => "Nenhum arquivo encontrado",
+            Mode::Apps => "No applications found",
+            Mode::Running => "No open windows",
+            Mode::Files => "No files found",
         }
     }
     fn next(self) -> Mode {
@@ -2077,8 +2077,8 @@ impl Application for Launcher {
             .into()
         } else {
             let (hint_lbl, hint_key, target_mode) = match self.mode {
-                Mode::Apps => ("Arquivos", "/", Mode::Files),
-                Mode::Files | Mode::Running => ("Voltar", "⌫", Mode::Apps),
+                Mode::Apps => ("Files", "/", Mode::Files),
+                Mode::Files | Mode::Running => ("Back", "⌫", Mode::Apps),
             };
             mouse_area(
                 row![
@@ -2197,10 +2197,10 @@ impl Application for Launcher {
                             eq_badge,
                             lume_ui::text::styled(format!("= {val}"), lume_ui::text::Style::Body, true)
                                 .class(cosmic::style::Text::Color(look.fg)),
-                            lume_ui::text::callout("Calculadora · Enter copia")
+                            lume_ui::text::callout("Calculator · Enter to copy")
                                 .class(cosmic::style::Text::Color(look.sub)),
                             widget::Space::new().width(Length::Fill),
-                            lume_ui::text::callout("Resultado").class(cosmic::style::Text::Color(look.kind)),
+                            lume_ui::text::callout("Result").class(cosmic::style::Text::Color(look.kind)),
                         ]
                         .spacing(10)
                         .align_y(Alignment::Center),
@@ -2230,7 +2230,7 @@ impl Application for Launcher {
                     );
                 }
 
-                // Section header 2 ("Sugestões") when showing empty-query Apps
+                // Section header 2 ("Suggestions") when showing empty-query Apps
                 if split_favs {
                     let sec2_y = calc_h + SECTION_H + FAVORITES_SPLIT as f32 * ROW_H + SECTION_GAP;
                     if sec2_y + SECTION_H >= win_top && sec2_y <= win_bot {
@@ -2239,7 +2239,7 @@ impl Application for Launcher {
                             0.0,
                             sec2_y,
                             SECTION_H,
-                            section_header("Sugestões", look),
+                            section_header("Suggestions", look),
                         );
                     }
                 }
@@ -2315,7 +2315,7 @@ impl Application for Launcher {
             .on_press(primary_msg),
             mouse_area(
                 row![
-                    lume_ui::text::callout("Ações").class(cosmic::style::Text::Color(look.sub)),
+                    lume_ui::text::callout("Actions").class(cosmic::style::Text::Color(look.sub)),
                     row![keycap("⌘", 20.0, look), keycap("K", 20.0, look)].spacing(3),
                 ]
                 .spacing(6)
@@ -2468,12 +2468,12 @@ impl Launcher {
 
     fn first_section_title(&self) -> &'static str {
         if !self.query.trim().is_empty() {
-            return "Resultados";
+            return "Results";
         }
         match self.mode {
-            Mode::Apps => if self.has_favorites_split() { "Favoritos" } else { "Aplicativos" },
-            Mode::Files => "Arquivos Recentes",
-            Mode::Running => "Janelas Abertas",
+            Mode::Apps => if self.has_favorites_split() { "Favorites" } else { "Applications" },
+            Mode::Files => "Recent Files",
+            Mode::Running => "Open Windows",
         }
     }
 
@@ -2543,19 +2543,19 @@ impl Launcher {
 
     fn primary_action_label(&self) -> &'static str {
         if self.calc_val.is_some() {
-            return "Copiar Resultado";
+            return "Copy Result";
         }
         let row = self.rows.rows.get(self.selected);
         match self.mode {
-            Mode::Apps => "Abrir Aplicativo",
+            Mode::Apps => "Open Application",
             Mode::Files => {
                 if row.and_then(|r| r.is_dir) == Some(true) {
-                    "Abrir Pasta"
+                    "Open Folder"
                 } else {
-                    "Abrir Arquivo"
+                    "Open File"
                 }
             }
-            Mode::Running => "Focar Janela",
+            Mode::Running => "Focus Window",
         }
     }
 
@@ -2566,14 +2566,14 @@ impl Launcher {
         match self.mode {
             Mode::Apps => {
                 let mut v = vec![ActionEntry {
-                    label: "Abrir Aplicativo",
+                    label: "Open Application",
                     keys: &["↵"],
                     danger: false,
                     kind: ActionKind::OpenPrimary,
                 }];
                 if let Some(id) = &r.id {
                     v.push(ActionEntry {
-                        label: "Copiar ID .desktop",
+                        label: "Copy .desktop ID",
                         keys: &["⌘", "C"],
                         danger: false,
                         kind: ActionKind::CopyValue(id.clone()),
@@ -2590,7 +2590,7 @@ impl Launcher {
                         kind: ActionKind::OpenPrimary,
                     },
                     ActionEntry {
-                        label: "Mostrar na Pasta",
+                        label: "Reveal in Folder",
                         keys: &["⇧", "↵"],
                         danger: false,
                         kind: ActionKind::RevealInFolder,
@@ -2598,7 +2598,7 @@ impl Launcher {
                 ];
                 if let Some(path) = &r.path {
                     v.push(ActionEntry {
-                        label: "Copiar Caminho",
+                        label: "Copy Path",
                         keys: &["⌘", "C"],
                         danger: false,
                         kind: ActionKind::CopyValue(path.clone()),
@@ -2608,13 +2608,13 @@ impl Launcher {
             }
             Mode::Running => vec![
                 ActionEntry {
-                    label: "Focar Janela",
+                    label: "Focus Window",
                     keys: &["↵"],
                     danger: false,
                     kind: ActionKind::OpenPrimary,
                 },
                 ActionEntry {
-                    label: "Fechar Janela",
+                    label: "Close Window",
                     keys: &["⇧", "↵"],
                     danger: true,
                     kind: ActionKind::CloseWindow,
@@ -3240,12 +3240,12 @@ impl Launcher {
             .class(fill(look.pop_divider, 0.0));
 
         let inner = column![
-            container(lume_ui::text::subheadline("Modos do Launcher").class(cosmic::style::Text::Color(look.section)))
+            container(lume_ui::text::subheadline("Launcher Modes").class(cosmic::style::Text::Color(look.section)))
                 .padding(Padding { top: 8.0, right: 12.0, bottom: 5.0, left: 12.0 }),
             container(column![
-                item(0, ICON_APPS.clone(), "Aplicativos", Some("⌘1"), self.mode == Mode::Apps, Message::SetMode(Mode::Apps)),
-                item(1, ICON_FILES.clone(), "Arquivos", Some("/"), self.mode == Mode::Files, Message::SetMode(Mode::Files)),
-                item(2, ICON_WINDOWS.clone(), "Janelas Abertas", Some("?"), self.mode == Mode::Running, Message::SetMode(Mode::Running)),
+                item(0, ICON_APPS.clone(), "Applications", Some("⌘1"), self.mode == Mode::Apps, Message::SetMode(Mode::Apps)),
+                item(1, ICON_FILES.clone(), "Files", Some("/"), self.mode == Mode::Files, Message::SetMode(Mode::Files)),
+                item(2, ICON_WINDOWS.clone(), "Open Windows", Some("?"), self.mode == Mode::Running, Message::SetMode(Mode::Running)),
                 container(div).padding([4, 6]),
                 item(3, ICON_ISLAND.clone(), "Dynamic Island", None, false, Message::OpenIsland),
             ])
@@ -3261,7 +3261,7 @@ impl Launcher {
             .rows
             .get(self.selected)
             .map(|r| r.name.as_str())
-            .unwrap_or("Ações");
+            .unwrap_or("Actions");
         let actions = self.context_actions();
         let mut rows_col = column![].spacing(2);
         for (idx, act) in actions.into_iter().enumerate() {
@@ -3422,11 +3422,11 @@ fn copy_clipboard(text: &str) {
 
 fn kind_label(r: &Row) -> &'static str {
     match r.kind.as_str() {
-        "running" => "Janela",
-        "file" if r.is_dir == Some(true) => "Pasta",
-        "file" => "Arquivo",
-        "shell" => "Sistema",
-        _ => "Aplicativo",
+        "running" => "Window",
+        "file" if r.is_dir == Some(true) => "Folder",
+        "file" => "File",
+        "shell" => "System",
+        _ => "Application",
     }
 }
 

@@ -31,6 +31,7 @@ WITH_THEMES=0
 WITH_ICONS=0
 WITH_PLUGINS=0
 ENABLE_SERVICES=0
+FORCE_SCRIPTS=0
 ASSUME_YES=0
 DO_UNINSTALL=0
 DO_PURGE=0
@@ -58,16 +59,18 @@ OPTIONAL_BINARIES=(
   lume-dived
 )
 
+# Explicit extensionless helper scripts; install_scripts() also installs every
+# *.py and *.sh script present under scripts/ automatically.
+# Note: lume-update-helper is privileged (Polkit) and is ONLY installed into
+# /usr/lib/lumeos/lume-update-helper on root system-prefix installs, never here.
 HELPER_SCRIPTS=(
   lume-session-comp
   lume-doctor
   lume-dpms
-  pick-path.py
-  setup-icons.sh
-  normalize-theme-icons.py
-  fetch-app-icons.sh
   toggle-theme
   lume-accent-sync
+  lume-lock-session
+  lume-firstboot-setup
 )
 
 PATH_BIN_SCRIPTS=(
@@ -76,6 +79,8 @@ PATH_BIN_SCRIPTS=(
   lume-dpms
   toggle-theme
   lume-accent-sync
+  lume-lock-session
+  lume-firstboot-setup
 )
 
 SYSTEMD_UNITS=(
@@ -87,11 +92,16 @@ SYSTEMD_UNITS=(
   lume-accent-sync.path
   lume-cosmic-theme.service
   lume-cosmic-theme.path
+  lume-lock.service
+  lume-update-check.service
+  lume-update-check.timer
 )
 
-# Units enabled unconditionally; Hyprland mode also enables lume-bar.service
-# and lume-launcherd.service after resolve_compositor (in lume-comp mode,
-# lume-session-comp launches them directly inside lume-ui.slice).
+# Units enabled by default; Hyprland mode also enables lume-bar.service and
+# lume-launcherd.service after resolve_compositor (in lume-comp mode,
+# lume-session-comp launches them directly inside lume-ui.slice and handles
+# lock-on-idle/before-sleep via swayidle --now --detach, so lume-lock.service
+# and lume-update-check.timer are installed but not auto-enabled).
 ENABLE_UNITS=(
   lume-accent-sync.path
   lume-cosmic-theme.path
@@ -130,6 +140,14 @@ err()  { printf '  %s[error]%s %s\n' "${C_RED}" "${C_RESET}" "$*" >&2; }
 die()  { err "$*"; exit 1; }
 
 has_cmd() { command -v "$1" >/dev/null 2>&1; }
+_owned_by_pacman() { has_cmd pacman && pacman -Qo "$1" >/dev/null 2>&1; }
+_file_sha256() {
+  if has_cmd sha256sum; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    cksum "$1" | awk '{print $1 "-" $2}'
+  fi
+}
 
 confirm() {
   local prompt="$1" default="${2:-n}" reply
@@ -167,9 +185,10 @@ Optional components:
       --with-hypr        Install Hyprland Lua preset to ~/.config/lumeos/hypr (never
                          overwrites ~/.config/hypr; prints include instructions)
       --with-themes      Run themes/install-themes.sh (GTK/Qt/Kvantum/xsettingsd)
-      --with-icons       Run scripts/setup-icons.sh (MacTahoe + lume-tahoe-dark overlay)
+      --with-icons       Run scripts/setup-icons.sh (MacTahoe + lume-tahoe-dark overlay; opt-in)
       --with-plugins     Build optional Hyprland plugins (lume-winanim, hyprbars)
-      --enable-services  Reload and enable LumeOS systemd user units
+      --enable-services  Reload and enable LumeOS systemd user units (automatic for /usr and /usr/local)
+      --force-scripts    Overwrite locally modified helper scripts instead of saving .new files
 
 Diagnostics & removal:
       --check            Run scripts/lume-doctor and exit
@@ -221,8 +240,10 @@ while [[ $# -gt 0 ]]; do
     --with-hypr)       WITH_HYPR=1 ;;
     --with-themes)     WITH_THEMES=1 ;;
     --with-icons)      WITH_ICONS=1 ;;
+    --no-icons)        WITH_ICONS=0 ;;
     --with-plugins)    WITH_PLUGINS=1 ;;
     --enable-services) ENABLE_SERVICES=1 ;;
+    --force|--force-scripts) FORCE_SCRIPTS=1 ;;
     -y|--yes)          ASSUME_YES=1 ;;
     --uninstall)       DO_UNINSTALL=1 ;;
     --purge)           DO_PURGE=1 ;;
@@ -246,9 +267,12 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lumeos"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 PORTAL_CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal"
+ETC_XDG_DIR="${LUME_ETC_XDG_DIR:-/etc/xdg}"
+IS_SYSTEM_PREFIX=0
 if [[ "$PREFIX" == "/usr" || "$PREFIX" == "/usr/local" ]]; then
-  SYSTEMD_USER_DIR="/etc/systemd/user"
-  PORTAL_CONF_DIR="/etc/xdg/xdg-desktop-portal"
+  IS_SYSTEM_PREFIX=1
+  SYSTEMD_USER_DIR="${PREFIX}/lib/systemd/user"
+  PORTAL_CONF_DIR="${ETC_XDG_DIR}/xdg-desktop-portal"
 fi
 
 resolve_compositor() {
@@ -287,6 +311,11 @@ uninstall_lumeos() {
   step "Uninstalling LumeOS (prefix: ${PREFIX})"
 
   # Stop and disable user systemd units first
+  if [[ "$IS_SYSTEM_PREFIX" -eq 1 && $EUID -eq 0 ]] && has_cmd systemctl; then
+    for unit in "${SYSTEMD_UNITS[@]}" xdg-desktop-portal-lume-files.service; do
+      systemctl --global disable "$unit" 2>/dev/null || true
+    done
+  fi
   if has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
     for unit in "${SYSTEMD_UNITS[@]}" xdg-desktop-portal-lume-files.service; do
       if systemctl --user list-unit-files "$unit" --no-legend 2>/dev/null | grep -q .; then
@@ -295,11 +324,41 @@ uninstall_lumeos() {
     done
   fi
 
-  # Remove installed binaries
-  for bin in "${BINARIES[@]}" "${OPTIONAL_BINARIES[@]}" "${PATH_BIN_SCRIPTS[@]}"; do
+  # Load script hash manifest before removal so modified/symlinked PATH scripts are preserved
+  declare -A uninstall_hashes=()
+  if [[ -f "${LUME_SCRIPTS_DIR}/.lume-manifest" ]]; then
+    local _uh _uf
+    while read -r _uh _uf; do
+      [[ -n "$_uh" && -n "$_uf" ]] && uninstall_hashes["$_uf"]="$_uh"
+    done < "${LUME_SCRIPTS_DIR}/.lume-manifest"
+  fi
+
+  # Remove installed compiled binaries
+  for bin in "${BINARIES[@]}" "${OPTIONAL_BINARIES[@]}"; do
     if [[ -e "${BIN_DIR}/${bin}" || -L "${BIN_DIR}/${bin}" ]]; then
       rm -f "${BIN_DIR}/${bin}"
       ok "removed ${BIN_DIR}/${bin}"
+    fi
+  done
+
+  # Remove installer-managed CLI scripts from BIN_DIR (never remove symlinks or locally modified copies)
+  for s in "${PATH_BIN_SCRIPTS[@]}"; do
+    if [[ -e "${BIN_DIR}/${s}.new" || -L "${BIN_DIR}/${s}.new" ]]; then
+      rm -f "${BIN_DIR}/${s}.new"
+    fi
+    if [[ -L "${BIN_DIR}/${s}" ]]; then
+      info "preserved symlink ${BIN_DIR}/${s} (not managed by install.sh)"
+    elif [[ -e "${BIN_DIR}/${s}" ]]; then
+      local cur_hash
+      cur_hash="$(_file_sha256 "${BIN_DIR}/${s}")"
+      if [[ "$FORCE_SCRIPTS" -eq 1 ]] \
+         || [[ -n "${uninstall_hashes[bin/$s]:-}" && "${uninstall_hashes[bin/$s]}" == "$cur_hash" ]] \
+         || { [[ -z "${uninstall_hashes[bin/$s]:-}" && -f "${SCRIPT_DIR}/scripts/${s}" ]] && cmp -s "${BIN_DIR}/${s}" "${SCRIPT_DIR}/scripts/${s}"; }; then
+        rm -f "${BIN_DIR}/${s}"
+        ok "removed ${BIN_DIR}/${s}"
+      else
+        warn "preserved modified ${BIN_DIR}/${s} (pass --force-scripts to remove)"
+      fi
     fi
   done
 
@@ -334,9 +393,60 @@ uninstall_lumeos() {
     rm -f "${PORTAL_CONF_DIR}/lumeos-portals.conf"
     ok "removed ${PORTAL_CONF_DIR}/lumeos-portals.conf"
   fi
+  if [[ "$IS_SYSTEM_PREFIX" -eq 1 ]]; then
+    if [[ -e "${ETC_XDG_DIR}/lumeos-mimeapps.list" || -L "${ETC_XDG_DIR}/lumeos-mimeapps.list" ]]; then
+      if _owned_by_pacman "${ETC_XDG_DIR}/lumeos-mimeapps.list"; then
+        info "skipping ${ETC_XDG_DIR}/lumeos-mimeapps.list (owned by a pacman package)"
+      else
+        rm -f "${ETC_XDG_DIR}/lumeos-mimeapps.list"
+        ok "removed ${ETC_XDG_DIR}/lumeos-mimeapps.list"
+      fi
+    fi
+    if [[ $EUID -eq 0 ]]; then
+      for _sys_file in /usr/lib/lumeos/lume-update-helper /usr/share/polkit-1/actions/org.lumeos.update.policy; do
+        if [[ -e "$_sys_file" || -L "$_sys_file" ]]; then
+          if _owned_by_pacman "$_sys_file"; then
+            info "skipping ${_sys_file} (owned by a pacman package)"
+          else
+            rm -f "$_sys_file"
+            ok "removed ${_sys_file}"
+          fi
+        fi
+      done
+    fi
+  else
+    local _user_mime="${XDG_DATA_HOME:-$HOME/.local/share}/applications/lumeos-mimeapps.list"
+    if [[ -e "$_user_mime" || -L "$_user_mime" ]]; then
+      rm -f "$_user_mime"
+      ok "removed ${_user_mime}"
+    fi
+    # Clean legacy ~/.config/lumeos-mimeapps.list only if byte-identical to repo copy
+    local _legacy_user_mime="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos-mimeapps.list"
+    local _repo_mime="${SCRIPT_DIR}/data/xdg/lumeos-mimeapps.list"
+    if [[ -f "$_legacy_user_mime" && -f "$_repo_mime" ]] && cmp -s "$_legacy_user_mime" "$_repo_mime"; then
+      rm -f "$_legacy_user_mime"
+      ok "removed legacy ${_legacy_user_mime}"
+    fi
+  fi
   if [[ -e "${SHARE_DIR}/lumeos/wallpaper.jpg" ]]; then
     rm -f "${SHARE_DIR}/lumeos/wallpaper.jpg"
     ok "removed ${SHARE_DIR}/lumeos/wallpaper.jpg"
+  fi
+  if [[ -e "${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop" || -L "${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop" ]]; then
+    rm -f "${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop"
+    ok "removed ${SHARE_DIR}/wayland-sessions/lumeos-comp.desktop"
+  fi
+  if [[ -e "/usr/share/wayland-sessions/lumeos-comp.desktop" || -L "/usr/share/wayland-sessions/lumeos-comp.desktop" ]]; then
+    if _owned_by_pacman "/usr/share/wayland-sessions/lumeos-comp.desktop"; then
+      info "skipping /usr/share/wayland-sessions/lumeos-comp.desktop (owned by a pacman package)"
+    elif grep -q "${BIN_DIR}/lume-session-comp" "/usr/share/wayland-sessions/lumeos-comp.desktop" 2>/dev/null; then
+      if [[ $EUID -eq 0 || -w "/usr/share/wayland-sessions" ]]; then
+        rm -f "/usr/share/wayland-sessions/lumeos-comp.desktop"
+        ok "removed /usr/share/wayland-sessions/lumeos-comp.desktop"
+      else
+        warn "could not remove /usr/share/wayland-sessions/lumeos-comp.desktop (run with sudo)"
+      fi
+    fi
   fi
 
   # Remove helper scripts directory
@@ -345,11 +455,16 @@ uninstall_lumeos() {
     ok "removed ${LUME_SCRIPTS_DIR}"
   fi
 
-  # Remove systemd user units
+  # Remove systemd user units (including legacy /etc/systemd/user copies on system installs)
   for unit in "${SYSTEMD_UNITS[@]}" xdg-desktop-portal-lume-files.service; do
     if [[ -e "${SYSTEMD_USER_DIR}/${unit}" || -L "${SYSTEMD_USER_DIR}/${unit}" ]]; then
       rm -f "${SYSTEMD_USER_DIR}/${unit}"
       ok "removed ${SYSTEMD_USER_DIR}/${unit}"
+    fi
+    if [[ "$IS_SYSTEM_PREFIX" -eq 1 && "${SYSTEMD_USER_DIR}" != "/etc/systemd/user" ]] \
+       && [[ -e "/etc/systemd/user/${unit}" || -L "/etc/systemd/user/${unit}" ]]; then
+      rm -f "/etc/systemd/user/${unit}"
+      ok "removed legacy /etc/systemd/user/${unit}"
     fi
   done
 
@@ -698,6 +813,34 @@ install_binaries() {
   fi
 }
 
+_exec_bin() {
+  local file="$1" line first rest
+  line="$(awk -F= '/^Exec=/{sub(/^[^=]*=/, ""); print; exit}' "$file")"
+  read -r first rest <<< "$line"
+  if [[ "${first##*/}" == "env" ]]; then
+    read -r first _ <<< "$rest"
+  fi
+  first="${first##*/}"
+  printf '%s' "$first"
+}
+
+_cleanup_legacy_etc_unit() {
+  local unit="$1"
+  [[ "$IS_SYSTEM_PREFIX" -eq 1 && "${SYSTEMD_USER_DIR}" != "/etc/systemd/user" ]] || return 0
+  local legacy="/etc/systemd/user/${unit}"
+  [[ -e "$legacy" || -L "$legacy" ]] || return 0
+  if _owned_by_pacman "$legacy"; then
+    warn "legacy ${legacy} shadows ${SYSTEMD_USER_DIR}/${unit} (owned by a pacman package)"
+    return 0
+  fi
+  if [[ $EUID -eq 0 || -w "/etc/systemd/user" ]]; then
+    rm -f "$legacy"
+    ok "removed legacy ${legacy} (superseded by ${SYSTEMD_USER_DIR}/${unit})"
+  else
+    warn "legacy ${legacy} shadows ${SYSTEMD_USER_DIR}/${unit}; remove with: sudo rm -f '${legacy}'"
+  fi
+}
+
 install_desktop_dbus_portal() {
   step "Installing desktop entries, D-Bus services, and XDG portal"
   mkdir -p "${APPS_DIR}" "${DBUS_DIR}" "${PORTALS_DIR}" "${SYSTEMD_USER_DIR}"
@@ -710,8 +853,14 @@ install_desktop_dbus_portal() {
     "${ASSETS_ROOT}"/share/applications/org.lumeos.*.desktop
   )
   for f in "${desktop_files[@]}"; do
-    local base
+    local base exec_bin
     base="$(basename "$f")"
+    exec_bin="$(_exec_bin "$f")"
+    if [[ "$exec_bin" == lume-* && ! -x "${BIN_DIR}/${exec_bin}" ]] && ! has_cmd "$exec_bin"; then
+      rm -f "${APPS_DIR}/${base}"
+      info "skip desktop: ${base} (${exec_bin} not installed in ${BIN_DIR} or PATH)"
+      continue
+    fi
     rewrite_exec_prefix "$f" "${APPS_DIR}/${base}"
     chmod 644 "${APPS_DIR}/${base}"
     ok "desktop: ${base}"
@@ -723,13 +872,20 @@ install_desktop_dbus_portal() {
     "${ASSETS_ROOT}"/share/dbus-1/services/*.service
   )
   for f in "${service_files[@]}"; do
-    local base
+    local base exec_bin
     base="$(basename "$f")"
     if [[ "$base" == xdg-desktop-portal-*.service ]]; then
       rewrite_exec_prefix "$f" "${SYSTEMD_USER_DIR}/${base}"
       chmod 644 "${SYSTEMD_USER_DIR}/${base}"
       ok "portal systemd unit: ${base}"
+      _cleanup_legacy_etc_unit "$base"
     else
+      exec_bin="$(_exec_bin "$f")"
+      if [[ "$exec_bin" == lume-* && ! -x "${BIN_DIR}/${exec_bin}" ]] && ! has_cmd "$exec_bin"; then
+        rm -f "${DBUS_DIR}/${base}"
+        info "skip D-Bus service: ${base} (${exec_bin} not installed in ${BIN_DIR} or PATH)"
+        continue
+      fi
       rewrite_exec_prefix "$f" "${DBUS_DIR}/${base}"
       chmod 644 "${DBUS_DIR}/${base}"
       ok "D-Bus service: ${base}"
@@ -759,6 +915,37 @@ install_desktop_dbus_portal() {
     mkdir -p "${PORTAL_CONF_DIR}"
     install -Dm644 "$portal_conf_src" "${PORTAL_CONF_DIR}/lumeos-portals.conf"
     ok "portal config: ${PORTAL_CONF_DIR}/lumeos-portals.conf"
+  fi
+
+  # Default MIME associations for XDG_CURRENT_DESKTOP=LumeOS
+  # System prefix -> /etc/xdg/lumeos-mimeapps.list
+  # User prefix   -> ${XDG_DATA_HOME:-$HOME/.local/share}/applications/lumeos-mimeapps.list
+  # Both sit BELOW ~/.config/mimeapps.list under the XDG MIME spec (NEVER write
+  # ~/.config/lumeos-mimeapps.list, which would shadow user preferences).
+  local mimeapps_src="" viewer_frag="" mimeapps_dst_dir=""
+  if [[ "$IS_SYSTEM_PREFIX" -eq 1 ]]; then
+    mimeapps_dst_dir="${ETC_XDG_DIR}"
+  else
+    mimeapps_dst_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  fi
+  if [[ -f "${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.list" ]]; then
+    mimeapps_src="${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.list"
+    [[ -f "${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.viewer.list" ]] && viewer_frag="${ASSETS_ROOT}/data/xdg/lumeos-mimeapps.viewer.list"
+  elif [[ -f "${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.list" ]]; then
+    mimeapps_src="${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.list"
+    [[ -f "${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.viewer.list" ]] && viewer_frag="${ASSETS_ROOT}/share/lumeos/lumeos-mimeapps.viewer.list"
+  fi
+  if [[ -n "$mimeapps_src" ]]; then
+    local mime_tmp
+    mime_tmp="$(mktemp)"
+    cat "$mimeapps_src" > "$mime_tmp"
+    if [[ -x "${BIN_DIR}/lume-viewer" && -n "$viewer_frag" ]]; then
+      grep -v '^\[Default Applications\]$' "$viewer_frag" >> "$mime_tmp" || true
+    fi
+    mkdir -p "${mimeapps_dst_dir}"
+    install -Dm644 "$mime_tmp" "${mimeapps_dst_dir}/lumeos-mimeapps.list"
+    rm -f "$mime_tmp"
+    ok "mimeapps: ${mimeapps_dst_dir}/lumeos-mimeapps.list"
   fi
 
   # Bundled default wallpaper (used by lume-greeter and lume-session-comp fallback)
@@ -801,29 +988,122 @@ install_scripts() {
   mkdir -p "${LUME_SCRIPTS_DIR}" "${BIN_DIR}"
 
   local found_any=0
+  local manifest="${LUME_SCRIPTS_DIR}/.lume-manifest"
+  declare -A seen_scripts=()
+  declare -A script_srcs=()
+  declare -A prev_hashes=()
+  declare -A new_hashes=()
+
+  if [[ -f "$manifest" ]]; then
+    local _mh _mf
+    while read -r _mh _mf; do
+      [[ -n "$_mh" && -n "$_mf" ]] && prev_hashes["$_mf"]="$_mh"
+    done < "$manifest"
+  fi
+
+  _install_managed_file() {
+    local src="$1" dst="$2" key="$3" label="$4" src_hash dst_hash
+    src_hash="$(_file_sha256 "$src")"
+
+    if [[ -L "$dst" ]]; then
+      install -Dm755 "$src" "${dst}.new"
+      [[ -n "${prev_hashes[$key]:-}" ]] && new_hashes["$key"]="${prev_hashes[$key]}"
+      warn "preserved symlink ${dst} -> $(readlink "$dst" 2>/dev/null || printf '?') (new version saved as ${dst}.new)"
+    elif [[ -e "$dst" ]]; then
+      dst_hash="$(_file_sha256 "$dst")"
+      if [[ "$dst_hash" == "$src_hash" ]]; then
+        chmod 755 "$dst" 2>/dev/null || true
+        rm -f "${dst}.new"
+        new_hashes["$key"]="$src_hash"
+        ok "${label} (up to date)"
+      elif [[ "$FORCE_SCRIPTS" -eq 1 ]]; then
+        install -Dm755 "$src" "$dst"
+        rm -f "${dst}.new"
+        new_hashes["$key"]="$src_hash"
+        ok "${label} (forced overwrite)"
+      elif [[ -n "${prev_hashes[$key]:-}" && "${prev_hashes[$key]}" == "$dst_hash" ]]; then
+        install -Dm755 "$src" "$dst"
+        rm -f "${dst}.new"
+        new_hashes["$key"]="$src_hash"
+        ok "${label} (updated)"
+      else
+        install -Dm755 "$src" "${dst}.new"
+        [[ -n "${prev_hashes[$key]:-}" ]] && new_hashes["$key"]="${prev_hashes[$key]}"
+        warn "preserved modified ${dst} (new version saved as ${dst}.new; pass --force-scripts to overwrite)"
+      fi
+    else
+      install -Dm755 "$src" "$dst"
+      rm -f "${dst}.new"
+      new_hashes["$key"]="$src_hash"
+      ok "${label}"
+    fi
+  }
+
+  _install_one_script() {
+    local src="$1" base
+    [[ -f "$src" ]] || return 0
+    base="$(basename "$src")"
+    [[ -z "${seen_scripts[$base]:-}" ]] || return 0
+    seen_scripts["$base"]=1
+    script_srcs["$base"]="$src"
+    _install_managed_file "$src" "${LUME_SCRIPTS_DIR}/${base}" "$base" "script: ${base}"
+    found_any=1
+  }
+
   for s in "${HELPER_SCRIPTS[@]}"; do
-    local src=""
     if [[ -f "${ASSETS_ROOT}/scripts/${s}" ]]; then
-      src="${ASSETS_ROOT}/scripts/${s}"
+      _install_one_script "${ASSETS_ROOT}/scripts/${s}"
     elif [[ -f "${ASSETS_ROOT}/share/lumeos/scripts/${s}" ]]; then
-      src="${ASSETS_ROOT}/share/lumeos/scripts/${s}"
+      _install_one_script "${ASSETS_ROOT}/share/lumeos/scripts/${s}"
     elif [[ -f "${ASSETS_ROOT}/themes/bin/${s}" ]]; then
-      src="${ASSETS_ROOT}/themes/bin/${s}"
-    fi
-
-    if [[ -n "$src" ]]; then
-      install -Dm755 "$src" "${LUME_SCRIPTS_DIR}/${s}"
-      ok "script: ${s}"
-      found_any=1
+      _install_one_script "${ASSETS_ROOT}/themes/bin/${s}"
     fi
   done
 
-  # Expose CLI helpers on PATH
+  # Automatically install all *.py and *.sh helper scripts present in scripts/
+  shopt -s nullglob
+  for f in \
+    "${ASSETS_ROOT}"/scripts/*.py \
+    "${ASSETS_ROOT}"/scripts/*.sh \
+    "${ASSETS_ROOT}"/share/lumeos/scripts/*.py \
+    "${ASSETS_ROOT}"/share/lumeos/scripts/*.sh \
+    "${ASSETS_ROOT}"/themes/bin/*.py \
+    "${ASSETS_ROOT}"/themes/bin/*.sh; do
+    _install_one_script "$f"
+  done
+  shopt -u nullglob
+
+  # Expose CLI helpers on PATH using the same hash-manifest + symlink protection
   for s in "${PATH_BIN_SCRIPTS[@]}"; do
-    if [[ -x "${LUME_SCRIPTS_DIR}/${s}" ]]; then
-      install -Dm755 "${LUME_SCRIPTS_DIR}/${s}" "${BIN_DIR}/${s}"
+    if [[ -n "${script_srcs[$s]:-}" && -f "${script_srcs[$s]}" ]]; then
+      _install_managed_file "${script_srcs[$s]}" "${BIN_DIR}/${s}" "bin/${s}" "bin script: ${s}"
     fi
   done
+
+  # Persist hash manifest atomically (covers both LUME_SCRIPTS_DIR and BIN_DIR scripts)
+  if [[ "$found_any" -eq 1 ]]; then
+    local manifest_tmp="${manifest}.tmp.$$"
+    : > "$manifest_tmp"
+    local _k
+    for _k in "${!new_hashes[@]}"; do
+      printf '%s  %s\n' "${new_hashes[$_k]}" "$_k"
+    done | LC_ALL=C sort > "$manifest_tmp"
+    chmod 644 "$manifest_tmp"
+    mv -f "$manifest_tmp" "$manifest"
+  fi
+
+  # Privileged Software Update helper + Polkit policy (root system installs ONLY;
+  # never installed into ~/.local/bin or user-writable locations).
+  if [[ "$IS_SYSTEM_PREFIX" -eq 1 && $EUID -eq 0 ]]; then
+    if [[ -f "${ASSETS_ROOT}/scripts/lume-update-helper" ]]; then
+      install -Dm755 -o root -g root "${ASSETS_ROOT}/scripts/lume-update-helper" /usr/lib/lumeos/lume-update-helper
+      ok "privileged helper: /usr/lib/lumeos/lume-update-helper"
+    fi
+    if [[ -f "${ASSETS_ROOT}/data/polkit/org.lumeos.update.policy" ]]; then
+      install -Dm644 -o root -g root "${ASSETS_ROOT}/data/polkit/org.lumeos.update.policy" /usr/share/polkit-1/actions/org.lumeos.update.policy
+      ok "polkit policy: /usr/share/polkit-1/actions/org.lumeos.update.policy"
+    fi
+  fi
 
   if [[ "$found_any" -eq 0 ]]; then
     warn "No helper scripts found under ${ASSETS_ROOT}/scripts"
@@ -846,6 +1126,7 @@ install_systemd_units() {
       rewrite_exec_prefix "$src" "${SYSTEMD_USER_DIR}/${unit}"
       chmod 644 "${SYSTEMD_USER_DIR}/${unit}"
       ok "unit: ${unit}"
+      _cleanup_legacy_etc_unit "$unit"
       installed=$((installed + 1))
     fi
   done
@@ -1017,12 +1298,13 @@ install_icons() {
     icon_script="${LUME_SCRIPTS_DIR}/setup-icons.sh"
   fi
 
-  if [[ -n "$icon_script" ]]; then
-    "$icon_script"
-    ok "icons configured"
-  else
+  if [[ -z "$icon_script" ]]; then
     warn "scripts/setup-icons.sh not found"
+    return 0
   fi
+
+  "$icon_script"
+  ok "icons configured"
 }
 
 build_hypr_plugins() {
@@ -1054,7 +1336,24 @@ build_hypr_plugins() {
 
 enable_systemd_services() {
   step "Enabling LumeOS systemd user services"
-  if ! has_cmd systemctl || ! systemctl --user show-environment >/dev/null 2>&1; then
+  if ! has_cmd systemctl; then
+    warn "systemctl not found; skipping service enablement."
+    return 0
+  fi
+
+  if [[ $EUID -eq 0 ]]; then
+    local unit
+    for unit in "${ENABLE_UNITS[@]}"; do
+      if [[ -f "${SYSTEMD_USER_DIR}/${unit}" ]]; then
+        systemctl --global enable "$unit" 2>/dev/null \
+          && ok "enabled globally: ${unit}" \
+          || warn "could not enable globally: ${unit}"
+      fi
+    done
+    return 0
+  fi
+
+  if ! systemctl --user show-environment >/dev/null 2>&1; then
     warn "systemd --user session unavailable; skipping service enablement."
     return 0
   fi
@@ -1113,7 +1412,9 @@ seed_default_config
 [[ "$WITH_THEMES" -eq 1 ]]     && install_themes
 [[ "$WITH_ICONS" -eq 1 ]]      && install_icons
 [[ "$WITH_PLUGINS" -eq 1 ]]    && build_hypr_plugins
-[[ "$ENABLE_SERVICES" -eq 1 ]] && enable_systemd_services
+if [[ "$ENABLE_SERVICES" -eq 1 || "$IS_SYSTEM_PREFIX" -eq 1 ]]; then
+  enable_systemd_services
+fi
 
 step "Running lume-doctor"
 if [[ -x "${BIN_DIR}/lume-doctor" ]]; then
@@ -1134,7 +1435,7 @@ esac
 
 printf '\n'
 info "Next steps:"
-[[ "$ENABLE_SERVICES" -eq 0 ]] && printf '  - Enable background services:  ./install.sh --enable-services\n'
+[[ "$ENABLE_SERVICES" -eq 0 && "$IS_SYSTEM_PREFIX" -eq 0 ]] && printf '  - Enable background services:  ./install.sh --enable-services\n'
 [[ "$WITH_HYPR" -eq 0 ]]       && printf '  - Install Hyprland preset:     ./install.sh --with-hypr\n'
 [[ "$WITH_THEMES" -eq 0 ]]     && printf '  - Install GTK/Qt themes:       ./install.sh --with-themes\n'
 [[ "$WITH_ICONS" -eq 0 ]]      && printf '  - Set up icon theme & fonts:   ./install.sh --with-icons\n'

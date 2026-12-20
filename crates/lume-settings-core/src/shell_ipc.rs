@@ -10,32 +10,48 @@
 //! never sees the change without it.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+}
+
+fn resolve_scripts_dir(
+    env_dir: Option<&str>,
+    home_dir: Option<&Path>,
+    usr_local: &Path,
+    usr_share: &Path,
+) -> PathBuf {
+    if let Some(dir) = env_dir.filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = home_dir {
+        let local = home.join(".local/share/lumeos/scripts");
+        if local.exists() {
+            return local;
+        }
+    }
+    if usr_local.exists() {
+        return usr_local.to_path_buf();
+    }
+    usr_share.to_path_buf()
 }
 
 /// Resolves the directory containing LumeOS helper scripts
 /// (`pick-path.py`, `idle-suspend.sh`, etc.):
 /// 1. `LUMEOS_SCRIPTS_DIR` environment variable (if non-empty)
 /// 2. `~/.local/share/lumeos/scripts` (if it exists)
-/// 3. `/usr/share/lumeos/scripts`
+/// 3. `/usr/local/share/lumeos/scripts` (if it exists)
+/// 4. `/usr/share/lumeos/scripts`
 pub fn scripts_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("LUMEOS_SCRIPTS_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        let local = PathBuf::from(home).join(".local/share/lumeos/scripts");
-        if local.exists() {
-            return local;
-        }
-    }
-    PathBuf::from("/usr/share/lumeos/scripts")
+    let env_dir = std::env::var("LUMEOS_SCRIPTS_DIR").ok();
+    let home = std::env::var("HOME").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    resolve_scripts_dir(
+        env_dir.as_deref(),
+        home.as_deref(),
+        Path::new("/usr/local/share/lumeos/scripts"),
+        Path::new("/usr/share/lumeos/scripts"),
+    )
 }
 
 /// Resolves a helper script by filename under [`scripts_dir`].
@@ -97,5 +113,34 @@ mod tests {
         let rt = runtime_dir();
         assert_eq!(lid_override_path(), rt.join("lumeos").join("lid-override"));
         assert_eq!(bar_socket(), rt.join("lume-bar.sock"));
+    }
+
+    #[test]
+    fn scripts_dir_checks_env_home_usr_local_then_usr_share() {
+        let root = std::env::temp_dir().join(format!("lume-settings-scripts-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home_dir = root.join("home");
+        let home_scripts = home_dir.join(".local/share/lumeos/scripts");
+        let usr_local = root.join("usr-local-scripts");
+        let usr_share = root.join("usr-share-scripts");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        assert_eq!(resolve_scripts_dir(None, Some(&home_dir), &usr_local, &usr_share), usr_share);
+        assert_eq!(resolve_scripts_dir(Some(""), None, &usr_local, &usr_share), usr_share);
+
+        std::fs::create_dir_all(&usr_local).unwrap();
+        assert_eq!(resolve_scripts_dir(None, Some(&home_dir), &usr_local, &usr_share), usr_local);
+        assert_eq!(resolve_scripts_dir(None, None, &usr_local, &usr_share), usr_local);
+
+        std::fs::create_dir_all(&home_scripts).unwrap();
+        assert_eq!(resolve_scripts_dir(None, Some(&home_dir), &usr_local, &usr_share), home_scripts);
+
+        let custom = root.join("custom");
+        assert_eq!(
+            resolve_scripts_dir(Some(custom.to_str().unwrap()), Some(&home_dir), &usr_local, &usr_share),
+            custom
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

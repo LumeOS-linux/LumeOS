@@ -72,21 +72,38 @@ fn settings_at(path: &Path, cache: &Mutex<Option<Parsed>>) -> Option<serde_json:
     Some(value)
 }
 
-/// Resolves the directory containing LumeOS helper scripts:
-/// 1. `LUMEOS_SCRIPTS_DIR` environment variable (if non-empty)
-/// 2. `~/.local/share/lumeos/scripts` (if it exists)
-/// 3. `/usr/share/lumeos/scripts`
-pub fn scripts_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("LUMEOS_SCRIPTS_DIR")
-        && !dir.is_empty()
-    {
+fn resolve_scripts_dir(
+    env_dir: Option<&str>,
+    home_dir: &Path,
+    usr_local: &Path,
+    usr_share: &Path,
+) -> PathBuf {
+    if let Some(dir) = env_dir.filter(|s| !s.is_empty()) {
         return PathBuf::from(dir);
     }
-    let local = PathBuf::from(home()).join(".local/share/lumeos/scripts");
+    let local = home_dir.join(".local/share/lumeos/scripts");
     if local.exists() {
         return local;
     }
-    PathBuf::from("/usr/share/lumeos/scripts")
+    if usr_local.exists() {
+        return usr_local.to_path_buf();
+    }
+    usr_share.to_path_buf()
+}
+
+/// Resolves the directory containing LumeOS helper scripts:
+/// 1. `LUMEOS_SCRIPTS_DIR` environment variable (if non-empty)
+/// 2. `~/.local/share/lumeos/scripts` (if it exists)
+/// 3. `/usr/local/share/lumeos/scripts` (if it exists)
+/// 4. `/usr/share/lumeos/scripts`
+pub fn scripts_dir() -> PathBuf {
+    let env_dir = std::env::var("LUMEOS_SCRIPTS_DIR").ok();
+    resolve_scripts_dir(
+        env_dir.as_deref(),
+        Path::new(&home()),
+        Path::new("/usr/local/share/lumeos/scripts"),
+        Path::new("/usr/share/lumeos/scripts"),
+    )
 }
 
 /// Resolves a helper script by filename under [`scripts_dir`].
@@ -232,5 +249,37 @@ mod tests {
         assert_eq!(read(), None);
         assert_eq!(cached(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripts_dir_checks_env_home_usr_local_then_usr_share() {
+        let root = std::env::temp_dir().join(format!("lume-shell-scripts-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home_dir = root.join("home");
+        let home_scripts = home_dir.join(".local/share/lumeos/scripts");
+        let usr_local = root.join("usr-local-scripts");
+        let usr_share = root.join("usr-share-scripts");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        // 1) Fallback to /usr/share when neither ~/.local nor /usr/local exist.
+        assert_eq!(resolve_scripts_dir(None, &home_dir, &usr_local, &usr_share), usr_share);
+        assert_eq!(resolve_scripts_dir(Some(""), &home_dir, &usr_local, &usr_share), usr_share);
+
+        // 2) /usr/local wins over /usr/share when present and ~/.local is absent.
+        std::fs::create_dir_all(&usr_local).unwrap();
+        assert_eq!(resolve_scripts_dir(None, &home_dir, &usr_local, &usr_share), usr_local);
+
+        // 3) ~/.local wins over /usr/local when present.
+        std::fs::create_dir_all(&home_scripts).unwrap();
+        assert_eq!(resolve_scripts_dir(None, &home_dir, &usr_local, &usr_share), home_scripts);
+
+        // 4) Non-empty LUMEOS_SCRIPTS_DIR wins over all.
+        let custom = root.join("custom");
+        assert_eq!(
+            resolve_scripts_dir(Some(custom.to_str().unwrap()), &home_dir, &usr_local, &usr_share),
+            custom
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

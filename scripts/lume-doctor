@@ -347,6 +347,21 @@ else
   item_warn "helper scripts" "not found in ~/.local/share/lumeos/scripts or /usr/{local/,}share/lumeos/scripts"
 fi
 
+for helper in procmon.py idle-suspend.sh pick-path.py; do
+  helper_found=""
+  for _sd in "$SCRIPTS_DIR" "/usr/local/share/lumeos/scripts" "/usr/share/lumeos/scripts"; do
+    if [[ -f "${_sd}/${helper}" ]]; then
+      helper_found="${_sd}/${helper}"
+      break
+    fi
+  done
+  if [[ -n "$helper_found" ]]; then
+    item_ok "helper: ${helper}" "$helper_found"
+  else
+    item_warn "helper: ${helper}" "not installed in lumeos/scripts"
+  fi
+done
+
 # --- 4. Systemd User Units --------------------------------------------------
 
 section "Systemd User Units"
@@ -466,10 +481,35 @@ else
   check_opt_cmd swayidle      "swayidle"       "automatic idle lock/suspend daemon"
   check_opt_cmd greetd        "greetd"         "login manager for lume-greeter"
 fi
+
+# Wayland screen locker
+if lock_helper="$(find_bin_path lume-lock-session)"; then
+  if "$lock_helper" --check >/dev/null 2>&1; then
+    item_ok "screen locker" "${lock_helper} (backend available)"
+  else
+    item_warn "screen locker" "${lock_helper} found, but no locker backend available (install swaylock, hyprlock, or gtklock)"
+  fi
+else
+  LOCKER_FOUND=""
+  for _lk in lume-lock swaylock hyprlock gtklock; do
+    if _lk_path="$(find_bin_path "$_lk")"; then
+      LOCKER_FOUND="${_lk} (${_lk_path})"
+      break
+    fi
+  done
+  if [[ -n "$LOCKER_FOUND" ]]; then
+    item_ok "screen locker" "$LOCKER_FOUND"
+  else
+    item_warn "screen locker" "no Wayland locker found (install lume-lock, swaylock, hyprlock, or gtklock)"
+  fi
+fi
+
 check_opt_cmd brightnessctl "brightnessctl"  "laptop backlight slider falls back/disabled"
 check_opt_cmd playerctl     "playerctl"      "MPRIS media controls unavailable"
 check_opt_cmd python3       "python3"        "needed for helper scripts (pick-path, icon overlay)"
 check_opt_cmd rsvg-convert  "librsvg"        "needed only when regenerating icon theme overlay"
+check_opt_cmd xrdb          "xorg-xrdb"      "XWayland DPI / Xft resource syncing"
+check_opt_cmd xdg-user-dirs-update "xdg-user-dirs" "creates standard XDG user folders on first login"
 check_opt_cmd kvantummanager "kvantum"       "Qt/Kvantum theme integration optional"
 check_opt_cmd qt6ct         "qt6ct"          "Qt6 style integration optional"
 check_opt_cmd xsettingsd    "xsettingsd"     "XWayland GTK theme sync optional"
@@ -516,6 +556,7 @@ if has_cmd fc-list; then
   check_font "Inter"                   '^Inter($|,| )'                  "UI typography fallback"
   check_font "Adwaita Sans"            'Adwaita Sans'                   "recommended UI font (adwaita-fonts)"
   check_font "JetBrainsMono Nerd Font" 'JetBrainsMono.*Nerd|JetBrains Mono' "terminal & tray glyphs"
+  check_font "Noto Color Emoji"        'Noto Color Emoji|Apple Color Emoji|Twemoji' "emoji picker & notifications (noto-fonts-emoji)"
 else
   item_warn "fontconfig (fc-list)" "not installed; cannot verify fonts"
 fi

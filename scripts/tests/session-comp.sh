@@ -183,7 +183,12 @@ try:
         if with_clip:
             write_exec(fbin / "cliphist", "#!/usr/bin/env bash\nexit 0\n")
 
-        gen_env = {"HOME": str(home), "XDG_RUNTIME_DIR": str(run), "PATH": f"{fbin}:{sys_bin}"}
+        gen_env = {
+            "HOME": str(home),
+            "XDG_RUNTIME_DIR": str(run),
+            "PATH": f"{fbin}:{sys_bin}",
+            "LUME_FIRSTBOOT_SETUP": "",
+        }
         res = subprocess.run([str(script)], env=gen_env, capture_output=True, text=True, check=True)
         inner = Path(res.stdout.strip())
         assert inner.is_file(), f"inner script not created: {inner}"
@@ -1067,6 +1072,140 @@ exit 0
     stop_session(proc, pids, "desk_loop")
     for s in wl_socks: s.close()
     print("[OK] lume-desktop: lume-ui.slice, crash restarts, clean exit / no Wayland / 5 a minute stop, TERM takes it down")
+
+    # 11. Optional clean-install hooks:
+    #     11a) lume-firstboot-setup runs once before lume-comp (after settings.json seed),
+    #          logs to $XDG_RUNTIME_DIR/lume-session/firstboot.log, is non-fatal on rc!=0,
+    #          and is skipped once firstboot-v1.done exists;
+    #     11b) swayidle wires lock + before-sleep to lume-lock-session --now --detach when present;
+    #     11c) swayidle preserves exact fallback when lume-lock-session is absent;
+    #     11d) LUMEOS_SCRIPTS_DIR exports /usr/local/share/lumeos/scripts only when unset
+    #          and ~/.local/share/lumeos/scripts does not exist.
+    fb_home = work / "firstboot" / "home"
+    fb_run = run_work / "firstboot"
+    fb_bin = work / "firstboot" / "bin"
+    fb_rec = work / "firstboot" / "rec"
+    fb_home.mkdir(parents=True)
+    fb_run.mkdir(parents=True)
+    fb_bin.mkdir(parents=True)
+    fb_rec.mkdir(parents=True)
+    (fb_bin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (fb_bin / "gsettings").chmod(0o755)
+    (fb_bin / "lume-firstboot-setup").write_text(
+        f"""#!/usr/bin/env bash
+printf "firstboot settings=%d\\n" "$([[ -f "$HOME/.config/lumeos/settings.json" ]] && echo 1 || echo 0)" >> "{fb_rec}/order.log"
+echo "firstboot-ran"
+exit 1
+"""
+    )
+    (fb_bin / "lume-firstboot-setup").chmod(0o755)
+    (fb_bin / "lume-comp").write_text(
+        f"""#!/usr/bin/env bash
+printf "lume-comp\\n" >> "{fb_rec}/order.log"
+printf "%s\\n" "$1"
+"""
+    )
+    (fb_bin / "lume-comp").chmod(0o755)
+    fb_env = {"HOME": str(fb_home), "XDG_RUNTIME_DIR": str(fb_run), "PATH": f"{fb_bin}:{sys_bin}"}
+    res = subprocess.run([str(script)], env=fb_env, capture_output=True, text=True, check=True)
+    fb_inner = Path(res.stdout.strip())
+    assert fb_inner.is_file()
+    fb_order = (fb_rec / "order.log").read_text().splitlines()
+    assert fb_order == ["firstboot settings=1", "lume-comp"], f"unexpected firstboot order: {fb_order}"
+    fb_log = fb_run / "lume-session" / "firstboot.log"
+    assert fb_log.is_file() and "firstboot-ran" in fb_log.read_text(), "firstboot output not logged"
+    # Once stamped, lume-firstboot-setup is skipped completely
+    stamp = fb_home / ".local" / "state" / "lumeos" / "firstboot-v1.done"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text("done\n")
+    (fb_rec / "order.log").write_text("")
+    subprocess.run([str(script)], env=fb_env, capture_output=True, text=True, check=True)
+    assert (fb_rec / "order.log").read_text().splitlines() == ["lume-comp"], "stamped firstboot still ran"
+    print("[OK] lume-firstboot-setup ran once after settings.json seed, logged to firstboot.log, skipped when stamped")
+
+    def run_swayidle_case(name: str, with_locker: bool):
+        shome = work / name / "home"
+        srun = run_work / name
+        sbin = work / name / "bin"
+        srec = work / name / "rec"
+        shome.mkdir(parents=True)
+        srun.mkdir(parents=True)
+        sbin.mkdir(parents=True)
+        srec.mkdir(parents=True)
+        (sbin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (sbin / "gsettings").chmod(0o755)
+        (sbin / "lume-comp").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$1"\n')
+        (sbin / "lume-comp").chmod(0o755)
+        (sbin / "swayidle").write_text(
+            f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{srec}/swayidle.argv"\nexit 0\n'
+        )
+        (sbin / "swayidle").chmod(0o755)
+        if with_locker:
+            (sbin / "lume-lock-session").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (sbin / "lume-lock-session").chmod(0o755)
+        senv = {
+            "HOME": str(shome),
+            "XDG_RUNTIME_DIR": str(srun),
+            "PATH": f"{sbin}:{sys_bin}",
+            "LUME_FIRSTBOOT_SETUP": "",
+            "LUME_POLKIT_AGENT": "",
+        }
+        if not with_locker:
+            senv["LUME_LOCK_SESSION"] = ""
+        r = subprocess.run([str(script)], env=senv, capture_output=True, text=True, check=True)
+        sinner = Path(r.stdout.strip())
+        subprocess.run([str(sinner)], env=senv, capture_output=True, text=True, timeout=5, check=True, preexec_fn=reset_signals)
+        return (srec / "swayidle.argv").read_text().splitlines()
+
+    argv_locked = run_swayidle_case("swayidle_locked", with_locker=True)
+    assert argv_locked == [
+        "-w",
+        "timeout",
+        "600",
+        "loginctl lock-session",
+        "lock",
+        "lume-lock-session --now --detach",
+        "before-sleep",
+        "lume-lock-session --now --detach",
+    ], f"unexpected swayidle locked argv: {argv_locked}"
+
+    argv_fallback = run_swayidle_case("swayidle_fallback", with_locker=False)
+    assert argv_fallback == [
+        "-w",
+        "timeout",
+        "600",
+        "loginctl lock-session",
+    ], f"unexpected swayidle fallback argv: {argv_fallback}"
+    print("[OK] swayidle wires lock + before-sleep to lume-lock-session --now --detach when present and preserves fallback when absent")
+
+    # 11d. LUMEOS_SCRIPTS_DIR fallback to /usr/local/share/lumeos/scripts when ~/.local scripts absent
+    sd_home = work / "scripts_dir" / "home"
+    sd_run = run_work / "scripts_dir"
+    sd_bin = work / "scripts_dir" / "bin"
+    sd_usr_local = work / "scripts_dir" / "usr_local_scripts"
+    sd_rec = work / "scripts_dir" / "rec"
+    for d in (sd_home, sd_run, sd_bin, sd_usr_local, sd_rec):
+        d.mkdir(parents=True)
+    (sd_bin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (sd_bin / "gsettings").chmod(0o755)
+    (sd_bin / "lume-comp").write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "${{LUMEOS_SCRIPTS_DIR:-}}" > "{sd_rec}/env.out"\nprintf "%s\\n" "$1"\n'
+    )
+    (sd_bin / "lume-comp").chmod(0o755)
+    sd_env = {
+        "HOME": str(sd_home),
+        "XDG_RUNTIME_DIR": str(sd_run),
+        "PATH": f"{sd_bin}:{sys_bin}",
+        "LUME_FIRSTBOOT_SETUP": "",
+        "LUME_USR_LOCAL_SCRIPTS_DIR": str(sd_usr_local),
+    }
+    subprocess.run([str(script)], env=sd_env, capture_output=True, text=True, check=True)
+    assert (sd_rec / "env.out").read_text().strip() == str(sd_usr_local)
+    # When ~/.local/share/lumeos/scripts exists (gr08 case), LUMEOS_SCRIPTS_DIR is left unset
+    (sd_home / ".local" / "share" / "lumeos" / "scripts").mkdir(parents=True)
+    subprocess.run([str(script)], env=sd_env, capture_output=True, text=True, check=True)
+    assert (sd_rec / "env.out").read_text().strip() == ""
+    print("[OK] LUMEOS_SCRIPTS_DIR exported for /usr/local installs and untouched when ~/.local scripts exist")
 
     print("ALL SESSION TESTS PASSED")
 finally:

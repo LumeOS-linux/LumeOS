@@ -123,70 +123,110 @@ pub fn symbol<'a>(s: Symbol, size: f32, weight: Weight) -> Text<'a, cosmic::Them
     scaled(s, size, weight, Scale::Medium)
 }
 
+/// Map an SF Symbol name to a crisp standard Unicode fallback glyph supported
+/// by common Linux UI fonts (Inter, Adwaita Sans, DejaVu Sans).
+pub fn fallback_glyph_for_name(name: &str) -> &'static str {
+    match name {
+        "a" => "A",
+        "checkmark" => "✓",
+        "chevron.down" => "⌄",
+        "chevron.up" => "⌃",
+        "chevron.left" => "‹",
+        "chevron.right" => "›",
+        "plus" | "folder.badge.plus" | "plus.square.on.square" => "+",
+        "plus.forwardslash.minus" => "±",
+        "minus" => "−",
+        "percent" => "%",
+        "xmark" => "×",
+        "xmark.circle.fill" | "xmark.octagon" => "⊗",
+        "ellipsis" => "…",
+        "magnifyingglass" | "magnifyingglass.circle" => "○",
+        "magnifyingglass.circle.fill" => "●",
+        "plus.magnifyingglass" => "⊕",
+        "minus.magnifyingglass" => "⊖",
+        "arrow.up" => "↑",
+        "arrow.down" | "arrow.down.circle" | "square.and.arrow.down" | "square.and.arrow.down.on.square" => "↓",
+        "arrow.left" | "arrow.uturn.left" => "←",
+        "arrow.right" | "arrowshape.turn.up.right" => "→",
+        "arrow.up.arrow.down" => "↕",
+        "arrow.clockwise" | "rotate.right" | "repeat" | "repeat.1" => "↻",
+        "arrow.counterclockwise" | "rotate.left" | "clock.arrow.circlepath" => "↺",
+        "arrow.up.right.square" | "square.and.arrow.up" => "↗",
+        "arrow.up.left.and.arrow.down.right" => "↔",
+        "arrow.down.right.and.arrow.up.left" => "↙",
+        "shuffle" | "switch.2" => "↔",
+        "play" | "play.fill" => "▶",
+        "pause" | "pause.fill" => "‖",
+        "stop.fill" => "■",
+        "backward.fill" => "◀",
+        "forward.fill" => "▶",
+        "backward.end.fill" => "⇤",
+        "forward.end.fill" => "⇥",
+        "star" => "☆",
+        "star.fill" => "★",
+        "heart" => "♡",
+        "heart.fill" => "♥",
+        "house" | "house.fill" => "⌂",
+        "gearshape" | "gearshape.fill" => "⚙",
+        "sun.max" | "sun.max.fill" => "☀",
+        "sun.min" => "☼",
+        "moon" | "moon.fill" => "☾",
+        "circle.lefthalf.filled" | "gauge.with.dots.needle.67percent" => "◐",
+        "speaker.wave.3" | "speaker.wave.3.fill" | "speaker.wave.2" | "speaker.wave.2.fill"
+        | "speaker.wave.1" | "speaker.wave.1.fill" | "speaker.fill" | "airpods" | "airpodspro" => "♪",
+        "speaker.slash" | "speaker.slash.fill" | "bell.slash" | "bolt.slash.fill" | "wifi.slash" => "⊘",
+        "music.note" | "music.note.list" => "♫",
+        "info.circle" => "ℹ",
+        "questionmark.circle" => "?",
+        "exclamationmark.triangle" => "⚠",
+        "clock" | "clock.fill" => "◷",
+        "trash" | "trash.fill" | "trash.slash" | "delete.left" => "⌫",
+        "eject" | "eject.fill" => "⏏",
+        "pencil" | "square.and.pencil" | "pencil.tip.crop.circle" | "eyedropper" => "✎",
+        "eye" => "◉",
+        "link" => "∞",
+        "envelope" => "✉",
+        "divide" => "÷",
+        "multiply" => "×",
+        "equal" => "=",
+        "square.grid.2x2" | "paintpalette" => "❖",
+        "rectangle.grid.1x2" | "rectangle.stack" | "menubar.dock.rectangle" | "dock.rectangle"
+        | "rectangle.split.3x1" => "▤",
+        "sidebar.left" => "◧",
+        "sidebar.right" => "◨",
+        "slider.horizontal.3" | "list.bullet" | "line.3.horizontal" | "captions.bubble" => "≡",
+        "greaterthan.square" => ">_",
+        "folder" | "archivebox" | "folder.badge.gearshape" | "folder.badge.person.crop"
+        | "folder.badge.questionmark" => "▷",
+        "folder.fill" => "▶",
+        "doc" | "doc.fill" | "doc.text" | "doc.on.doc" | "doc.on.clipboard" | "doc.append"
+        | "arrow.down.doc" => "▢",
+        "photo" | "photo.on.rectangle" | "film" | "film.fill" | "camera" => "▣",
+        "wifi" | "wifi.exclamationmark" | "network" => "◈",
+        "icloud" => "☁",
+        "bell" | "bell.badge" | "bell.badge.fill" => "●",
+        "lock" | "lock.fill" | "lock.shield" | "network.badge.shield.half.filled" | "tag" => "◆",
+        "leaf" | "tortoise" => "◇",
+        "person.crop.circle" => "○",
+        "person.crop.circle.fill" => "●",
+        "battery.100percent" | "battery.75percent" | "battery.50percent" | "battery.25percent"
+        | "battery.0percent" => "▮",
+        "battery.100percent.bolt" | "hare" | "bolt" | "bolt.fill" => "⚡",
+        "keyboard" | "computermouse" | "computermouse.fill" => "⌨",
+        "desktopcomputer" | "display" | "laptopcomputer" | "iphone" | "iphone.homebutton" | "ipad"
+        | "ipad.homebutton" | "laptopcomputer.and.iphone" | "printer" => "▭",
+        "cpu" | "cpu.fill" | "memorychip" | "memorychip.fill" | "server.rack" | "app" => "■",
+        "externaldrive" | "externaldrive.fill" => "⛁",
+        _ => "•",
+    }
+}
+
 /// Crisp standard Unicode fallback when Apple's proprietary SF Pro font is
 /// not installed (clean Linux installs without SF Pro would otherwise render
 /// Plane-16 Private Use Area codepoints as missing-glyph tofu boxes).
 pub fn fallback_glyph(s: Symbol) -> &'static str {
     let name = sym::ALL.iter().find_map(|&(n, sym)| (sym == s).then_some(n)).unwrap_or("");
-    match name {
-        "checkmark" => "✓",
-        "chevron.down" => "▾",
-        "chevron.up" => "▴",
-        "chevron.left" => "‹",
-        "chevron.right" => "›",
-        "plus" | "folder.badge.plus" | "plus.square.on.square" => "+",
-        "minus" => "−",
-        "xmark" | "xmark.circle.fill" => "✕",
-        "ellipsis" => "⋯",
-        "magnifyingglass" => "⌕",
-        "arrow.up" => "↑",
-        "arrow.down" | "arrow.down.circle" => "↓",
-        "arrow.left" | "arrow.uturn.left" => "←",
-        "arrow.right" | "arrowshape.turn.up.right" => "→",
-        "arrow.up.arrow.down" => "⇅",
-        "arrow.clockwise" | "rotate.right" => "↻",
-        "arrow.counterclockwise" | "rotate.left" => "↺",
-        "arrow.up.right.square" | "square.and.arrow.up" => "↗",
-        "arrow.up.left.and.arrow.down.right" => "⤢",
-        "arrow.down.right.and.arrow.up.left" => "⤡",
-        "star" => "☆",
-        "star.fill" => "★",
-        "house" => "⌂",
-        "gearshape" | "gearshape.fill" => "⚙",
-        "sun.max" | "sun.max.fill" => "☀",
-        "moon" | "moon.fill" => "☾",
-        "circle.lefthalf.filled" => "◐",
-        "speaker.wave.3.fill" | "speaker.wave.2.fill" | "speaker.fill" => "♪",
-        "speaker.slash.fill" => "×",
-        "music.note" => "♫",
-        "info.circle" => "ℹ",
-        "clock" | "clock.fill" => "◷",
-        "trash" | "trash.slash" => "⌫",
-        "eject" => "⏏",
-        "pencil" => "✎",
-        "eye" => "◉",
-        "link" => "⛓",
-        "envelope" => "✉",
-        "divide" => "÷",
-        "multiply" => "×",
-        "equal" => "=",
-        "square.grid.2x2" => "⊞",
-        "rectangle.grid.1x2" | "rectangle.stack" | "menubar.dock.rectangle" => "▤",
-        "sidebar.left" => "◧",
-        "slider.horizontal.3" => "≡",
-        "greaterthan.square" => ">_",
-        "folder" | "archivebox" => "▸",
-        "doc" | "doc.text" | "doc.on.doc" | "doc.on.clipboard" | "doc.append" => "▤",
-        "photo" | "photo.on.rectangle" | "film" => "▣",
-        "wifi" | "network" => "◈",
-        "bell" | "bell.badge" | "bell.badge.fill" => "●",
-        "battery.100percent" | "battery.75percent" | "battery.50percent" | "battery.25percent" | "battery.0percent" => "▮",
-        "keyboard" | "computermouse" | "computermouse.fill" => "⌨",
-        "desktopcomputer" | "display" | "laptopcomputer" | "iphone" | "ipad" | "laptopcomputer.and.iphone" => "▭",
-        "externaldrive" | "externaldrive.fill" => "⛁",
-        "hare" | "bolt" | "bolt.fill" => "⚡",
-        _ => "•",
-    }
+    fallback_glyph_for_name(name)
 }
 
 /// As [`symbol`], at one of the image scales.
@@ -228,14 +268,27 @@ mod tests {
     #[test]
     fn fallback_glyph_never_returns_pua() {
         assert_eq!(fallback_glyph(sym::CHECKMARK), "✓");
-        assert_eq!(fallback_glyph(sym::CHEVRON_DOWN), "▾");
+        assert_eq!(fallback_glyph(sym::CHEVRON_DOWN), "⌄");
+        assert_eq!(fallback_glyph(sym::CHEVRON_UP), "⌃");
+        assert_eq!(fallback_glyph(sym::XMARK), "×");
+        assert_eq!(fallback_glyph(sym::ELLIPSIS), "…");
+        assert_eq!(fallback_glyph(sym::MAGNIFYINGGLASS), "○");
+        assert_eq!(fallback_glyph(sym::LINK), "∞");
         assert_eq!(fallback_glyph(sym::GEARSHAPE), "⚙");
-        for &(_name, sym_val) in sym::ALL {
+
+        // Codepoints known to be missing in Inter/Adwaita/DejaVu or too tiny at 8.5 px.
+        const AVOID: &[char] = &['\u{2315}', '\u{2922}', '\u{2921}', '\u{26D3}', '\u{25BE}', '\u{25B4}', '·'];
+        for &(name, sym_val) in sym::ALL {
             let g = fallback_glyph(sym_val);
-            assert!(!g.is_empty());
+            assert!(!g.is_empty(), "{name} returned empty fallback");
+            assert_ne!(g, "•", "{name} fell through to generic bullet");
             assert!(
                 g.chars().all(|c| (c as u32) < 0xE000 || (c as u32) > 0x10_FFFF),
-                "fallback glyph must not be a private-use codepoint: {g:?}"
+                "{name} fallback must not be a private-use codepoint: {g:?}"
+            );
+            assert!(
+                g.chars().all(|c| !AVOID.contains(&c)),
+                "{name} fallback uses avoided glyph: {g:?}"
             );
         }
     }
