@@ -1314,13 +1314,14 @@ impl Switcher {
 
 /// What the bar gives the card: the captures and icons it holds, iced's
 /// `stack`, the ring where its glide has got to, and its messages.
-struct BarHost<'a> {
+struct BarHost<'a, 'l> {
     sw: &'a Switcher,
+    look: &'l Look,
 }
 
-impl<'a> Host<'a, Msg> for BarHost<'a> {
+impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
     fn icon(&self, i: usize, size: f32, opacity: f32) -> Element<'a, Msg> {
-        self.sw.app_icon_el(&self.sw.entries[i].class, size, opacity)
+        self.sw.app_icon_el(self.look, &self.sw.entries[i].class, size, opacity)
     }
 
     /// The capture fading in over the box, the app icon fading out under it
@@ -1332,7 +1333,7 @@ impl<'a> Host<'a, Msg> for BarHost<'a> {
         let placeholder: Element<'a, Msg> = if landed >= 0.99 {
             widget::Space::new().into()
         } else {
-            self.sw.app_icon_el(&e.class, pic.icon_px, (1.0 - landed * 0.85) * pic.alpha)
+            self.sw.app_icon_el(self.look, &e.class, pic.icon_px, (1.0 - landed * 0.85) * pic.alpha)
         };
         let (thumb_bg, radius) = (pic.bg, pic.radius);
         let base = container(placeholder)
@@ -1399,12 +1400,12 @@ impl<'a> Host<'a, Msg> for BarHost<'a> {
 }
 
 impl Switcher {
-    fn app_icon_el<'a>(&self, class: &str, size: f32, opacity: f32) -> Element<'a, Msg> {
+    fn app_icon_el<'a>(&self, look: &Look, class: &str, size: f32, opacity: f32) -> Element<'a, Msg> {
         let icon = self.icons.get(class).cloned().flatten();
         match icon {
             Some(AppIcon::Svg(h)) => svg(h).width(size).height(size).opacity(opacity).into(),
             Some(AppIcon::Raster(h)) => image(h).width(size).height(size).opacity(opacity).into(),
-            None => lume_switcher::fallback_icon(size, opacity),
+            None => lume_switcher::fallback_icon(look, size, opacity),
         }
     }
 
@@ -1463,7 +1464,7 @@ impl Switcher {
                 SwitcherSlot::SuperTab => "Super",
             },
         };
-        lume_switcher::view(&card, &BarHost { sw: self })
+        lume_switcher::view(&card, &BarHost { sw: self, look })
     }
 }
 // ── Surface Trait Implementation ───────────────────────────────────────────
