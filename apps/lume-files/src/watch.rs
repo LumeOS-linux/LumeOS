@@ -39,6 +39,10 @@ impl fmt::Debug for Handle {
 pub enum Event {
     Ready(Handle),
     Changed(Vec<PathBuf>),
+    /// The OS watcher queue overflowed (`notify::Event::need_rescan`), so some
+    /// individual paths may have been dropped and every watched folder should
+    /// be rescanned.
+    RescanAll,
 }
 
 pub struct Watcher {
@@ -97,20 +101,78 @@ fn is_relevant_dir_event(kind: &notify::EventKind) -> bool {
     }
 }
 
+#[derive(Default)]
+struct DirPending {
+    paths: BTreeSet<PathBuf>,
+    rescan_all: bool,
+}
+
+impl DirPending {
+    fn is_empty(&self) -> bool {
+        !self.rescan_all && self.paths.is_empty()
+    }
+
+    /// Records a raw `notify::Event` and returns `true` if pending work
+    /// transitioned from empty to non-empty (so the debounce task must wake).
+    fn record(&mut self, ev: notify::Event) -> bool {
+        let was_empty = self.is_empty();
+        if ev.need_rescan() {
+            self.rescan_all = true;
+            self.paths.clear();
+        } else if !self.rescan_all && is_relevant_dir_event(&ev.kind) && !ev.paths.is_empty() {
+            self.paths.extend(ev.paths);
+        }
+        was_empty && !self.is_empty()
+    }
+
+    fn take(&mut self) -> Option<Event> {
+        if self.rescan_all {
+            self.rescan_all = false;
+            self.paths.clear();
+            Some(Event::RescanAll)
+        } else if !self.paths.is_empty() {
+            let paths = std::mem::take(&mut self.paths).into_iter().collect();
+            Some(Event::Changed(paths))
+        } else {
+            None
+        }
+    }
+}
+
+async fn pump_dir_pending(
+    pending: Arc<Mutex<DirPending>>,
+    wake: Arc<Notify>,
+    delay: Duration,
+    mut out: futures_mpsc::Sender<Event>,
+) {
+    loop {
+        wake.notified().await;
+        let has_work = !pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if !has_work {
+            continue;
+        }
+        tokio::time::sleep(delay).await;
+        let event = {
+            let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(event) = event
+            && out.send(event).await.is_err()
+        {
+            break;
+        }
+    }
+}
+
 async fn run_dir_watcher(delay: Duration, mut out: futures_mpsc::Sender<Event>) {
-    let pending = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
+    let pending = Arc::new(Mutex::new(DirPending::default()));
     let wake = Arc::new(Notify::new());
     let cb_pending = Arc::clone(&pending);
     let cb_wake = Arc::clone(&wake);
     let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
         Ok(ev) => {
-            if !is_relevant_dir_event(&ev.kind) || ev.paths.is_empty() {
-                return;
-            }
             let mut guard = cb_pending.lock().unwrap_or_else(|e| e.into_inner());
-            let was_empty = guard.is_empty();
-            guard.extend(ev.paths);
-            if was_empty && !guard.is_empty() {
+            if guard.record(ev) {
                 cb_wake.notify_one();
             }
         }
@@ -133,26 +195,17 @@ async fn run_dir_watcher(delay: Duration, mut out: futures_mpsc::Sender<Event>) 
         }
     }
 
-    loop {
-        wake.notified().await;
-        let has_work = !pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        if !has_work {
-            continue;
-        }
-        tokio::time::sleep(delay).await;
-        let paths: Vec<PathBuf> = {
-            let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard).into_iter().collect()
-        };
-        if !paths.is_empty() && out.send(Event::Changed(paths)).await.is_err() {
-            break;
-        }
-    }
+    pump_dir_pending(pending, wake, delay, out).await;
+}
+
+fn flag_event_matches(ev: &notify::Event, matches: &impl Fn(&notify::Event) -> bool) -> bool {
+    ev.need_rescan() || matches(ev)
 }
 
 /// Watches `dir` non-recursively via inotify and emits `make_msg()` after a
-/// `delay` coalescing window whenever `matches` accepts an event. Parks with
-/// zero timers and zero wakeups while idle.
+/// `delay` coalescing window whenever `matches` accepts an event (or inotify
+/// signals a queue overflow via `need_rescan()`). Parks with zero timers and
+/// zero wakeups while idle.
 pub(crate) async fn run_flag_watcher<F, M>(
     dir: PathBuf,
     delay: Duration,
@@ -169,7 +222,7 @@ pub(crate) async fn run_flag_watcher<F, M>(
     let cb_wake = Arc::clone(&wake);
     let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
         Ok(ev) => {
-            if matches(&ev) && !cb_dirty.swap(true, Ordering::AcqRel) {
+            if flag_event_matches(&ev, &matches) && !cb_dirty.swap(true, Ordering::AcqRel) {
                 cb_wake.notify_one();
             }
         }
@@ -424,5 +477,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn inotify_overflow_need_rescan_without_paths_triggers_rescan_all() {
+        // Linux IN_Q_OVERFLOW produces an Event with Flag::Rescan and empty paths.
+        let overflow = notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(overflow.need_rescan());
+        assert!(overflow.paths.is_empty());
+
+        // Standalone overflow must wake and yield Event::RescanAll.
+        let mut pending = DirPending::default();
+        assert!(pending.record(overflow.clone()));
+        assert!(matches!(pending.take(), Some(Event::RescanAll)));
+        assert!(pending.is_empty());
+
+        // Normal path events before and after overflow coalesce into one RescanAll.
+        let create = notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File))
+            .add_path(PathBuf::from("/tmp/a.txt"));
+        assert!(pending.record(create.clone()));
+        assert!(!pending.record(overflow.clone()), "already non-empty; no duplicate wake");
+        assert!(!pending.record(create), "RescanAll supersedes later individual paths");
+        assert!(matches!(pending.take(), Some(Event::RescanAll)));
+
+        // Async debounce loop delivers Event::RescanAll and returns to idle.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let shared = Arc::new(Mutex::new(DirPending::default()));
+            let wake = Arc::new(Notify::new());
+            let (tx, mut rx) = futures_mpsc::channel(4);
+            let task = tokio::spawn(pump_dir_pending(
+                Arc::clone(&shared),
+                Arc::clone(&wake),
+                Duration::from_millis(30),
+                tx,
+            ));
+            tokio::task::yield_now().await;
+            if shared.lock().unwrap().record(overflow.clone()) {
+                wake.notify_one();
+            }
+            let got = tokio::time::timeout(Duration::from_secs(2), rx.next()).await;
+            assert!(matches!(got, Ok(Some(Event::RescanAll))), "expected RescanAll, got {got:?}");
+            let idle = tokio::time::timeout(Duration::from_millis(120), rx.next()).await;
+            assert!(idle.is_err(), "spurious event after RescanAll: {idle:?}");
+            task.abort();
+        });
+
+        // Flag watchers (bookmarks/starred) must also treat overflow as a change even with empty paths.
+        assert!(flag_event_matches(&overflow, &|ev| !ev.paths.is_empty()));
     }
 }
