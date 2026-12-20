@@ -26,6 +26,12 @@ use std::time::Duration;
 
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::keyboard::{self, Key, key::Named};
+use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
+    IcedOutput, SctkLayerSurfaceSettings,
+};
+use cosmic::iced::platform_specific::shell::commands::layer_surface::{
+    Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
+};
 use cosmic::iced::{self, Background, Color, Event as IcedEvent, Length, Size, Subscription, event, window};
 use cosmic::widget::container;
 use cosmic::{ApplicationExt, Element, executor};
@@ -44,6 +50,8 @@ const WIDTH: f32 = DEFAULT_WIDTH + 2.0 * PAD;
 const HEIGHT: f32 = FIXED_HEIGHT + DEFAULT_LIST_HEIGHT + 2.0 * PAD;
 /// monitor-app.qml `warmHold`: how long `warm` keeps the sampler on.
 const WARM_HOLD: Duration = Duration::from_millis(1500);
+const WARM_UP_NAMESPACE: &str = "lume_monitor_warm";
+const WARM_UP_HOLD: Duration = Duration::from_millis(600);
 
 /// Already up, maybe buried or on another desktop: bring it to the desktop
 /// being looked at, focus it and put it on top, in one dispatch so the three
@@ -154,6 +162,7 @@ enum Message {
     Event(procmon::Event),
     Windows(u64, Option<Vec<procmon::Window>>),
     WarmEnd(u64),
+    WarmUpDone,
     Focus(window::Id, bool),
     CloseRequested(window::Id),
     /// Escape, and whether the search field had it.
@@ -178,6 +187,7 @@ struct App {
     snap: procmon::Snapshot,
     windows: Vec<procmon::Window>,
     win: Option<window::Id>,
+    warm_surface: Option<window::Id>,
     focused: bool,
     warm_gen: u64,
     /// View messages that came before the sampler did.
@@ -212,6 +222,7 @@ impl cosmic::Application for App {
             snap: procmon::Snapshot::default(),
             windows: Vec::new(),
             win: None,
+            warm_surface: None,
             focused: false,
             warm_gen: 0,
             pending: Vec::new(),
@@ -221,10 +232,22 @@ impl cosmic::Application for App {
         };
         let task = match flags.start {
             Start::Shown => app.show(),
-            Start::Hidden => Task::none(),
-            Start::Warm => app.warm(),
+            Start::Hidden => app.warm_up(),
+            Start::Warm => Task::batch([app.warm(), app.warm_up()]),
         };
         (app, task)
+    }
+
+    fn style(&self) -> Option<iced::theme::Style> {
+        Some(iced::theme::Style {
+            background_color: if self.win.is_some() {
+                content_bg(&self.look)
+            } else {
+                Color::TRANSPARENT
+            },
+            text_color: self.look.fg,
+            icon_color: self.look.fg,
+        })
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -317,6 +340,10 @@ impl cosmic::Application for App {
                 }
                 Task::none()
             }
+            Message::WarmUpDone => match self.warm_surface.take() {
+                Some(id) => destroy_layer_surface(id),
+                None => Task::none(),
+            },
             Message::Focus(id, focused) => {
                 log::debug!("focus {id:?}: {focused}");
                 if self.win == Some(id) {
@@ -437,6 +464,9 @@ impl App {
             self.set_window_title("Monitor".into(), id),
             fetch_windows(self.epoch),
         ];
+        if let Some(warm_id) = self.warm_surface.take() {
+            tasks.push(destroy_layer_surface(warm_id));
+        }
         if self.handle.is_none() {
             tasks.push(self.start_sampler());
         }
@@ -474,6 +504,21 @@ impl App {
             Message::WarmEnd(generation)
         });
         if self.handle.is_some() { end } else { Task::batch([self.start_sampler(), end]) }
+    }
+
+    /// Briefly maps a 1x1 transparent background layer surface so iced_winit
+    /// initializes the wgpu compositor and compiles shaders during prewarm
+    /// rather than blocking the user's first open.
+    fn warm_up(&mut self) -> Task<Message> {
+        if self.warm_surface.is_some() || self.win.is_some() {
+            return Task::none();
+        }
+        let id = window::Id::unique();
+        self.warm_surface = Some(id);
+        get_layer_surface(warm_up_surface_settings(id)).chain(cosmic::task::future(async {
+            tokio::time::sleep(WARM_UP_HOLD).await;
+            Message::WarmUpDone
+        }))
     }
 
     fn start_sampler(&mut self) -> Task<Message> {
@@ -646,4 +691,36 @@ fn window_events() -> Subscription<Message> {
         }
         _ => None,
     })
+}
+
+fn warm_up_surface_settings(id: window::Id) -> SctkLayerSurfaceSettings {
+    SctkLayerSurfaceSettings {
+        id,
+        layer: Layer::Background,
+        keyboard_interactivity: KeyboardInteractivity::None,
+        input_zone: Some(Vec::new()),
+        anchor: Anchor::TOP | Anchor::LEFT,
+        output: IcedOutput::Active,
+        namespace: WARM_UP_NAMESPACE.to_string(),
+        size: Some((Some(1), Some(1))),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_up_surface_is_hidden_1x1_background_layer() {
+        let id = window::Id::unique();
+        let s = warm_up_surface_settings(id);
+        assert_eq!(s.id, id);
+        assert_eq!(s.layer, Layer::Background);
+        assert_eq!(s.keyboard_interactivity, KeyboardInteractivity::None);
+        assert_eq!(s.input_zone, Some(Vec::new()));
+        assert_eq!(s.anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(s.namespace, WARM_UP_NAMESPACE);
+        assert_eq!(s.size, Some((Some(1), Some(1))));
+    }
 }
