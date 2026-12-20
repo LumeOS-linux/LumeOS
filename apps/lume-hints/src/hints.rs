@@ -16,9 +16,15 @@ use crate::client::SsdTargetInfo;
 
 /// 18 ergonomic letter keys ordered from home row outward.
 /// 18 * 18 = 324 unique 2-letter codes; no punctuation so US and ABNT2 layouts match cleanly.
+/// The first 14 prefix letters (`a..=o`, 252 codes) are reserved for AT-SPI targets so the
+/// focused window always gets the easiest home-row codes (`AA`, `AS`, `AD`, ...), while the
+/// final 4 prefix letters (`w, c, v, n`, 72 codes) are reserved for SSD window-control buttons
+/// rendered on frame 0 — guaranteeing zero code reassignment when AT-SPI batches stream in.
 pub const HINT_ALPHABET: &[char] = &[
     'a', 's', 'd', 'f', 'j', 'k', 'l', 'g', 'h', 'e', 'r', 'u', 'i', 'o', 'w', 'c', 'v', 'n',
 ];
+
+const A11Y_PREFIX_COUNT: usize = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetSource {
@@ -32,6 +38,8 @@ pub struct HintTarget {
     pub rect: Rect,
     pub focused_window: bool,
     pub source: TargetSource,
+    /// Optional semantic role/kind (e.g. `"close"`, `"menu"` for SSD buttons).
+    pub kind: String,
 }
 
 impl HintTarget {
@@ -98,7 +106,8 @@ impl SceneOcclusion {
 #[derive(Debug, Default)]
 pub struct HintStore {
     targets: Vec<HintTarget>,
-    next_code_idx: usize,
+    next_a11y_code_idx: usize,
+    next_ssd_code_idx: usize,
     /// Optional 1st letter typed so far.
     prefix: Option<char>,
     /// Full compositor Z-order and layer-surface occlusion state for the active output.
@@ -112,7 +121,8 @@ impl HintStore {
 
     pub fn clear(&mut self) {
         self.targets.clear();
-        self.next_code_idx = 0;
+        self.next_a11y_code_idx = 0;
+        self.next_ssd_code_idx = 0;
         self.prefix = None;
         self.occlusion = SceneOcclusion::default();
     }
@@ -146,16 +156,29 @@ impl HintStore {
         self.targets.is_empty()
     }
 
-    fn alloc_code(&mut self) -> Option<[char; 2]> {
+    fn alloc_a11y_code(&mut self) -> Option<[char; 2]> {
         let n = HINT_ALPHABET.len();
-        let total = n * n;
-        if self.next_code_idx >= total {
+        let total = A11Y_PREFIX_COUNT * n;
+        if self.next_a11y_code_idx >= total {
             return None;
         }
-        // Order alternating-hand / distinct-letter pairs cleanly while staying monotonic.
-        let idx = self.next_code_idx;
-        self.next_code_idx += 1;
+        let idx = self.next_a11y_code_idx;
+        self.next_a11y_code_idx += 1;
         let first = HINT_ALPHABET[idx / n];
+        let second = HINT_ALPHABET[idx % n];
+        Some([first, second])
+    }
+
+    fn alloc_ssd_code(&mut self) -> Option<[char; 2]> {
+        let n = HINT_ALPHABET.len();
+        let ssd_prefixes = n - A11Y_PREFIX_COUNT;
+        let total = ssd_prefixes * n;
+        if self.next_ssd_code_idx >= total {
+            return None;
+        }
+        let idx = self.next_ssd_code_idx;
+        self.next_ssd_code_idx += 1;
+        let first = HINT_ALPHABET[A11Y_PREFIX_COUNT + (idx / n)];
         let second = HINT_ALPHABET[idx % n];
         Some([first, second])
     }
@@ -189,7 +212,7 @@ impl HintStore {
             if self.is_occluded(&t.window_id, cx, cy) || self.has_near_duplicate(cx, cy) {
                 continue;
             }
-            let Some(code) = self.alloc_code() else {
+            let Some(code) = self.alloc_ssd_code() else {
                 break;
             };
             self.targets.push(HintTarget {
@@ -197,6 +220,7 @@ impl HintStore {
                 rect,
                 focused_window: t.focused,
                 source: TargetSource::Ssd,
+                kind: t.kind.clone(),
             });
             added += 1;
         }
@@ -222,7 +246,7 @@ impl HintStore {
             if self.is_occluded(&el.window_id, cx, cy) || self.has_near_duplicate(cx, cy) {
                 continue;
             }
-            let Some(code) = self.alloc_code() else {
+            let Some(code) = self.alloc_a11y_code() else {
                 break;
             };
             self.targets.push(HintTarget {
@@ -230,6 +254,7 @@ impl HintStore {
                 rect: el.rect,
                 focused_window: el.focused_window,
                 source: TargetSource::A11y,
+                kind: el.role.to_string(),
             });
             added += 1;
         }
@@ -332,11 +357,13 @@ mod tests {
         let batch = vec![mk_el("Back", 50.0, 80.0), mk_el("Reload", 140.0, 80.0)];
         assert_eq!(store.append_a11y_elements(&batch, Some("DP-1")), 2);
 
-        // First two targets kept their exact codes untouched.
+        // First two targets kept their exact codes untouched, and focused AT-SPI elements
+        // still receive the first home-row codes ('a', 'a') / ('a', 's') ahead of SSD ('w', *).
         assert_eq!(store.targets()[0].code, first_codes[0]);
         assert_eq!(store.targets()[1].code, first_codes[1]);
-        assert_ne!(store.targets()[2].code, first_codes[0]);
-        assert_ne!(store.targets()[2].code, store.targets()[3].code);
+        assert_eq!(store.targets()[0].code[0], 'w');
+        assert_eq!(store.targets()[2].code, ['a', 'a']);
+        assert_eq!(store.targets()[3].code, ['a', 's']);
     }
 
     #[test]

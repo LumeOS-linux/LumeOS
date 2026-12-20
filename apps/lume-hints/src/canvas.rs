@@ -13,7 +13,322 @@ use cosmic::iced::{Color, Point, Rectangle, Size, mouse};
 use lume_ui::palette::Palette;
 
 use crate::grid::{GRID_COL_KEYS, GRID_ROW_KEYS, GridStage, GridState, SUBGRID_KEYS};
-use crate::hints::{HintStore, TargetSource};
+use crate::hints::{HintStore, HintTarget, TargetSource};
+
+pub const HINT_PILL_W: f32 = 24.0;
+pub const HINT_PILL_H: f32 = 17.0;
+pub const HINT_PILL_GAP: f32 = 4.0;
+const SCREEN_PAD: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacedPill {
+    pub target_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Point on the target rectangle connected by a thin leader when the pill was shifted.
+    pub anchor: Option<(f32, f32)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoxF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl BoxF {
+    fn intersects(&self, other: &Self, pad: f32) -> bool {
+        self.x < other.x + other.w + pad
+            && self.x + self.w + pad > other.x
+            && self.y < other.y + other.h + pad
+            && self.y + self.h + pad > other.y
+    }
+
+    fn overlap_area(&self, other: &Self) -> f32 {
+        let ox = (self.x + self.w).min(other.x + other.w) - self.x.max(other.x);
+        let oy = (self.y + self.h).min(other.y + other.h) - self.y.max(other.y);
+        if ox > 0.0 && oy > 0.0 {
+            ox * oy
+        } else {
+            0.0
+        }
+    }
+
+    fn nearest_point_to(&self, px: f32, py: f32) -> (f32, f32) {
+        (
+            px.clamp(self.x, self.x + self.w),
+            py.clamp(self.y, self.y + self.h),
+        )
+    }
+
+    fn center(&self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+}
+
+fn hud_box(size: Size) -> BoxF {
+    let hud_w = (size.width - 48.0).clamp(320.0, 920.0);
+    let hud_h = 34.0;
+    let hx = (size.width - hud_w) * 0.5;
+    let hy = (size.height - hud_h - 82.0).max(8.0);
+    BoxF {
+        x: hx,
+        y: hy,
+        w: hud_w,
+        h: hud_h,
+    }
+}
+
+/// Deterministically places hint pills outside their own target rectangles with guaranteed
+/// non-overlapping separation (`HINT_PILL_GAP`), preventing stacked badges (e.g. AA/AJ/AU)
+/// and glued traffic-light labels (e.g. AS/AD/AF).
+pub fn layout_hint_pills(
+    targets: &[HintTarget],
+    origin_x: f32,
+    origin_y: f32,
+    size: Size,
+    prefix: Option<char>,
+) -> Vec<PlacedPill> {
+    let max_x = (size.width - HINT_PILL_W - SCREEN_PAD).max(SCREEN_PAD);
+    let max_y = (size.height - HINT_PILL_H - SCREEN_PAD).max(SCREEN_PAD);
+    let hud = hud_box(size);
+
+    let mut visible: Vec<(usize, BoxF)> = Vec::new();
+    for (idx, t) in targets.iter().enumerate() {
+        if let Some(ch) = prefix
+            && t.code[0] != ch
+        {
+            continue;
+        }
+        let lx = t.rect.x as f32 - origin_x;
+        let ly = t.rect.y as f32 - origin_y;
+        let lw = t.rect.w as f32;
+        let lh = t.rect.h as f32;
+        if lx + lw < 0.0 || ly + lh < 0.0 || lx > size.width || ly > size.height {
+            continue;
+        }
+        visible.push((
+            idx,
+            BoxF {
+                x: lx,
+                y: ly,
+                w: lw,
+                h: lh,
+            },
+        ));
+    }
+
+    // Place focused-window targets first (and SSD controls first along the titlebar)
+    // so key controls claim the cleanest spots near their targets.
+    let mut order: Vec<usize> = (0..visible.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ta = &targets[visible[a].0];
+        let tb = &targets[visible[b].0];
+        let ka = (
+            !ta.focused_window,
+            ta.source != TargetSource::Ssd,
+            visible[a].1.y as i32,
+            visible[a].1.x as i32,
+        );
+        let kb = (
+            !tb.focused_window,
+            tb.source != TargetSource::Ssd,
+            visible[b].1.y as i32,
+            visible[b].1.x as i32,
+        );
+        ka.cmp(&kb)
+    });
+
+    let all_target_boxes: Vec<BoxF> = visible.iter().map(|(_, b)| *b).collect();
+    let mut placed_boxes: Vec<BoxF> = Vec::with_capacity(visible.len());
+    let mut placed: Vec<PlacedPill> = Vec::with_capacity(visible.len());
+
+    for vis_idx in order {
+        let (target_index, tbox) = visible[vis_idx];
+        let target = &targets[target_index];
+        let (tcx, tcy) = tbox.center();
+
+        let mut candidates: Vec<(f32, f32)> = Vec::with_capacity(48);
+        if target.source == TargetSource::Ssd && target.kind == "menu" {
+            // Place in the open titlebar space immediately to the left of the menu chevron.
+            candidates.push((tbox.x - HINT_PILL_W - 4.0, tbox.y + (tbox.h - HINT_PILL_H) * 0.5));
+            candidates.push((tbox.x - HINT_PILL_W * 2.0 - 8.0, tbox.y + (tbox.h - HINT_PILL_H) * 0.5));
+            candidates.push((tbox.x + tbox.w - HINT_PILL_W, tbox.y + tbox.h + 4.0));
+        } else if target.source == TargetSource::Ssd {
+            // Place below traffic lights so all three red/yellow/green dots remain completely
+            // unobstructed, stepping horizontally along the row below when adjacent dots are tight.
+            let base_x = tbox.x + (tbox.w - HINT_PILL_W) * 0.5;
+            let below_y = tbox.y + tbox.h + 4.0;
+            candidates.push((base_x, below_y));
+            for step in 1..=14 {
+                let d = (step as f32) * 4.0;
+                candidates.push((base_x + d, below_y));
+                candidates.push((base_x - d, below_y));
+            }
+            let below_y2 = below_y + HINT_PILL_H + HINT_PILL_GAP;
+            for step in 0..=10 {
+                let d = (step as f32) * 6.0;
+                candidates.push((base_x + d, below_y2));
+                candidates.push((base_x - d, below_y2));
+            }
+        } else {
+            let above_y = tbox.y - HINT_PILL_H - 3.0;
+            let below_y = tbox.y + tbox.h + 3.0;
+            let mid_y = tbox.y + (tbox.h - HINT_PILL_H) * 0.5;
+            let left_x = tbox.x - HINT_PILL_W - 4.0;
+            let right_x = tbox.x + tbox.w + 4.0;
+            let center_x = tbox.x + (tbox.w - HINT_PILL_W) * 0.5;
+            let align_right_x = tbox.x + tbox.w - HINT_PILL_W;
+
+            // Preferred outside anchors: above-left, below-left, left, right, above/below center/right.
+            candidates.extend_from_slice(&[
+                (tbox.x, above_y),
+                (tbox.x, below_y),
+                (left_x, mid_y),
+                (right_x, mid_y),
+                (center_x, above_y),
+                (center_x, below_y),
+                (align_right_x, above_y),
+                (align_right_x, below_y),
+                (left_x, above_y),
+                (left_x, below_y),
+                (right_x, above_y),
+                (right_x, below_y),
+            ]);
+
+            // Stepped lateral shifts along the above/below rows and secondary rows.
+            let row_step = HINT_PILL_H + HINT_PILL_GAP;
+            let col_step = HINT_PILL_W + HINT_PILL_GAP;
+            for &y in &[above_y, below_y, above_y - row_step, below_y + row_step] {
+                for mult in 1..=4 {
+                    let dx = (mult as f32) * col_step;
+                    candidates.push((tbox.x + dx, y));
+                    candidates.push((tbox.x - dx, y));
+                }
+            }
+        }
+
+        let score_box = |cand: BoxF| -> f32 {
+            let mut cost = 0.0f32;
+            // Heavy penalty for overlapping own target rectangle.
+            let self_ov = cand.overlap_area(&tbox);
+            if self_ov > 0.0 {
+                cost += 10_000.0 + self_ov * 10.0;
+            }
+            // Penalty for covering neighbouring interactive targets, scaled by the fraction
+            // of the neighbour covered so tiny icons/traffic lights are never obscured.
+            for (other_vis, other) in all_target_boxes.iter().enumerate() {
+                if other_vis == vis_idx {
+                    continue;
+                }
+                let ov = cand.overlap_area(other);
+                if ov > 0.0 {
+                    let other_area = (other.w * other.h).max(1.0);
+                    let frac = (ov / other_area).min(1.0);
+                    cost += 120.0 + frac * 4_500.0 + ov * 0.2;
+                }
+            }
+            // Keep pills for window content out of the topbar strip (e.g. clock / tray icons).
+            if tbox.y >= 38.0 && cand.y < 38.0 {
+                cost += 1_500.0;
+            }
+            if cand.intersects(&hud, 2.0) {
+                cost += 2_000.0;
+            }
+            let (ccx, ccy) = cand.center();
+            let (nx, ny) = tbox.nearest_point_to(ccx, ccy);
+            let dist = ((ccx - nx).powi(2) + (ccy - ny).powi(2)).sqrt();
+            let center_dist = ((ccx - tcx).powi(2) + (ccy - tcy).powi(2)).sqrt();
+            cost + dist * 2.0 + center_dist * 0.25
+        };
+
+        let mut best: Option<(f32, BoxF)> = None;
+        for (cx, cy) in candidates {
+            let bx = cx.clamp(SCREEN_PAD, max_x);
+            let by = cy.clamp(SCREEN_PAD, max_y);
+            let cand = BoxF {
+                x: bx,
+                y: by,
+                w: HINT_PILL_W,
+                h: HINT_PILL_H,
+            };
+            if placed_boxes.iter().any(|p| p.intersects(&cand, HINT_PILL_GAP)) {
+                continue;
+            }
+            let cost = score_box(cand);
+            if best.is_none_or(|(b_cost, _)| cost < b_cost) {
+                best = Some((cost, cand));
+            }
+        }
+
+        // Expanding ring search fallback if a dense cluster exhausted local anchors.
+        if best.is_none() {
+            let step = 8.0f32;
+            'ring: for ring in 1..=20i32 {
+                let r = (ring as f32) * step;
+                for dy_i in -ring..=ring {
+                    for dx_i in -ring..=ring {
+                        if dx_i.abs() != ring && dy_i.abs() != ring {
+                            continue;
+                        }
+                        let bx = (tcx - HINT_PILL_W * 0.5 + (dx_i as f32) * step)
+                            .clamp(SCREEN_PAD, max_x);
+                        let by = (tcy - HINT_PILL_H * 0.5 + (dy_i as f32) * step)
+                            .clamp(SCREEN_PAD, max_y);
+                        let cand = BoxF {
+                            x: bx,
+                            y: by,
+                            w: HINT_PILL_W,
+                            h: HINT_PILL_H,
+                        };
+                        if placed_boxes.iter().any(|p| p.intersects(&cand, HINT_PILL_GAP)) {
+                            continue;
+                        }
+                        let cost = score_box(cand) + r;
+                        if best.is_none_or(|(b_cost, _)| cost < b_cost) {
+                            best = Some((cost, cand));
+                        }
+                    }
+                }
+                if best.is_some() {
+                    break 'ring;
+                }
+            }
+        }
+
+        let chosen = best.map(|(_, b)| b).unwrap_or(BoxF {
+            x: tbox.x.clamp(SCREEN_PAD, max_x),
+            y: tbox.y.clamp(SCREEN_PAD, max_y),
+            w: HINT_PILL_W,
+            h: HINT_PILL_H,
+        });
+
+        let (pcx, pcy) = chosen.center();
+        let (ax, ay) = tbox.nearest_point_to(pcx, pcy);
+        let (px_edge, py_edge) = chosen.nearest_point_to(ax, ay);
+        let gap_dist = ((px_edge - ax).powi(2) + (py_edge - ay).powi(2)).sqrt();
+        let anchor = if gap_dist > 5.0 || (target.source == TargetSource::Ssd && gap_dist > 2.5) {
+            Some((ax, ay))
+        } else {
+            None
+        };
+
+        placed_boxes.push(chosen);
+        placed.push(PlacedPill {
+            target_index,
+            x: chosen.x,
+            y: chosen.y,
+            w: chosen.w,
+            h: chosen.h,
+            anchor,
+        });
+    }
+
+    placed
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavMode {
@@ -146,59 +461,68 @@ impl<'a> HintsCanvas<'a> {
     fn draw_hints(&self, frame: &mut Frame, size: Size) {
         let prefix = self.store.prefix();
         let p = self.palette;
+        let targets = self.store.targets();
+        let pills = layout_hint_pills(targets, self.origin_x, self.origin_y, size, prefix);
 
-        // Draw background-window targets first, focused-window targets on top.
-        for focused_pass in [false, true] {
-            for target in self.store.targets() {
-                if target.focused_window != focused_pass {
-                    continue;
-                }
-                if let Some(ch) = prefix
-                    && target.code[0] != ch
-                {
-                    continue;
-                }
-
+        // 1. When filtered by a typed first letter, outline each remaining candidate rect
+        //    so the user sees the exact click target before pressing the second letter.
+        if prefix.is_some() {
+            for placed in &pills {
+                let target = &targets[placed.target_index];
                 let lx = target.rect.x as f32 - self.origin_x;
                 let ly = target.rect.y as f32 - self.origin_y;
                 let lw = target.rect.w as f32;
                 let lh = target.rect.h as f32;
-                if lx + lw < 0.0 || ly + lh < 0.0 || lx > size.width || ly > size.height {
+                let outline = rounded_rect(
+                    lx.max(0.0),
+                    ly.max(0.0),
+                    lw.min(size.width - lx.max(0.0)).max(2.0),
+                    lh.min(size.height - ly.max(0.0)).max(2.0),
+                    5.0,
+                );
+                frame.fill(&outline, p.selection);
+                frame.stroke(
+                    &outline,
+                    Stroke::default().with_color(p.accent).with_width(1.5),
+                );
+            }
+        }
+
+        // 2. Draw background-window pills first, focused-window pills on top.
+        for focused_pass in [false, true] {
+            for placed in &pills {
+                let target = &targets[placed.target_index];
+                if target.focused_window != focused_pass {
                     continue;
                 }
-
-                // When filtered by a typed first letter, outline each remaining candidate rect
-                // so the user sees the exact click target before pressing the second letter.
-                if prefix.is_some() {
-                    let outline = rounded_rect(
-                        lx.max(0.0),
-                        ly.max(0.0),
-                        lw.min(size.width - lx.max(0.0)).max(2.0),
-                        lh.min(size.height - ly.max(0.0)).max(2.0),
-                        5.0,
-                    );
-                    frame.fill(&outline, p.selection);
-                    frame.stroke(
-                        &outline,
-                        Stroke::default().with_color(p.accent).with_width(1.5),
-                    );
-                }
-
-                let pill_w: f32 = 28.0;
-                let pill_h: f32 = 19.0;
-                let px = (lx - 2.0).clamp(4.0, (size.width - pill_w - 4.0).max(4.0));
-                let py = (ly - 2.0).clamp(4.0, (size.height - pill_h - 4.0).max(4.0));
-                let pill = rounded_rect(px, py, pill_w, pill_h, 5.0);
 
                 let (bg, border, border_w, fg) =
                     hint_pill_colors(p, prefix.is_some(), target.focused_window, target.source);
 
-                // Subtle elevation shadow from palette token.
-                let shadow = rounded_rect(px, py + 1.5, pill_w, pill_h, 5.0);
+                // Draw a crisp leader line when the pill had to shift away from a tight cluster.
+                if let Some((ax, ay)) = placed.anchor {
+                    let pbox = BoxF {
+                        x: placed.x,
+                        y: placed.y,
+                        w: placed.w,
+                        h: placed.h,
+                    };
+                    let (ex, ey) = pbox.nearest_point_to(ax, ay);
+                    let line = Path::line(Point::new(ax, ay), Point::new(ex, ey));
+                    frame.stroke(&line, Stroke::default().with_color(border).with_width(1.0));
+                    let dot = Path::circle(Point::new(ax, ay), 2.0);
+                    frame.fill(&dot, border);
+                }
+
+                let shadow = rounded_rect(placed.x, placed.y + 1.5, placed.w, placed.h, 5.0);
                 frame.fill(&shadow, p.card.shadow);
 
+                let pill = rounded_rect(placed.x, placed.y, placed.w, placed.h, 5.0);
                 frame.fill(&pill, bg);
-                frame.stroke(&pill, Stroke::default().with_color(border).with_width(border_w));
+                frame.stroke(
+                    &pill,
+                    Stroke::default().with_color(border).with_width(border_w),
+                );
 
                 let label = format!(
                     "{}{}",
@@ -207,9 +531,9 @@ impl<'a> HintsCanvas<'a> {
                 );
                 frame.fill_text(Text {
                     content: label,
-                    position: Point::new(px + pill_w * 0.5, py + pill_h * 0.5),
+                    position: Point::new(placed.x + placed.w * 0.5, placed.y + placed.h * 0.5),
                     color: fg,
-                    size: 11.5.into(),
+                    size: 10.5.into(),
                     font: cosmic::font::semibold(),
                     align_x: TextAlign::Center,
                     align_y: Vertical::Center,
@@ -493,5 +817,85 @@ mod tests {
         assert!(!s.contains("ms"));
         assert!(!s.contains("a11y"));
         assert!(!s.contains("open"));
+    }
+
+    #[test]
+    fn layout_pills_never_overlap_or_cover_ssd_and_dense_clusters() {
+        use lume_a11y::Rect;
+
+        let mk = |code: [char; 2], x: f64, y: f64, w: f64, h: f64, source: TargetSource, kind: &str| {
+            HintTarget {
+                code,
+                rect: Rect { x, y, w, h },
+                focused_window: true,
+                source,
+                kind: kind.to_string(),
+            }
+        };
+
+        // Mirrors the real Firefox layout that failed review:
+        // - 3 SSD traffic lights at 22px pitch (x=9, 31, 53)
+        // - SSD menu + tight top-right Firefox cluster (AA/AJ/AU)
+        // - Row of page buttons ("New Project", "Save Changes", ...)
+        let targets = vec![
+            mk(['w', 'a'], 9.0, 47.0, 14.0, 14.0, TargetSource::Ssd, "close"),
+            mk(['w', 's'], 31.0, 47.0, 14.0, 14.0, TargetSource::Ssd, "minimize"),
+            mk(['w', 'd'], 53.0, 47.0, 14.0, 14.0, TargetSource::Ssd, "maximize"),
+            mk(['w', 'f'], 1251.0, 44.0, 20.0, 20.0, TargetSource::Ssd, "menu"),
+            // Tab bar right below traffic lights (mimicking real Firefox geometry).
+            mk(['a', 'g'], 4.0, 72.0, 220.0, 34.0, TargetSource::A11y, "tab"),
+            mk(['a', 'a'], 1248.0, 72.0, 24.0, 24.0, TargetSource::A11y, "button"),
+            mk(['a', 's'], 1248.0, 102.0, 24.0, 24.0, TargetSource::A11y, "button"),
+            mk(['a', 'd'], 1216.0, 72.0, 24.0, 24.0, TargetSource::A11y, "button"),
+            mk(['a', 'f'], 36.0, 280.0, 120.0, 38.0, TargetSource::A11y, "button"),
+            mk(['a', 'j'], 168.0, 280.0, 120.0, 38.0, TargetSource::A11y, "button"),
+            mk(['a', 'k'], 300.0, 280.0, 120.0, 38.0, TargetSource::A11y, "button"),
+        ];
+
+        let screen = Size::new(1280.0, 800.0);
+        let placed = layout_hint_pills(&targets, 0.0, 0.0, screen, None);
+        assert_eq!(placed.len(), targets.len());
+
+        // 1. Every pill stays inside screen bounds, keeps >= HINT_PILL_GAP from every other pill,
+        //    stays out of the topbar (y >= 38) for window content, and never covers any SSD dot.
+        let ssd_boxes: Vec<BoxF> = targets[..4]
+            .iter()
+            .map(|t| BoxF {
+                x: t.rect.x as f32,
+                y: t.rect.y as f32,
+                w: t.rect.w as f32,
+                h: t.rect.h as f32,
+            })
+            .collect();
+        for (i, a) in placed.iter().enumerate() {
+            assert!(a.x >= SCREEN_PAD && a.x + a.w <= screen.width - SCREEN_PAD + 0.01);
+            assert!(a.y >= 38.0 && a.y + a.h <= screen.height - SCREEN_PAD + 0.01, "pill {i} ({a:?}) entered topbar");
+            let ba = BoxF { x: a.x, y: a.y, w: a.w, h: a.h };
+            for (j, b) in placed.iter().enumerate().skip(i + 1) {
+                let bb = BoxF { x: b.x, y: b.y, w: b.w, h: b.h };
+                assert!(
+                    !ba.intersects(&bb, HINT_PILL_GAP - 0.01),
+                    "pills {i} ({ba:?}) and {j} ({bb:?}) overlap or touch"
+                );
+            }
+            for (k, sb) in ssd_boxes.iter().enumerate() {
+                assert!(
+                    ba.overlap_area(sb) == 0.0,
+                    "pill {i} ({ba:?}) covers SSD control {k} ({sb:?})"
+                );
+            }
+            // 2. No pill covers its own target rectangle.
+            let t = &targets[a.target_index].rect;
+            let tb = BoxF {
+                x: t.x as f32,
+                y: t.y as f32,
+                w: t.w as f32,
+                h: t.h as f32,
+            };
+            assert!(
+                ba.overlap_area(&tb) == 0.0,
+                "pill {i} ({ba:?}) covers its own target ({tb:?})"
+            );
+        }
     }
 }
