@@ -112,11 +112,11 @@ if command -v makepkg >/dev/null 2>&1; then
     assert_grep '^[[:space:]]+install = lumeos-desktop\.install$' "${desk_dir}/.SRCINFO" "lumeos-desktop install hook"
     assert_grep '^[[:space:]]+backup = etc/xdg/xdg-desktop-portal/lumeos-portals\.conf$' "${desk_dir}/.SRCINFO" "backup lumeos-portals.conf"
     assert_grep '^[[:space:]]+backup = etc/xdg/lumeos-mimeapps\.list$' "${desk_dir}/.SRCINFO" "backup lumeos-mimeapps.list"
-    assert_not_grep '^[[:space:]]+depends = swaylock$' "${desk_dir}/.SRCINFO" "swaylock is not in required depends (hyprlock is primary)"
+    assert_not_grep '^[[:space:]]+depends = hyprlock$' "${desk_dir}/.SRCINFO" "hyprlock is not in required depends (swaylock is primary)"
 
     total_deps="$(grep -Ec '^[[:space:]]+depends = ' "${desk_dir}/.SRCINFO")"
     required_deps=(
-      lume-comp hyprlock noto-fonts-emoji xorg-xrdb xdg-user-dirs pacman-contrib
+      lume-comp swaylock noto-fonts-emoji xorg-xrdb xdg-user-dirs pacman-contrib
       pipewire wireplumber polkit-gnome xdg-desktop-portal xdg-desktop-portal-gtk
       xdg-desktop-portal-cosmic swaybg swayidle greetd brightnessctl playerctl
       wl-clipboard cliphist grim slurp fd fzf networkmanager bluez bluez-utils
@@ -136,7 +136,7 @@ if command -v makepkg >/dev/null 2>&1; then
       fail "lumeos-desktop missing depends in .SRCINFO: ${missing_deps[*]}"
     fi
 
-    required_optdeps=(flatpak fwupd snapper swaylock vulkan-tools gnome-network-displays jq libnotify)
+    required_optdeps=(flatpak fwupd snapper hyprlock vulkan-tools gnome-network-displays jq libnotify)
     missing_optdeps=()
     for opt in "${required_optdeps[@]}"; do
       if ! grep -Eq "^[[:space:]]+optdepends = ${opt}:" "${desk_dir}/.SRCINFO"; then
@@ -162,7 +162,7 @@ else
     [[ "${pkgname}" == "lumeos-desktop" ]]
     [[ "${install}" == "lumeos-desktop.install" ]]
     printf "%s\n" "${depends[@]}" | grep -qx "lume-comp"
-    printf "%s\n" "${depends[@]}" | grep -qx "hyprlock"
+    printf "%s\n" "${depends[@]}" | grep -qx "swaylock"
   ' _ "${PKG_COMP}" "${PKG_DESKTOP}"; then
     ok "fallback bash metadata check passed"
   else
