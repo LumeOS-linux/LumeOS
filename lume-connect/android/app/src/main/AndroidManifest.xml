@@ -5,7 +5,7 @@
     <!-- Signature-level permission: ONLY apps signed with the same personal keystore
          can bind to LumeBridgeService and access uid=2000 / PC bus. -->
     <permission
-        android:name="com.lume.connect.permission.BRIDGE"
+        android:name="${applicationId}.permission.BRIDGE"
         android:label="@string/perm_bridge_label"
         android:protectionLevel="signature" />
 
@@ -45,6 +45,15 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".sidecar.SidecarActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.LumeConnect" />
+
         <service
             android:name=".service.LumeForegroundService"
             android:exported="false"
@@ -58,7 +67,7 @@
         <service
             android:name=".bridge.LumeBridgeService"
             android:exported="true"
-            android:permission="com.lume.connect.permission.BRIDGE">
+            android:permission="${applicationId}.permission.BRIDGE">
             <intent-filter>
                 <action android:name="com.lume.connect.action.BRIDGE" />
             </intent-filter>

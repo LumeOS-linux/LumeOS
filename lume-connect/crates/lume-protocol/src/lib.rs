@@ -51,6 +51,32 @@ pub enum BtOp {
     Religa,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarMode {
+    #[default]
+    Extend,
+    Mirror,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarCodec {
+    #[default]
+    Hevc,
+    H264,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarPlacement {
+    #[default]
+    Right,
+    Left,
+    Above,
+    Below,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatteryStatus {
     pub level: i32,
@@ -275,6 +301,55 @@ pub enum Message {
         ms: u64,
     },
 
+    // --- Sidecar Display Streaming Signaling ---
+    SidecarOffer {
+        rid: String,
+        #[serde(default)]
+        from: String,
+        to: String,
+        session_id: String,
+        host_ips: Vec<String>,
+        port: u16,
+        auth_token: String,
+        #[serde(default)]
+        mode: SidecarMode,
+        #[serde(default)]
+        codec: SidecarCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        #[serde(default)]
+        usb_ready: bool,
+    },
+    SidecarAnswer {
+        rid: String,
+        #[serde(default)]
+        from: String,
+        to: String,
+        session_id: String,
+        accepted: bool,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+        #[serde(default)]
+        fps: u32,
+        #[serde(default)]
+        dpi: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    SidecarStop {
+        #[serde(default)]
+        from: String,
+        to: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+
     // --- Generic Satellite Bus ---
     Bus {
         #[serde(default)]
@@ -306,6 +381,7 @@ impl Message {
             | Message::Clip { to, .. }
             | Message::ClipAck { to, .. }
             | Message::HeadsetSwitchReq { to, .. }
+            | Message::SidecarStop { to, .. }
             | Message::Bus { to, .. } => to.as_deref(),
             Message::ShellReq { to, .. }
             | Message::ShellRes { to, .. }
@@ -314,7 +390,9 @@ impl Message {
             | Message::RadioSetReq { to, .. }
             | Message::RadioSetRes { to, .. }
             | Message::BtReq { to, .. }
-            | Message::BtRes { to, .. } => Some(to.as_str()),
+            | Message::BtRes { to, .. }
+            | Message::SidecarOffer { to, .. }
+            | Message::SidecarAnswer { to, .. } => Some(to.as_str()),
             _ => None,
         }
     }
@@ -334,6 +412,9 @@ impl Message {
             | Message::BtReq { from, .. }
             | Message::BtRes { from, .. }
             | Message::HeadsetSwitchReq { from, .. }
+            | Message::SidecarOffer { from, .. }
+            | Message::SidecarAnswer { from, .. }
+            | Message::SidecarStop { from, .. }
             | Message::Bus { from, .. } => {
                 *from = sender.to_string();
             }
@@ -352,7 +433,9 @@ impl Message {
             | Message::RadioSetRes { rid, .. }
             | Message::BtReq { rid, .. }
             | Message::BtRes { rid, .. }
-            | Message::HeadsetSwitchReq { rid, .. } => Some(rid.as_str()),
+            | Message::HeadsetSwitchReq { rid, .. }
+            | Message::SidecarOffer { rid, .. }
+            | Message::SidecarAnswer { rid, .. } => Some(rid.as_str()),
             Message::HeadsetState { rid, .. } => rid.as_deref(),
             _ => None,
         }
@@ -412,6 +495,28 @@ pub enum LocalRequest {
         topic: String,
         payload: Value,
         to: Option<String>,
+    },
+    SidecarOffer {
+        device: String,
+        session_id: String,
+        host_ips: Vec<String>,
+        port: u16,
+        auth_token: String,
+        #[serde(default)]
+        mode: SidecarMode,
+        #[serde(default)]
+        codec: SidecarCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        #[serde(default)]
+        usb_ready: bool,
+    },
+    SidecarStop {
+        device: Option<String>,
+        session_id: Option<String>,
+        reason: Option<String>,
     },
 }
 
@@ -486,5 +591,47 @@ mod tests {
     fn content_hash_is_32_hex_chars() {
         let h = content_hash(b"abc");
         assert_eq!(h.len(), 32);
+    }
+
+    #[test]
+    fn roundtrip_sidecar_offer_and_answer() {
+        let offer = Message::SidecarOffer {
+            rid: "sc-1".into(),
+            from: "desktop".into(),
+            to: "tablet".into(),
+            session_id: "sess-123".into(),
+            host_ips: vec!["127.0.0.1".into(), "100.85.137.118".into()],
+            port: 4785,
+            auth_token: "deadbeef".into(),
+            mode: SidecarMode::Extend,
+            codec: SidecarCodec::Hevc,
+            width: 2560,
+            height: 1600,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            usb_ready: true,
+        };
+        assert_eq!(offer.request_id(), Some("sc-1"));
+        assert_eq!(offer.target(), Some("tablet"));
+        let raw = serde_json::to_string(&offer).unwrap();
+        assert!(raw.contains("\"t\":\"sidecar_offer\""));
+        let back: Message = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, offer);
+
+        let answer = Message::SidecarAnswer {
+            rid: "sc-1".into(),
+            from: "tablet".into(),
+            to: "desktop".into(),
+            session_id: "sess-123".into(),
+            accepted: true,
+            width: 2560,
+            height: 1600,
+            fps: 60,
+            dpi: 266,
+            error: None,
+        };
+        let raw_ans = serde_json::to_string(&answer).unwrap();
+        let back_ans: Message = serde_json::from_str(&raw_ans).unwrap();
+        assert_eq!(back_ans, answer);
     }
 }

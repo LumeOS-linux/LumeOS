@@ -8,6 +8,8 @@ import android.util.Base64
 import androidx.core.content.FileProvider
 import com.lume.connect.shizuku.ILumeClipboardCallback
 import com.lume.connect.shizuku.ShizukuManager
+import com.lume.connect.sidecar.SidecarActivity
+import com.lume.connect.sidecar.SidecarProtocol
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -86,6 +88,9 @@ class LumeConnectionManager(
 
     private val _busEvents = MutableSharedFlow<IncomingBusEvent>(extraBufferCapacity = 64)
     val busEvents: SharedFlow<IncomingBusEvent> = _busEvents.asSharedFlow()
+
+    private val _sidecarStopEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val sidecarStopEvents: SharedFlow<String> = _sidecarStopEvents.asSharedFlow()
 
     @Volatile
     private var activeSocket: WebSocket? = null
@@ -306,7 +311,7 @@ class LumeConnectionManager(
                         .put("role", "android")
                         .put(
                             "capabilities",
-                            JSONArray(listOf("shell", "clipboard", "bt", "phone_status", "bus"))
+                            JSONArray(listOf("shell", "clipboard", "bt", "phone_status", "bus", "sidecar"))
                         )
                         .put("version", 1)
                     webSocket.send(hello.toString())
@@ -375,6 +380,11 @@ class LumeConnectionManager(
             "phone_status_req" -> handlePhoneStatusReq(m)
             "radio_set_req" -> handleRadioSetReq(m)
             "bt_req" -> handleBtReq(m)
+            "sidecar_offer" -> handleSidecarOffer(m)
+            "sidecar_stop" -> {
+                val sid = m.optString("session_id", "")
+                _sidecarStopEvents.tryEmit(sid)
+            }
 
             "headset_state" -> {
                 val rid = m.optString("rid", "")
@@ -395,6 +405,55 @@ class LumeConnectionManager(
             }
         }
         return false
+    }
+
+    private fun handleSidecarOffer(m: JSONObject) {
+        val rid = m.optString("rid", "")
+        val from = m.optString("from", "desktop")
+        val sessionId = m.optString("session_id", "")
+        val port = m.optInt("port", SidecarProtocol.DEFAULT_PORT)
+        val authToken = m.optString("auth_token", "")
+        val mode = m.optString("mode", "extend")
+        val bitrateKbps = m.optInt("bitrate_kbps", 20_000)
+        val ipsArr = m.optJSONArray("host_ips")
+        val hostIps = buildList {
+            if (m.optBoolean("usb_ready", false)) add("127.0.0.1")
+            if (ipsArr != null) {
+                for (i in 0 until ipsArr.length()) {
+                    val ip = ipsArr.optString(i, "")
+                    if (ip.isNotBlank() && ip !in this) add(ip)
+                }
+            }
+        }
+
+        val dm = context.resources.displayMetrics
+        val width = (dm.widthPixels and 1.inv()).coerceAtLeast(640)
+        val height = (dm.heightPixels and 1.inv()).coerceAtLeast(480)
+        val fps = 60
+
+        val answer = JSONObject()
+            .put("t", "sidecar_answer")
+            .put("rid", rid)
+            .put("to", from)
+            .put("session_id", sessionId)
+            .put("accepted", true)
+            .put("width", width)
+            .put("height", height)
+            .put("fps", fps)
+            .put("dpi", dm.densityDpi)
+        sendRaw(answer.toString())
+
+        SidecarActivity.launch(
+            context = context,
+            hostIps = hostIps,
+            port = port,
+            token = authToken,
+            mode = mode,
+            width = width,
+            height = height,
+            fps = fps,
+            bitrateKbps = bitrateKbps
+        )
     }
 
     private suspend fun handleRemoteClip(m: JSONObject) {

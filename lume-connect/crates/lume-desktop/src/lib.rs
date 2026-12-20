@@ -206,6 +206,7 @@ impl DaemonState {
                     | Message::RadioSetRes { .. }
                     | Message::BtRes { .. }
                     | Message::HeadsetState { .. }
+                    | Message::SidecarAnswer { .. }
             )
         {
             if let Some(waiter) = self.pending_rpc.write().await.remove(rid) {
@@ -555,6 +556,60 @@ impl DaemonState {
                 };
                 match self.send_message(msg).await {
                     Ok(()) => LocalResponse::ok(json!({ "published": true })),
+                    Err(e) => LocalResponse::err(e),
+                }
+            }
+            LocalRequest::SidecarOffer {
+                device,
+                session_id,
+                host_ips,
+                port,
+                auth_token,
+                mode,
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                usb_ready,
+            } => {
+                let msg = Message::SidecarOffer {
+                    rid: Uuid::new_v4().to_string(),
+                    from: self.cfg.device_id.clone(),
+                    to: device,
+                    session_id,
+                    host_ips,
+                    port,
+                    auth_token,
+                    mode,
+                    codec,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    usb_ready,
+                };
+                match self.rpc_call(msg, Duration::from_secs(12)).await {
+                    Ok(reply @ Message::SidecarAnswer { .. }) => {
+                        LocalResponse::ok(serde_json::to_value(reply).unwrap_or_default())
+                    }
+                    Ok(other) => LocalResponse::err(format!("unexpected reply: {other:?}")),
+                    Err(e) => LocalResponse::err(e),
+                }
+            }
+            LocalRequest::SidecarStop {
+                device,
+                session_id,
+                reason,
+            } => {
+                let msg = Message::SidecarStop {
+                    from: self.cfg.device_id.clone(),
+                    to: device,
+                    session_id,
+                    reason,
+                };
+                match self.send_message(msg).await {
+                    Ok(()) => LocalResponse::ok(json!({ "stopped": true })),
                     Err(e) => LocalResponse::err(e),
                 }
             }

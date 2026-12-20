@@ -1,0 +1,806 @@
+//! Sidecar TCP streaming server (`LMSC` v1).
+//!
+//! Coordinates per-session:
+//! 1. Authentication (ephemeral offer token or shared `~/.config/lume-connect/token`)
+//! 2. Hyprland virtual display creation (`HEADLESS-sidecar`) or mirror attachment
+//! 3. `/dev/uinput` multitouch + stylus + pointer/keyboard creation & Hyprland output binding
+//! 4. Wayland `zwlr_screencopy` capture -> GStreamer VA-API encode -> TCP_NODELAY stream
+//! 5. Live resize/rotation, dynamic bitrate control, on-demand IDR, text paste, and gestures
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lume_protocol::SidecarCodec;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::capture::{CapturedFrame, OutputCapturer};
+use crate::dmabuf;
+use crate::encoder::{EncodedUnit, VideoEncoder, pull_unit_from_sink};
+use crate::ext_capture;
+use crate::hypr::{SidecarDisplay, bind_touch_and_stylus_to_output, dispatch_gesture, recommended_scale};
+use crate::protocol::{
+    BitrateControl, ClientHello, FLAG_VIDEO_KEYFRAME, FrameType, GestureAction, RawFrame,
+    ResizeRequest, ServerHello, decode_key_packet, decode_pointer_packet, decode_stylus_packet,
+    decode_touch_frame, read_frame, read_preamble, write_frame, write_preamble, write_video_au,
+};
+use crate::uinput::InputInjector;
+
+#[derive(Clone)]
+pub struct ServerAuth {
+    /// Persistent shared secret (e.g. `~/.config/lume-connect/token`), optional.
+    pub master_token: Option<String>,
+    /// Ephemeral single-session tokens issued via `SidecarOffer`.
+    pub session_tokens: Arc<RwLock<HashSet<String>>>,
+}
+
+impl ServerAuth {
+    pub fn new(master_token: Option<String>) -> Self {
+        Self {
+            master_token,
+            session_tokens: Arc::new(RwLock::new(HashSet::new())),
+        }
+    }
+
+    pub async fn register_session_token(&self, token: String) {
+        self.session_tokens.write().await.insert(token);
+    }
+
+    pub async fn validate(&self, candidate: &str) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        if let Some(ref master) = self.master_token
+            && constant_time_eq(master.as_bytes(), candidate.as_bytes())
+        {
+            return true;
+        }
+        let guard = self.session_tokens.read().await;
+        guard
+            .iter()
+            .any(|t| constant_time_eq(t.as_bytes(), candidate.as_bytes()))
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+enum ControlCmd {
+    ForceKeyframe,
+    SetBitrate(u32),
+    Reconfigure { fps: u32 },
+}
+
+type ActiveInputSlot = Arc<RwLock<Option<(String, mpsc::Sender<RawFrame>)>>>;
+
+/// Runs the Sidecar TCP server on `bind_addr`. Supports dual-channel sessions:
+/// - Primary socket (`channel = "video"`): 100% unidirectional Video stream PC -> Android.
+/// - Secondary socket (`channel = "input"`): dedicated Touch / Stylus / Keyboard / Ping channel
+///   attaching to the active `session_id`, preventing reverse traffic from triggering `adbd` Nagle
+///   turnaround stalls on the video stream!
+pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Result<()> {
+    let addr: SocketAddr = listener.local_addr()?;
+    info!(%addr, "lume-sidecar server listening");
+
+    let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let active_input: ActiveInputSlot = Arc::new(RwLock::new(None));
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        // Enable TCP_QUICKACK on Linux to prevent 40 ms Delayed-ACK stalls on small CQP P-frames.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let one: libc::c_int = 1;
+            // SAFETY: valid TCP socket fd and standard Linux TCP_QUICKACK option.
+            unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_QUICKACK,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        let auth = auth.clone();
+        let active_cancel = active_cancel.clone();
+        let active_input = active_input.clone();
+
+        tokio::spawn(async move {
+            info!(%peer, "Sidecar client connected");
+            if let Err(e) = handle_client(stream, peer, auth, active_cancel, active_input).await {
+                warn!(%peer, error = %e, "Sidecar session ended with error");
+            } else {
+                info!(%peer, "Sidecar session ended cleanly");
+            }
+        });
+    }
+}
+
+async fn handle_client(
+    stream: TcpStream,
+    peer: SocketAddr,
+    auth: ServerAuth,
+    active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_input: ActiveInputSlot,
+) -> Result<(), String> {
+    let (mut reader, mut writer) = stream.into_split();
+
+    read_preamble(&mut reader)
+        .await
+        .map_err(|e| format!("preamble failed: {e}"))?;
+    let hello_frame = read_frame(&mut reader)
+        .await
+        .map_err(|e| format!("failed reading ClientHello: {e}"))?;
+    if hello_frame.frame_type != FrameType::ClientHello {
+        return Err(format!(
+            "expected ClientHello, got {:?}",
+            hello_frame.frame_type
+        ));
+    }
+    let hello: ClientHello = serde_json::from_slice(&hello_frame.payload)
+        .map_err(|e| format!("invalid ClientHello JSON: {e}"))?;
+
+    if !auth.validate(&hello.token).await {
+        let reject = ServerHello {
+            ok: false,
+            session_id: String::new(),
+            codec: SidecarCodec::H264,
+            width: 0,
+            height: 0,
+            fps: 0,
+            scale: 1.0,
+            output_name: String::new(),
+            error: Some("authentication failed".into()),
+        };
+        let _ = write_preamble(&mut writer).await;
+        if let Ok(raw) = serde_json::to_vec(&reject) {
+            let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+            let _ = writer.flush().await;
+        }
+        return Err("client authentication rejected".into());
+    }
+
+    // Secondary dedicated Input + Control channel attaching to the live video session.
+    if hello.channel.as_deref() == Some("input") {
+        let req_sid = hello.session_id.clone().unwrap_or_default();
+        let tx = {
+            let guard = active_input.read().await;
+            guard
+                .as_ref()
+                .filter(|(sid, _)| sid == &req_sid)
+                .map(|(_, tx)| tx.clone())
+        };
+        let Some(input_tx) = tx else {
+            let reject = ServerHello {
+                ok: false,
+                session_id: req_sid,
+                codec: SidecarCodec::H264,
+                width: 0,
+                height: 0,
+                fps: 0,
+                scale: 1.0,
+                output_name: String::new(),
+                error: Some("no matching active video session".into()),
+            };
+            let _ = write_preamble(&mut writer).await;
+            if let Ok(raw) = serde_json::to_vec(&reject) {
+                let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+                let _ = writer.flush().await;
+            }
+            return Err("input channel rejected: session_id mismatch".into());
+        };
+
+        let ok_reply = ServerHello {
+            ok: true,
+            session_id: req_sid.clone(),
+            codec: SidecarCodec::H264,
+            width: 0,
+            height: 0,
+            fps: 0,
+            scale: 1.0,
+            output_name: String::new(),
+            error: None,
+        };
+        write_preamble(&mut writer)
+            .await
+            .map_err(|e| format!("input channel preamble failed: {e}"))?;
+        let raw = serde_json::to_vec(&ok_reply).map_err(|e| e.to_string())?;
+        write_frame(&mut writer, FrameType::ServerHello, 0, &raw)
+            .await
+            .map_err(|e| format!("input channel hello failed: {e}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("input channel flush failed: {e}"))?;
+
+        info!(%peer, session_id = %req_sid, "dedicated Input/Control channel attached");
+        loop {
+            let frame = match read_frame(&mut reader).await {
+                Ok(f) => f,
+                Err(_) => break,
+            };
+            if frame.frame_type == FrameType::Ping {
+                // Answer Ping directly on the dedicated Input/Control socket (zero impact on video!).
+                if write_frame(&mut writer, FrameType::Pong, 0, &frame.payload)
+                    .await
+                    .is_err()
+                    || writer.flush().await.is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            if input_tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+        return Ok(());
+    }
+
+    // Cancel any previous active session cleanly before creating the virtual display.
+    let session_stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = active_cancel.lock().await;
+        if let Some(prev) = guard.replace(session_stop.clone()) {
+            prev.store(true, Ordering::Relaxed);
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    let req_w = hello.width.clamp(640, 3840) & !1;
+    let req_h = hello.height.clamp(480, 2400) & !1;
+    let req_fps = hello.fps.clamp(24, 120);
+    let scale = hello
+        .scale
+        .filter(|s| *s >= 0.5 && *s <= 3.0)
+        .unwrap_or_else(|| recommended_scale(req_w, req_h, hello.dpi));
+    let codec = VideoEncoder::pick_codec(&hello.preferred_codecs);
+
+    info!(
+        %peer,
+        device = %hello.device_name,
+        mode = ?hello.mode,
+        ?codec,
+        width = req_w,
+        height = req_h,
+        fps = req_fps,
+        scale,
+        bitrate_kbps = hello.bitrate_kbps,
+        "accepted Sidecar session"
+    );
+
+    let mut display = SidecarDisplay::create(
+        hello.mode,
+        hello.placement,
+        hello.mirror_output.as_deref(),
+        req_w,
+        req_h,
+        req_fps,
+        scale,
+    )
+    .await?;
+
+    let injector = match InputInjector::new() {
+        Ok(inj) => Some(inj),
+        Err(e) => {
+            warn!(
+                error = %e,
+                "could not open /dev/uinput; streaming display in view-only mode (add user to 'uinput' or 'input' group)"
+            );
+            None
+        }
+    };
+
+    if injector.is_some() {
+        // Give udev/libinput a brief beat to register the new uinput devices before binding.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        bind_touch_and_stylus_to_output(&display.output_name).await;
+    }
+
+    let session_id = uuid::Uuid::new_v4().simple().to_string();
+    let (input_chan_tx, mut input_chan_rx) = mpsc::channel::<RawFrame>(256);
+    {
+        *active_input.write().await = Some((session_id.clone(), input_chan_tx));
+    }
+
+    // Send ServerHello immediately so Android can prepare MediaCodec + Surface + Input channel.
+    let server_hello = ServerHello {
+        ok: true,
+        session_id: session_id.clone(),
+        codec,
+        width: display.width,
+        height: display.height,
+        fps: display.fps,
+        scale: display.scale,
+        output_name: display.output_name.clone(),
+        error: None,
+    };
+    write_preamble(&mut writer)
+        .await
+        .map_err(|e| format!("write preamble failed: {e}"))?;
+    let hello_json = serde_json::to_vec(&server_hello).map_err(|e| e.to_string())?;
+    write_frame(&mut writer, FrameType::ServerHello, 0, &hello_json)
+        .await
+        .map_err(|e| format!("write ServerHello failed: {e}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("flush ServerHello failed: {e}"))?;
+
+    let (au_tx, mut au_rx) = mpsc::channel::<EncodedUnit>(16);
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<ControlCmd>();
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(8);
+
+    // Backend priority:
+    // 1. Native `ext_image_copy_capture_v1` -> GBM DMA-BUF -> GStreamer VA-API (persistent
+    //    session: 0% idle GPU natively, 0 screencast IPC spam, <1 ms wake, 0-ms AU framing).
+    // 2. `wf-recorder` DMA-BUF VA-API fallback (with SIGSTOP idle sleep).
+    // 3. Wayland SHM screencopy + GStreamer fallback.
+    let use_ext_capture = ext_capture::is_available();
+    let use_dmabuf = !use_ext_capture && dmabuf::is_available();
+    let (wake_tx, _wake_rx) = watch::channel(0u64);
+    let force_keyframe_flag = Arc::new(AtomicBool::new(false));
+    let mut capturer: Option<OutputCapturer> = None;
+    let mut enc_thread: Option<std::thread::JoinHandle<()>> = None;
+    let mut dmabuf_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    if use_ext_capture {
+        let out_name = display.output_name.clone();
+        let stop_bg = session_stop.clone();
+        let fk_bg = force_keyframe_flag.clone();
+        let bitrate = hello.bitrate_kbps;
+        let tx = au_tx.clone();
+        enc_thread = Some(
+            std::thread::Builder::new()
+                .name("sidecar-ext-dmabuf".into())
+                .spawn(move || {
+                    if let Err(e) = ext_capture::run_ext_capture_blocking(
+                        out_name,
+                        codec,
+                        bitrate,
+                        tx,
+                        fk_bg,
+                        stop_bg.clone(),
+                    ) {
+                        warn!(error = %e, "native ext_image_copy_capture DMA-BUF pipeline failed");
+                        stop_bg.store(true, Ordering::Relaxed);
+                    }
+                })
+                .map_err(|e| format!("failed spawning ext_capture thread: {e}"))?,
+        );
+    } else if use_dmabuf {
+        let out_name = display.output_name.clone();
+        let stop_bg = session_stop.clone();
+        let wake_bg = wake_tx.clone();
+        let fps = display.fps;
+        let bitrate = hello.bitrate_kbps;
+        let tx = au_tx.clone();
+        dmabuf_task = Some(tokio::spawn(async move {
+            if let Err(e) = dmabuf::run_dmabuf_pipeline(
+                out_name,
+                codec,
+                fps,
+                bitrate,
+                tx,
+                wake_bg,
+                stop_bg.clone(),
+            )
+            .await
+            {
+                warn!(error = %e, "DMA-BUF capture pipeline failed");
+                stop_bg.store(true, Ordering::Relaxed);
+            }
+        }));
+    } else {
+        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<CapturedFrame>(1);
+        capturer = Some(OutputCapturer::start(
+            display.output_name.clone(),
+            display.fps,
+            frame_tx,
+        )?);
+        let enc_stop = session_stop.clone();
+        let enc_fps = display.fps;
+        let enc_bitrate = hello.bitrate_kbps;
+        enc_thread = Some(
+            std::thread::Builder::new()
+                .name("sidecar-encode".into())
+                .spawn(move || {
+                    encode_worker(
+                        codec,
+                        enc_fps,
+                        enc_bitrate,
+                        frame_rx,
+                        ctrl_rx,
+                        au_tx,
+                        enc_stop,
+                    );
+                })
+                .map_err(|e| format!("failed spawning encode worker: {e}"))?,
+        );
+    }
+
+    // Writer task: pumps video AUs + Pongs to TCP socket.
+    let writer_stop = session_stop.clone();
+    let stop_notify = Arc::new(Notify::new());
+    let writer_notify = stop_notify.clone();
+    let writer_task = tokio::spawn(async move {
+        let mut seq: u32 = 0;
+        let mut win_start = std::time::Instant::now();
+        let mut last_au: Option<std::time::Instant> = None;
+        let mut win_frames: u32 = 0;
+        let mut max_au_gap_ms: f32 = 0.0;
+        let mut max_write_ms: f32 = 0.0;
+        let mut pending_pong: Option<Vec<u8>> = None;
+        loop {
+            if writer_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                Some(pong_payload) = pong_rx.recv() => {
+                    // Hold Pong and coalesce it into the exact same TCP write as the next VideoAu
+                    // (within <=16.6 ms) so adbd's Nagle never stalls the next video frame by 40 ms!
+                    pending_pong = Some(pong_payload);
+                }
+                Some(au) = au_rx.recv() => {
+                    let now = std::time::Instant::now();
+                    if let Some(prev) = last_au {
+                        let gap = (now - prev).as_secs_f32() * 1000.0;
+                        if gap > max_au_gap_ms {
+                            max_au_gap_ms = gap;
+                        }
+                    }
+                    last_au = Some(now);
+                    let flags = if au.is_keyframe { FLAG_VIDEO_KEYFRAME } else { 0 };
+                    seq = seq.wrapping_add(1);
+                    let t_w = std::time::Instant::now();
+                    if let Some(pong) = pending_pong.take() {
+                        // Single coalesced write: VideoAu + Pong together in one syscall.
+                        let total_au = 12 + au.data.len();
+                        let mut combined = Vec::with_capacity(9 + total_au + 9 + pong.len());
+                        combined.push(FrameType::VideoAu as u8);
+                        combined.extend_from_slice(&(total_au as u32).to_be_bytes());
+                        combined.extend_from_slice(&flags.to_be_bytes());
+                        combined.extend_from_slice(&au.pts_us.to_be_bytes());
+                        combined.extend_from_slice(&seq.to_be_bytes());
+                        combined.extend_from_slice(&au.data);
+                        combined.push(FrameType::Pong as u8);
+                        combined.extend_from_slice(&(pong.len() as u32).to_be_bytes());
+                        combined.extend_from_slice(&0u32.to_be_bytes());
+                        combined.extend_from_slice(&pong);
+                        if writer.write_all(&combined).await.is_err() {
+                            break;
+                        }
+                    } else if write_video_au(&mut writer, au.pts_us, seq, flags, &au.data).await.is_err() {
+                        break;
+                    }
+                    if writer.flush().await.is_err() {
+                        break;
+                    }
+                    let w_ms = t_w.elapsed().as_secs_f32() * 1000.0;
+                    if w_ms > max_write_ms {
+                        max_write_ms = w_ms;
+                    }
+                    win_frames += 1;
+                    let el = win_start.elapsed().as_secs_f32();
+                    if el >= 1.0 {
+                        info!(
+                            fps = format!("{:.1}", win_frames as f32 / el),
+                            host_gap_max_ms = format!("{:.1}", max_au_gap_ms),
+                            write_max_ms = format!("{:.2}", max_write_ms),
+                            "host stream stats"
+                        );
+                        win_frames = 0;
+                        max_au_gap_ms = 0.0;
+                        max_write_ms = 0.0;
+                        win_start = std::time::Instant::now();
+                    }
+                }
+                else => break,
+            }
+        }
+        writer_stop.store(true, Ordering::Relaxed);
+        writer_notify.notify_waiters();
+    });
+
+    // Reader loop: receives touch, stylus, pointer, keyboard, text, gestures, resize, ping
+    // from EITHER the dedicated Input TCP socket (`input_chan_rx`) OR legacy single-socket (`reader`).
+    let mut injector = injector;
+    while !session_stop.load(Ordering::Relaxed) {
+        let frame = tokio::select! {
+            _ = stop_notify.notified() => break,
+            Some(f) = input_chan_rx.recv() => f,
+            res = read_frame(&mut reader) => match res {
+                Ok(f) => f,
+                Err(e) => {
+                    debug!(%peer, error = %e, "client stream closed");
+                    break;
+                }
+            }
+        };
+
+        match frame.frame_type {
+            FrameType::TouchFrame => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let (Some(inj), Some(pts)) =
+                    (injector.as_mut(), decode_touch_frame(&frame.payload))
+                    && let Err(e) = inj.inject_touch(&pts)
+                {
+                    warn!(error = %e, "touch inject failed");
+                }
+            }
+            FrameType::StylusEvent => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let (Some(inj), Some(pkt)) =
+                    (injector.as_mut(), decode_stylus_packet(&frame.payload))
+                    && let Err(e) = inj.inject_stylus(&pkt)
+                {
+                    warn!(error = %e, "stylus inject failed");
+                }
+            }
+            FrameType::PointerEvent => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let (Some(inj), Some(pkt)) =
+                    (injector.as_mut(), decode_pointer_packet(&frame.payload))
+                    && let Err(e) = inj.inject_pointer(&pkt)
+                {
+                    warn!(error = %e, "pointer inject failed");
+                }
+            }
+            FrameType::KeyEvent => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let (Some(inj), Some(pkt)) =
+                    (injector.as_mut(), decode_key_packet(&frame.payload))
+                    && let Err(e) = inj.inject_key(&pkt)
+                {
+                    warn!(error = %e, "key inject failed");
+                }
+            }
+            FrameType::TextCommit => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let Ok(text) = String::from_utf8(frame.payload)
+                    && !text.is_empty()
+                {
+                    commit_utf8_text(&text, injector.as_mut()).await;
+                }
+            }
+            FrameType::GestureAction => {
+                wake_tx.send_modify(|v| *v = v.wrapping_add(1));
+                if let Ok(g) = serde_json::from_slice::<GestureAction>(&frame.payload) {
+                    dispatch_gesture(&display.output_name, &g.action).await;
+                }
+            }
+            FrameType::RequestKeyframe => {
+                force_keyframe_flag.store(true, Ordering::Relaxed);
+                let _ = ctrl_tx.send(ControlCmd::ForceKeyframe);
+            }
+            FrameType::BitrateControl => {
+                if let Ok(b) = serde_json::from_slice::<BitrateControl>(&frame.payload) {
+                    let _ = ctrl_tx.send(ControlCmd::SetBitrate(b.bitrate_kbps));
+                }
+            }
+            FrameType::ResizeRequest => {
+                if let Ok(r) = serde_json::from_slice::<ResizeRequest>(&frame.payload) {
+                    let nw = r.width.clamp(640, 3840) & !1;
+                    let nh = r.height.clamp(480, 2400) & !1;
+                    let nfps = r.fps.unwrap_or(display.fps).clamp(24, 120);
+                    let nscale = r.scale.unwrap_or(display.scale).clamp(0.5, 3.0);
+                    if let Err(e) = display.reconfigure(nw, nh, nfps, nscale).await {
+                        warn!(error = %e, "failed to resize virtual display");
+                    } else {
+                        let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
+                    }
+                }
+            }
+            FrameType::Ping => {
+                let _ = pong_tx.try_send(frame.payload);
+            }
+            FrameType::Ack => {
+                // Lightweight Delayed-ACK breaker from client; no response needed.
+            }
+            _ => {}
+        }
+    }
+
+    // Clean teardown in deterministic order: release input -> stop capture/encode -> remove display.
+    session_stop.store(true, Ordering::Relaxed);
+    {
+        let mut guard = active_input.write().await;
+        if guard.as_ref().is_some_and(|(sid, _)| sid == &session_id) {
+            *guard = None;
+        }
+    }
+    if let Some(ref mut inj) = injector {
+        inj.release_all();
+    }
+    if let Some(t) = dmabuf_task {
+        t.abort();
+    }
+    if let Some(mut cap) = capturer {
+        cap.stop();
+    }
+    if let Some(t) = enc_thread {
+        let _ = t.join();
+    }
+    writer_task.abort();
+    display.teardown().await;
+
+    Ok(())
+}
+
+fn encode_worker(
+    codec: SidecarCodec,
+    mut fps: u32,
+    mut bitrate_kbps: u32,
+    frame_rx: std::sync::mpsc::Receiver<CapturedFrame>,
+    ctrl_rx: std::sync::mpsc::Receiver<ControlCmd>,
+    au_tx: mpsc::Sender<EncodedUnit>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut encoder: Option<VideoEncoder> = None;
+    let mut pull_stop: Option<Arc<AtomicBool>> = None;
+    let mut pull_join: Option<std::thread::JoinHandle<()>> = None;
+
+    let stop_puller = |pstop: &mut Option<Arc<AtomicBool>>,
+                       pjoin: &mut Option<std::thread::JoinHandle<()>>| {
+        if let Some(flag) = pstop.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(j) = pjoin.take() {
+            let _ = j.join();
+        }
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        while let Ok(cmd) = ctrl_rx.try_recv() {
+            match cmd {
+                ControlCmd::ForceKeyframe => {
+                    if let Some(ref enc) = encoder {
+                        enc.force_keyframe();
+                    }
+                }
+                ControlCmd::SetBitrate(kbps) => {
+                    bitrate_kbps = kbps;
+                    if let Some(ref enc) = encoder {
+                        enc.set_bitrate(kbps);
+                    }
+                }
+                ControlCmd::Reconfigure { fps: nfps } => {
+                    fps = nfps;
+                    stop_puller(&mut pull_stop, &mut pull_join);
+                    encoder = None;
+                }
+            }
+        }
+
+        let frame = match frame_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(f) => f,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        let need_new = match &encoder {
+            Some(enc) => !enc.matches_frame(&frame),
+            None => true,
+        };
+        if need_new {
+            stop_puller(&mut pull_stop, &mut pull_join);
+            encoder = None;
+            match VideoEncoder::new(
+                codec,
+                frame.width,
+                frame.height,
+                fps,
+                bitrate_kbps,
+                frame.format.gst_format_name(),
+            ) {
+                Ok(enc) => {
+                    info!(
+                        encoder = enc.encoder_name(),
+                        width = frame.width,
+                        height = frame.height,
+                        "encoder pipeline active"
+                    );
+                    let sink = enc.appsink();
+                    let pflag = Arc::new(AtomicBool::new(false));
+                    let pflag_bg = pflag.clone();
+                    let stop_bg = stop.clone();
+                    let tx_bg = au_tx.clone();
+                    let j = std::thread::Builder::new()
+                        .name("sidecar-enc-pull".into())
+                        .spawn(move || {
+                            while !pflag_bg.load(Ordering::Relaxed)
+                                && !stop_bg.load(Ordering::Relaxed)
+                            {
+                                if let Some(unit) =
+                                    pull_unit_from_sink(&sink, Duration::from_millis(40))
+                                    && tx_bg.blocking_send(unit).is_err()
+                                {
+                                    stop_bg.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        })
+                        .ok();
+                    pull_stop = Some(pflag);
+                    pull_join = j;
+                    encoder = Some(enc);
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to create VideoEncoder");
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+            }
+        }
+
+        if let Some(ref enc) = encoder
+            && let Err(e) = enc.push_frame(frame)
+        {
+            debug!(error = %e, "push_frame error, rebuilding encoder");
+            stop_puller(&mut pull_stop, &mut pull_join);
+            encoder = None;
+        }
+    }
+
+    stop_puller(&mut pull_stop, &mut pull_join);
+}
+
+/// Commits arbitrary UTF-8 text (including accents/emoji from Android soft keyboard)
+/// by placing it in the Wayland clipboard and sending `Ctrl+V` via `uinput`.
+async fn commit_utf8_text(text: &str, injector: Option<&mut InputInjector>) {
+    let Ok(mut child) = tokio::process::Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes()).await;
+    }
+    let _ = child.wait().await;
+    if let Some(inj) = injector {
+        // KEY_LEFTCTRL = 29, KEY_V = 47
+        use crate::protocol::KeyPacket;
+        let _ = inj.inject_key(&KeyPacket {
+            keycode: 29,
+            pressed: true,
+            modifiers: 0,
+        });
+        let _ = inj.inject_key(&KeyPacket {
+            keycode: 47,
+            pressed: true,
+            modifiers: 0,
+        });
+        let _ = inj.inject_key(&KeyPacket {
+            keycode: 47,
+            pressed: false,
+            modifiers: 0,
+        });
+        let _ = inj.inject_key(&KeyPacket {
+            keycode: 29,
+            pressed: false,
+            modifiers: 0,
+        });
+    }
+}

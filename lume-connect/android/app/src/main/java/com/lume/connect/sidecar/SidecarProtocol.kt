@@ -1,0 +1,468 @@
+package com.lume.connect.sidecar
+
+import android.view.KeyEvent
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Binary wire protocol matching `crates/lume-sidecar/src/protocol.rs` (`LMSC` v1).
+ */
+object SidecarProtocol {
+    val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'S'.code.toByte(), 'C'.code.toByte())
+    const val VERSION: Byte = 1
+    const val DEFAULT_PORT = 4785
+    const val MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+    const val FLAG_VIDEO_KEYFRAME = 1 shl 0
+    const val FLAG_VIDEO_CONFIG = 1 shl 1
+
+    const val TYPE_CLIENT_HELLO: Byte = 0x01
+    const val TYPE_SERVER_HELLO: Byte = 0x02
+    const val TYPE_VIDEO_AU: Byte = 0x10
+    const val TYPE_REQUEST_KEYFRAME: Byte = 0x11
+    const val TYPE_RESIZE_REQUEST: Byte = 0x12
+    const val TYPE_TOUCH_FRAME: Byte = 0x20
+    const val TYPE_STYLUS_EVENT: Byte = 0x21
+    const val TYPE_POINTER_EVENT: Byte = 0x22
+    const val TYPE_KEY_EVENT: Byte = 0x23
+    const val TYPE_TEXT_COMMIT: Byte = 0x24
+    const val TYPE_GESTURE_ACTION: Byte = 0x25
+    const val TYPE_PING: Byte = 0x30
+    const val TYPE_PONG: Byte = 0x31
+    const val TYPE_BITRATE_CONTROL: Byte = 0x32
+    const val TYPE_ACK: Byte = 0x33
+
+    // TouchAction
+    const val TOUCH_DOWN: Byte = 0
+    const val TOUCH_MOVE: Byte = 1
+    const val TOUCH_UP: Byte = 2
+    const val TOUCH_CANCEL: Byte = 3
+
+    // StylusAction
+    const val STYLUS_HOVER_ENTER: Byte = 0
+    const val STYLUS_HOVER_MOVE: Byte = 1
+    const val STYLUS_HOVER_EXIT: Byte = 2
+    const val STYLUS_DOWN: Byte = 3
+    const val STYLUS_MOVE: Byte = 4
+    const val STYLUS_UP: Byte = 5
+
+    // StylusTool
+    const val TOOL_PEN: Byte = 0
+    const val TOOL_ERASER: Byte = 1
+
+    // PointerKind
+    const val PTR_REL_MOVE: Byte = 0
+    const val PTR_ABS_MOVE: Byte = 1
+    const val PTR_BUTTON_DOWN: Byte = 2
+    const val PTR_BUTTON_UP: Byte = 3
+    const val PTR_SCROLL: Byte = 4
+
+    const val BTN_LEFT: Byte = 1
+    const val BTN_RIGHT: Byte = 2
+    const val BTN_MIDDLE: Byte = 3
+
+    data class RawFrame(val type: Byte, val flags: Int, val payload: ByteArray)
+
+    data class ServerHello(
+        val ok: Boolean,
+        val sessionId: String,
+        val codec: String,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val scale: Float,
+        val outputName: String,
+        val error: String?
+    )
+
+    data class TouchPointPacket(
+        val slot: Int,
+        val action: Byte,
+        val xNorm: Int,
+        val yNorm: Int,
+        val pressure: Int,
+        val major: Int,
+        val trackingId: Int
+    )
+
+    data class StylusPacket(
+        val action: Byte,
+        val tool: Byte,
+        val buttons: Byte,
+        val xNorm: Int,
+        val yNorm: Int,
+        val pressure: Int,
+        val tiltX: Int,
+        val tiltY: Int,
+        val distance: Int
+    )
+
+    fun writePreamble(out: DataOutputStream) {
+        out.write(MAGIC)
+        out.writeByte(VERSION.toInt())
+    }
+
+    fun readPreamble(input: DataInputStream) {
+        val buf = ByteArray(5)
+        input.readFully(buf)
+        for (i in 0 until 4) {
+            if (buf[i] != MAGIC[i]) throw IOException("Invalid LMSC stream magic")
+        }
+        if (buf[4] != VERSION) throw IOException("Unsupported LMSC version ${buf[4]}")
+    }
+
+    fun writeFrame(out: DataOutputStream, type: Byte, flags: Int, payload: ByteArray) {
+        out.writeByte(type.toInt())
+        out.writeInt(payload.size)
+        out.writeInt(flags)
+        if (payload.isNotEmpty()) {
+            out.write(payload)
+        }
+    }
+
+    fun readFrame(input: DataInputStream): RawFrame {
+        val hdr = ByteArray(9)
+        input.readFully(hdr, 0, 9)
+        val type = hdr[0]
+        val len = ((hdr[1].toInt() and 0xff) shl 24) or
+            ((hdr[2].toInt() and 0xff) shl 16) or
+            ((hdr[3].toInt() and 0xff) shl 8) or
+            (hdr[4].toInt() and 0xff)
+        val flags = ((hdr[5].toInt() and 0xff) shl 24) or
+            ((hdr[6].toInt() and 0xff) shl 16) or
+            ((hdr[7].toInt() and 0xff) shl 8) or
+            (hdr[8].toInt() and 0xff)
+        if (len < 0 || len > MAX_FRAME_BYTES) {
+            throw IOException("Invalid frame length: $len")
+        }
+        val payload = ByteArray(len)
+        if (len > 0) {
+            input.readFully(payload)
+        }
+        return RawFrame(type, flags, payload)
+    }
+
+    /**
+     * Zero-allocation reusable frame reader for the hot 60–120 fps video loop:
+     * reads the 9-byte header in 1 syscall and reuses a growing payload buffer to avoid
+     * 60/sec large-array GC pauses.
+     */
+    class ReusableFrameReader(initialCapacity: Int = 256 * 1024) {
+        private val hdr = ByteArray(9)
+        var type: Byte = 0
+            private set
+        var flags: Int = 0
+            private set
+        var length: Int = 0
+            private set
+        var buffer: ByteArray = ByteArray(initialCapacity)
+            private set
+
+        fun readNext(input: DataInputStream) {
+            input.readFully(hdr, 0, 9)
+            type = hdr[0]
+            val len = ((hdr[1].toInt() and 0xff) shl 24) or
+                ((hdr[2].toInt() and 0xff) shl 16) or
+                ((hdr[3].toInt() and 0xff) shl 8) or
+                (hdr[4].toInt() and 0xff)
+            flags = ((hdr[5].toInt() and 0xff) shl 24) or
+                ((hdr[6].toInt() and 0xff) shl 16) or
+                ((hdr[7].toInt() and 0xff) shl 8) or
+                (hdr[8].toInt() and 0xff)
+            if (len < 0 || len > MAX_FRAME_BYTES) {
+                throw IOException("Invalid frame length: $len")
+            }
+            if (len > buffer.size) {
+                buffer = ByteArray(maxOf(len, buffer.size * 2))
+            }
+            if (len > 0) {
+                input.readFully(buffer, 0, len)
+            }
+            length = len
+        }
+    }
+
+    fun buildClientHelloJson(
+        token: String,
+        deviceId: String,
+        deviceName: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        dpi: Int,
+        bitrateKbps: Int,
+        mode: String,
+        placement: String,
+        preferredCodecs: List<String> = listOf("hevc", "h264"),
+        channel: String = "video",
+        sessionId: String? = null
+    ): ByteArray {
+        val obj = JSONObject()
+            .put("token", token)
+            .put("device_id", deviceId)
+            .put("device_name", deviceName)
+            .put("channel", channel)
+            .put("width", width)
+            .put("height", height)
+            .put("fps", fps)
+            .put("dpi", dpi)
+            .put("bitrate_kbps", bitrateKbps)
+            .put("mode", mode)
+            .put("placement", placement)
+            .put("preferred_codecs", JSONArray(preferredCodecs))
+        if (!sessionId.isNullOrBlank()) {
+            obj.put("session_id", sessionId)
+        }
+        return obj.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun parseServerHello(payload: ByteArray): ServerHello {
+        val j = JSONObject(String(payload, Charsets.UTF_8))
+        return ServerHello(
+            ok = j.optBoolean("ok", false),
+            sessionId = j.optString("session_id", ""),
+            codec = j.optString("codec", "h264"),
+            width = j.optInt("width", 1920),
+            height = j.optInt("height", 1080),
+            fps = j.optInt("fps", 60),
+            scale = j.optDouble("scale", 1.0).toFloat(),
+            outputName = j.optString("output_name", ""),
+            error = j.optString("error", "").ifBlank { null }
+        )
+    }
+
+    fun encodeTouchFrame(points: List<TouchPointPacket>): ByteArray {
+        val count = points.size.coerceAtMost(10)
+        val bb = ByteBuffer.allocate(1 + count * 14).order(ByteOrder.BIG_ENDIAN)
+        bb.put(count.toByte())
+        for (i in 0 until count) {
+            val p = points[i]
+            bb.put(p.slot.toByte())
+            bb.put(p.action)
+            bb.putShort(p.xNorm.coerceIn(0, 65535).toShort())
+            bb.putShort(p.yNorm.coerceIn(0, 65535).toShort())
+            bb.putShort(p.pressure.coerceIn(0, 4095).toShort())
+            bb.putShort(p.major.coerceIn(0, 255).toShort())
+            bb.putInt(p.trackingId)
+        }
+        return bb.array()
+    }
+
+    fun encodeStylusPacket(p: StylusPacket): ByteArray {
+        val bb = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
+        bb.put(p.action)
+        bb.put(p.tool)
+        bb.put(p.buttons)
+        bb.put(0)
+        bb.putShort(p.xNorm.coerceIn(0, 65535).toShort())
+        bb.putShort(p.yNorm.coerceIn(0, 65535).toShort())
+        bb.putShort(p.pressure.coerceIn(0, 4095).toShort())
+        bb.putShort(p.tiltX.coerceIn(-90, 90).toShort())
+        bb.putShort(p.tiltY.coerceIn(-90, 90).toShort())
+        bb.putShort(p.distance.coerceIn(0, 1024).toShort())
+        return bb.array()
+    }
+
+    fun encodePointerPacket(
+        kind: Byte,
+        button: Byte = 0,
+        x: Int = 0,
+        y: Int = 0,
+        scrollX: Int = 0,
+        scrollY: Int = 0
+    ): ByteArray {
+        val bb = ByteBuffer.allocate(10).order(ByteOrder.BIG_ENDIAN)
+        bb.put(kind)
+        bb.put(button)
+        bb.putShort(x.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+        bb.putShort(y.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+        bb.putShort(scrollX.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+        bb.putShort(scrollY.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+        return bb.array()
+    }
+
+    fun encodeKeyPacket(evdevCode: Int, pressed: Boolean, modifiers: Int = 0): ByteArray {
+        val bb = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
+        bb.putShort(evdevCode.toShort())
+        bb.put(if (pressed) 1 else 0)
+        bb.put(modifiers.toByte())
+        return bb.array()
+    }
+
+    fun encodePing(tsUs: Long): ByteArray {
+        return ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(tsUs).array()
+    }
+}
+
+/**
+ * Standard Linux evdev keycodes (`<linux/input-event-codes.h>`) used by `lume-sidecar`.
+ */
+object EvdevKey {
+    const val KEY_ESC = 1
+    const val KEY_1 = 2
+    const val KEY_2 = 3
+    const val KEY_3 = 4
+    const val KEY_4 = 5
+    const val KEY_5 = 6
+    const val KEY_6 = 7
+    const val KEY_7 = 8
+    const val KEY_8 = 9
+    const val KEY_9 = 10
+    const val KEY_0 = 11
+    const val KEY_MINUS = 12
+    const val KEY_EQUAL = 13
+    const val KEY_BACKSPACE = 14
+    const val KEY_TAB = 15
+    const val KEY_Q = 16
+    const val KEY_W = 17
+    const val KEY_E = 18
+    const val KEY_R = 19
+    const val KEY_T = 20
+    const val KEY_Y = 21
+    const val KEY_U = 22
+    const val KEY_I = 23
+    const val KEY_O = 24
+    const val KEY_P = 25
+    const val KEY_LEFTBRACE = 26
+    const val KEY_RIGHTBRACE = 27
+    const val KEY_ENTER = 28
+    const val KEY_LEFTCTRL = 29
+    const val KEY_A = 30
+    const val KEY_S = 31
+    const val KEY_D = 32
+    const val KEY_F = 33
+    const val KEY_G = 34
+    const val KEY_H = 35
+    const val KEY_J = 36
+    const val KEY_K = 37
+    const val KEY_L = 38
+    const val KEY_SEMICOLON = 39
+    const val KEY_APOSTROPHE = 40
+    const val KEY_GRAVE = 41
+    const val KEY_LEFTSHIFT = 42
+    const val KEY_BACKSLASH = 43
+    const val KEY_Z = 44
+    const val KEY_X = 45
+    const val KEY_C = 46
+    const val KEY_V = 47
+    const val KEY_B = 48
+    const val KEY_N = 49
+    const val KEY_M = 50
+    const val KEY_COMMA = 51
+    const val KEY_DOT = 52
+    const val KEY_SLASH = 53
+    const val KEY_RIGHTSHIFT = 54
+    const val KEY_LEFTALT = 56
+    const val KEY_SPACE = 57
+    const val KEY_CAPSLOCK = 58
+    const val KEY_F1 = 59
+    const val KEY_F2 = 60
+    const val KEY_F3 = 61
+    const val KEY_F4 = 62
+    const val KEY_F5 = 63
+    const val KEY_F6 = 64
+    const val KEY_F7 = 65
+    const val KEY_F8 = 66
+    const val KEY_F9 = 67
+    const val KEY_F10 = 68
+    const val KEY_F11 = 87
+    const val KEY_F12 = 88
+    const val KEY_HOME = 102
+    const val KEY_UP = 103
+    const val KEY_PAGEUP = 104
+    const val KEY_LEFT = 105
+    const val KEY_RIGHT = 106
+    const val KEY_END = 107
+    const val KEY_DOWN = 108
+    const val KEY_PAGEDOWN = 109
+    const val KEY_DELETE = 111
+    const val KEY_LEFTMETA = 125
+
+    fun fromAndroidKeyCode(keyCode: Int): Int? = when (keyCode) {
+        KeyEvent.KEYCODE_ESCAPE -> KEY_ESC
+        KeyEvent.KEYCODE_1 -> KEY_1
+        KeyEvent.KEYCODE_2 -> KEY_2
+        KeyEvent.KEYCODE_3 -> KEY_3
+        KeyEvent.KEYCODE_4 -> KEY_4
+        KeyEvent.KEYCODE_5 -> KEY_5
+        KeyEvent.KEYCODE_6 -> KEY_6
+        KeyEvent.KEYCODE_7 -> KEY_7
+        KeyEvent.KEYCODE_8 -> KEY_8
+        KeyEvent.KEYCODE_9 -> KEY_9
+        KeyEvent.KEYCODE_0 -> KEY_0
+        KeyEvent.KEYCODE_MINUS -> KEY_MINUS
+        KeyEvent.KEYCODE_EQUALS -> KEY_EQUAL
+        KeyEvent.KEYCODE_DEL -> KEY_BACKSPACE
+        KeyEvent.KEYCODE_TAB -> KEY_TAB
+        KeyEvent.KEYCODE_Q -> KEY_Q
+        KeyEvent.KEYCODE_W -> KEY_W
+        KeyEvent.KEYCODE_E -> KEY_E
+        KeyEvent.KEYCODE_R -> KEY_R
+        KeyEvent.KEYCODE_T -> KEY_T
+        KeyEvent.KEYCODE_Y -> KEY_Y
+        KeyEvent.KEYCODE_U -> KEY_U
+        KeyEvent.KEYCODE_I -> KEY_I
+        KeyEvent.KEYCODE_O -> KEY_O
+        KeyEvent.KEYCODE_P -> KEY_P
+        KeyEvent.KEYCODE_LEFT_BRACKET -> KEY_LEFTBRACE
+        KeyEvent.KEYCODE_RIGHT_BRACKET -> KEY_RIGHTBRACE
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> KEY_ENTER
+        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> KEY_LEFTCTRL
+        KeyEvent.KEYCODE_A -> KEY_A
+        KeyEvent.KEYCODE_S -> KEY_S
+        KeyEvent.KEYCODE_D -> KEY_D
+        KeyEvent.KEYCODE_F -> KEY_F
+        KeyEvent.KEYCODE_G -> KEY_G
+        KeyEvent.KEYCODE_H -> KEY_H
+        KeyEvent.KEYCODE_J -> KEY_J
+        KeyEvent.KEYCODE_K -> KEY_K
+        KeyEvent.KEYCODE_L -> KEY_L
+        KeyEvent.KEYCODE_SEMICOLON -> KEY_SEMICOLON
+        KeyEvent.KEYCODE_APOSTROPHE -> KEY_APOSTROPHE
+        KeyEvent.KEYCODE_GRAVE -> KEY_GRAVE
+        KeyEvent.KEYCODE_SHIFT_LEFT -> KEY_LEFTSHIFT
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> KEY_RIGHTSHIFT
+        KeyEvent.KEYCODE_BACKSLASH -> KEY_BACKSLASH
+        KeyEvent.KEYCODE_Z -> KEY_Z
+        KeyEvent.KEYCODE_X -> KEY_X
+        KeyEvent.KEYCODE_C -> KEY_C
+        KeyEvent.KEYCODE_V -> KEY_V
+        KeyEvent.KEYCODE_B -> KEY_B
+        KeyEvent.KEYCODE_N -> KEY_N
+        KeyEvent.KEYCODE_M -> KEY_M
+        KeyEvent.KEYCODE_COMMA -> KEY_COMMA
+        KeyEvent.KEYCODE_PERIOD -> KEY_DOT
+        KeyEvent.KEYCODE_SLASH -> KEY_SLASH
+        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> KEY_LEFTALT
+        KeyEvent.KEYCODE_SPACE -> KEY_SPACE
+        KeyEvent.KEYCODE_CAPS_LOCK -> KEY_CAPSLOCK
+        KeyEvent.KEYCODE_F1 -> KEY_F1
+        KeyEvent.KEYCODE_F2 -> KEY_F2
+        KeyEvent.KEYCODE_F3 -> KEY_F3
+        KeyEvent.KEYCODE_F4 -> KEY_F4
+        KeyEvent.KEYCODE_F5 -> KEY_F5
+        KeyEvent.KEYCODE_F6 -> KEY_F6
+        KeyEvent.KEYCODE_F7 -> KEY_F7
+        KeyEvent.KEYCODE_F8 -> KEY_F8
+        KeyEvent.KEYCODE_F9 -> KEY_F9
+        KeyEvent.KEYCODE_F10 -> KEY_F10
+        KeyEvent.KEYCODE_F11 -> KEY_F11
+        KeyEvent.KEYCODE_F12 -> KEY_F12
+        KeyEvent.KEYCODE_MOVE_HOME -> KEY_HOME
+        KeyEvent.KEYCODE_DPAD_UP -> KEY_UP
+        KeyEvent.KEYCODE_PAGE_UP -> KEY_PAGEUP
+        KeyEvent.KEYCODE_DPAD_LEFT -> KEY_LEFT
+        KeyEvent.KEYCODE_DPAD_RIGHT -> KEY_RIGHT
+        KeyEvent.KEYCODE_MOVE_END -> KEY_END
+        KeyEvent.KEYCODE_DPAD_DOWN -> KEY_DOWN
+        KeyEvent.KEYCODE_PAGE_DOWN -> KEY_PAGEDOWN
+        KeyEvent.KEYCODE_FORWARD_DEL -> KEY_DELETE
+        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> KEY_LEFTMETA
+        else -> null
+    }
+}

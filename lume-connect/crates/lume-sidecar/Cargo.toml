@@ -1,0 +1,38 @@
+[package]
+name = "lume-sidecar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native low-latency virtual-display Sidecar host for LumeOS (Hyprland + Wayland screencopy + GStreamer VA-API + uinput multitouch/stylus)"
+
+[dependencies]
+lume-protocol = { path = "../lume-protocol" }
+lume-desktop = { path = "../lume-desktop" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+rustls = { version = "0.23", features = ["ring"] }
+futures-util.workspace = true
+base64.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+libc = "0.2"
+memmap2 = "0.9"
+rustix = { version = "1", features = ["fs", "event"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+gbm = "0.18"
+drm-fourcc = "2.2"
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-video = "0.23"
+
+[[bin]]
+name = "lume-sidecar"
+path = "src/bin/lume-sidecar.rs"

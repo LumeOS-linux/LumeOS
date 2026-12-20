@@ -32,13 +32,20 @@ class LumeApp : Application() {
         createNotificationChannels()
 
         settings = LumeSettings(this)
-        shizukuManager = ShizukuManager(this).apply { init() }
+        val isSidecarStandalone = BuildConfig.APPLICATION_ID != "com.lume.connect"
+        shizukuManager = ShizukuManager(this).apply {
+            // Never bind a second Shizuku UserService from a side-by-side dev build,
+            // otherwise it fights with the installed production `com.lume.connect` bridge.
+            if (!isSidecarStandalone) init()
+        }
         connectionManager = LumeConnectionManager(this, settings, shizukuManager)
         healthChecker = SystemHealthChecker(this, shizukuManager, connectionManager)
 
-        appScope.launch {
-            connectionManager.connectionState.collect {
-                LumeConnectWidgets.refreshAll(this@LumeApp)
+        if (!isSidecarStandalone) {
+            appScope.launch {
+                connectionManager.connectionState.collect {
+                    LumeConnectWidgets.refreshAll(this@LumeApp)
+                }
             }
         }
     }
