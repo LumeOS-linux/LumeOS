@@ -46,7 +46,7 @@ use cosmic::iced::{
 };
 use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::widget::{self, container, svg, text};
-use cosmic::{Application, Element, executor};
+use cosmic::{Application, Element};
 use lume_shell_core::monitors::lume_wm;
 use lume_shell_core::media;
 
@@ -860,8 +860,39 @@ fn sample_wallpaper_top_dark(
     sample_wallpaper_file_with(&wallpaper_cache_path(), &chosen, prev_key, compute_wallpaper_top_dark)
 }
 
+/// Bounded worker pool for the bar's async services (avoids spawning one
+/// `tokio-rt-worker` thread per host CPU core on 16+ thread machines).
+const TOKIO_WORKERS: usize = 4;
+
+struct BarExecutor(tokio::runtime::Runtime);
+
+impl cosmic::iced::Executor for BarExecutor {
+    fn new() -> Result<Self, std::io::Error> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(TOKIO_WORKERS)
+            .thread_name("lume-bar-rt")
+            .enable_all()
+            .build()
+            .map(Self)
+    }
+
+    #[allow(clippy::let_underscore_future)]
+    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        let _ = self.0.spawn(future);
+    }
+
+    fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.0.enter();
+        f()
+    }
+
+    fn block_on<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        self.0.block_on(future)
+    }
+}
+
 impl Application for Bar {
-    type Executor = executor::Default;
+    type Executor = BarExecutor;
     type Flags = ();
     type Message = Message;
     const APP_ID: &'static str = "org.lumeos.Bar";
@@ -1646,5 +1677,13 @@ mod tests {
         assert!(MONITOR_PREWARM_AFTER >= Duration::from_secs(2));
         assert!(LAUNCHPAD_PREWARM_AFTER > MONITOR_PREWARM_AFTER);
         assert!(SETTINGS_PREWARM_AFTER > LAUNCHPAD_PREWARM_AFTER);
+    }
+
+    #[test]
+    fn bar_executor_uses_four_tokio_worker_threads() {
+        use cosmic::iced::Executor;
+        let exec = BarExecutor::new().expect("build 4-worker tokio runtime");
+        assert_eq!(exec.0.metrics().num_workers(), TOKIO_WORKERS);
+        assert_eq!(TOKIO_WORKERS, 4);
     }
 }
