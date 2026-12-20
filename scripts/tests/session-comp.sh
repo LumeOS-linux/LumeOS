@@ -52,6 +52,7 @@ exec python3 - "$SCRIPT" "$HOME" "$XDG_RUNTIME_DIR" <<'PY'
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,7 @@ base_run = Path(sys.argv[3])
 work = Path(tempfile.mkdtemp(prefix="case-", dir=str(base_home)))
 run_work = Path(tempfile.mkdtemp(prefix="run-", dir=str(base_run)))
 extra_pids = []
+extra_procs = []
 
 def reset_signals():
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT):
@@ -109,7 +111,7 @@ try:
     # dbus-update-activation-environment, systemctl, wl-paste, cliphist, etc.
     sys_bin = work / "sysbin"
     sys_bin.mkdir()
-    for tool in ("bash", "env", "mkdir", "awk", "sleep", "setpriv", "tr", "chmod", "cat", "touch", "rm", "mv", "rmdir"):
+    for tool in ("bash", "env", "mkdir", "awk", "sleep", "setpriv", "tr", "chmod", "cat", "touch", "rm", "mv", "rmdir", "readlink", "stat"):
         p = shutil.which(tool)
         assert p, f"missing required tool: {tool}"
         (sys_bin / tool).symlink_to(p)
@@ -504,6 +506,352 @@ exit 0
     assert sc_kill[-1] == "--user daemon-reload", f"missing daemon-reload after SIGKILL: {sc_kill}"
     print("[OK] portal drop-in removed and daemon-reload ran even after SIGKILL")
 
+    # 7. Stale lume-launcherd verified per-PID via /proc/<pid>/exe (never loose name):
+    #    7a) in-place upgraded binary (/proc/<pid>/exe ends with "(deleted)") replaced
+    #        via SIGTERM without delaying lume-bar, while spoofed-comm and other-XDG
+    #        decoys stay untouched;
+    #    7b) different-path ELF binary replaced via SIGTERM;
+    #    7c) same ELF binary (same inode, not deleted) kept untouched.
+    real_py = os.path.realpath(sys.executable)
+
+    def query_sock(path: Path, timeout: float = 1.0) -> str:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(path))
+            return s.recv(128).decode().strip()
+
+    def live_launcherd_by_exe(target_xrd: str):
+        uid_str = str(os.getuid())
+        found = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                status = (entry / "status").read_text()
+                ruid = None
+                state = ""
+                for line in status.splitlines():
+                    if line.startswith("Uid:"):
+                        ruid = line.split()[1]
+                    elif line.startswith("State:"):
+                        state = line.split()[1]
+                if ruid != uid_str or not state or state == "Z":
+                    continue
+                exe = os.readlink(entry / "exe")
+                exe_clean = exe[:-10] if exe.endswith(" (deleted)") else exe
+                if os.path.basename(exe_clean) != "lume-launcherd":
+                    continue
+                xrd = "/tmp"
+                for item in (entry / "environ").read_bytes().split(b"\x00"):
+                    if item.startswith(b"XDG_RUNTIME_DIR="):
+                        val = item.split(b"=", 1)[1].decode("utf-8", "replace")
+                        if val:
+                            xrd = val
+                        break
+                if xrd != "/":
+                    xrd = xrd.rstrip("/")
+                if xrd == target_xrd.rstrip("/"):
+                    found.append(int(entry.name))
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                continue
+        return found
+
+    def make_sock_server_py(label: str, term_delay: float, exited_marker: Path | None, rec_dir: Path | None) -> str:
+        return f"""import os, signal, socket, sys, time
+from pathlib import Path
+
+sock_path = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "lume-launcher.sock"
+probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    probe.connect(str(sock_path))
+    probe.close()
+    sys.stderr.write(f"lume-launcherd: already running on {{sock_path}}\\n")
+    sys.stderr.flush()
+    sys.exit(0)
+except OSError:
+    probe.close()
+
+try:
+    sock_path.unlink()
+except FileNotFoundError:
+    pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(str(sock_path))
+srv.listen(8)
+
+if {rec_dir is not None!r}:
+    with open({str(rec_dir / "order.log") if rec_dir else ""!r}, "a") as f:
+        f.write("lume-launcherd serve\\n")
+    with open({str(rec_dir / "pids.log") if rec_dir else ""!r}, "a") as f:
+        f.write(f"{{os.getpid()}} lume-launcherd serve\\n")
+    print("started lume-launcherd serve", flush=True)
+
+if {term_delay > 0!r}:
+    def on_term(_sig, _frame):
+        time.sleep({term_delay!r})
+        try:
+            srv.close()
+        except Exception:
+            pass
+        if {exited_marker is not None!r}:
+            Path({str(exited_marker) if exited_marker else ""!r}).write_text("exited\\n")
+        os._exit(0)
+    signal.signal(signal.SIGTERM, on_term)
+
+while True:
+    conn, _ = srv.accept()
+    with conn:
+        try:
+            conn.sendall(f"{label}:{{os.getpid()}}\\n".encode())
+        except OSError:
+            pass
+"""
+
+    def wait_sock_answer(sock_path: Path, expected: str, timeout: float = 3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if sock_path.exists():
+                try:
+                    if query_sock(sock_path) == expected:
+                        return
+                except OSError:
+                    pass
+            time.sleep(0.02)
+        raise AssertionError(f"socket {sock_path} never answered {expected!r}")
+
+    # 7a. In-place replaced binary (/proc/<pid>/exe ends in "(deleted)") + decoys
+    inner, env, rec, run = make_env("stale_deleted", mode="stay")
+    case_dir = work / "stale_deleted"
+    fbin = case_dir / "bin"
+    other_bin = case_dir / "other_bin"
+    other_bin.mkdir()
+    other_run = run_work / "stale_deleted_other"
+    other_run.mkdir()
+    sock_path = run / "lume-launcher.sock"
+
+    old_exited = rec / "old_exited"
+    old_py = case_dir / "old_serve.py"
+    old_py.write_text(make_sock_server_py("old", 0.45, old_exited, None))
+    (case_dir / "serve").write_text(make_sock_server_py("new", 0.0, None, rec))
+
+    # Install old ELF binary at fbin/lume-launcherd, start it, then replace in place.
+    launcherd_elf = fbin / "lume-launcherd"
+    launcherd_elf.unlink()
+    shutil.copy2(real_py, launcherd_elf)
+    launcherd_elf.chmod(0o755)
+    stale_env = {"HOME": env["HOME"], "XDG_RUNTIME_DIR": str(run), "PATH": env["PATH"]}
+    old_proc = subprocess.Popen(
+        [str(launcherd_elf), str(old_py)],
+        env=stale_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    extra_pids.append(old_proc.pid)
+    extra_procs.append(old_proc)
+    wait_sock_answer(sock_path, f"old:{old_proc.pid}")
+
+    # Replace fbin/lume-launcherd in place (new inode -> old_proc's /proc/pid/exe is "(deleted)").
+    launcherd_elf.unlink()
+    shutil.copy2(real_py, launcherd_elf)
+    launcherd_elf.chmod(0o755)
+    old_exe = os.readlink(f"/proc/{old_proc.pid}/exe")
+    assert old_exe.endswith("/lume-launcherd (deleted)"), f"expected (deleted) exe, got {old_exe!r}"
+
+    # Decoy 1: spoofed comm == "lume-launcherd" via #! script (exe is real python3, NOT lume-launcherd).
+    decoy_comm_bin = other_bin / "lume-launcherd"
+    decoy_comm_bin.write_text(f"#!{real_py}\nimport time\ntime.sleep(60)\n")
+    decoy_comm_bin.chmod(0o755)
+    decoy_comm = subprocess.Popen(
+        [str(decoy_comm_bin)],
+        env=stale_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    extra_pids.append(decoy_comm.pid)
+    extra_procs.append(decoy_comm)
+
+    # Decoy 2: real ELF lume-launcherd in a different XDG_RUNTIME_DIR.
+    decoy_xrd_bin = other_bin / "other_xrd" / "lume-launcherd"
+    decoy_xrd_bin.parent.mkdir()
+    shutil.copy2(real_py, decoy_xrd_bin)
+    decoy_xrd_bin.chmod(0o755)
+    decoy_xrd_env = dict(stale_env)
+    decoy_xrd_env["XDG_RUNTIME_DIR"] = str(other_run)
+    decoy_xrd = subprocess.Popen(
+        [str(decoy_xrd_bin), "-c", "import time; time.sleep(60)"],
+        env=decoy_xrd_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    extra_pids.append(decoy_xrd.pid)
+    extra_procs.append(decoy_xrd)
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        c1 = Path(f"/proc/{decoy_comm.pid}/comm").read_text().strip()
+        e2 = os.readlink(f"/proc/{decoy_xrd.pid}/exe")
+        if c1 == "lume-launcherd" and e2 == str(decoy_xrd_bin):
+            break
+        time.sleep(0.02)
+    assert Path(f"/proc/{decoy_comm.pid}/comm").read_text().strip() == "lume-launcherd"
+    assert os.readlink(f"/proc/{decoy_comm.pid}/exe") == real_py
+    assert os.readlink(f"/proc/{decoy_xrd.pid}/exe") == str(decoy_xrd_bin)
+    assert live_launcherd_by_exe(str(run)) == [old_proc.pid]
+
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [str(inner)],
+        env=env,
+        cwd=str(case_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=reset_signals,
+    )
+    bar_deadline = time.monotonic() + 3.0
+    bar_dt = None
+    while time.monotonic() < bar_deadline:
+        pf = rec / "pids.log"
+        if pf.exists() and " lume-bar" in pf.read_text():
+            bar_dt = time.monotonic() - t0
+            break
+        time.sleep(0.01)
+    assert bar_dt is not None, "lume-bar never started"
+    assert bar_dt < 0.35, f"stale lume-launcherd delayed lume-bar ({bar_dt:.3f}s)"
+    assert not old_exited.exists(), "lume-bar waited for stale lume-launcherd shutdown"
+
+    pids = wait_for_pids(rec / "pids.log", 8, timeout=4.0)
+    new_pids = [p for p, desc in pids if desc.startswith("lume-launcherd")]
+    assert len(new_pids) == 1, f"expected 1 new lume-launcherd, got {new_pids}"
+    new_pid = new_pids[0]
+    assert new_pid != old_proc.pid
+    assert old_exited.exists(), "stale deleted lume-launcherd did not exit via SIGTERM"
+    assert not is_alive(old_proc.pid), "stale deleted lume-launcherd still alive"
+    assert os.readlink(f"/proc/{new_pid}/exe") == str(launcherd_elf)
+    assert query_sock(sock_path) == f"new:{new_pid}"
+    assert live_launcherd_by_exe(str(run)) == [new_pid]
+    assert is_alive(decoy_comm.pid), "spoofed-comm process (different /proc/pid/exe) was killed!"
+    assert is_alive(decoy_xrd.pid), "lume-launcherd in another XDG_RUNTIME_DIR was killed!"
+
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=5)
+    assert err == "", f"unexpected stderr in stale_deleted test: {err!r}"
+    assert_all_dead(pids, "stale_deleted")
+    assert live_launcherd_by_exe(str(run)) == []
+    print(f"[OK] deleted stale lume-launcherd replaced via /proc/pid/exe (lume-bar up in {bar_dt*1000:.0f}ms), spoofed-comm + other-XDG decoys intact")
+
+    # 7b. Different-path ELF binary (not deleted, different inode) is also replaced
+    inner, env, rec, run = make_env("stale_other_path", mode="stay")
+    case_dir = work / "stale_other_path"
+    fbin = case_dir / "bin"
+    old_dir = case_dir / "old_bin"
+    old_dir.mkdir()
+    sock_path = run / "lume-launcher.sock"
+
+    old_py = case_dir / "old_serve.py"
+    old_py.write_text(make_sock_server_py("oldpath", 0.0, None, None))
+    (case_dir / "serve").write_text(make_sock_server_py("newpath", 0.0, None, rec))
+
+    old_elf = old_dir / "lume-launcherd"
+    shutil.copy2(real_py, old_elf)
+    old_elf.chmod(0o755)
+    new_elf = fbin / "lume-launcherd"
+    new_elf.unlink()
+    shutil.copy2(real_py, new_elf)
+    new_elf.chmod(0o755)
+
+    stale_env = {"HOME": env["HOME"], "XDG_RUNTIME_DIR": str(run), "PATH": env["PATH"]}
+    old_path_proc = subprocess.Popen(
+        [str(old_elf), str(old_py)],
+        env=stale_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    extra_pids.append(old_path_proc.pid)
+    extra_procs.append(old_path_proc)
+    wait_sock_answer(sock_path, f"oldpath:{old_path_proc.pid}")
+    assert os.readlink(f"/proc/{old_path_proc.pid}/exe") == str(old_elf)
+
+    proc = subprocess.Popen(
+        [str(inner)],
+        env=env,
+        cwd=str(case_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=reset_signals,
+    )
+    pids = wait_for_pids(rec / "pids.log", 8, timeout=4.0)
+    new_pid = [p for p, desc in pids if desc.startswith("lume-launcherd")][0]
+    assert not is_alive(old_path_proc.pid), "different-path lume-launcherd survived"
+    assert query_sock(sock_path) == f"newpath:{new_pid}"
+    assert live_launcherd_by_exe(str(run)) == [new_pid]
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=5)
+    assert err == "", f"unexpected stderr in stale_other_path test: {err!r}"
+    assert_all_dead(pids, "stale_other_path")
+    print("[OK] different-path lume-launcherd replaced via /proc/pid/exe, only 1 alive")
+
+    # 7c. Same ELF binary (same inode, not deleted) is kept untouched
+    inner, env, rec, run = make_env("same_launcherd", mode="stay")
+    case_dir = work / "same_launcherd"
+    fbin = case_dir / "bin"
+    sock_path = run / "lume-launcher.sock"
+
+    same_py = case_dir / "same_serve.py"
+    same_py.write_text(make_sock_server_py("same", 0.0, None, None))
+    (case_dir / "serve").write_text(make_sock_server_py("dup", 0.0, None, rec))
+
+    same_elf = fbin / "lume-launcherd"
+    same_elf.unlink()
+    shutil.copy2(real_py, same_elf)
+    same_elf.chmod(0o755)
+
+    stale_env = {"HOME": env["HOME"], "XDG_RUNTIME_DIR": str(run), "PATH": env["PATH"]}
+    same_proc = subprocess.Popen(
+        [str(same_elf), str(same_py)],
+        env=stale_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    extra_pids.append(same_proc.pid)
+    extra_procs.append(same_proc)
+    wait_sock_answer(sock_path, f"same:{same_proc.pid}")
+    assert os.readlink(f"/proc/{same_proc.pid}/exe") == str(same_elf)
+
+    proc = subprocess.Popen(
+        [str(inner)],
+        env=env,
+        cwd=str(case_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=reset_signals,
+    )
+    pids = wait_for_pids(rec / "pids.log", 7, timeout=4.0)
+    log_path = run / "lume-session" / "launcherd.log"
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if log_path.exists() and "already running" in log_path.read_text():
+            break
+        time.sleep(0.02)
+    assert "already running" in log_path.read_text(), f"expected already running in {log_path.read_text()!r}"
+    assert is_alive(same_proc.pid), "same-binary lume-launcherd was killed unnecessarily"
+    assert query_sock(sock_path) == f"same:{same_proc.pid}"
+    assert live_launcherd_by_exe(str(run)) == [same_proc.pid]
+
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=5)
+    assert err == "", f"unexpected stderr in same_launcherd test: {err!r}"
+    assert_all_dead(pids, "same_launcherd")
+    assert is_alive(same_proc.pid), "same-binary lume-launcherd was killed on session exit"
+    print("[OK] same-binary lume-launcherd kept untouched, only 1 alive")
+
     print("ALL SESSION TESTS PASSED")
 finally:
     for p in extra_pids:
@@ -511,10 +859,11 @@ finally:
             os.kill(p, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    try:
-        unrel.wait(timeout=1)
-    except Exception:
-        pass
+    for sp in [unrel, *extra_procs]:
+        try:
+            sp.wait(timeout=1)
+        except Exception:
+            pass
     shutil.rmtree(work, ignore_errors=True)
     shutil.rmtree(run_work, ignore_errors=True)
 PY

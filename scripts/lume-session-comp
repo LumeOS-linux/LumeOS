@@ -332,8 +332,79 @@ elif command -v swayidle >/dev/null 2>&1; then
 fi
 
 # 4. Core LumeOS daemons & shell
-if command -v lume-launcherd >/dev/null 2>&1; then
-    _spawn "$LOGDIR/launcherd.log" lume-launcherd serve
+if _launcherd_bin="$(command -v lume-launcherd 2>/dev/null)" && [[ -n "$_launcherd_bin" ]]; then
+    # lume-launcherd does not connect to Wayland, so an older binary can
+    # survive logout and hold $XDG_RUNTIME_DIR/lume-launcher.sock (causing the
+    # new binary to exit quietly). Terminate any leftover same-user
+    # lume-launcherd running a different binary (verified per-PID via
+    # /proc/<pid>/exe, never by loose process name; SIGTERM, wait up to 1 s)
+    # inside the tied child before exec'ing serve so lume-bar is never delayed.
+    _spawn "$LOGDIR/launcherd.log" "${BASH:-bash}" -c '
+        session_pid=$1
+        new_bin=$2
+        want_xrd="${XDG_RUNTIME_DIR:-/tmp}"
+        [[ "$want_xrd" != "/" ]] && want_xrd="${want_xrd%/}"
+
+        is_stale_launcherd() {
+            local p=$1 exe="" exe_clean="" ruid="" ppid="" state="" key val _ entry xrd=""
+            [[ "$p" == "$$" || "$p" == "$session_pid" ]] && return 1
+            {
+                while read -r key val _; do
+                    case "$key" in
+                        State:) state=$val ;;
+                        PPid:)  ppid=$val ;;
+                        Uid:)   ruid=$val ;;
+                    esac
+                done < "/proc/$p/status"
+            } 2>/dev/null
+            [[ "$ruid" == "$UID" && "$ppid" != "$session_pid" && "$state" != "Z" && -n "$state" ]] || return 1
+            exe=$(readlink "/proc/$p/exe" 2>/dev/null) || return 1
+            exe_clean=${exe% (deleted)}
+            [[ "${exe_clean##*/}" == "lume-launcherd" ]] || return 1
+            [[ "$exe" == *" (deleted)" || ! "/proc/$p/exe" -ef "$new_bin" ]] || return 1
+            if ! {
+                while IFS= read -r -d "" entry || [[ -n "$entry" ]]; do
+                    if [[ "$entry" == XDG_RUNTIME_DIR=* ]]; then
+                        xrd=${entry#XDG_RUNTIME_DIR=}
+                        break
+                    fi
+                done < "/proc/$p/environ"
+            } 2>/dev/null; then
+                return 1
+            fi
+            xrd="${xrd:-/tmp}"
+            [[ "$xrd" != "/" ]] && xrd="${xrd%/}"
+            [[ "$xrd" == "$want_xrd" ]]
+        }
+
+        stale=()
+        while read -r u path rest; do
+            [[ "$u" == "$UID" && "$rest" == *lume-launcherd* ]] || continue
+            pid=${path#/proc/}
+            pid=${pid%/exe}
+            [[ "$pid" =~ ^[0-9]+$ ]] || continue
+            if is_stale_launcherd "$pid"; then
+                stale+=("$pid")
+            fi
+        done < <(stat -c "%u %n %N" /proc/[0-9]*/exe 2>/dev/null || true)
+
+        if (( ${#stale[@]} > 0 )); then
+            kill -TERM "${stale[@]}" 2>/dev/null || true
+            for (( i = 0; i < 50; i++ )); do
+                alive=0
+                for pid in "${stale[@]}"; do
+                    if is_stale_launcherd "$pid"; then
+                        alive=1
+                        break
+                    fi
+                done
+                (( alive == 0 )) && break
+                sleep 0.02 || true
+            done
+        fi
+
+        exec "$new_bin" serve
+    ' _ "$$" "$_launcherd_bin"
 fi
 if command -v lume-launcher-ui >/dev/null 2>&1; then
     _spawn "$LOGDIR/launcher-ui.log" lume-launcher-ui
