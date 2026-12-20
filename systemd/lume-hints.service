@@ -1,0 +1,14 @@
+[Unit]
+Description=LumeOS native Wayland keyboard hints and grid pointer overlay
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+Slice=lume-ui.slice
+ExecStart=%h/.local/bin/lume-hints
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
