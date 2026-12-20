@@ -857,10 +857,11 @@ impl SctkEvent {
                         surface_id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
-                        &mut window.autosizes,
+                        &mut window.autosize,
                         clipboard,
                     );
 
+                    _ = window.autosize.ask();
                     _ = ui.update(
                         &vec![iced_runtime::core::Event::PlatformSpecific(
                             iced_runtime::core::event::PlatformSpecific::Wayland(
@@ -1067,10 +1068,11 @@ impl SctkEvent {
                             surface_id,
                             window.raw.clone(),
                             window.prev_dnd_destination_rectangles_count,
-                            &mut window.autosizes,
+                            &mut window.autosize,
                             clipboard,
                         );
 
+                        _ = window.autosize.ask();
                         _ = ui.update(
                             &vec![iced_runtime::core::Event::PlatformSpecific(
                                 iced_runtime::core::event::PlatformSpecific::Wayland(
@@ -1325,10 +1327,11 @@ impl SctkEvent {
                     surface_id,
                     window.raw.clone(),
                     window.prev_dnd_destination_rectangles_count,
-                    &mut window.autosizes,
+                    &mut window.autosize,
                     clipboard,
                 );
 
+                _ = window.autosize.ask();
                 _ = ui.update(
                             &vec![iced_runtime::core::Event::PlatformSpecific(
                                 iced_runtime::core::event::PlatformSpecific::Wayland(
@@ -1661,10 +1664,11 @@ impl SctkEvent {
                         surface_id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
-                        &mut window.autosizes,
+                        &mut window.autosize,
                         clipboard,
                     );
 
+                    _ = window.autosize.ask();
                     _ = ui.update(
                             &vec![iced_runtime::core::Event::PlatformSpecific(
                                 iced_runtime::core::event::PlatformSpecific::Wayland(

@@ -99,7 +99,7 @@ where
                 viewport_version: 0,
                 redraw_requested: false,
                 resize_enabled: false,
-                autosizes: false,
+                autosize: Autosize::default(),
                 keeps_frames: false,
                 max_size,
             },
@@ -115,9 +115,11 @@ where
     }
 
     pub fn is_idle(&self) -> bool {
-        self.entries
-            .values()
-            .all(|window| window.redraw_at.is_none() && !window.resize_enabled)
+        self.entries.values().all(|window| {
+            window.redraw_at.is_none()
+                && !window.resize_enabled
+                && !window.autosize.is_due()
+        })
     }
 
     pub fn redraw_at(&self) -> Option<Instant> {
@@ -181,6 +183,53 @@ where
     }
 }
 
+/// lume: whether the contents of a window ask for the size they need, which
+/// they are to be asked for (`RequestResize`) once they are laid out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Autosize {
+    /// They do not.
+    #[default]
+    Off,
+    /// They do, and have been laid out since they were last asked.
+    Due,
+    /// They do, and were asked after they were laid out.
+    Asked,
+}
+
+impl Autosize {
+    /// The contents were built and laid out, and ask for their size or not.
+    ///
+    /// Only a new interface tells: `UserInterface::relayout` and the layout an
+    /// `update` does again are of the widgets that already said so.
+    pub fn built(&mut self, autosizes: bool) {
+        *self = if autosizes { Self::Due } else { Self::Off };
+    }
+
+    /// The very same contents were laid out again.
+    pub fn laid_out(&mut self) {
+        self.built(self.is_on());
+    }
+
+    /// Whether the contents are to be asked for their size: they are from here
+    /// on.
+    pub fn ask(&mut self) -> bool {
+        if self.is_on() {
+            *self = Self::Asked;
+        }
+        self.is_on()
+    }
+
+    pub fn is_on(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Whether the contents may need another size than the one they asked for,
+    /// and no one knows yet.
+    pub fn is_due(self) -> bool {
+        self == Self::Due
+    }
+}
+
 pub struct Window<P, C>
 where
     P: Program,
@@ -210,8 +259,8 @@ where
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
     pub resize_enabled: bool,
-    /// lume: its contents ask for the size they need.
-    pub autosizes: bool,
+    /// lume: whether its contents ask for the size they need.
+    pub autosize: Autosize,
     /// lume: a frame that looks like the one on screen is not presented; the
     /// surface is only committed, for its frame callback.
     pub keeps_frames: bool,
@@ -579,5 +628,29 @@ where
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contents_are_asked_for_their_size_once_each_time_they_are_laid_out() {
+        let mut autosize = Autosize::default();
+        assert!(!autosize.is_due() && !autosize.ask());
+
+        // Nothing else has to happen for a window that grew to be asked.
+        autosize.built(true);
+        assert!(autosize.is_due() && autosize.ask());
+        // And it rests after that, but is asked along with any event.
+        assert!(!autosize.is_due() && autosize.ask());
+
+        autosize.laid_out();
+        assert!(autosize.is_due() && autosize.ask() && !autosize.is_due());
+
+        autosize.built(false);
+        autosize.laid_out();
+        assert!(!autosize.is_due() && !autosize.ask());
     }
 }
