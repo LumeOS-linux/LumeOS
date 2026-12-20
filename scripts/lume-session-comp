@@ -69,6 +69,26 @@ fi
 
 SESSION_PIDS=()
 _CLEANING=0
+PORTAL_DROPIN_DIR=""
+PORTAL_DROPIN=""
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    PORTAL_DROPIN_DIR="$XDG_RUNTIME_DIR/systemd/user/xdg-desktop-portal.service.d"
+    PORTAL_DROPIN="$PORTAL_DROPIN_DIR/zz-lumeos.conf"
+fi
+_PORTAL_GUARD_PID=""
+
+_cleanup_portal_dropin() {
+    [[ -n "$PORTAL_DROPIN" ]] || return 0
+    local had=0
+    if [[ -e "$PORTAL_DROPIN" || -L "$PORTAL_DROPIN" ]]; then
+        had=1
+    fi
+    rm -f "$PORTAL_DROPIN" "$PORTAL_DROPIN".tmp.* 2>/dev/null || true
+    rmdir "$PORTAL_DROPIN_DIR" 2>/dev/null || true
+    if (( had )) && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload 2>/dev/null || true
+    fi
+}
 
 _is_live_own_child() {
     local pid=$1 ppid="" state="" key val _
@@ -87,7 +107,7 @@ _cleanup() {
     (( _CLEANING )) && return 0
     _CLEANING=1
 
-    (( ${#SESSION_PIDS[@]} == 0 )) && return 0
+    _cleanup_portal_dropin
 
     local pid
     local live=()
@@ -96,6 +116,9 @@ _cleanup() {
             live+=("$pid")
         fi
     done
+    if [[ -n "$_PORTAL_GUARD_PID" ]] && _is_live_own_child "$_PORTAL_GUARD_PID"; then
+        live+=("$_PORTAL_GUARD_PID")
+    fi
     (( ${#live[@]} == 0 )) && return 0
 
     kill -TERM "${live[@]}" 2>/dev/null || true
@@ -161,12 +184,55 @@ dbus-update-activation-environment --systemd \
     LUME_COMP_SOCK QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE \
     QS_ICON_THEME XCURSOR_THEME XCURSOR_SIZE PATH 2>/dev/null || true
 
-# Clear Hyprland variables from systemd --user and restart portals left over
-# from another session (e.g. Hyprland with Linger=yes) in the background so
-# wallpaper, launcher, and bar startup are never delayed.
+# Write a session-only systemd drop-in so xdg-desktop-portal sees
+# XDG_CURRENT_DESKTOP=LumeOS even when a persistent ~/.config drop-in (such as
+# gr08-files-portal.conf) pins Hyprland. Replaced cleanly if a previous crash
+# left a stale file behind, and removed on exit (including SIGKILL from
+# lume-comp via a --pdeathsig=TERM guard) so Hyprland never inherits it under
+# Linger=yes.
+if [[ -n "$PORTAL_DROPIN" ]] && command -v systemctl >/dev/null 2>&1; then
+    mkdir -p "$PORTAL_DROPIN_DIR" 2>/dev/null || true
+    rm -f "$PORTAL_DROPIN" "$PORTAL_DROPIN".tmp.* 2>/dev/null || true
+    _dropin_tmp="$PORTAL_DROPIN.tmp.$$"
+    if printf '[Service]\nEnvironment=XDG_CURRENT_DESKTOP=LumeOS\n' > "$_dropin_tmp" 2>/dev/null; then
+        chmod 644 "$_dropin_tmp" 2>/dev/null || true
+        mv -f "$_dropin_tmp" "$PORTAL_DROPIN" 2>/dev/null || rm -f "$_dropin_tmp" 2>/dev/null || true
+    fi
+    if [[ -n "$SETPRIV" && -f "$PORTAL_DROPIN" ]]; then
+        "$SETPRIV" --pdeathsig=TERM -- "${BASH:-bash}" -c '
+            dropin=$1 dir=$2 setpriv_bin=$3 sp=""
+            cleanup() {
+                trap "" TERM HUP INT
+                [[ -n "$sp" ]] && kill "$sp" 2>/dev/null || true
+                if [[ -e "$dropin" || -L "$dropin" ]]; then
+                    rm -f "$dropin" "$dropin".tmp.* 2>/dev/null || true
+                    rmdir "$dir" 2>/dev/null || true
+                    if command -v systemctl >/dev/null 2>&1; then
+                        systemctl --user daemon-reload 2>/dev/null || true
+                    fi
+                fi
+                exit 0
+            }
+            trap cleanup TERM HUP INT
+            while :; do
+                "$setpriv_bin" --pdeathsig=KILL -- sleep infinity &
+                sp=$!
+                wait "$sp" 2>/dev/null || true
+            done
+        ' _ "$PORTAL_DROPIN" "$PORTAL_DROPIN_DIR" "$SETPRIV" >/dev/null 2>&1 &
+        _PORTAL_GUARD_PID=$!
+        disown "$_PORTAL_GUARD_PID" 2>/dev/null || true
+    fi
+fi
+
+# Clear Hyprland variables from systemd --user, reload units to pick up the
+# session drop-in, and restart portals left over from another session (e.g.
+# Hyprland with Linger=yes) in the background so wallpaper, launcher, and bar
+# startup are never delayed.
 if command -v systemctl >/dev/null 2>&1; then
     (
         systemctl --user unset-environment HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
+        systemctl --user daemon-reload 2>/dev/null || true
         for _unit in \
             xdg-desktop-portal-hyprland.service \
             xdg-desktop-portal-gnome.service \

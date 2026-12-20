@@ -109,7 +109,7 @@ try:
     # dbus-update-activation-environment, systemctl, wl-paste, cliphist, etc.
     sys_bin = work / "sysbin"
     sys_bin.mkdir()
-    for tool in ("bash", "env", "mkdir", "awk", "sleep", "setpriv", "tr", "chmod", "cat", "touch"):
+    for tool in ("bash", "env", "mkdir", "awk", "sleep", "setpriv", "tr", "chmod", "cat", "touch", "rm", "mv", "rmdir"):
         p = shutil.which(tool)
         assert p, f"missing required tool: {tool}"
         (sys_bin / tool).symlink_to(p)
@@ -370,10 +370,19 @@ try:
     assert not (run / "lume-session" / "cliphist-image.log").exists()
     print("[OK] without wl-paste: neither clipboard watcher starts")
 
-    # 6. Portal refresh: unset Hyprland env, stop active stale portals, try-restart
-    #    xdg-desktop-portal without blocking wallpaper/bar or failing on missing units.
+    # 6. Portal refresh: runtime drop-in zz-lumeos.conf (including crash leftover),
+    #    unset Hyprland env, daemon-reload, stop active stale portals, try-restart
+    #    xdg-desktop-portal without blocking wallpaper/bar or failing on missing units,
+    #    and remove drop-in + daemon-reload on exit (both SIGTERM and SIGKILL).
     inner, env, rec, run = make_env("portals", mode="stay")
     fbin = work / "portals" / "bin"
+    dropin_dir = run / "systemd" / "user" / "xdg-desktop-portal.service.d"
+    dropin = dropin_dir / "zz-lumeos.conf"
+    stale_tmp = dropin_dir / "zz-lumeos.conf.tmp.99999"
+    dropin_dir.mkdir(parents=True)
+    dropin.write_text("[Service]\nEnvironment=XDG_CURRENT_DESKTOP=CRASH_LEFTOVER\n")
+    stale_tmp.write_text("partial")
+
     systemctl_fake = fbin / "systemctl"
     systemctl_fake.write_text(
         f"""#!/usr/bin/env bash
@@ -420,6 +429,11 @@ exit 0
     # Bar and wallpaper must start BEFORE the 0.4s slow portal restart finishes.
     assert startup_dt < 0.35, f"portal restart delayed session startup ({startup_dt:.3f}s)"
     assert not (rec / "portal_restarted").exists(), "session startup waited for portal try-restart"
+    assert dropin.is_file(), "runtime portal drop-in zz-lumeos.conf was not created"
+    assert dropin.read_text() == "[Service]\nEnvironment=XDG_CURRENT_DESKTOP=LumeOS\n", (
+        f"unexpected drop-in contents: {dropin.read_text()!r}"
+    )
+    assert not stale_tmp.exists(), "crash leftover .tmp file was not cleaned"
 
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline and not (rec / "portal_restarted").exists():
@@ -428,22 +442,67 @@ exit 0
 
     sc_lines = (rec / "systemctl.log").read_text().splitlines()
     unset_cmd = "--user unset-environment HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE"
+    reload_cmd = "--user daemon-reload"
     stop_hypr = "--user stop xdg-desktop-portal-hyprland.service"
     stop_gtk = "--user stop xdg-desktop-portal-gtk.service"
     restart_xdp = "--user try-restart xdg-desktop-portal.service"
     assert unset_cmd in sc_lines, f"missing unset-environment in {sc_lines}"
+    assert reload_cmd in sc_lines, f"missing daemon-reload in {sc_lines}"
     assert stop_hypr in sc_lines, f"active hyprland portal was not stopped: {sc_lines}"
     assert stop_gtk in sc_lines, f"active gtk portal was not stopped: {sc_lines}"
     assert "--user stop xdg-desktop-portal-kde.service" not in sc_lines, "inactive/missing unit was stopped"
     assert restart_xdp in sc_lines, f"missing xdg-desktop-portal try-restart: {sc_lines}"
-    assert sc_lines.index(unset_cmd) < sc_lines.index(stop_hypr) < sc_lines.index(restart_xdp)
+    assert (
+        sc_lines.index(unset_cmd)
+        < sc_lines.index(reload_cmd)
+        < sc_lines.index(stop_hypr)
+        < sc_lines.index(restart_xdp)
+    ), f"unexpected systemctl order: {sc_lines}"
     assert (rec / "bar_hypr_env").read_text().strip() == "cmd= sig=", "Hyprland env leaked into lume-bar"
 
     proc.send_signal(signal.SIGTERM)
     _, err = proc.communicate(timeout=5)
     assert err == "", f"unexpected stderr in portal test: {err!r}"
     assert_all_dead(pids, "portals")
-    print(f"[OK] portal refresh ran asynchronously ({startup_dt*1000:.0f}ms to daemons), cleared Hyprland env, stopped stale portals, restarted xdg-desktop-portal")
+    assert not dropin.exists(), "zz-lumeos.conf was not removed on SIGTERM"
+    assert not dropin_dir.exists(), "empty drop-in directory was not removed on SIGTERM"
+    sc_after = (rec / "systemctl.log").read_text().splitlines()
+    assert sc_after.count(reload_cmd) == 2, f"expected 2 daemon-reloads (start+exit), got {sc_after}"
+    assert sc_after[-1] == reload_cmd, f"expected final daemon-reload after exit, got {sc_after}"
+    print(f"[OK] portal drop-in + refresh ran asynchronously ({startup_dt*1000:.0f}ms to daemons), replaced crash leftover, cleaned up on SIGTERM")
+
+    # 6b. Portal drop-in cleanup even on SIGKILL (simulating lume-comp child.kill())
+    inner, env, rec, run = make_env("portals_kill", mode="stay")
+    dropin_dir = run / "systemd" / "user" / "xdg-desktop-portal.service.d"
+    dropin = dropin_dir / "zz-lumeos.conf"
+    proc = subprocess.Popen(
+        [str(inner)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=reset_signals,
+    )
+    pids = wait_for_pids(rec / "pids.log", 8)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if (rec / "systemctl.log").exists() and "--user try-restart xdg-desktop-portal.service" in (rec / "systemctl.log").read_text():
+            break
+        time.sleep(0.02)
+    assert dropin.is_file(), "zz-lumeos.conf missing before SIGKILL"
+    proc.send_signal(signal.SIGKILL)
+    proc.wait(timeout=5)
+    assert_all_dead(pids, "portals_kill")
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not dropin.exists() and (rec / "systemctl.log").read_text().splitlines().count("--user daemon-reload") >= 2:
+            break
+        time.sleep(0.02)
+    assert not dropin.exists(), "zz-lumeos.conf survived SIGKILL"
+    assert not dropin_dir.exists(), "empty drop-in dir survived SIGKILL"
+    sc_kill = (rec / "systemctl.log").read_text().splitlines()
+    assert sc_kill[-1] == "--user daemon-reload", f"missing daemon-reload after SIGKILL: {sc_kill}"
+    print("[OK] portal drop-in removed and daemon-reload ran even after SIGKILL")
 
     print("ALL SESSION TESTS PASSED")
 finally:
