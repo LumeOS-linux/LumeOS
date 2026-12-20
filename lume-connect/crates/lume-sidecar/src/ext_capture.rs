@@ -58,7 +58,7 @@ unsafe extern "C" {
     ) -> *mut gst::ffi::GstMemory;
 }
 
-fn ensure_wayland_env() {
+pub(crate) fn ensure_wayland_env() {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return;
     }

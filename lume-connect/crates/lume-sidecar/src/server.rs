@@ -371,15 +371,23 @@ async fn handle_client(
     // 3. Wayland SHM screencopy + GStreamer fallback.
     // LUME_SIDECAR_VIDEO=off: screen and input without the video path, to tell a capture or
     // encoder problem apart from the rest (and to test input where there is no GPU).
-    let video_off = std::env::var("LUME_SIDECAR_VIDEO").is_ok_and(|v| v == "off");
+    // LUME_SIDECAR_VIDEO=shm: the picture through shared memory and the software encoder, to
+    // prove the whole chain where there is no VA-API (a test VM). Slow; never the normal path.
+    let video_mode = std::env::var("LUME_SIDECAR_VIDEO").unwrap_or_default();
+    let video_off = video_mode == "off";
+    let video_shm = video_mode == "shm" && display.comp.is_some();
     if video_off {
         warn!("LUME_SIDECAR_VIDEO=off: no video for this session");
     }
-    let use_ext_capture = !video_off && ext_capture::is_available();
-    let use_dmabuf = !video_off && !use_ext_capture && dmabuf::is_available();
+    if video_shm {
+        warn!("LUME_SIDECAR_VIDEO=shm: software capture and encoding, a proof path");
+    }
+    let use_ext_capture = !video_off && !video_shm && ext_capture::is_available();
+    let use_dmabuf = !video_off && !video_shm && !use_ext_capture && dmabuf::is_available();
     let (wake_tx, _wake_rx) = watch::channel(0u64);
     let force_keyframe_flag = Arc::new(AtomicBool::new(false));
     let mut capturer: Option<OutputCapturer> = None;
+    let mut shm_thread: Option<std::thread::JoinHandle<()>> = None;
     let mut enc_thread: Option<std::thread::JoinHandle<()>> = None;
     let mut dmabuf_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -432,11 +440,27 @@ async fn handle_client(
         }));
     } else if !video_off {
         let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<CapturedFrame>(1);
-        capturer = Some(OutputCapturer::start(
-            display.output_name.clone(),
-            display.fps,
-            frame_tx,
-        )?);
+        if video_shm {
+            let out_name = display.output_name.clone();
+            let stop_bg = session_stop.clone();
+            shm_thread = Some(
+                std::thread::Builder::new()
+                    .name("sidecar-ext-shm".into())
+                    .spawn(move || {
+                        if let Err(e) = crate::ext_shm::run_ext_shm_blocking(out_name, frame_tx, stop_bg.clone()) {
+                            warn!(error = %e, "Sidecar SHM capture failed");
+                            stop_bg.store(true, Ordering::Relaxed);
+                        }
+                    })
+                    .map_err(|e| format!("failed spawning SHM capture thread: {e}"))?,
+            );
+        } else {
+            capturer = Some(OutputCapturer::start(
+                display.output_name.clone(),
+                display.fps,
+                frame_tx,
+            )?);
+        }
         let enc_stop = session_stop.clone();
         let enc_fps = display.fps;
         let enc_bitrate = hello.bitrate_kbps;
@@ -692,6 +716,9 @@ async fn handle_client(
     }
     if let Some(mut cap) = capturer {
         cap.stop();
+    }
+    if let Some(t) = shm_thread {
+        let _ = t.join();
     }
     if let Some(t) = enc_thread {
         let _ = t.join();

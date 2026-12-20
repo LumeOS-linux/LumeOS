@@ -2,6 +2,7 @@ pub mod capture;
 pub mod dmabuf;
 pub mod encoder;
 pub mod ext_capture;
+pub mod ext_shm;
 pub mod hypr;
 pub mod lumecomp;
 pub mod mirror;

@@ -1,0 +1,318 @@
+//! The shared-memory path of `ext_image_copy_capture_v1`, to prove the picture where there is no
+//! VA-API (a test VM): the compositor copies each frame into a `wl_shm` buffer and the software
+//! encoder (`x264enc`, through [`crate::encoder`]) takes it from there.
+//!
+//! CPU-bound and slower than the DMA-BUF path in [`crate::ext_capture`]: a proof of the whole
+//! chain, never the normal path. Chosen by `LUME_SIDECAR_VIDEO=shm`.
+//!
+//! Like the DMA-BUF path, it keeps one capture session and waits in `poll()` for the compositor's
+//! damage, so an idle screen costs nothing; the session is rebuilt when the buffer constraints
+//! change (a resize) and given up when the compositor stops it.
+
+use std::os::fd::AsFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::time::{Duration, Instant};
+
+use memmap2::MmapMut;
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
+use tracing::{info, warn};
+use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::ext::image_capture_source::v1::client::{
+    ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::{
+    ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
+    ext_image_copy_capture_session_v1,
+};
+
+use crate::capture::{CapturedFrame, PixelFormat};
+
+/// The 32-bit formats the encoder takes, best first, with their layout in memory
+/// (`wl_shm` formats are little-endian: `Xrgb8888` is B, G, R, X in memory).
+const FORMATS: [(wl_shm::Format, PixelFormat); 4] = [
+    (wl_shm::Format::Xrgb8888, PixelFormat::Bgrx),
+    (wl_shm::Format::Argb8888, PixelFormat::Bgra),
+    (wl_shm::Format::Xbgr8888, PixelFormat::Rgbx),
+    (wl_shm::Format::Abgr8888, PixelFormat::Rgba),
+];
+
+/// The first format of [`FORMATS`] that the session offers.
+fn pick_format(offered: &[u32]) -> Option<(wl_shm::Format, PixelFormat)> {
+    FORMATS.into_iter().find(|(f, _)| offered.contains(&u32::from(*f)))
+}
+
+#[derive(Default)]
+struct State {
+    outputs: Vec<(wl_output::WlOutput, Option<String>)>,
+    shm: Option<wl_shm::WlShm>,
+    source_mgr: Option<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1>,
+    copy_mgr: Option<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1>,
+    width: u32,
+    height: u32,
+    shm_formats: Vec<u32>,
+    constraints_done: bool,
+    constraints_updated: bool,
+    stopped: bool,
+    ready: bool,
+    failed: Option<u32>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for State {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global { name, interface, version } = event else { return };
+        match interface.as_str() {
+            "wl_output" => {
+                let out = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, state.outputs.len());
+                state.outputs.push((out, None));
+            }
+            "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+            "ext_output_image_capture_source_manager_v1" => state.source_mgr = Some(registry.bind(name, 1, qh, ())),
+            "ext_image_copy_capture_manager_v1" => state.copy_mgr = Some(registry.bind(name, 1, qh, ())),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some(entry) = state.outputs.get_mut(*idx)
+        {
+            entry.1 = Some(name);
+        }
+    }
+}
+
+impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_session_v1::Event;
+        match event {
+            Event::BufferSize { width, height } => {
+                if state.constraints_done && (state.width, state.height) != (width, height) {
+                    state.constraints_updated = true;
+                }
+                (state.width, state.height) = (width, height);
+            }
+            Event::ShmFormat { format } => {
+                let code = match format {
+                    WEnum::Value(f) => u32::from(f),
+                    WEnum::Unknown(v) => v,
+                };
+                if !state.constraints_done {
+                    state.shm_formats.push(code);
+                }
+            }
+            Event::Done => state.constraints_done = true,
+            Event::Stopped => state.stopped = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_frame_v1::Event;
+        match event {
+            Event::Ready => state.ready = true,
+            Event::Failed { reason } => {
+                state.failed = Some(match reason {
+                    WEnum::Value(r) => r as u32,
+                    WEnum::Unknown(v) => v,
+                })
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State: ignore wl_buffer::WlBuffer);
+delegate_noop!(State: ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1);
+delegate_noop!(State: ext_image_capture_source_v1::ExtImageCaptureSourceV1);
+delegate_noop!(State: ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1);
+
+/// Waits up to 50 ms for the compositor and dispatches what came. `false` when the connection broke.
+fn pump(eq: &mut wayland_client::EventQueue<State>, state: &mut State) -> bool {
+    if eq.dispatch_pending(state).is_err() {
+        return false;
+    }
+    let Some(guard) = eq.prepare_read() else { return eq.dispatch_pending(state).is_ok() };
+    let fd = guard.connection_fd();
+    let mut pfd = [PollFd::new(&fd, PollFlags::IN)];
+    let _ = poll(&mut pfd, Some(&rustix::event::Timespec { tv_sec: 0, tv_nsec: 50_000_000 }));
+    match guard.read() {
+        Ok(_) => {}
+        Err(wayland_client::backend::WaylandError::Io(e))
+            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+        Err(e) => {
+            warn!(error = %e, "Sidecar SHM capture: Wayland read error");
+            return false;
+        }
+    }
+    eq.dispatch_pending(state).is_ok()
+}
+
+/// Captures `output_name` into shared memory and hands each frame to `frames` (dropped when the
+/// encoder is still busy with the last one) until `stop` is set or the compositor stops the session.
+pub fn run_ext_shm_blocking(
+    output_name: String,
+    frames: SyncSender<CapturedFrame>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    crate::ext_capture::ensure_wayland_env();
+    let conn = Connection::connect_to_env().map_err(|e| format!("Wayland connect failed: {e}"))?;
+    let started = Instant::now();
+    let mut missing = 0u32;
+    let (mut sent, mut dropped) = (0u64, 0u64);
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut eq = conn.new_event_queue::<State>();
+        let qh = eq.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        let mut state = State::default();
+        eq.roundtrip(&mut state).map_err(|e| format!("Wayland roundtrip failed: {e}"))?;
+        eq.roundtrip(&mut state).map_err(|e| format!("Wayland roundtrip failed: {e}"))?;
+        let shm = state.shm.clone().ok_or("compositor has no wl_shm")?;
+        let source_mgr = state.source_mgr.clone().ok_or("compositor has no ext_output_image_capture_source_manager_v1")?;
+        let copy_mgr = state.copy_mgr.clone().ok_or("compositor has no ext_image_copy_capture_manager_v1")?;
+        let Some(output) = state.outputs.iter().find(|(_, n)| n.as_deref() == Some(output_name.as_str())).map(|(o, _)| o.clone())
+        else {
+            // a virtual output made for this session can reach this connection a moment late
+            missing += 1;
+            if missing > 20 {
+                return Err(format!("Wayland output '{output_name}' not found"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+
+        let source = source_mgr.create_source(&output, &qh, ());
+        let session = copy_mgr.create_session(&source, ext_image_copy_capture_manager_v1::Options::PaintCursors, &qh, ());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.constraints_done && !state.stopped && Instant::now() < deadline {
+            eq.roundtrip(&mut state).map_err(|e| format!("Wayland roundtrip failed: {e}"))?;
+        }
+        if state.stopped || !state.constraints_done || state.width == 0 || state.height == 0 {
+            session.destroy();
+            source.destroy();
+            return Err(format!("the compositor gave no capture constraints for '{output_name}'"));
+        }
+        let Some((wl_format, format)) = pick_format(&state.shm_formats) else {
+            session.destroy();
+            source.destroy();
+            return Err(format!("no 32-bit SHM format among {:?}", state.shm_formats));
+        };
+        let (width, height) = (state.width, state.height);
+        let stride = width * 4;
+        let size = (stride * height) as usize;
+        let fd = memfd_create("lume-sidecar-shm", MemfdFlags::CLOEXEC).map_err(|e| format!("memfd_create: {e}"))?;
+        ftruncate(&fd, size as u64).map_err(|e| format!("ftruncate: {e}"))?;
+        let file = std::fs::File::from(fd);
+        // SAFETY: the file is ours and stays alive with the map; the compositor only writes into it
+        // between `capture` and `ready`, and it is read only after `ready`.
+        let map = unsafe { MmapMut::map_mut(&file) }.map_err(|e| format!("mmap: {e}"))?;
+        let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
+        let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, wl_format, &qh, ());
+        info!(output = %output_name, width, height, ?format, "Sidecar SHM capture (software proof path) active");
+
+        while !stop.load(Ordering::Relaxed) && !state.stopped && !state.constraints_updated {
+            (state.ready, state.failed) = (false, None);
+            let frame = session.create_frame(&qh, ());
+            frame.attach_buffer(&buffer);
+            frame.damage_buffer(0, 0, width as i32, height as i32);
+            frame.capture();
+            if conn.flush().is_err() {
+                state.stopped = true;
+            }
+            while !stop.load(Ordering::Relaxed) && !state.ready && state.failed.is_none() && !state.stopped && !state.constraints_updated {
+                if !pump(&mut eq, &mut state) {
+                    state.stopped = true;
+                }
+            }
+            frame.destroy();
+            if let Some(reason) = state.failed {
+                // 0 unknown, 1 buffer constraints, 2 stopped: anything but a stop rebuilds the session
+                if reason == 2 {
+                    state.stopped = true;
+                } else {
+                    state.constraints_updated = true;
+                }
+                break;
+            }
+            if !state.ready {
+                break;
+            }
+            let shot = CapturedFrame {
+                width,
+                height,
+                stride,
+                format,
+                y_invert: false,
+                pts_us: started.elapsed().as_micros() as u64,
+                data: map[..size].to_vec(),
+            };
+            match frames.try_send(shot) {
+                Ok(()) => sent += 1,
+                Err(TrySendError::Full(_)) => dropped += 1,
+                Err(TrySendError::Disconnected(_)) => state.stopped = true,
+            }
+        }
+        buffer.destroy();
+        pool.destroy();
+        session.destroy();
+        source.destroy();
+        let _ = conn.flush();
+        if state.stopped {
+            break;
+        }
+    }
+    info!(sent, dropped, "Sidecar SHM capture ended");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_encoder_gets_a_format_it_knows_or_none() {
+        let code = |f: wl_shm::Format| u32::from(f);
+        let both = [code(wl_shm::Format::Abgr8888), code(wl_shm::Format::Xrgb8888)];
+        assert_eq!(pick_format(&both).map(|(_, p)| p), Some(PixelFormat::Bgrx));
+        assert_eq!(pick_format(&[code(wl_shm::Format::Abgr8888)]).map(|(_, p)| p), Some(PixelFormat::Rgba));
+        assert_eq!(pick_format(&[code(wl_shm::Format::Abgr2101010)]), None);
+    }
+}
