@@ -167,7 +167,9 @@ fn main() -> cosmic::iced::Result {
             }
             cosmic_files::localize::localize();
             let settings = lume_ui::settings(
-                Settings::default().size_limits(Limits::NONE.min_width(520.0).min_height(320.0)),
+                Settings::default()
+                    .size_limits(Limits::NONE.min_width(520.0).min_height(320.0))
+                    .exit_on_close(false),
             );
             let nautilus = nautilus.recv_bounded();
             let (w, h) = nautilus.initial_size;
@@ -421,6 +423,23 @@ fn resolve_new_window_exe(
 /// own session so closing either window never affects the other and leaves no
 /// zombie child behind.
 fn spawn_new_window(targets: &[target::Target], layout: Option<Layout>) -> Result<(), String> {
+    spawn_new_window_with_token(targets, layout, None)
+}
+
+#[cfg(test)]
+static TEST_SPAWNED_WINDOWS: std::sync::Mutex<Option<Vec<(Vec<target::Target>, Option<String>)>>> =
+    std::sync::Mutex::new(None);
+
+fn spawn_new_window_with_token(
+    targets: &[target::Target],
+    layout: Option<Layout>,
+    activation_token: Option<&str>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(log) = TEST_SPAWNED_WINDOWS.lock().unwrap().as_mut() {
+        log.push((targets.to_vec(), activation_token.map(str::to_string)));
+        return Ok(());
+    }
     let current = std::env::current_exe().ok();
     let path_env = std::env::var_os("PATH");
     let home = dirs::home_dir();
@@ -434,6 +453,9 @@ fn spawn_new_window(targets: &[target::Target], layout: Option<Layout>) -> Resul
     }
     for target in targets {
         cmd.arg(target.to_arg());
+    }
+    if let Some(tok) = activation_token.filter(|s| !s.is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", tok);
     }
     cosmic_files::spawn_detached::spawn_detached(&mut cmd)
         .map_err(|err| format!("Failed to open new window: {err}"))
@@ -504,7 +526,15 @@ pub enum Message {
     WindowSize(window::Id, f32, f32),
     WindowScale(window::Id, f32),
     WindowFocus(window::Id, bool),
+    CloseRequested(window::Id),
+    WindowClosed(window::Id),
     PopupClosed(window::Id),
+    Quit,
+    ClosePromptDismiss,
+    CloseWaitForFinish,
+    CloseCancelAndExit,
+    CloseStallCheck(u64),
+    CloseForceExit,
     SetView(View),
     ViewMenuToggle,
     SortBy(SortBy, bool),
@@ -654,6 +684,196 @@ pub enum Message {
     Chooser(chooser::Event),
 }
 
+/// State of a deferred window close requested while file operations are active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CloseMode {
+    #[default]
+    None,
+    /// User chose "Close When Finished": exit automatically once all active
+    /// operations succeed (cleared if an operation fails with a real error so
+    /// the error banner remains visible).
+    WaitForFinish,
+    /// User chose "Cancel & Close": cancel all active operations and wait until
+    /// they finish rolling back or cleaning up before exiting (no auto-timeout).
+    CancellingToClose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    KeepOpen,
+    CloseNow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DbusClosePolicy {
+    /// Open the requested targets in this window and cancel any WaitForFinish close.
+    OpenHereAndCancelClose,
+    /// Window is cancelling to exit: forward the request to a fresh `--new-window`.
+    SpawnNewWindow,
+}
+
+fn dbus_policy_for_close_mode(mode: CloseMode) -> DbusClosePolicy {
+    match mode {
+        CloseMode::None | CloseMode::WaitForFinish => DbusClosePolicy::OpenHereAndCancelClose,
+        CloseMode::CancellingToClose => DbusClosePolicy::SpawnNewWindow,
+    }
+}
+
+fn dbus_event_targets(event: dbus::Event) -> (Vec<target::Target>, Option<String>) {
+    match event {
+        dbus::Event::Open { targets, activation_token } => (targets, Some(activation_token)),
+        dbus::Event::ShowFolders { paths, startup_id }
+        | dbus::Event::ShowItems { paths, startup_id }
+        | dbus::Event::ShowItemProperties { paths, startup_id } => (
+            paths.into_iter().map(target::Target::Path).collect(),
+            Some(startup_id),
+        ),
+    }
+}
+
+/// Evaluates whether finishing an operation should now close the window.
+/// In BOTH `WaitForFinish` and `CancellingToClose`, a real operation error
+/// (including incomplete rollback or cleanup failure) aborts the deferred close
+/// so the window stays open and the user sees the persistent error banner.
+fn on_op_finished_close_action(
+    mode: &mut CloseMode,
+    has_remaining_ops: bool,
+    errored: bool,
+) -> CloseAction {
+    match *mode {
+        CloseMode::None => CloseAction::KeepOpen,
+        CloseMode::WaitForFinish | CloseMode::CancellingToClose => {
+            if errored {
+                *mode = CloseMode::None;
+                CloseAction::KeepOpen
+            } else if !has_remaining_ops {
+                *mode = CloseMode::None;
+                CloseAction::CloseNow
+            } else {
+                CloseAction::KeepOpen
+            }
+        }
+    }
+}
+
+/// Duration with zero progress/activity before offering an explicit "Close
+/// Anyway" button during normal transfer. Never auto-exits.
+const CLOSE_STALL_THRESHOLD: Duration = Duration::from_secs(6);
+/// Longer zero-activity ceiling while an operation is flushing/syncing to slow
+/// removable media, rolling back, or finishing source cleanup. Never auto-exits.
+const CLOSE_STALL_SLOW_THRESHOLD: Duration = Duration::from_secs(60);
+/// Maximum wait on close to let queued `gsettings`/`gio` writes finish (0 ns
+/// fast path when no writes are pending).
+const CLOSE_SETTINGS_FLUSH_TIMEOUT: Duration = Duration::from_millis(300);
+
+type ProgressSignature = Vec<(u64, u32, u64, u8)>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CloseStallTracker {
+    /// Generation counter so stale timer callbacks are ignored.
+    generation: u64,
+    /// Last instant at which any blocking operation made progress/activity (or waiting began).
+    last_activity: Option<Instant>,
+    /// Snapshot of `(op_id, progress_bits, activity, phase)` at `last_activity`.
+    last_signature: ProgressSignature,
+    /// Whether a single stall-check timer for `generation` is currently scheduled.
+    timer_armed: bool,
+    /// True once the active stall threshold elapsed with zero activity; cleared if activity resumes.
+    stalled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallCheck {
+    Ignore,
+    Rearm { generation: u64, delay: Duration },
+    Stalled,
+}
+
+impl CloseStallTracker {
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_activity = None;
+        self.last_signature.clear();
+        self.timer_armed = false;
+        self.stalled = false;
+    }
+
+    fn start(&mut self, now: Instant, signature: ProgressSignature) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_activity = Some(now);
+        self.last_signature = signature;
+        self.timer_armed = true;
+        self.stalled = false;
+        self.generation
+    }
+
+    fn note_activity(&mut self, now: Instant, signature: ProgressSignature) -> Option<u64> {
+        self.last_activity = Some(now);
+        self.last_signature = signature;
+        let was_stalled = self.stalled;
+        self.stalled = false;
+        if was_stalled || !self.timer_armed {
+            self.generation = self.generation.wrapping_add(1);
+            self.timer_armed = true;
+            Some(self.generation)
+        } else {
+            None
+        }
+    }
+
+    fn on_timer(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        signature: ProgressSignature,
+        waiting_on_user: bool,
+        threshold: Duration,
+    ) -> StallCheck {
+        if generation != self.generation || !self.timer_armed {
+            return StallCheck::Ignore;
+        }
+        self.timer_armed = false;
+
+        // While waiting on an interactive prompt (Replace/Auth) or whenever any
+        // blocking op's progress, activity counter, or phase changed, I/O is
+        // actively moving and not stalled.
+        if waiting_on_user || signature != self.last_signature {
+            self.last_activity = Some(now);
+            self.last_signature = signature;
+            self.stalled = false;
+            self.generation = self.generation.wrapping_add(1);
+            self.timer_armed = true;
+            return StallCheck::Rearm {
+                generation: self.generation,
+                delay: threshold,
+            };
+        }
+
+        let elapsed = self
+            .last_activity
+            .map_or(threshold, |last| now.saturating_duration_since(last));
+        if elapsed >= threshold {
+            self.stalled = true;
+            return StallCheck::Stalled;
+        }
+
+        let delay = threshold.saturating_sub(elapsed);
+        self.generation = self.generation.wrapping_add(1);
+        self.timer_armed = true;
+        StallCheck::Rearm {
+            generation: self.generation,
+            delay,
+        }
+    }
+}
+
+fn schedule_close_stall_check(generation: u64, delay: Duration) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(delay).await;
+        Message::CloseStallCheck(generation)
+    })
+}
+
 pub struct App {
     core: Core,
     layout: Layout,
@@ -736,6 +956,11 @@ pub struct App {
     chooser: Option<chooser::ChooserState>,
     /// Selection snapshot taken when a rubber-band (marquee) drag begins.
     marquee_base: Option<std::collections::BTreeSet<usize>>,
+    /// Deferred close state when closing while file operations are running.
+    close_mode: CloseMode,
+    /// Tracks zero-progress stalls during deferred close to surface an explicit
+    /// "Close Anyway" escape hatch without ever auto-exiting.
+    close_stall: CloseStallTracker,
 }
 
 impl App {
@@ -1156,7 +1381,26 @@ impl App {
             Message::WindowFocus(id, focused) => {
                 if self.core.main_window_id() == Some(id) {
                     self.lights.update(lume_ui::lights::Event::Focus(focused));
+                    if focused && self.chooser.is_none() {
+                        dbus::claim_active_window();
+                    }
                 }
+            }
+            Message::CloseRequested(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    return self.request_close();
+                }
+                return self.handle_popup_closed(id);
+            }
+            Message::WindowClosed(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    if let Some(ch) = &mut self.chooser {
+                        ch.finish_cancel();
+                    }
+                    gsettings::flush_pending_writes(CLOSE_SETTINGS_FLUSH_TIMEOUT);
+                    return iced::exit();
+                }
+                return self.handle_popup_closed(id);
             }
             Message::PopupClosed(id) => {
                 if self.core.main_window_id() == Some(id) {
@@ -1165,23 +1409,62 @@ impl App {
                     }
                     return Task::none();
                 }
-                if self.submenu_popup.is_some_and(|(_, sid)| sid == id) {
-                    self.submenu_popup = None;
-                    if let Some(m) = &mut self.menu {
-                        m.sub = None;
-                        m.sub_hover = None;
+                return self.handle_popup_closed(id);
+            }
+            Message::Quit => return self.request_close(),
+            Message::ClosePromptDismiss => {
+                self.reset_close_state();
+                self.ops.dismiss_close_while_busy();
+            }
+            Message::CloseWaitForFinish => {
+                self.ops.dismiss_close_while_busy();
+                if !self.ops.has_close_blocking_operations() {
+                    self.reset_close_state();
+                    return self.close_window();
+                }
+                return self.begin_deferred_close(CloseMode::WaitForFinish);
+            }
+            Message::CloseCancelAndExit => {
+                self.ops.dismiss_close_while_busy();
+                let cancel_task = self.ops.cancel_all_operations();
+                if !self.ops.has_close_blocking_operations() {
+                    self.reset_close_state();
+                    return Task::batch([cancel_task, self.close_window()]);
+                }
+                let stall_task = self.begin_deferred_close(CloseMode::CancellingToClose);
+                return Task::batch([cancel_task, stall_task]);
+            }
+            Message::CloseStallCheck(generation) => {
+                if self.close_mode == CloseMode::None || !self.ops.has_close_blocking_operations() {
+                    self.close_stall.reset();
+                    self.sync_close_notice();
+                    return Task::none();
+                }
+                let sig = self.ops.close_blocking_progress_signature();
+                let waiting_on_user = self.ops.has_blocking_prompt();
+                let threshold = self.close_stall_threshold();
+                match self.close_stall.on_timer(
+                    generation,
+                    Instant::now(),
+                    sig,
+                    waiting_on_user,
+                    threshold,
+                ) {
+                    StallCheck::Ignore => {}
+                    StallCheck::Rearm { generation, delay } => {
+                        self.sync_close_notice();
+                        return schedule_close_stall_check(generation, delay);
                     }
-                } else if self.menu_popup == Some(id) {
-                    self.menu_popup = None;
-                    let sub_close = self
-                        .submenu_popup
-                        .take()
-                        .map(|(_, sid)| cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(sid))
-                        .unwrap_or_else(Task::none);
-                    self.menu = None;
-                    self.bookmark_menu = None;
-                    self.folder_menu_gen += 1;
-                    return sub_close;
+                    StallCheck::Stalled => {
+                        self.sync_close_notice();
+                    }
+                }
+            }
+            Message::CloseForceExit => {
+                if self.close_mode != CloseMode::None && self.close_stall.stalled {
+                    self.reset_close_state();
+                    self.ops.dismiss_close_while_busy();
+                    return self.close_window();
                 }
             }
             Message::Reframe => return unframe_later(),
@@ -1488,10 +1771,7 @@ impl App {
             }
             Message::TabClose(i) => {
                 if self.tabs.len() == 1 {
-                    return match self.core.main_window_id() {
-                        Some(id) => window::close(id),
-                        None => iced::exit(),
-                    };
+                    return self.request_close();
                 }
                 if i < self.tabs.len() {
                     remove_tab(&mut self.tabs, i);
@@ -1778,7 +2058,7 @@ impl App {
             Message::Delete => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
-                    self.ops.open_delete_trash(items);
+                    return self.ops.open_delete_trash(items);
                 } else {
                     let paths = self.tab().selected_paths();
                     let mut trash = Vec::new();
@@ -1792,22 +2072,24 @@ impl App {
                             permanent.push(path);
                         }
                     }
+                    let mut tasks = Vec::new();
                     if !permanent.is_empty() {
-                        self.ops.open_permanently_delete(permanent.into_boxed_slice());
+                        tasks.push(self.ops.open_permanently_delete(permanent.into_boxed_slice()));
                     }
                     if !trash.is_empty() {
-                        return self.ops.start(Operation::Delete { paths: trash });
+                        tasks.push(self.ops.start(Operation::Delete { paths: trash }));
                     }
+                    return Task::batch(tasks);
                 }
             }
             Message::PermanentlyDelete => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
-                    self.ops.open_delete_trash(items);
+                    return self.ops.open_delete_trash(items);
                 } else {
                     let paths = self.tab().selected_paths();
                     if !paths.is_empty() {
-                        self.ops.open_permanently_delete(paths.into_boxed_slice());
+                        return self.ops.open_permanently_delete(paths.into_boxed_slice());
                     }
                 }
             }
@@ -1822,12 +2104,12 @@ impl App {
             Message::DeleteTrash => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
-                    self.ops.open_delete_trash(items);
+                    return self.ops.open_delete_trash(items);
                 }
             }
             Message::EmptyTrashPrompt => {
                 if self.tab().location.is_trash() && !self.tab().items.is_empty() {
-                    self.ops.open_empty_trash();
+                    return self.ops.open_empty_trash();
                 }
             }
             Message::NewFolderOpen => {
@@ -1835,6 +2117,9 @@ impl App {
                     && !self.tab().location.is_trash()
                     && let Some(parent) = self.tab().location.path_opt().cloned()
                 {
+                    if self.ops.is_cancelling_to_close() {
+                        return self.ops.refuse_while_cancelling();
+                    }
                     let dest = unique_new_folder_path(&parent);
                     self.pending_rename = Some((self.tab().id, dest.clone()));
                     return self.ops.start(Operation::NewFolder { path: dest });
@@ -1846,10 +2131,14 @@ impl App {
                     && !self.tab().showing_search()
                     && !self.tab().location.is_trash()
                     && let Some(dir) = self.tab().location.path_opt().cloned()
-                    && let Some((dest, task)) = self.ops.start_template_copy(template, dir)
                 {
-                    self.pending_rename = Some((self.tab().id, dest));
-                    return task;
+                    if self.ops.is_cancelling_to_close() {
+                        return self.ops.refuse_while_cancelling();
+                    }
+                    if let Some((dest, task)) = self.ops.start_template_copy(template, dir) {
+                        self.pending_rename = Some((self.tab().id, dest));
+                        return task;
+                    }
                 }
             }
             Message::ToggleBookmark => {
@@ -1925,6 +2214,10 @@ impl App {
                 }
                 if to.symlink_metadata().is_ok() {
                     return self.ops.show_error("An item with that name already exists".into());
+                }
+                if self.ops.is_cancelling_to_close() {
+                    // Keep the inline rename input open so the typed name is not lost.
+                    return self.ops.refuse_while_cancelling();
                 }
                 self.tab_mut().rename = None;
                 return self.ops.start(Operation::Rename { from: rename.from, to });
@@ -2198,31 +2491,92 @@ impl App {
             }
             Message::Op(event) => {
                 let op_failed = matches!(event, ops::Event::Error(..));
+                let op_activity = matches!(
+                    event,
+                    ops::Event::Progress(..)
+                        | ops::Event::Activity(..)
+                        | ops::Event::ReplacePrompt(..)
+                        | ops::Event::ReplaceAnswer(..)
+                );
                 let (task, done) = self.ops.update(event);
                 if op_failed {
                     self.pending_rename = None;
                 }
-                if let Some((affected, selection)) = done {
-                    return Task::batch([task, self.rescan_affected(&affected, &selection.selected)]);
+                if let Some(done) = done {
+                    let has_remaining = self.ops.has_close_blocking_operations();
+                    if !has_remaining {
+                        self.ops.dismiss_close_while_busy();
+                    }
+                    let action = on_op_finished_close_action(
+                        &mut self.close_mode,
+                        has_remaining,
+                        done.errored,
+                    );
+                    let stall_task = if self.close_mode == CloseMode::None {
+                        self.close_stall.reset();
+                        Task::none()
+                    } else {
+                        let sig = self.ops.close_blocking_progress_signature();
+                        let threshold = self.close_stall_threshold();
+                        self.close_stall
+                            .note_activity(Instant::now(), sig)
+                            .map(|g| schedule_close_stall_check(g, threshold))
+                            .unwrap_or_else(Task::none)
+                    };
+                    self.sync_close_notice();
+                    let rescan = self.rescan_affected(&done.affected, &done.selection.selected);
+                    return match action {
+                        CloseAction::CloseNow => Task::batch([task, rescan, self.close_window()]),
+                        CloseAction::KeepOpen => Task::batch([task, stall_task, rescan]),
+                    };
+                }
+                if op_activity && self.close_mode != CloseMode::None {
+                    let sig = self.ops.close_blocking_progress_signature();
+                    let threshold = self.close_stall_threshold();
+                    let stall_task = self
+                        .close_stall
+                        .note_activity(Instant::now(), sig)
+                        .map(|g| schedule_close_stall_check(g, threshold))
+                        .unwrap_or_else(Task::none);
+                    self.sync_close_notice();
+                    return Task::batch([task, stall_task]);
                 }
                 return task;
             }
             Message::Dbus(event) => {
+                match dbus_policy_for_close_mode(self.close_mode) {
+                    DbusClosePolicy::SpawnNewWindow => {
+                        let (targets, token) = dbus_event_targets(event);
+                        if let Err(err) = spawn_new_window_with_token(
+                            &targets,
+                            self.explicit_layout,
+                            token.as_deref(),
+                        ) {
+                            log::warn!("{err}");
+                        }
+                        return Task::none();
+                    }
+                    DbusClosePolicy::OpenHereAndCancelClose => {
+                        if self.close_mode != CloseMode::None {
+                            self.reset_close_state();
+                        }
+                    }
+                }
                 let placeholder = std::mem::take(&mut self.placeholder_tab)
                     && self.tabs.len() == 1
                     && !self.tabs[0].can_back()
                     && !self.tabs[0].can_forward();
                 let mut tasks = Vec::new();
                 let startup_id = match event {
-                    dbus::Event::Open(paths) => {
-                        if paths.is_empty() {
+                    dbus::Event::Open { targets, activation_token } => {
+                        if targets.is_empty() {
                             tasks.push(self.new_tab(Location::Path(cosmic_files::home_dir()), Vec::new()));
                         } else {
-                            for target in paths {
+                            for target in targets {
                                 tasks.push(self.open_target(target));
                             }
                         }
-                        None
+                        Some(activation_token)
                     }
                     dbus::Event::ShowFolders { paths, startup_id } => {
                         for path in paths {
@@ -2298,15 +2652,7 @@ impl App {
             },
             Message::Drag => return self.core.drag(None),
             Message::Lights(event) => match self.lights.update(event) {
-                Some(lume_ui::lights::Light::Close) => {
-                    if let Some(ch) = &mut self.chooser {
-                        ch.finish_cancel();
-                    }
-                    return match self.core.main_window_id() {
-                        Some(id) => window::close(id),
-                        None => iced::exit(),
-                    };
-                }
+                Some(lume_ui::lights::Light::Close) => return self.request_close(),
                 Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
@@ -2605,10 +2951,87 @@ impl App {
     }
 
     fn close_window(&self) -> Task<Message> {
+        gsettings::flush_pending_writes(CLOSE_SETTINGS_FLUSH_TIMEOUT);
         match self.core.main_window_id() {
-            Some(id) => window::close(id),
+            Some(id) => window::close(id).chain(iced::exit()),
             None => iced::exit(),
         }
+    }
+
+    fn close_stall_threshold(&self) -> Duration {
+        if self.ops.has_slow_phase_operation() {
+            CLOSE_STALL_SLOW_THRESHOLD
+        } else {
+            CLOSE_STALL_THRESHOLD
+        }
+    }
+
+    fn sync_close_notice(&mut self) {
+        let stalled = self.close_stall.stalled;
+        let notice = match self.close_mode {
+            CloseMode::None => ops::CloseNotice::None,
+            CloseMode::WaitForFinish => ops::CloseNotice::WaitForFinish { stalled },
+            CloseMode::CancellingToClose => ops::CloseNotice::Cancelling { stalled },
+        };
+        self.ops.set_close_notice(notice);
+    }
+
+    fn reset_close_state(&mut self) {
+        self.close_mode = CloseMode::None;
+        self.close_stall.reset();
+        self.sync_close_notice();
+    }
+
+    fn begin_deferred_close(&mut self, mode: CloseMode) -> Task<Message> {
+        self.close_mode = mode;
+        let sig = self.ops.close_blocking_progress_signature();
+        let generation = self.close_stall.start(Instant::now(), sig);
+        self.sync_close_notice();
+        schedule_close_stall_check(generation, self.close_stall_threshold())
+    }
+
+    /// Handles a user-initiated close request (window close button, WM close,
+    /// closing the last tab, Ctrl+W, Ctrl+Q): closes immediately when idle,
+    /// or asks before closing while file operations are running.
+    fn request_close(&mut self) -> Task<Message> {
+        if let Some(ch) = &mut self.chooser {
+            ch.finish_cancel();
+            return self.close_window();
+        }
+        if !self.ops.has_close_blocking_operations() {
+            self.reset_close_state();
+            return self.close_window();
+        }
+        if self.close_mode == CloseMode::CancellingToClose {
+            // Already cancelling/restoring; keep waiting so rollback or source
+            // cleanup cannot be interrupted. If I/O genuinely stalls, the footer
+            // exposes an explicit "Close Anyway" button.
+            return Task::none();
+        }
+        self.ops.open_close_while_busy();
+        Task::none()
+    }
+
+    fn handle_popup_closed(&mut self, id: window::Id) -> Task<Message> {
+        if self.submenu_popup.is_some_and(|(_, sid)| sid == id) {
+            self.submenu_popup = None;
+            if let Some(m) = &mut self.menu {
+                m.sub = None;
+                m.sub_hover = None;
+            }
+        } else if self.menu_popup == Some(id) {
+            self.menu_popup = None;
+            let sub_close = self
+                .submenu_popup
+                .take()
+                .map(|(_, sid)| cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(sid))
+                .unwrap_or_else(Task::none);
+            self.menu = None;
+            self.bookmark_menu = None;
+            self.folder_menu_gen += 1;
+            return sub_close;
+        }
+        Task::none()
     }
 
     fn chooser_can_confirm(&self) -> bool {
@@ -3497,6 +3920,18 @@ impl App {
             }
             return Task::none();
         }
+        if mods.control()
+            && !mods.alt()
+            && !mods.logo()
+            && matches!(key.as_ref(), Key::Character(k) if k.eq_ignore_ascii_case("q"))
+            && !self.ops.front_is_close_while_busy()
+        {
+            return if self.chooser.is_some() {
+                self.update(Message::Chooser(chooser::Event::Cancel))
+            } else {
+                self.update(Message::Quit)
+            };
+        }
         if self.ops.has_dialog() || self.tab().rename.is_some() || self.bookmark_rename.is_some() {
             return Task::none();
         }
@@ -4071,6 +4506,8 @@ impl Application for App {
             starred: starred::Starred::new(),
             chooser,
             marquee_base: None,
+            close_mode: CloseMode::None,
+            close_stall: CloseStallTracker::default(),
         };
         app.refresh_places();
         let mut tasks = vec![app.starred.load()];
@@ -4135,6 +4572,9 @@ impl Application for App {
         }
         if self.columns_dialog.is_some() {
             return self.update(Message::ColumnsDialog(false));
+        }
+        if self.ops.front_is_close_while_busy() {
+            return self.update(Message::ClosePromptDismiss);
         }
         if self.ops.has_dialog() {
             return self.ops.cancel_dialog();
@@ -4386,7 +4826,8 @@ impl Application for App {
             }
             Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
             Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(window)),
-            Event::Window(window::Event::Closed | window::Event::CloseRequested) => Some(Message::PopupClosed(window)),
+            Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(window)),
+            Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window)),
             Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
                 event::wayland::PopupEvent::Done,
                 _,
@@ -4608,6 +5049,312 @@ mod args_tests {
             Some(replaced)
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_mode_transitions_handle_idle_wait_error_and_cancel() {
+        let mut mode = CloseMode::None;
+        assert_eq!(on_op_finished_close_action(&mut mode, false, false), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+
+        // WaitForFinish: stays open while other ops run, closes when last succeeds.
+        mode = CloseMode::WaitForFinish;
+        assert_eq!(on_op_finished_close_action(&mut mode, true, false), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::WaitForFinish);
+        assert_eq!(on_op_finished_close_action(&mut mode, false, false), CloseAction::CloseNow);
+        assert_eq!(mode, CloseMode::None);
+
+        // WaitForFinish: aborts deferred close on real error so user sees the error banner.
+        mode = CloseMode::WaitForFinish;
+        assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+
+        // CancellingToClose: closes when cancelled ops finish cleanly without error.
+        mode = CloseMode::CancellingToClose;
+        assert_eq!(on_op_finished_close_action(&mut mode, true, false), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::CancellingToClose);
+        assert_eq!(on_op_finished_close_action(&mut mode, false, false), CloseAction::CloseNow);
+        assert_eq!(mode, CloseMode::None);
+
+        // Defect 2: CancellingToClose MUST abort closing and stay open if rollback
+        // or cleanup reported a real error (never close over the error message).
+        mode = CloseMode::CancellingToClose;
+        assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+        mode = CloseMode::CancellingToClose;
+        assert_eq!(on_op_finished_close_action(&mut mode, true, true), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+    }
+
+    #[test]
+    fn dbus_open_during_deferred_close_cancels_wait_or_spawns_new_window() {
+        assert_eq!(
+            dbus_policy_for_close_mode(CloseMode::None),
+            DbusClosePolicy::OpenHereAndCancelClose
+        );
+        assert_eq!(
+            dbus_policy_for_close_mode(CloseMode::WaitForFinish),
+            DbusClosePolicy::OpenHereAndCancelClose
+        );
+        assert_eq!(
+            dbus_policy_for_close_mode(CloseMode::CancellingToClose),
+            DbusClosePolicy::SpawnNewWindow
+        );
+
+        let (targets, tok) = dbus_event_targets(dbus::Event::Open {
+            targets: vec![target::Target::Path(PathBuf::from("/tmp/folder"))],
+            activation_token: "tok-123".into(),
+        });
+        assert_eq!(targets, vec![target::Target::Path(PathBuf::from("/tmp/folder"))]);
+        assert_eq!(tok.as_deref(), Some("tok-123"));
+    }
+
+    #[test]
+    fn close_stall_tracker_detects_zero_progress_without_auto_exit_and_resets_on_activity() {
+        let mut tracker = CloseStallTracker::default();
+        let threshold = Duration::from_secs(6);
+        let slow_threshold = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let sig0 = vec![(1, 0.25_f32.to_bits(), 0, 0)];
+
+        let g1 = tracker.start(t0, sig0.clone());
+        assert!(!tracker.stalled);
+
+        // Stale timer generation is ignored.
+        assert_eq!(
+            tracker.on_timer(g1.wrapping_sub(1), t0 + threshold, sig0.clone(), false, threshold),
+            StallCheck::Ignore
+        );
+        assert!(!tracker.stalled);
+
+        // Progress event mid-window updates activity without spawning extra timers.
+        let sig1 = vec![(1, 0.30_f32.to_bits(), 1, 0)];
+        assert_eq!(tracker.note_activity(t0 + Duration::from_secs(4), sig1.clone()), None);
+
+        // First timer fires at t0 + 6s: only 2s elapsed since activity -> rearm for remaining 4s.
+        let check = tracker.on_timer(g1, t0 + threshold, sig1.clone(), false, threshold);
+        let StallCheck::Rearm { generation: g2, delay } = check else {
+            panic!("expected Rearm, got {check:?}");
+        };
+        assert_eq!(delay, Duration::from_secs(4));
+        assert!(!tracker.stalled);
+
+        // Defect 1: Activity bump (e.g. file synced or rollback step) keeps stall off
+        // even when the progress bar float does not move at all.
+        let sig2 = vec![(1, 0.30_f32.to_bits(), 2, 1)];
+        let check = tracker.on_timer(g2, t0 + Duration::from_secs(10), sig2.clone(), false, slow_threshold);
+        let StallCheck::Rearm { generation: g3, delay } = check else {
+            panic!("expected Rearm on activity/phase change, got {check:?}");
+        };
+        assert_eq!(delay, slow_threshold);
+        assert!(!tracker.stalled);
+
+        // Defect 1: During Syncing/RollingBack, 25 s with zero activity (e.g. single
+        // 200 MB file fsync on 10 MB/s USB stick) does NOT trigger stall yet; rearms
+        // for the remaining 35 s of the 60 s window.
+        let check = tracker.on_timer(g3, t0 + Duration::from_secs(35), sig2.clone(), false, slow_threshold);
+        let StallCheck::Rearm { generation: g4, delay } = check else {
+            panic!("expected Rearm at 25 s < 60 s slow threshold, got {check:?}");
+        };
+        assert_eq!(delay, Duration::from_secs(35));
+        assert!(!tracker.stalled);
+
+        // Waiting on an interactive Replace/Auth prompt is not an I/O stall.
+        let check = tracker.on_timer(g4, t0 + Duration::from_secs(70), sig2.clone(), true, slow_threshold);
+        let StallCheck::Rearm { generation: g5, delay } = check else {
+            panic!("expected Rearm while waiting on user prompt, got {check:?}");
+        };
+        assert_eq!(delay, slow_threshold);
+        assert!(!tracker.stalled);
+
+        // Full 60 s threshold with zero activity and no prompt -> Stalled (exposes Close Anyway, never auto-exits).
+        let check = tracker.on_timer(g5, t0 + Duration::from_secs(130), sig2.clone(), false, slow_threshold);
+        assert_eq!(check, StallCheck::Stalled);
+        assert!(tracker.stalled);
+        assert!(!tracker.timer_armed);
+
+        // Resuming activity clears stalled state and arms a fresh timer.
+        let sig3 = vec![(1, 0.35_f32.to_bits(), 3, 0)];
+        let g6 = tracker
+            .note_activity(t0 + Duration::from_secs(135), sig3)
+            .expect("must re-arm timer after recovering from stall");
+        assert!(!tracker.stalled);
+        assert!(tracker.timer_armed);
+
+        // Reset invalidates any in-flight timer.
+        tracker.reset();
+        assert_eq!(
+            tracker.on_timer(g6, t0 + Duration::from_secs(145), vec![], false, threshold),
+            StallCheck::Ignore
+        );
+    }
+
+    fn make_test_app() -> App {
+        let flags = Flags {
+            layout: Layout::default(),
+            layout_from_settings: false,
+            paths: vec![target::Target::Path(PathBuf::from("/tmp"))],
+            settings: gsettings::Settings::default(),
+            chooser: None,
+        };
+        let (app, _init_task) = <App as cosmic::Application>::init(Core::default(), flags);
+        app
+    }
+
+    #[test]
+    fn app_dbus_message_enforces_close_policy_on_wait_and_cancelling() {
+        use cosmic::Application;
+        use cosmic_files::operation::Controller;
+
+        let mut app = make_test_app();
+        let ctrl = Controller::default();
+        app.ops.insert_test_op(
+            1,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
+            },
+            ctrl,
+            0.3,
+        );
+
+        // 1. WaitForFinish + Message::Dbus(Open) MUST cancel deferred close and open here.
+        let _ = app.begin_deferred_close(CloseMode::WaitForFinish);
+        assert_eq!(app.close_mode, CloseMode::WaitForFinish);
+        let tabs_before = app.tabs.len();
+        let _ = app.update(Message::Dbus(dbus::Event::Open {
+            targets: vec![target::Target::Path(PathBuf::from("/usr"))],
+            activation_token: String::new(),
+        }));
+        assert_eq!(
+            app.close_mode,
+            CloseMode::None,
+            "Defect 6: Message::Dbus in WaitForFinish must cancel deferred close"
+        );
+        assert_eq!(app.tabs.len(), tabs_before + 1, "Message::Dbus must open requested folder here");
+
+        // 2. CancellingToClose + Message::Dbus(Open) MUST spawn a new window with the token
+        //    and NOT open a tab in the closing window.
+        *TEST_SPAWNED_WINDOWS.lock().unwrap() = Some(Vec::new());
+        let _ = app.begin_deferred_close(CloseMode::CancellingToClose);
+        let tabs_cancelling = app.tabs.len();
+        let _ = app.update(Message::Dbus(dbus::Event::Open {
+            targets: vec![target::Target::Path(PathBuf::from("/var"))],
+            activation_token: "tok-cancel-1".into(),
+        }));
+        let spawned = TEST_SPAWNED_WINDOWS.lock().unwrap().take().unwrap();
+        assert_eq!(app.close_mode, CloseMode::CancellingToClose);
+        assert_eq!(
+            app.tabs.len(),
+            tabs_cancelling,
+            "Defect 6: Message::Dbus in CancellingToClose must not open tab in closing window"
+        );
+        assert_eq!(
+            spawned,
+            vec![(
+                vec![target::Target::Path(PathBuf::from("/var"))],
+                Some("tok-cancel-1".to_string()),
+            )],
+            "Defect 6: Message::Dbus in CancellingToClose must spawn --new-window with token"
+        );
+    }
+
+    #[test]
+    fn app_close_stall_threshold_and_activity_event_wiring() {
+        use cosmic::Application;
+        use cosmic_files::operation::{Controller, ControllerPhase};
+
+        let mut app = make_test_app();
+        let ctrl = Controller::default();
+        app.ops.insert_test_op(
+            9,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
+            },
+            ctrl.clone(),
+            0.4,
+        );
+
+        assert_eq!(app.close_stall_threshold(), Duration::from_secs(6));
+        ctrl.set_phase(ControllerPhase::Syncing);
+        assert_eq!(
+            app.close_stall_threshold(),
+            Duration::from_secs(60),
+            "Defect 6: close_stall_threshold must return 60 s in Syncing"
+        );
+        ctrl.set_phase(ControllerPhase::RollingBack);
+        assert_eq!(
+            app.close_stall_threshold(),
+            Duration::from_secs(60),
+            "Defect 6: close_stall_threshold must return 60 s in RollingBack"
+        );
+        ctrl.set_finishing();
+        assert_eq!(
+            app.close_stall_threshold(),
+            Duration::from_secs(60),
+            "Defect 6: close_stall_threshold must return 60 s in Finishing"
+        );
+
+        // Event::Activity through App::update clears stall and re-arms timer.
+        let _ = app.begin_deferred_close(CloseMode::WaitForFinish);
+        app.close_stall.stalled = true;
+        app.close_stall.timer_armed = false;
+        ctrl.bump_activity();
+        let task = app.update(Message::Op(ops::Event::Activity(9)));
+        assert!(
+            !app.close_stall.stalled,
+            "Defect 6: Message::Op(Event::Activity) must clear stalled state"
+        );
+        assert!(
+            task.units() > 0,
+            "Defect 6: Message::Op(Event::Activity) must re-arm stall check timer"
+        );
+    }
+
+    #[test]
+    fn app_rename_submit_preserves_input_and_warns_during_cancelling_to_close() {
+        use cosmic::Application;
+        use cosmic_files::operation::Controller;
+
+        let mut app = make_test_app();
+        app.ops.insert_test_op(
+            3,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
+            },
+            Controller::default(),
+            0.5,
+        );
+        let _ = app.begin_deferred_close(CloseMode::CancellingToClose);
+        let dir = std::env::temp_dir().join(format!("lume-rename-cancel-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let orig = dir.join("old.txt");
+        let _ = std::fs::write(&orig, b"hi");
+        app.tab_mut().rename = Some(tab::Rename {
+            from: orig.clone(),
+            text: "my-new-name.txt".into(),
+            id: widget::Id::unique(),
+            opened: Instant::now(),
+        });
+
+        let _ = app.update(Message::RenameSubmit);
+
+        assert_eq!(
+            app.tab().rename.as_ref().map(|r| r.text.as_str()),
+            Some("my-new-name.txt"),
+            "Defect 3: RenameSubmit during Cancel & Close must keep the field open with typed text"
+        );
+        assert!(
+            app.ops
+                .error_messages()
+                .iter()
+                .any(|m| m.contains("cannot start a new operation")),
+            "Defect 3: RenameSubmit refusal must show a one-line notice, got {:?}",
+            app.ops.error_messages()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

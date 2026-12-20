@@ -16,9 +16,9 @@ use std::any::TypeId;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use cosmic::iced::{Subscription, futures::SinkExt, stream};
+use cosmic::iced::{Subscription, futures::{SinkExt, StreamExt}, stream};
 use tokio::sync::mpsc;
-use zbus::fdo::{RequestNameFlags, RequestNameReply};
+use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
 
 pub const APP_BUS_NAME: &str = "org.lumeos.Files";
 pub const APP_OBJECT_PATH: &str = "/org/lumeos/Files";
@@ -51,8 +51,11 @@ pub const fn launch_action(new_window: bool, has_targets: bool) -> LaunchAction 
 /// Incoming D-Bus requests forwarded to the running application.
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// `org.lumeos.Files.Open(as paths)`: paths and URIs (`target.rs`).
-    Open(Vec<crate::target::Target>),
+    /// `org.lumeos.Files.Open(as paths)` or `OpenWithToken(as paths, s token)`.
+    Open {
+        targets: Vec<crate::target::Target>,
+        activation_token: String,
+    },
     /// `org.freedesktop.FileManager1.ShowFolders(as uris, s startup_id)`.
     ShowFolders { paths: Vec<PathBuf>, startup_id: String },
     /// `org.freedesktop.FileManager1.ShowItems`.
@@ -61,18 +64,35 @@ pub enum Event {
     ShowItemProperties { paths: Vec<PathBuf>, startup_id: String },
 }
 
+enum Command {
+    /// Make this window the primary owner of `org.lumeos.Files` and
+    /// `org.freedesktop.FileManager1` (only replacing another window that
+    /// opted into `AllowReplacement`).
+    ClaimActive,
+}
+
 /// Hands the event receiver from `start_or_forward` (in `main`) to the iced
 /// `Subscription` once the UI runtime starts.
 static RECEIVER: OnceLock<Mutex<Option<mpsc::UnboundedReceiver<Event>>>> = OnceLock::new();
+/// Event-driven channel from the UI thread to the background D-Bus task.
+static CMD_TX: OnceLock<mpsc::UnboundedSender<Command>> = OnceLock::new();
+
+/// Signals the background D-Bus task that this window just gained focus and
+/// should become the primary recipient for paths opened by other programs.
+/// Zero polling and zero D-Bus traffic when this window is already the owner.
+pub fn claim_active_window() {
+    if let Some(tx) = CMD_TX.get() {
+        let _ = tx.send(Command::ClaimActive);
+    }
+}
 
 struct FilesService {
     tx: mpsc::UnboundedSender<Event>,
 }
 
-#[zbus::interface(name = "org.lumeos.Files")]
 impl FilesService {
-    fn open(&self, paths: Vec<String>) {
-        let decoded: Vec<crate::target::Target> = paths
+    fn emit_open(&self, paths: Vec<String>, activation_token: String) {
+        let targets: Vec<crate::target::Target> = paths
             .iter()
             .filter_map(|p| {
                 let t = crate::target::Target::parse(p);
@@ -82,7 +102,18 @@ impl FilesService {
                 t
             })
             .collect();
-        let _ = self.tx.send(Event::Open(decoded));
+        let _ = self.tx.send(Event::Open { targets, activation_token });
+    }
+}
+
+#[zbus::interface(name = "org.lumeos.Files")]
+impl FilesService {
+    fn open(&self, paths: Vec<String>) {
+        self.emit_open(paths, String::new());
+    }
+
+    fn open_with_token(&self, paths: Vec<String>, activation_token: String) {
+        self.emit_open(paths, activation_token);
     }
 }
 
@@ -147,29 +178,175 @@ async fn connect_serving(tx: mpsc::UnboundedSender<Event>) -> Result<zbus::Conne
         .await
 }
 
-/// Requests `name` allowing D-Bus queueing (flags = 0: no `DoNotQueue`, no
-/// `ReplaceExisting`, no `AllowReplacement`), so the first window owns it,
-/// additional windows wait in FIFO order and inherit it automatically when the
-/// current owner closes, and an external owner (e.g. Nautilus) is never stolen.
-async fn request_queued_name(conn: &zbus::Connection, name: &str) {
-    // Note: in zbus 5, `BitFlags::<RequestNameFlags>::default()` sets
-    // `AllowReplacement | ReplaceExisting | DoNotQueue`. XORing a flag with
-    // itself produces an empty `BitFlags<RequestNameFlags>` (wire bitmask = 0).
-    let queue_only = RequestNameFlags::DoNotQueue ^ RequestNameFlags::DoNotQueue;
-    debug_assert!(queue_only.is_empty());
-    match conn.request_name_with_flags(name, queue_only).await {
+fn env_activation_token() -> String {
+    std::env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("DESKTOP_STARTUP_ID").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+}
+
+/// Calls `org.freedesktop.DBus.RequestName` directly via `DBusProxy` rather
+/// than `Connection::request_name_with_flags` (which caches requested names
+/// even while queued and would short-circuit later `ReplaceExisting` calls).
+async fn dbus_request_name(
+    dbus: &DBusProxy<'_>,
+    name: &str,
+    replace_existing: bool,
+    do_not_queue: bool,
+) -> Result<RequestNameReply, zbus::Error> {
+    let mut flags = RequestNameFlags::AllowReplacement.into();
+    if replace_existing {
+        flags |= RequestNameFlags::ReplaceExisting;
+    }
+    if do_not_queue {
+        flags |= RequestNameFlags::DoNotQueue;
+    }
+    let well_known = zbus::names::WellKnownName::try_from(name)?;
+    match dbus.request_name(well_known, flags).await.map_err(zbus::Error::from) {
+        Err(zbus::Error::NameTaken) => Ok(RequestNameReply::Exists),
+        other => other,
+    }
+}
+
+/// Requests `name` allowing D-Bus queueing and cooperative handoff
+/// (`AllowReplacement`, without `DoNotQueue`), optionally replacing another
+/// cooperative owner (`ReplaceExisting`). External owners (e.g. Nautilus) that
+/// did not set `AllowReplacement` are never displaced.
+async fn request_name_coop(dbus: &DBusProxy<'_>, name: &str, replace_existing: bool) -> bool {
+    match dbus_request_name(dbus, name, replace_existing, false).await {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
             log::info!("acquired {name}");
+            true
         }
         Ok(RequestNameReply::InQueue) => {
             log::info!("queued for {name}");
+            false
         }
         Ok(reply) => {
             log::info!("{name} not acquired ({reply:?}); continuing without it");
+            false
         }
         Err(err) => {
             log::info!("could not request {name}: {err}");
+            false
         }
+    }
+}
+
+/// Event-driven D-Bus ownership loop: reacts to `NameAcquired`/`NameLost`
+/// signals on the existing session socket and promotes this window on
+/// `Command::ClaimActive` (zero polling, zero traffic when already owner).
+async fn serve_until_exit(
+    conn: zbus::Connection,
+    dbus: DBusProxy<'_>,
+    mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+    mut owns_app: bool,
+    mut owns_fm: bool,
+    acquired: Option<zbus::fdo::NameAcquiredStream>,
+    lost: Option<zbus::fdo::NameLostStream>,
+) {
+    let (mut acquired, mut lost) = match (acquired, lost) {
+        (Some(a), Some(l)) => (a, l),
+        _ => match (dbus.receive_name_acquired().await, dbus.receive_name_lost().await) {
+            (Ok(a), Ok(l)) => {
+                // Refresh current ownership once after subscribing so any
+                // handoff in the brief gap before subscribing is reflected.
+                if let Some(unique) = conn.unique_name() {
+                    let me = unique.as_str();
+                    owns_app = dbus
+                        .get_name_owner(APP_BUS_NAME.try_into().unwrap())
+                        .await
+                        .is_ok_and(|o| o.as_str() == me);
+                    owns_fm = dbus
+                        .get_name_owner(FILE_MANAGER_BUS_NAME.try_into().unwrap())
+                        .await
+                        .is_ok_and(|o| o.as_str() == me);
+                }
+                (a, l)
+            }
+            _ => {
+                std::future::pending::<()>().await;
+                return;
+            }
+        },
+    };
+
+    loop {
+        tokio::select! {
+            sig = acquired.next() => match sig {
+                Some(sig) => {
+                    if let Ok(args) = sig.args() {
+                        match args.name.as_str() {
+                            APP_BUS_NAME => owns_app = true,
+                            FILE_MANAGER_BUS_NAME => owns_fm = true,
+                            _ => {}
+                        }
+                    }
+                }
+                None => break,
+            },
+            sig = lost.next() => match sig {
+                Some(sig) => {
+                    if let Ok(args) = sig.args() {
+                        match args.name.as_str() {
+                            APP_BUS_NAME => owns_app = false,
+                            FILE_MANAGER_BUS_NAME => owns_fm = false,
+                            _ => {}
+                        }
+                    }
+                }
+                None => break,
+            },
+            cmd = cmd_rx.recv() => match cmd {
+                Some(Command::ClaimActive) => {
+                    if !owns_app {
+                        owns_app = request_name_coop(&dbus, APP_BUS_NAME, true).await;
+                    }
+                    if !owns_fm {
+                        owns_fm = request_name_coop(&dbus, FILE_MANAGER_BUS_NAME, true).await;
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Forwards paths and any Wayland activation token to the current owner of
+/// `org.lumeos.Files`, falling back to the legacy `Open(as)` method if an older
+/// binary owns the bus name.
+async fn forward_open(
+    conn: &zbus::Connection,
+    open_paths: &[String],
+    activation_token: &str,
+) -> Result<(), zbus::Error> {
+    match conn
+        .call_method(
+            Some(APP_BUS_NAME),
+            APP_OBJECT_PATH,
+            Some(APP_BUS_NAME),
+            "OpenWithToken",
+            &(open_paths, activation_token),
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
+        {
+            conn.call_method(
+                Some(APP_BUS_NAME),
+                APP_OBJECT_PATH,
+                Some(APP_BUS_NAME),
+                "Open",
+                &(open_paths,),
+            )
+            .await
+            .map(|_| ())
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -179,20 +356,24 @@ async fn request_queued_name(conn: &zbus::Connection, name: &str) {
 ///
 /// - When [`LaunchAction::NewWindow`] (no paths or `--new-window`): registers
 ///   the event receiver immediately, queues for both `org.lumeos.Files` and
-///   `org.freedesktop.FileManager1` (without `DoNotQueue`), and never blocks
-///   `main()` or forwards to another window.
+///   `org.freedesktop.FileManager1` with `AllowReplacement`, and never blocks
+///   `main()` or forwards to another window. When the window receives focus,
+///   [`claim_active_window`] promotes it to primary owner.
 /// - When [`LaunchAction::ForwardOrOpen`] (paths/URIs without `--new-window`):
-///   checks `org.lumeos.Files` with `DoNotQueue`; if already owned, forwards
-///   the targets via `Open` so `forwarded()` returns `true` (exit 0). Otherwise
-///   unblocks `main()` immediately and queues for `org.freedesktop.FileManager1`.
+///   checks `org.lumeos.Files` with `DoNotQueue | AllowReplacement`; if already
+///   owned, forwards targets + activation token via `OpenWithToken` so
+///   `forwarded()` returns `true` (exit 0). Otherwise unblocks `main()`
+///   immediately and queues for `org.freedesktop.FileManager1`.
 pub fn spawn_start_or_forward(targets: &[crate::target::Target], new_window: bool) -> SingleInstance {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let _ = CMD_TX.set(cmd_tx);
     match launch_action(new_window, !targets.is_empty()) {
         LaunchAction::NewWindow => {
             let (tx, rx) = mpsc::unbounded_channel();
             let _ = RECEIVER.set(Mutex::new(Some(rx)));
             if let Err(err) = std::thread::Builder::new()
                 .name("lume-files-dbus".into())
-                .spawn(move || run_dbus_queue_thread(tx))
+                .spawn(move || run_dbus_queue_thread(tx, cmd_rx))
             {
                 log::warn!("failed to spawn D-Bus thread: {err}");
             }
@@ -200,11 +381,12 @@ pub fn spawn_start_or_forward(targets: &[crate::target::Target], new_window: boo
         }
         LaunchAction::ForwardOrOpen => {
             let open_paths: Vec<String> = targets.iter().map(crate::target::Target::to_arg).collect();
+            let activation_token = env_activation_token();
             let (ready_tx, ready_rx) =
                 std::sync::mpsc::sync_channel::<Result<Option<mpsc::UnboundedReceiver<Event>>, ()>>(1);
             let spawned = std::thread::Builder::new()
                 .name("lume-files-dbus".into())
-                .spawn(move || run_dbus_thread(open_paths, ready_tx));
+                .spawn(move || run_dbus_thread(open_paths, activation_token, ready_tx, cmd_rx));
             if let Err(err) = spawned {
                 log::warn!("failed to spawn D-Bus thread: {err}");
                 return SingleInstance { rx: None };
@@ -214,7 +396,10 @@ pub fn spawn_start_or_forward(targets: &[crate::target::Target], new_window: boo
     }
 }
 
-fn run_dbus_queue_thread(tx: mpsc::UnboundedSender<Event>) {
+fn run_dbus_queue_thread(
+    tx: mpsc::UnboundedSender<Event>,
+    cmd_rx: mpsc::UnboundedReceiver<Command>,
+) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(err) => {
@@ -231,17 +416,22 @@ fn run_dbus_queue_thread(tx: mpsc::UnboundedSender<Event>) {
                 return;
             }
         };
-        request_queued_name(&conn, APP_BUS_NAME).await;
-        request_queued_name(&conn, FILE_MANAGER_BUS_NAME).await;
-        // Stay parked on the reactor until process exit; zbus reacts directly
-        // to incoming messages and NameAcquired failover on the socket fd.
-        std::future::pending::<()>().await;
+        let Ok(dbus) = DBusProxy::new(&conn).await else {
+            return;
+        };
+        let acquired = dbus.receive_name_acquired().await.ok();
+        let lost = dbus.receive_name_lost().await.ok();
+        let owns_app = request_name_coop(&dbus, APP_BUS_NAME, false).await;
+        let owns_fm = request_name_coop(&dbus, FILE_MANAGER_BUS_NAME, false).await;
+        serve_until_exit(conn, dbus, cmd_rx, owns_app, owns_fm, acquired, lost).await;
     });
 }
 
 fn run_dbus_thread(
     open_paths: Vec<String>,
+    activation_token: String,
     ready_tx: std::sync::mpsc::SyncSender<Result<Option<mpsc::UnboundedReceiver<Event>>, ()>>,
+    cmd_rx: mpsc::UnboundedReceiver<Command>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
@@ -262,38 +452,32 @@ fn run_dbus_thread(
                 return;
             }
         };
-
-        let no_queue = RequestNameFlags::DoNotQueue.into();
-        // zbus 5 turns a DoNotQueue request for a name someone holds into
-        // Err(NameTaken), never Ok(Exists): both mean another instance runs.
-        let reply = match conn.request_name_with_flags(APP_BUS_NAME, no_queue).await {
-            Err(zbus::Error::NameTaken) => Ok(RequestNameReply::Exists),
-            other => other,
+        let dbus = match DBusProxy::new(&conn).await {
+            Ok(d) => d,
+            Err(err) => {
+                log::warn!("D-Bus proxy unavailable: {err}");
+                let _ = ready_tx.send(Err(()));
+                return;
+            }
         };
+
+        let reply = dbus_request_name(&dbus, APP_BUS_NAME, false, true).await;
         match reply {
             Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
                 // Unblock main() as soon as single-instance ownership is settled;
                 // FileManager1's object path is already registered above, so
-                // queueing for its bus name right after keeps its round-trip off
-                // the window-creation path without missing D-Bus activation calls.
+                // updating our flags without `DoNotQueue` and queueing for
+                // FileManager1 right after keeps extra round-trips off the
+                // startup path while keeping this window in the D-Bus queue if
+                // another window later takes ownership via `ReplaceExisting`.
                 let _ = ready_tx.send(Ok(Some(rx)));
-                request_queued_name(&conn, FILE_MANAGER_BUS_NAME).await;
-                // Stay parked on the reactor until process exit; zbus reacts
-                // directly to incoming messages on the socket fd.
-                std::future::pending::<()>().await;
+                let owns_app = request_name_coop(&dbus, APP_BUS_NAME, false).await;
+                let owns_fm = request_name_coop(&dbus, FILE_MANAGER_BUS_NAME, false).await;
+                serve_until_exit(conn, dbus, cmd_rx, owns_app, owns_fm, None, None).await;
             }
             Ok(RequestNameReply::Exists | RequestNameReply::InQueue) => {
-                match conn
-                    .call_method(
-                        Some(APP_BUS_NAME),
-                        APP_OBJECT_PATH,
-                        Some(APP_BUS_NAME),
-                        "Open",
-                        &(open_paths,),
-                    )
-                    .await
-                {
-                    Ok(_) => {
+                match forward_open(&conn, &open_paths, &activation_token).await {
+                    Ok(()) => {
                         let _ = ready_tx.send(Ok(None));
                     }
                     Err(err) => {
@@ -301,10 +485,10 @@ fn run_dbus_thread(
                         // for both names and open our own window instead of
                         // running disconnected from D-Bus.
                         log::warn!("failed to forward open request to {APP_BUS_NAME}: {err}");
-                        request_queued_name(&conn, APP_BUS_NAME).await;
+                        let owns_app = request_name_coop(&dbus, APP_BUS_NAME, false).await;
                         let _ = ready_tx.send(Ok(Some(rx)));
-                        request_queued_name(&conn, FILE_MANAGER_BUS_NAME).await;
-                        std::future::pending::<()>().await;
+                        let owns_fm = request_name_coop(&dbus, FILE_MANAGER_BUS_NAME, false).await;
+                        serve_until_exit(conn, dbus, cmd_rx, owns_app, owns_fm, None, None).await;
                     }
                 }
             }
@@ -371,7 +555,7 @@ fn decode_file_uris(uris: Vec<String>) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -520,9 +704,13 @@ mod tests {
                 let Some(mut rx) = rx else { return };
                 while let Some(ev) = rx.recv().await {
                     let line = match ev {
-                        Event::Open(ts) => {
-                            let args: Vec<String> = ts.iter().map(crate::target::Target::to_arg).collect();
-                            format!("open={}", args.join(","))
+                        Event::Open { targets, activation_token } => {
+                            let args: Vec<String> = targets.iter().map(crate::target::Target::to_arg).collect();
+                            if activation_token.is_empty() {
+                                format!("open={}", args.join(","))
+                            } else {
+                                format!("open={}|{activation_token}", args.join(","))
+                            }
                         }
                         Event::ShowItems { paths, startup_id } => {
                             let ps: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
@@ -543,10 +731,17 @@ mod tests {
                     }
                 }
             });
-            // Keep running until stdin closes (or for activated services with
-            // null stdin, briefly after receiving the event).
-            let mut buf = Vec::new();
-            let _ = tokio::task::spawn_blocking(move || std::io::stdin().read_to_end(&mut buf)).await;
+            // Keep running until stdin closes; a "focus" line simulates
+            // gaining window focus (`claim_active_window`).
+            let _ = tokio::task::spawn_blocking(move || {
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines().map_while(Result::ok) {
+                    if line.trim() == "focus" {
+                        claim_active_window();
+                    }
+                }
+            })
+            .await;
             if std::env::var("LUME_FILES_DBUS_TEST_STAY_MS")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
@@ -872,5 +1067,162 @@ mod tests {
 
         drop(win_b.stdin.take());
         let _ = win_b.wait();
+    }
+
+    #[test]
+    fn focus_transfers_dbus_ownership_to_last_used_window_and_forwards_activation_token() {
+        let Some(bus) = PrivateBus::start("focus-handoff", None) else {
+            return;
+        };
+        let exe = std::env::current_exe().unwrap();
+        let out_a = bus.dir.join("win-a.log");
+        let out_b = bus.dir.join("win-b.log");
+        let out_fwd1 = bus.dir.join("fwd-1.log");
+        let out_fwd2 = bus.dir.join("fwd-2.log");
+        let out_fwd3 = bus.dir.join("fwd-3.log");
+
+        let spawn_helper = |target: &str, new_window: bool, token: Option<&str>, out: &Path| {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", "dbus::tests::dbus_test_helper"])
+                .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+                .env(HELPER_OUT, out)
+                .env(HELPER_TARGET, target)
+                .env(HELPER_NEW_WINDOW, if new_window { "1" } else { "0" })
+                .env_remove("XDG_ACTIVATION_TOKEN")
+                .env_remove("DESKTOP_STARTUP_ID")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(tok) = token {
+                cmd.env("XDG_ACTIVATION_TOKEN", tok);
+            }
+            cmd.spawn().unwrap()
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = rt
+            .block_on(async { zbus::connection::Builder::address(bus.address.as_str())?.build().await })
+            .unwrap();
+        let owner_pid = |name: &str| -> Option<u32> {
+            rt.block_on(async {
+                client
+                    .call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "GetConnectionUnixProcessID",
+                        &(name,),
+                    )
+                    .await
+                    .ok()?
+                    .body()
+                    .deserialize::<u32>()
+                    .ok()
+            })
+        };
+        let wait_until = |timeout: Duration, pred: &mut dyn FnMut() -> bool| -> bool {
+            let start = Instant::now();
+            while !pred() {
+                if start.elapsed() >= timeout {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            true
+        };
+
+        // 1. Window A opens and owns both bus names.
+        let mut win_a = spawn_helper("", false, None, &out_a);
+        let pid_a = win_a.id();
+        assert!(wait_until(Duration::from_secs(5), &mut || {
+            owner_pid(APP_BUS_NAME) == Some(pid_a)
+                && owner_pid(FILE_MANAGER_BUS_NAME) == Some(pid_a)
+        }));
+
+        // 2. Window B opens with --new-window (unfocused -> queued behind A).
+        let mut win_b = spawn_helper("/usr", true, None, &out_b);
+        let pid_b = win_b.id();
+        assert!(wait_for_text(&out_b, "role=owner", Duration::from_secs(5)).contains("role=owner"));
+        assert_eq!(owner_pid(APP_BUS_NAME), Some(pid_a));
+
+        // 3. Focusing Window B promotes B to primary owner of both bus names.
+        writeln!(win_b.stdin.as_mut().unwrap(), "focus").unwrap();
+        win_b.stdin.as_mut().unwrap().flush().unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), &mut || {
+                owner_pid(APP_BUS_NAME) == Some(pid_b)
+                    && owner_pid(FILE_MANAGER_BUS_NAME) == Some(pid_b)
+            }),
+            "focusing Window B did not transfer ownership (app={:?}, fm={:?})",
+            owner_pid(APP_BUS_NAME),
+            owner_pid(FILE_MANAGER_BUS_NAME)
+        );
+
+        // 4. Opening a folder with XDG_ACTIVATION_TOKEN lands on B with the token.
+        let mut fwd1 = spawn_helper("/etc", false, Some("tok-for-b"), &out_fwd1);
+        assert!(fwd1.wait().unwrap().success());
+        assert!(wait_for_text(&out_b, "open=/etc|tok-for-b", Duration::from_secs(3)).contains("open=/etc|tok-for-b"));
+
+        // 5. Refocusing Window A transfers ownership back to A.
+        writeln!(win_a.stdin.as_mut().unwrap(), "focus").unwrap();
+        win_a.stdin.as_mut().unwrap().flush().unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), &mut || {
+                owner_pid(APP_BUS_NAME) == Some(pid_a)
+                    && owner_pid(FILE_MANAGER_BUS_NAME) == Some(pid_a)
+            }),
+            "refocusing Window A did not reclaim ownership"
+        );
+        let mut fwd2 = spawn_helper("/var", false, Some("tok-for-a"), &out_fwd2);
+        assert!(fwd2.wait().unwrap().success());
+        assert!(wait_for_text(&out_a, "open=/var|tok-for-a", Duration::from_secs(3)).contains("open=/var|tok-for-a"));
+
+        // 6. Closing Window A automatically fails over to Window B (still queued).
+        drop(win_a.stdin.take());
+        let _ = win_a.wait();
+        assert!(wait_until(Duration::from_secs(5), &mut || {
+            owner_pid(APP_BUS_NAME) == Some(pid_b)
+                && owner_pid(FILE_MANAGER_BUS_NAME) == Some(pid_b)
+        }));
+        let mut fwd3 = spawn_helper("/tmp", false, Some("tok-after-close"), &out_fwd3);
+        assert!(fwd3.wait().unwrap().success());
+        assert!(
+            wait_for_text(&out_b, "open=/tmp|tok-after-close", Duration::from_secs(3))
+                .contains("open=/tmp|tok-after-close")
+        );
+
+        drop(win_b.stdin.take());
+        let _ = win_b.wait();
+
+        // 7. Defect 5: A window launched via ForwardOrOpen (with a path) that
+        //    becomes owner must stay in the D-Bus queue after being replaced by
+        //    another window, reclaiming `org.lumeos.Files` when that window closes.
+        let out_p1 = bus.dir.join("p1.out");
+        let out_p2 = bus.dir.join("p2.out");
+        let mut win_p1 = spawn_helper("/tmp", false, None, &out_p1);
+        let pid_p1 = win_p1.id();
+        assert!(wait_until(Duration::from_secs(5), &mut || {
+            owner_pid(APP_BUS_NAME) == Some(pid_p1)
+                && owner_pid(FILE_MANAGER_BUS_NAME) == Some(pid_p1)
+        }));
+        let mut win_p2 = spawn_helper("/usr", true, None, &out_p2);
+        let pid_p2 = win_p2.id();
+        assert!(wait_for_text(&out_p2, "role=owner", Duration::from_secs(5)).contains("role=owner"));
+        writeln!(win_p2.stdin.as_mut().unwrap(), "focus").unwrap();
+        win_p2.stdin.as_mut().unwrap().flush().unwrap();
+        assert!(wait_until(Duration::from_secs(5), &mut || {
+            owner_pid(APP_BUS_NAME) == Some(pid_p2)
+        }));
+        drop(win_p2.stdin.take());
+        let _ = win_p2.wait();
+        assert!(
+            wait_until(Duration::from_secs(5), &mut || {
+                owner_pid(APP_BUS_NAME) == Some(pid_p1)
+            }),
+            "Defect 5: ForwardOrOpen window dropped off org.lumeos.Files queue after being replaced (owner={:?})",
+            owner_pid(APP_BUS_NAME)
+        );
+        drop(win_p1.stdin.take());
+        let _ = win_p1.wait();
     }
 }

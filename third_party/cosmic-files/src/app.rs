@@ -2019,13 +2019,16 @@ impl App {
             let mut section = widget::settings::section().title(fl!("pending"));
             for (id, (op, controller)) in self.pending_operations.iter().rev() {
                 let progress = controller.progress();
-                section = section.add(widget::column::with_children([
-                    widget::row::with_children([
-                        widget::determinate_linear(progress)
-                            .width(Length::Fill)
-                            .girth(progress_bar_height)
-                            .into(),
-                        if controller.is_paused() {
+                let mut bar_row = Vec::with_capacity(3);
+                bar_row.push(
+                    widget::determinate_linear(progress)
+                        .width(Length::Fill)
+                        .girth(progress_bar_height)
+                        .into(),
+                );
+                if !controller.is_finishing() {
+                    if controller.is_paused() {
+                        bar_row.push(
                             widget::tooltip(
                                 widget::button::icon(icon::from_name(
                                     "media-playback-start-symbolic",
@@ -2035,8 +2038,10 @@ impl App {
                                 widget::text::body(fl!("resume")),
                                 widget::tooltip::Position::Top,
                             )
-                            .into()
-                        } else {
+                            .into(),
+                        );
+                    } else {
+                        bar_row.push(
                             widget::tooltip(
                                 widget::button::icon(icon::from_name(
                                     "media-playback-pause-symbolic",
@@ -2046,8 +2051,10 @@ impl App {
                                 widget::text::body(fl!("pause")),
                                 widget::tooltip::Position::Top,
                             )
-                            .into()
-                        },
+                            .into(),
+                        );
+                    }
+                    bar_row.push(
                         widget::tooltip(
                             widget::button::icon(icon::from_name("window-close-symbolic"))
                                 .on_press(Message::PendingCancel(*id))
@@ -2056,10 +2063,20 @@ impl App {
                             widget::tooltip::Position::Top,
                         )
                         .into(),
-                    ])
-                    .align_y(Alignment::Center)
-                    .into(),
-                    widget::text::body(op.pending_text(progress, controller.state())).into(),
+                    );
+                }
+                let label = if controller.is_finishing() {
+                    "Finishing…".to_string()
+                } else if controller.phase() == crate::operation::ControllerPhase::RollingBack {
+                    "Restoring files…".to_string()
+                } else {
+                    op.pending_text(progress, controller.state())
+                };
+                section = section.add(widget::column::with_children([
+                    widget::row::with_children(bar_row)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    widget::text::body(label).into(),
                 ]));
             }
             children.push(section.into());
