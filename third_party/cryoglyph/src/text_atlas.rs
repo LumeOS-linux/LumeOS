@@ -28,6 +28,11 @@ pub(crate) struct InnerAtlas {
 
 impl InnerAtlas {
     const INITIAL_SIZE: u32 = 256;
+    /// Above this count, [`InnerAtlas::trim`] evicts the oldest zero-size
+    /// (`atlas_id == None`, e.g. spaces) entries that are not in use on the
+    /// current frame so unbounded `glyph_cache` entries cannot accumulate in
+    /// `color_atlas`.
+    const MAX_GLYPH_CACHE_ENTRIES: usize = 2048;
 
     fn new(device: &Device, _queue: &Queue, kind: Kind) -> Self {
         let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
@@ -185,7 +190,35 @@ impl InnerAtlas {
     }
 
     fn trim(&mut self) {
+        trim_empty_glyph_entries(
+            &mut self.glyph_cache,
+            &self.glyphs_in_use,
+            Self::MAX_GLYPH_CACHE_ENTRIES,
+        );
         self.glyphs_in_use.clear();
+    }
+}
+
+fn trim_empty_glyph_entries(
+    glyph_cache: &mut LruCache<CacheKey, GlyphDetails, Hasher>,
+    glyphs_in_use: &HashSet<CacheKey, Hasher>,
+    max_entries: usize,
+) {
+    if glyph_cache.len() <= max_entries {
+        return;
+    }
+
+    let excess = glyph_cache.len() - max_entries;
+    let to_remove: Vec<CacheKey> = glyph_cache
+        .iter()
+        .rev()
+        .filter(|(key, value)| value.atlas_id.is_none() && !glyphs_in_use.contains(*key))
+        .take(excess)
+        .map(|(key, _)| *key)
+        .collect();
+
+    for key in to_remove {
+        let _ = glyph_cache.pop(&key);
     }
 }
 
@@ -339,6 +372,86 @@ impl TextAtlas {
             device,
             &self.color_atlas.texture_view,
             &self.mask_atlas.texture_view,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic_text::{CacheKeyFlags, fontdb};
+
+    fn make_key(i: u32) -> CacheKey {
+        CacheKey::new(
+            fontdb::ID::dummy(),
+            (i & 0xffff) as u16,
+            12.0 + (i as f32) * 0.01,
+            (0.0, 0.0),
+            fontdb::Weight::NORMAL,
+            CacheKeyFlags::empty(),
+        )
+        .0
+    }
+
+    fn space_glyph() -> GlyphDetails {
+        GlyphDetails {
+            width: 0,
+            height: 0,
+            gpu_cache: GpuCacheStatus::SkipRasterization,
+            atlas_id: None,
+            top: 0,
+            left: 0,
+        }
+    }
+
+    #[test]
+    fn trim_evicts_oldest_empty_atlas_glyphs_above_2048_and_spares_sized_or_in_use() {
+        let mut cache = LruCache::unbounded_with_hasher(Hasher::default());
+        let mut in_use = HashSet::with_hasher(Hasher::default());
+        let mut packer = BucketedAtlasAllocator::new(size2(256, 256));
+
+        // Insert an old sized glyph (e.g. an emoji) at the LRU tail.
+        let sized_key = make_key(0);
+        let alloc = packer.allocate(size2(16, 16)).expect("atlas space");
+        cache.put(
+            sized_key,
+            GlyphDetails {
+                width: 16,
+                height: 16,
+                gpu_cache: GpuCacheStatus::InAtlas {
+                    x: 0,
+                    y: 0,
+                    content_type: ContentType::Color,
+                },
+                atlas_id: Some(alloc.id),
+                top: 0,
+                left: 0,
+            },
+        );
+
+        // Insert an old space that is still in use on this frame.
+        let active_space = make_key(1);
+        cache.put(active_space, space_glyph());
+        in_use.insert(active_space);
+
+        // Insert 2400 stale spaces so total exceeds 2048.
+        for i in 2..2402 {
+            cache.put(make_key(i), space_glyph());
+        }
+        assert_eq!(cache.len(), 2402);
+
+        trim_empty_glyph_entries(&mut cache, &in_use, InnerAtlas::MAX_GLYPH_CACHE_ENTRIES);
+
+        assert_eq!(cache.len(), InnerAtlas::MAX_GLYPH_CACHE_ENTRIES);
+        assert!(cache.contains(&sized_key), "sized glyph must not be evicted");
+        assert!(cache.contains(&active_space), "in-use space must not be evicted");
+        assert!(
+            !cache.contains(&make_key(2)),
+            "oldest unused space must be evicted"
+        );
+        assert!(
+            cache.contains(&make_key(2401)),
+            "newest space must remain cached"
         );
     }
 }

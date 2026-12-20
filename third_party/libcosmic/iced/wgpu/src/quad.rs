@@ -12,7 +12,7 @@ use bytemuck::{Pod, Zeroable};
 
 use std::mem;
 
-const INITIAL_INSTANCES: usize = 2_000;
+const INITIAL_INSTANCES: usize = 32;
 
 /// The properties of a quad.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -57,6 +57,7 @@ pub struct Pipeline {
 pub struct State {
     layers: Vec<Layer>,
     prepare_layer: usize,
+    layer_trim: crate::buffer::LayerTrim,
 }
 
 impl State {
@@ -132,6 +133,14 @@ impl State {
     }
 
     pub fn trim(&mut self) {
+        if let Some(keep) = self.layer_trim.trim_len(
+            self.layers.len(),
+            self.prepare_layer,
+            crate::core::time::Instant::now(),
+        ) {
+            self.layers.truncate(keep);
+        }
+
         self.prepare_layer = 0;
     }
 }
@@ -367,5 +376,30 @@ impl Default for Uniforms {
             scale: 1.0,
             _padding: [0.0; 3],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_quad_instances_start_small_and_grow_by_doubling() {
+        assert_eq!(INITIAL_INSTANCES, 32);
+
+        let solid_initial =
+            (mem::size_of::<Solid>() * INITIAL_INSTANCES).next_power_of_two();
+        let gradient_initial = (mem::size_of::<Gradient>() * INITIAL_INSTANCES)
+            .next_power_of_two();
+
+        // 32 instances = 4 KiB solid + 8 KiB gradient (12 KiB vs 768 KiB at 2000).
+        assert_eq!(solid_initial, 4 * 1024);
+        assert_eq!(gradient_initial, 8 * 1024);
+
+        // Buffer::resize doubles when crossing the initial byte capacity.
+        let capacity = solid_initial / mem::size_of::<Solid>();
+        let solid_grown = (mem::size_of::<Solid>() * (capacity + 1))
+            .next_power_of_two();
+        assert_eq!(solid_grown, solid_initial * 2);
     }
 }

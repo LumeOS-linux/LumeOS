@@ -72,16 +72,17 @@ use crate::graphics::mesh;
 use crate::graphics::text::{Editor, Paragraph};
 use crate::graphics::{Shell, Viewport};
 
-/// Cap suballocated Vulkan memory blocks at 4 MiB (device & host) so large
-/// transient textures (screenshots, multi-layer thumbnail atlases) and large
-/// staging buffers (> 4 MiB) always get dedicated `VkDeviceMemory` blocks
-/// returned to the OS immediately on drop, instead of sharing a 64 MiB general
+/// Cap suballocated Vulkan memory blocks at 8 MiB device / 4 MiB host (within
+/// the 8–16 MiB manual range) so startup uses the same 8 MiB initial block as
+/// `MemoryUsage`, while both large capture atlases (48 MiB and 14.1 MiB) and
+/// large staging buffers (> 4 MiB) always get dedicated `VkDeviceMemory` blocks
+/// returned to the OS immediately on drop instead of sharing a 64 MiB general
 /// block that subsequent small allocations pin in VRAM indefinitely.
 pub(crate) fn device_memory_hints() -> wgpu::MemoryHints {
-    const FOUR_MIB: u64 = 4 * 1024 * 1024;
+    const EIGHT_MIB: u64 = 8 * 1024 * 1024;
 
     wgpu::MemoryHints::Manual {
-        suballocated_device_memory_block_size: FOUR_MIB..FOUR_MIB,
+        suballocated_device_memory_block_size: EIGHT_MIB..EIGHT_MIB,
     }
 }
 
