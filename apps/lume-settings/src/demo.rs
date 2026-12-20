@@ -13,6 +13,7 @@
 //!   to the room it has, on whole pixels of the display where it can be.
 
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
@@ -70,14 +71,49 @@ impl Run {
     }
 }
 
+/// Between two frames of a window out of sight (minimized, on another
+/// desktop), as lume-comp paces it (`HIDDEN_THROTTLE`, 995 ms); a window in
+/// sight gets one a refresh.
+const HIDDEN_GAP: Duration = Duration::from_millis(700);
+
 /// How far a [`Run`] has gone, kept in the widget's own state (it survives
 /// the page's views) and stepped by whole refreshes on each frame.
-#[derive(Debug, Default, Clone, Copy)]
+///
+/// Out of sight it stops: when two frames in a row come a hidden window's
+/// pace apart it asks for no more, and it goes on (from where it was) at the
+/// window's next sign of life: its focus, the pointer, a frame asked by
+/// anything else. Its end is told only while the window has the focus or
+/// the pointer, so a demonstration that plays again on its end (Motion's
+/// Loop) waits, under another window, until it is looked at.
+#[derive(Debug, Clone, Copy)]
 pub struct Playhead {
     id: Option<u64>,
     clock: FrameClock,
     travelled: f32,
     told_end: bool,
+    /// The last frame, and whether it came a hidden window's pace after the one before.
+    last: Option<Instant>,
+    slow: bool,
+    hidden: bool,
+    /// The window's focus, and the pointer over it (kept across runs).
+    focused: bool,
+    pointer: bool,
+}
+
+impl Default for Playhead {
+    fn default() -> Self {
+        Self {
+            id: None,
+            clock: FrameClock::default(),
+            travelled: 0.0,
+            told_end: false,
+            last: None,
+            slow: false,
+            hidden: false,
+            focused: true,
+            pointer: false,
+        }
+    }
 }
 
 impl Playhead {
@@ -85,17 +121,52 @@ impl Playhead {
     /// the next frame.
     pub fn update(&mut self, run: Run, event: &Event) -> bool {
         if self.id != Some(run.id) {
-            *self = Playhead { id: Some(run.id), ..Playhead::default() };
+            *self = Playhead { id: Some(run.id), focused: self.focused, pointer: self.pointer, ..Playhead::default() };
         }
+        let woke = match event {
+            Event::Window(window::Event::Focused) => {
+                self.focused = true;
+                true
+            }
+            Event::Window(window::Event::Unfocused) => {
+                self.focused = false;
+                false
+            }
+            Event::Mouse(mouse::Event::CursorEntered | mouse::Event::CursorMoved { .. }) => {
+                self.pointer = true;
+                true
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                self.pointer = false;
+                false
+            }
+            Event::Window(window::Event::Resized(_) | window::Event::Opened { .. }) => true,
+            _ => false,
+        };
         if run.secs <= 0.0 {
             return false;
         }
         if let Event::Window(window::Event::RedrawRequested(now)) = event
             && self.travelled < run.secs
         {
+            let slow = self.last.is_some_and(|last| now.saturating_duration_since(last) >= HIDDEN_GAP);
+            if slow && self.slow {
+                // Out of sight: rest here, and start the clock over when back.
+                self.hidden = true;
+                self.slow = false;
+                self.last = None;
+                self.clock = FrameClock::default();
+                return false;
+            }
+            // A frame asked for by something else while out of sight: back.
+            self.hidden = false;
+            self.slow = slow;
+            self.last = Some(*now);
             self.travelled += self.clock.step(*now);
+        } else if woke && self.hidden {
+            self.hidden = false;
         }
-        self.travelled < run.secs
+        !self.hidden && self.travelled < run.secs
     }
 
     /// Where `run` is, 0 to 1 (at rest, 1).
@@ -109,9 +180,15 @@ impl Playhead {
         (self.travelled / run.secs).clamp(0.0, 1.0)
     }
 
-    /// True once: on the first event after `run` reached its end.
+    /// True once: on the first event after `run` reached its end that finds
+    /// the window looked at (its focus, or the pointer over it).
     pub fn ended(&mut self, run: Run) -> bool {
-        if run.secs > 0.0 && self.id == Some(run.id) && self.travelled >= run.secs && !self.told_end {
+        if run.secs > 0.0
+            && self.id == Some(run.id)
+            && self.travelled >= run.secs
+            && !self.told_end
+            && (self.focused || self.pointer)
+        {
             self.told_end = true;
             return true;
         }
@@ -434,6 +511,55 @@ mod tests {
         head.update(again, &Event::Mouse(mouse::Event::CursorLeft));
         assert_eq!(head.t(again), 0.0);
         assert!(!head.ended(again));
+    }
+
+    /// Hidden (lume-comp paces it to a frame a second), a run stops asking
+    /// after the second slow frame, and goes on from where it was when the
+    /// window is back. Before: it asked on, a frame a second, to its end.
+    #[test]
+    fn out_of_sight_a_run_stops_and_goes_on_when_back() {
+        let t0 = Instant::now();
+        let run = Run::new(3, 1000.0);
+        let mut head = Playhead::default();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        assert!(head.update(run, &frame(ms(0))));
+        assert!(head.update(run, &frame(ms(17))));
+        let before = head.t(run);
+        // Minimized: the next frames come 995 ms apart.
+        assert!(head.update(run, &frame(ms(1012))), "one slow frame may be a hiccup");
+        assert!(!head.update(run, &frame(ms(2007))), "two: out of sight, ask for nothing");
+        assert!(!head.update(run, &Event::Mouse(mouse::Event::CursorLeft)));
+        let held = head.t(run);
+        assert!(held > before && held < 1.0);
+        // Back: focused again, it asks, and goes on by a refresh, not by the time away.
+        assert!(head.update(run, &Event::Window(window::Event::Focused)));
+        assert!(head.update(run, &frame(ms(9000))));
+        assert!(head.t(run) - held < 0.02, "{} after {held}", head.t(run));
+    }
+
+    /// Its end is told while the window is looked at, and held while it is not.
+    #[test]
+    fn the_end_waits_for_the_window_to_be_looked_at() {
+        let t0 = Instant::now();
+        let run = Run::new(4, 50.0);
+        let mut head = Playhead::default();
+        head.update(run, &Event::Window(window::Event::Unfocused));
+        for n in 0..6 {
+            head.update(run, &frame(t0 + Duration::from_micros(16_667 * n)));
+        }
+        assert_eq!(head.t(run), 1.0);
+        assert!(!head.ended(run), "covered: the loop waits");
+        head.update(run, &Event::Mouse(mouse::Event::CursorEntered));
+        assert!(head.ended(run), "the pointer over it");
+        // A new run keeps what it knew of the window.
+        let next = Run::new(5, 50.0);
+        head.update(next, &Event::Mouse(mouse::Event::CursorLeft));
+        for n in 0..6 {
+            head.update(next, &frame(t0 + Duration::from_micros(16_667 * (n + 10))));
+        }
+        assert!(!head.ended(next));
+        head.update(next, &Event::Window(window::Event::Focused));
+        assert!(head.ended(next));
     }
 
     #[test]

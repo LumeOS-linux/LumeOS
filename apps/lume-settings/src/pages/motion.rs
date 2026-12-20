@@ -246,9 +246,10 @@ impl Page {
             cfg,
             scene: Scene::Open,
             slow_mo: false,
-            // Off at first: the page plays once when it opens and on every change,
-            // and rests; looping forever is the Loop button's, when asked for.
-            loop_mode: false,
+            // On at first, as it always was: the stage plays over and over
+            // while the window is looked at (`demo::Playhead` holds the next
+            // play while it is not), and the Loop button stops it.
+            loop_mode: true,
             loop_gen: 0,
             playing: false,
             run: Run::REST,
@@ -2133,12 +2134,13 @@ struct BezierPlotCanvas {
 struct PlotState<K> {
     head: Playhead,
     plot: Drawn<K>,
-    dot: Drawn<u32>,
+    /// Kept for the plot it sits on and the playhead's place.
+    dot: Drawn<(K, u32)>,
     /// The Bézier handle held (1 = P1, 2 = P2).
     dragging: Option<u8>,
 }
 
-impl<K: PartialEq> PlotState<K> {
+impl<K: PartialEq + Clone> PlotState<K> {
     /// The dot's frames, asked for while the playback runs.
     fn step(&mut self, run: Run, event: &Event) -> Option<Action<Msg>> {
         self.head.update(run, event).then(Action::request_redraw)
@@ -2155,8 +2157,10 @@ impl<K: PartialEq> PlotState<K> {
         dot: impl FnOnce(&mut Frame<cosmic::Renderer>, f32),
     ) -> Vec<Geometry<cosmic::Renderer>> {
         let t = self.head.t(run);
-        let plot = self.plot.draw(renderer, size, key, plot);
-        let dot = self.dot.draw(renderer, size, t.to_bits(), |frame| dot(frame, t));
+        let plot = self.plot.draw(renderer, size, key.clone(), plot);
+        // The dot sits on the curve: a new curve (a Bézier handle dragged, the
+        // spring's bounce or settle changed) moves it even at rest.
+        let dot = self.dot.draw(renderer, size, (key, t.to_bits()), |frame| dot(frame, t));
         vec![plot, dot]
     }
 }
@@ -2614,5 +2618,35 @@ impl GeniePlotCanvas {
             }
         }
 
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use cosmic::iced::core::renderer::Headless;
+
+    use super::*;
+
+    /// Before, the dot was kept by the playhead's place alone: at rest
+    /// (`t = 1`) a new curve redrew the plot and left the dot where the old
+    /// curve ended (off the new one) until the next play.
+    #[test]
+    fn the_dot_is_drawn_again_when_the_curve_changes_at_rest() {
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+        let state: PlotState<(f32, u32, u32)> = PlotState::default();
+        let size = cosmic::iced::Size::new(176.0, 176.0);
+        let built = Cell::new(0);
+        let draw = |key: (f32, u32, u32)| {
+            let _ = state.layers(&renderer, size, Run::REST, key, |_| {}, |_, _| built.set(built.get() + 1));
+        };
+        draw((300.0, 170, 26));
+        assert_eq!(built.get(), 1);
+        draw((300.0, 170, 26));
+        assert_eq!(built.get(), 1, "the same curve at rest: kept");
+        draw((300.0, 220, 26));
+        assert_eq!(built.get(), 2, "a new bounce: the dot moves onto the new curve");
     }
 }
