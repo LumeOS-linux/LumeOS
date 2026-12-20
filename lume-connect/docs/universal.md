@@ -12,7 +12,7 @@ showing its own apps; it only gets a mouse and a keyboard.
 
 ```text
 lume-comp (src/lume/universal.rs)
-  └─ $XDG_RUNTIME_DIR/lume-universal.sock   binary frames, 0600, one client
+  └─ $XDG_RUNTIME_DIR/lume-universal.sock   binary frames, 0600, one vetted client
 lume-universal (crates/lume-universal, runs inside lumed)
   └─ adb -s <serial> shell -T hid -        one process per HID device
 Android: /system/bin/hid (AOSP base system) → /dev/uhid → mouse + keyboard
@@ -31,16 +31,41 @@ Android: /system/bin/hid (AOSP base system) → /dev/uhid → mouse + keyboard
 `~/.config/lume-connect/universal.json` (Settings > Displays will write it):
 
 ```json
-{"devices":[{"serial":"R52T...","output":"DP-1","edge":"right","resist":24,"pointer_speed":0}]}
+{"devices":[{"serial":"R52T...","output":"DP-1","edge":"right","resist":24}]}
 ```
+
+`resist` is 8..=2000 px (default 24). `pointer_speed` (-7..=7) is optional:
+unset, it is read from the device (`settings get system pointer_speed`).
 
 ```bash
 lume-universal devices                                  # USB devices
-lume-universal link R52T... --output DP-1 --edge right  # then restart lumed or send SIGHUP
+lume-universal link R52T... --output DP-1 --edge right  # reloads the running lumed (SIGHUP)
 lume-universal run                                      # standalone, instead of inside lumed
 ```
 
-`lumed` starts it only when that file exists (`LUME_UNIVERSAL=0` disables it).
+`lumed` always hosts it (`LUME_UNIVERSAL=0` disables it). Until a device is
+linked it only waits for SIGHUP: no adb server, no compositor connection.
+
+## Who may talk to whom
+
+The socket carries every keystroke typed for the device, so:
+
+- The compositor listens only while `universal.json` exists (inotify on the
+  directory; no timer), and removes the socket when it goes away.
+- Only inside `$XDG_RUNTIME_DIR`, only if that directory is the user's and
+  mode 0700; never a shared fallback such as `/tmp` (on either side). The
+  socket is bound with umask 0177: it is born 0600.
+- One client. A second one is refused; it never replaces the first.
+- Both ends check `SO_PEERCRED`: same uid, and the executable of the other
+  end is `lumed`/`lume-universal` (compositor side) or `lume-comp` (daemon
+  side). `LUME_UNIVERSAL_PEER_EXE` / `LUME_UNIVERSAL_COMP_EXE` add full paths
+  for test benches. Same-uid code could still replace `~/.local/bin/lumed`;
+  this check keeps out everything else.
+- Every number is range-checked (link 1..=16, resist 8..=2000, frac finite
+  in 0..=1, output name 1..=64 printable chars, at most 8 links). A bad frame
+  drops the daemon.
+- While a device has the keyboard, the compositor draws a 3 px bar in the
+  accent colour along the armed edge; no client can draw or hide it.
 
 ## Compositor socket
 
@@ -59,10 +84,16 @@ little-endian. Golden vectors are tested on both sides.
 | `0x85` Key | comp → daemon | `u32 evdev KEY_*, u8 pressed` |
 | `0x86` Leave | comp → daemon | `u8 link, u8 reason` (1 returned, 2 Ctrl+Alt+Esc, 3 locked, 4 disarmed, 5 absolute pointer) |
 
-The compositor leaves on its own when the session locks, an absolute pointer
-moves, the link is disarmed, the daemon disconnects or stops reading (256 KiB
-backlog). Releases of keys and buttons pressed during a visit never reach
-desktop clients.
+The compositor leaves on its own, at once, when the session locks, the VT
+switches, a layer surface with exclusive keyboard interactivity (a password
+prompt, the launcher) or a keyboard grab appears, a touchscreen, pen or
+absolute pointer is used on the desktop, the link is disarmed, or the daemon
+disconnects, fails a write or stops reading (256 KiB backlog). Several devices
+may share an output, one per edge. Releases of keys and buttons pressed during
+a visit never reach desktop clients; a press seen first means the release was
+missed, and nothing of the desktop's is eaten. Entering takes the keyboard
+focus from desktop clients (no key repeat while away) and leaving gives it
+back. While away, input events schedule no desktop frames.
 
 ## The Android pointer
 
@@ -72,9 +103,15 @@ pointer-speed setting; velocity forgotten after a 40 ms gap). So:
 
 1. Between visits the pointer is parked in the top/left corner of the edge
    that faces the desktop, by a report larger than any screen.
-2. On entry, one report moves it along that edge to the desktop pointer's
-   height, at least 45 ms after the previous report: Android sees a lone
-   sample, applies no acceleration, and the placement is exact.
+2. On entry it is parked there again (a touch or the screen going off may
+   have moved it), and 45 ms later one report moves it along that edge to the
+   desktop pointer's height: Android sees a lone sample, applies no
+   acceleration, and the placement is exact. Clicks and scrolls that come
+   before it wait for it.
 3. During the visit raw motion is coalesced to one report per 4 ms and
-   replayed through the same rule to estimate the position; pushing back past
-   the facing edge by `resist` px (no button held) returns control.
+   replayed through the same rule (slams included) to estimate the position.
+   Pushing back past the facing edge by `resist` px (no button held) first
+   slams the pointer against that edge along its normal only, so a drifted
+   estimate is corrected at the same height; `resist` px more return control.
+4. The screen size is read on link, on every entry and every exit; a rotation
+   during a visit parks and places the pointer again. Only display 0 counts.
