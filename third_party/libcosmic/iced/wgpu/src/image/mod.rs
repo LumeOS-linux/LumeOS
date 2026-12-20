@@ -350,6 +350,7 @@ mod tests {
 pub struct State {
     layers: Vec<Layer>,
     prepare_layer: usize,
+    layer_trim: crate::buffer::LayerTrim,
     nearest_instances: Vec<Instance>,
     linear_instances: Vec<Instance>,
     /// An image is still loading, and drawn as nothing until then.
@@ -623,6 +624,14 @@ impl State {
     pub fn trim(&mut self) {
         for layer in &mut self.layers[..self.prepare_layer] {
             layer.clear();
+        }
+
+        if let Some(keep) = self.layer_trim.trim_len(
+            self.layers.len(),
+            self.prepare_layer,
+            crate::core::time::Instant::now(),
+        ) {
+            self.layers.truncate(keep);
         }
 
         self.prepare_layer = 0;

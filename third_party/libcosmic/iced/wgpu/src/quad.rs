@@ -57,6 +57,7 @@ pub struct Pipeline {
 pub struct State {
     layers: Vec<Layer>,
     prepare_layer: usize,
+    layer_trim: crate::buffer::LayerTrim,
 }
 
 impl State {
@@ -132,6 +133,14 @@ impl State {
     }
 
     pub fn trim(&mut self) {
+        if let Some(keep) = self.layer_trim.trim_len(
+            self.layers.len(),
+            self.prepare_layer,
+            crate::core::time::Instant::now(),
+        ) {
+            self.layers.truncate(keep);
+        }
+
         self.prepare_layer = 0;
     }
 }

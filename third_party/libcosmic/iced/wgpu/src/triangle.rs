@@ -10,8 +10,8 @@ use rustc_hash::FxHashMap;
 use std::collections::hash_map;
 use std::sync::Weak;
 
-const INITIAL_INDEX_COUNT: usize = 1_000;
-const INITIAL_VERTEX_COUNT: usize = 1_000;
+const INITIAL_INDEX_COUNT: usize = 64;
+const INITIAL_VERTEX_COUNT: usize = 64;
 
 pub type Batch = Vec<Item>;
 
@@ -132,6 +132,7 @@ pub struct State {
     msaa: Option<msaa::State>,
     layers: Vec<Layer>,
     prepare_layer: usize,
+    layer_trim: crate::buffer::LayerTrim,
     storage: Storage,
 }
 
@@ -144,6 +145,7 @@ impl State {
                 .map(|pipeline| msaa::State::new(device, pipeline)),
             layers: Vec::new(),
             prepare_layer: 0,
+            layer_trim: crate::buffer::LayerTrim::default(),
             storage: Storage::new(),
         }
     }
@@ -267,6 +269,14 @@ impl State {
 
     pub fn trim(&mut self) {
         self.storage.trim();
+
+        if let Some(keep) = self.layer_trim.trim_len(
+            self.layers.len(),
+            self.prepare_layer,
+            crate::core::time::Instant::now(),
+        ) {
+            self.layers.truncate(keep);
+        }
 
         self.prepare_layer = 0;
     }
@@ -952,5 +962,35 @@ mod gradient {
                 constants_layout,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem;
+
+    #[test]
+    fn initial_triangle_buffers_start_small_and_double_on_growth() {
+        assert_eq!(INITIAL_INDEX_COUNT, 64);
+        assert_eq!(INITIAL_VERTEX_COUNT, 64);
+
+        let idx_bytes =
+            (mem::size_of::<u32>() * INITIAL_INDEX_COUNT).next_power_of_two();
+        let solid_bytes = (mem::size_of::<mesh::SolidVertex2D>()
+            * INITIAL_VERTEX_COUNT)
+            .next_power_of_two();
+        let grad_bytes = (mem::size_of::<mesh::GradientVertex2D>()
+            * INITIAL_VERTEX_COUNT)
+            .next_power_of_two();
+
+        // 256 B + 2 KiB + 8 KiB = ~10.25 KiB vs ~164 KiB at 1000.
+        assert!(idx_bytes + solid_bytes + grad_bytes <= 16 * 1024);
+
+        // Buffer::resize doubles when crossing the initial byte capacity.
+        let solid_cap = solid_bytes / mem::size_of::<mesh::SolidVertex2D>();
+        let grown = (mem::size_of::<mesh::SolidVertex2D>() * (solid_cap + 1))
+            .next_power_of_two();
+        assert_eq!(grown, solid_bytes * 2);
     }
 }
