@@ -81,6 +81,10 @@ impl Layout {
         }
     }
 
+    pub const fn name(&self) -> &'static str {
+        if self.section_headers { "finder" } else { "nautilus" }
+    }
+
     /// Grid cell width for the icon size (icon plus room for the name).
     pub fn grid_cell_w(&self) -> f32 {
         self.grid_icon_draw + 48.0

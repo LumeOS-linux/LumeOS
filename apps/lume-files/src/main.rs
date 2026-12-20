@@ -13,7 +13,7 @@
 //! Alt+Up goes up, Alt+Left/Right back/forward, Ctrl+L types a path, Ctrl+H
 //! hidden files, Ctrl+1/2 list/grid, Ctrl+−/=/0 zoom, Ctrl+T/W tabs.
 //!
-//!   lume-files [--layout nautilus|finder] [PATH...]
+//!   lume-files [--layout nautilus|finder] [--new-window] [PATH...]
 
 mod anim;
 mod chooser;
@@ -36,6 +36,7 @@ mod open;
 mod ops;
 mod other;
 mod pathbar;
+mod persist;
 mod phone;
 mod places;
 mod portal;
@@ -101,6 +102,7 @@ fn profile_mark_view() {
 enum CliMode {
     Normal {
         layout: Option<Layout>,
+        new_window: bool,
         paths: Vec<target::Target>,
     },
     Portal,
@@ -109,6 +111,13 @@ enum CliMode {
         in_path: Option<PathBuf>,
         out_path: Option<PathBuf>,
     },
+}
+
+/// Parsed normal-mode CLI flags and targets.
+struct ParsedArgs {
+    layout: Option<Layout>,
+    new_window: bool,
+    paths: Vec<target::Target>,
 }
 
 fn main() -> cosmic::iced::Result {
@@ -148,10 +157,10 @@ fn main() -> cosmic::iced::Result {
                 },
             )
         }
-        CliMode::Normal { layout, paths } => {
-            // Claim single-instance D-Bus ownership in parallel with reading
-            // Nautilus's settings in-process via GIO so neither waits on the other.
-            let single = dbus::spawn_start_or_forward(&paths);
+        CliMode::Normal { layout, new_window, paths } => {
+            // Decide multi-window queueing vs single-instance forwarding in
+            // parallel with reading Nautilus's settings in-process via GIO.
+            let single = dbus::spawn_start_or_forward(&paths, new_window);
             let nautilus = gsettings::spawn_read();
             if single.forwarded() {
                 return Ok(());
@@ -193,27 +202,41 @@ fn parse_cli() -> CliMode {
     if portal {
         return CliMode::Portal;
     }
-    let (layout, paths) = parse_args_from(env_layout, rest.into_iter());
+    let parsed = parse_args_from(env_layout, rest.into_iter());
     if chooser {
-        return CliMode::Chooser { layout, in_path, out_path };
+        return CliMode::Chooser { layout: parsed.layout, in_path, out_path };
     }
-    CliMode::Normal { layout, paths }
+    CliMode::Normal { layout: parsed.layout, new_window: parsed.new_window, paths: parsed.paths }
 }
 
-/// The command line: `--layout NAME`, then paths and URIs (the desktop
-/// entry's `%U`, any number of them; `target::Target` says which).
-fn parse_args_from(mut layout: Option<Layout>, mut args: impl Iterator<Item = String>) -> (Option<Layout>, Vec<target::Target>) {
+/// The command line: `--layout NAME`, `--new-window`, then paths and URIs
+/// (the desktop entry's `%U`, any number of them; `target::Target` says which).
+fn parse_args_from(mut layout: Option<Layout>, mut args: impl Iterator<Item = String>) -> ParsedArgs {
+    let mut new_window = false;
     let mut targets = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--layout" => layout = args.next().and_then(|n| Layout::from_name(&n)).or(layout),
-            _ => match target::Target::parse(&arg) {
-                Some(t) => targets.push(t),
-                None => log::warn!("ignored argument {arg:?}"),
-            },
+            "--new-window" => new_window = true,
+            other => {
+                if let Some(val) = other.strip_prefix("--new-window=") {
+                    new_window = true;
+                    if !val.is_empty() {
+                        match target::Target::parse(val) {
+                            Some(t) => targets.push(t),
+                            None => log::warn!("ignored argument {other:?}"),
+                        }
+                    }
+                } else {
+                    match target::Target::parse(other) {
+                        Some(t) => targets.push(t),
+                        None => log::warn!("ignored argument {other:?}"),
+                    }
+                }
+            }
         }
     }
-    (layout, targets)
+    ParsedArgs { layout, new_window, paths: targets }
 }
 
 
@@ -309,6 +332,113 @@ fn open_in_terminal(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Converts a tab's current location into a CLI target for `--new-window`.
+fn tab_target(tab: &Tab) -> Option<target::Target> {
+    if tab.is_starred() {
+        return Some(target::Target::Starred);
+    }
+    if tab.is_other_locations() {
+        return Some(target::Target::Network);
+    }
+    location_target(&tab.location)
+}
+
+fn location_target(location: &Location) -> Option<target::Target> {
+    match location {
+        Location::Path(path) => Some(target::Target::Path(path.clone())),
+        Location::Trash => Some(target::Target::Trash),
+        Location::Recents => Some(target::Target::Recent),
+        Location::Network(uri, ..) => target::Target::parse(uri).or(Some(target::Target::Network)),
+        _ => None,
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(unix)]
+fn strip_deleted_suffix(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str()
+        .as_bytes()
+        .strip_suffix(b" (deleted)")
+        .map(|bytes| PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(unix))]
+fn strip_deleted_suffix(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Resolves an executable path for launching a new `lume-files` window,
+/// recovering cleanly when the running binary was replaced on disk (Linux
+/// appends ` (deleted)` to `/proc/self/exe`) by checking the stripped path,
+/// `PATH`, and standard install locations.
+fn resolve_new_window_exe(
+    current_exe: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(exe) = current_exe {
+        if let Some(stripped) = strip_deleted_suffix(exe) {
+            candidates.push(stripped);
+        } else {
+            candidates.push(exe.to_path_buf());
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            candidates.push(dir.join("lume-files"));
+        }
+    }
+    if let Some(home) = home {
+        candidates.push(home.join(".local/bin/lume-files"));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin/lume-files"));
+    candidates.push(PathBuf::from("/usr/bin/lume-files"));
+
+    candidates.into_iter().find(|p| is_executable_file(p))
+}
+
+/// Launches a detached `lume-files --new-window [targets...]` process in its
+/// own session so closing either window never affects the other and leaves no
+/// zombie child behind.
+fn spawn_new_window(targets: &[target::Target], layout: Option<Layout>) -> Result<(), String> {
+    let current = std::env::current_exe().ok();
+    let path_env = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    let exe = resolve_new_window_exe(current.as_deref(), path_env.as_deref(), home.as_deref())
+        .ok_or_else(|| "Could not locate lume-files executable".to_string())?;
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--new-window");
+    if let Some(l) = layout {
+        cmd.arg("--layout").arg(l.name());
+    }
+    for target in targets {
+        cmd.arg(target.to_arg());
+    }
+    cosmic_files::spawn_detached::spawn_detached(&mut cmd)
+        .map_err(|err| format!("Failed to open new window: {err}"))
+}
+
 /// Physical-pixel icon sizes for backend scans at the current window `scale`.
 fn icon_sizes(layout: &Layout, scale: f32) -> IconSizes {
     let scale = scale.max(1.0);
@@ -345,10 +475,15 @@ pub enum Message {
     BookmarksChanged,
     ContextBookmark(PathBuf, String, Option<Point>),
     BookmarkOpenNewTab(PathBuf),
+    BookmarkOpenNewWindow(PathBuf),
     BookmarkRenameStart(PathBuf, String),
     BookmarkRenameInput(String),
     BookmarkRenameSubmit,
     BookmarkRemove(PathBuf),
+    BookmarkSaved {
+        action: &'static str,
+        result: Result<Vec<(PathBuf, String)>, String>,
+    },
     ConnectServerInput(String),
     ConnectServerSubmit,
     /// A network place asks who connects; the answer goes back on the sender.
@@ -401,6 +536,7 @@ pub enum Message {
     SearchSubmit,
     SearchEvent(search::Event),
     TabNew,
+    NewWindow,
     TabClose(usize),
     TabActivate(usize),
     EditLocation(bool),
@@ -423,6 +559,7 @@ pub enum Message {
     Starred(starred::Event),
     Open,
     OpenInNewTab,
+    OpenInNewWindow,
     ToggleHidden,
     Copy,
     Cut,
@@ -520,6 +657,8 @@ pub enum Message {
 pub struct App {
     core: Core,
     layout: Layout,
+    /// Set when `--layout` / `LUME_FILES_LAYOUT` explicitly pinned a preset.
+    explicit_layout: Option<Layout>,
     /// The traffic lights' state (the window's focus, the pointer on them).
     lights: lume_ui::lights::State,
     sizes: IconSizes,
@@ -712,6 +851,15 @@ impl App {
             Message::BookmarkOpenNewTab(path) => {
                 return self.new_tab(Location::Path(path), Vec::new());
             }
+            Message::BookmarkOpenNewWindow(path) => {
+                if self.chooser.is_some() {
+                    return Task::none();
+                }
+                if let Err(err) = spawn_new_window(&[target::Target::Path(path)], self.explicit_layout) {
+                    log::warn!("{err}");
+                    return self.ops.show_error(err);
+                }
+            }
             Message::BookmarkRenameStart(path, label) => {
                 self.menu = None;
                 self.bookmark_menu = None;
@@ -733,36 +881,45 @@ impl App {
                 let Some(rename) = self.bookmark_rename.take() else {
                     return Task::none();
                 };
-                let name = rename.text.trim();
+                let name = rename.text.trim().to_string();
                 if name.is_empty() {
                     return Task::none();
                 }
-                match places::rename_bookmark(&rename.path, name) {
-                    Ok(()) => {
-                        self.bookmarks = places::bookmarks();
-                        self.refresh_places();
-                    }
-                    Err(err) => {
-                        log::warn!("failed to rename bookmark {}: {err}", rename.path.display());
-                        return self.ops.show_error(format!("Could not rename bookmark: {err}"));
-                    }
-                }
+                let path = rename.path;
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        places::rename_bookmark(&path, &name)?;
+                        Ok(places::bookmarks())
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("bookmark task failed: {err}")));
+                    Message::BookmarkSaved { action: "Could not rename bookmark", result }
+                });
             }
             Message::BookmarkRemove(path) => {
                 if self.bookmark_rename.as_ref().is_some_and(|r| places::same_dir(&r.path, &path)) {
                     self.bookmark_rename = None;
                 }
-                match places::remove_bookmark(&path) {
-                    Ok(()) => {
-                        self.bookmarks = places::bookmarks();
-                        self.refresh_places();
-                    }
-                    Err(err) => {
-                        log::warn!("failed to remove bookmark {}: {err}", path.display());
-                        return self.ops.show_error(format!("Could not remove bookmark: {err}"));
-                    }
-                }
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        places::remove_bookmark(&path)?;
+                        Ok(places::bookmarks())
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("bookmark task failed: {err}")));
+                    Message::BookmarkSaved { action: "Could not remove bookmark", result }
+                });
             }
+            Message::BookmarkSaved { action, result } => match result {
+                Ok(bookmarks) => {
+                    self.bookmarks = bookmarks;
+                    self.refresh_places();
+                }
+                Err(err) => {
+                    log::warn!("{action}: {err}");
+                    return self.ops.show_error(format!("{action}: {err}"));
+                }
+            },
             Message::ConnectServerInput(text) => {
                 self.other.server_input = text;
             }
@@ -1319,6 +1476,16 @@ impl App {
                 let location = self.tab().location.clone();
                 return self.new_tab(location, Vec::new());
             }
+            Message::NewWindow => {
+                if self.chooser.is_some() {
+                    return Task::none();
+                }
+                let targets: Vec<target::Target> = tab_target(self.tab()).into_iter().collect();
+                if let Err(err) = spawn_new_window(&targets, self.explicit_layout) {
+                    log::warn!("{err}");
+                    return self.ops.show_error(err);
+                }
+            }
             Message::TabClose(i) => {
                 if self.tabs.len() == 1 {
                     return match self.core.main_window_id() {
@@ -1489,6 +1656,23 @@ impl App {
                 return Task::batch(
                     folders.into_iter().map(|l| self.new_tab(l, Vec::new())).collect::<Vec<_>>(),
                 );
+            }
+            Message::OpenInNewWindow => {
+                if self.chooser.is_some() {
+                    return Task::none();
+                }
+                let targets: Vec<target::Target> = self
+                    .tab()
+                    .selected_items()
+                    .filter(|i| i.metadata.is_dir())
+                    .filter_map(|i| i.location_opt.as_ref().and_then(location_target))
+                    .collect();
+                if !targets.is_empty()
+                    && let Err(err) = spawn_new_window(&targets, self.explicit_layout)
+                {
+                    log::warn!("{err}");
+                    return self.ops.show_error(err);
+                }
             }
             Message::ToggleHidden => {
                 let sizes = self.sizes;
@@ -1674,15 +1858,15 @@ impl App {
                     && !self.tab().showing_search()
                     && let Some(dir) = self.tab().location.path_opt().cloned()
                 {
-                    match places::toggle_bookmark(&dir) {
-                        Ok(_) => {
-                            self.bookmarks = places::bookmarks();
-                            self.refresh_places();
-                        }
-                        Err(err) => {
-                            return self.ops.show_error(format!("Failed to update bookmarks: {err}"));
-                        }
-                    }
+                    return cosmic::task::future(async move {
+                        let result = tokio::task::spawn_blocking(move || {
+                            places::toggle_bookmark(&dir)?;
+                            Ok(places::bookmarks())
+                        })
+                        .await
+                        .unwrap_or_else(|err| Err(format!("bookmark task failed: {err}")));
+                        Message::BookmarkSaved { action: "Failed to update bookmarks", result }
+                    });
                 }
             }
             Message::OpenInTerminal(dir) => {
@@ -2834,6 +3018,7 @@ impl App {
             if has_any
                 && let Some(parent) = self.core.main_window_id()
             {
+                let allow_new_window = self.chooser.is_none();
                 let (w, h, anchor_rect, anchor, gravity, offset) = if let Some(m) = self.menu {
                     let built = menu::popup_main(
                         &m,
@@ -2843,6 +3028,7 @@ impl App {
                         &self.open_with,
                         &self.prefs,
                         self.modifiers.alt(),
+                        allow_new_window,
                     );
                     let w = built.width.round();
                     let h = built.height.round();
@@ -2864,7 +3050,7 @@ impl App {
                         }
                     }
                 } else if let Some(bm) = &self.bookmark_menu {
-                    let (_, w, h) = places::bookmark_menu(bm);
+                    let (_, w, h) = places::bookmark_menu(bm, allow_new_window);
                     let x = bm.point.x.round() as i32;
                     let y = bm.point.y.round() as i32;
                     (w.round(), h.round(), iced::Rectangle { x, y, width: 1, height: 1 }, Anchor::BottomRight, Gravity::BottomRight, (0, 0))
@@ -2912,6 +3098,7 @@ impl App {
                     &self.open_with,
                     &self.prefs,
                     self.modifiers.alt(),
+                    self.chooser.is_none(),
                 );
                 let row_y = main_built.sub_row_y.unwrap_or(0.0).round() as i32;
                 let main_w = main_built.width.round() as i32;
@@ -3347,6 +3534,12 @@ impl App {
         if ctrl {
             return if shift && ch("n") {
                 self.update(Message::NewFolderOpen)
+            } else if ch("n") {
+                if self.chooser.is_some() {
+                    Task::none()
+                } else {
+                    self.update(Message::NewWindow)
+                }
             } else if ch("c") {
                 self.update(Message::Copy)
             } else if ch("x") {
@@ -3822,6 +4015,7 @@ impl Application for App {
         let mut app = App {
             core,
             layout,
+            explicit_layout: (!flags.layout_from_settings).then_some(layout),
             lights: lume_ui::lights::State::default(),
             sizes,
             tabs: Vec::new(),
@@ -3982,6 +4176,7 @@ impl Application for App {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        let allow_new_window = self.chooser.is_none();
         if self.menu_popup == Some(id) {
             if let Some(m) = &self.menu {
                 return menu::popup_main(
@@ -3992,11 +4187,12 @@ impl Application for App {
                     &self.open_with,
                     &self.prefs,
                     self.modifiers.alt(),
+                    allow_new_window,
                 )
                 .element;
             }
             if let Some(bm) = &self.bookmark_menu {
-                return places::bookmark_menu(bm).0;
+                return places::bookmark_menu(bm, allow_new_window).0;
             }
         }
         if let Some((sub, sid)) = self.submenu_popup
@@ -4291,10 +4487,122 @@ mod args_tests {
     #[test]
     fn file_uris_and_paths_as_percent_u_passes_them() {
         let args = ["file:///tmp/a%20b", "/etc", "https://example.org/x", "file:///home/u/Docs/c%C3%A1.txt"];
-        let (_, paths) = parse_args_from(None, args.iter().map(|s| s.to_string()));
+        let parsed = parse_args_from(None, args.iter().map(|s| s.to_string()));
         let path = |p: &str| target::Target::Path(PathBuf::from(p));
-        assert_eq!(paths, [path("/tmp/a b"), path("/etc"), path("/home/u/Docs/cá.txt")]);
-        let (_, rel) = parse_args_from(None, ["sub/dir".to_string()].into_iter());
-        assert_eq!(rel, [target::Target::Path(std::env::current_dir().unwrap().join("sub/dir"))]);
+        assert!(!parsed.new_window);
+        assert_eq!(parsed.paths, [path("/tmp/a b"), path("/etc"), path("/home/u/Docs/cá.txt")]);
+        let rel = parse_args_from(None, ["sub/dir".to_string()].into_iter());
+        assert_eq!(rel.paths, [target::Target::Path(std::env::current_dir().unwrap().join("sub/dir"))]);
+    }
+
+    #[test]
+    fn launch_decision_handles_no_path_with_path_and_new_window() {
+        let parse = |raw: &[&str]| parse_args_from(None, raw.iter().map(|s| s.to_string()));
+
+        // No path: always opens a new window (launcher, shortcut, bar "New Window").
+        let empty = parse(&[]);
+        assert_eq!(dbus::launch_action(empty.new_window, !empty.paths.is_empty()), dbus::LaunchAction::NewWindow);
+        assert!(empty.paths.is_empty());
+
+        // Path or URI without --new-window: forwards into an existing window as a tab.
+        let with_path = parse(&["/etc"]);
+        assert_eq!(
+            dbus::launch_action(with_path.new_window, !with_path.paths.is_empty()),
+            dbus::LaunchAction::ForwardOrOpen
+        );
+        let with_uri = parse(&["file:///var/log"]);
+        assert_eq!(
+            dbus::launch_action(with_uri.new_window, !with_uri.paths.is_empty()),
+            dbus::LaunchAction::ForwardOrOpen
+        );
+
+        // --new-window (with or without path, or --new-window=PATH): never forwards.
+        let flag_only = parse(&["--new-window"]);
+        assert!(flag_only.new_window);
+        assert!(flag_only.paths.is_empty());
+        assert_eq!(
+            dbus::launch_action(flag_only.new_window, !flag_only.paths.is_empty()),
+            dbus::LaunchAction::NewWindow
+        );
+
+        let flag_and_path = parse(&["--new-window", "/etc"]);
+        assert!(flag_and_path.new_window);
+        assert_eq!(flag_and_path.paths, [target::Target::Path(PathBuf::from("/etc"))]);
+        assert_eq!(
+            dbus::launch_action(flag_and_path.new_window, !flag_and_path.paths.is_empty()),
+            dbus::LaunchAction::NewWindow
+        );
+
+        let flag_eq = parse(&["--new-window=/var"]);
+        assert!(flag_eq.new_window);
+        assert_eq!(flag_eq.paths, [target::Target::Path(PathBuf::from("/var"))]);
+        assert_eq!(
+            dbus::launch_action(flag_eq.new_window, !flag_eq.paths.is_empty()),
+            dbus::LaunchAction::NewWindow
+        );
+    }
+
+    #[test]
+    fn tab_target_preserves_folder_and_virtual_views() {
+        let folder = Tab::new(1, Location::Path(PathBuf::from("/etc")), View::List);
+        assert_eq!(tab_target(&folder), Some(target::Target::Path(PathBuf::from("/etc"))));
+
+        let trash = Tab::new(2, Location::Trash, View::List);
+        assert_eq!(tab_target(&trash), Some(target::Target::Trash));
+
+        let recents = Tab::new(3, Location::Recents, View::List);
+        assert_eq!(tab_target(&recents), Some(target::Target::Recent));
+
+        let starred = Tab::new_starred(4, View::List);
+        assert_eq!(tab_target(&starred), Some(target::Target::Starred));
+
+        let other = Tab::new_other_locations(5, View::List);
+        assert_eq!(tab_target(&other), Some(target::Target::Network));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_new_window_exe_recovers_from_deleted_binary_and_falls_back_to_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("lume-files-exe-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let updated_dir = dir.join("updated");
+        let path_dir = dir.join("pathbin");
+        std::fs::create_dir_all(&updated_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let make_exec = |p: &Path| {
+            std::fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // 1. Binary replaced in place: `/proc/self/exe` ends with ` (deleted)`,
+        //    and the stripped path holds the updated executable.
+        let replaced = updated_dir.join("lume-files");
+        make_exec(&replaced);
+        let deleted_exe = PathBuf::from(format!("{} (deleted)", replaced.display()));
+        assert_eq!(
+            resolve_new_window_exe(Some(&deleted_exe), Some(path_dir.as_os_str()), Some(&dir)),
+            Some(replaced.clone())
+        );
+
+        // 2. Old path completely removed: falls back to PATH.
+        std::fs::remove_file(&replaced).unwrap();
+        let fallback_bin = path_dir.join("lume-files");
+        make_exec(&fallback_bin);
+        assert_eq!(
+            resolve_new_window_exe(Some(&deleted_exe), Some(path_dir.as_os_str()), Some(&dir)),
+            Some(fallback_bin)
+        );
+
+        // 3. Normal unreplaced executable is returned directly.
+        make_exec(&replaced);
+        assert_eq!(
+            resolve_new_window_exe(Some(&replaced), Some(path_dir.as_os_str()), Some(&dir)),
+            Some(replaced)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
