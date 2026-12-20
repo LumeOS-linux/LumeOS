@@ -12,7 +12,7 @@ bench/run <lume-bar-bin> <lume-comp-bin> [--launcher <bin>] [--out run.json] [--
 
 Acquires the shared VM lock (`/tmp/lume-vm.lock`, compatible with `vm.sh`), configures the VM with Gabriel's dual screens (**1920x1200 @ scale 1.0** + **3840x2160 @ scale 1.5**), runs 9 scenes, and always restores the VM on exit:
 
-- `dock` · `island` · `popover` · `launcher` (open + fast scroll) · `tiling` · `drag` · `resize_fast` · `resize_chromium` · `workspace_switch` · `leak`
+- `dock` · `island` · `popover` · `launcher` (open + fast scroll) · `tiling` · `drag` · `resize_fast` · `resize_chromium` · `workspace_switch` · `leak` · `quadros-a-toa` (two screens: 30 fps video on `Virtual-2` + 40 keystrokes & 20 wheel notches on `Virtual-1`, counting empty frames per screen; `compare` limit is **0 extra empty frames** over baseline)
 
 Each result records the local timestamp and VM CPU count/affinity (`vm_meta`) so runs across VM configuration changes are never mixed. Each fluidity scene emits a JSON object (and `<out-dir>/<scene>.json` with `--out-dir`) containing:
 `frames`, `late_frames`, `worst_frame_ms`, `cpu_ms_per_frame` (per process + `total`), `jitter` (`mean_px`, `p95_px`, `max_px`, `reversals`), `input_to_first_frame_ms`, and `fill_color_pixels` (`max_frame_px`, `total_px`, `frames_with_fill`).
@@ -31,11 +31,11 @@ Runs 100 tiling resizes with changing window content (checkpoints at 33/50/66/10
 bench/portao <lume-bar-bin> <comp-base-bin> <comp-new-bin> [-n 2] [--out portao.json]
 ```
 
-Runs `leak` on `<comp-new-bin>` plus alternating paired `compare` (`-n 2` by default, ~5 min VM target) across all fluidity scenes, prints a single-screen summary with VM time/CPUs and limits, and exits `0` (approved) or `1` (rejected).
+Runs `leak` on `<comp-new-bin>` plus alternating paired `compare` (`-n 2` by default, ~5 min VM target) across all fluidity scenes, prints a single-screen summary with VM time/CPUs and **total limits** (`<=base+threshold`), and exits `0` (`PORTAO: APROVADO` or `PORTAO: OLHAR` when a metric exceeded its floor inside wide noise) or `1` (`PORTAO: REPROVADO`).
 
 ### Shared VM guard (`bench/vm-guard.sh` & `bancada/vm.sh`)
 
-Before and after every VM visit, `vm-guard.sh` checks `/tmp >= 800 MB` free (refusing in `pre` and listing top consumers without deleting other fronts' files), verifies `~/.local/bin/lume-comp` is ELF matching `lume-comp.antes`, restores `motion.json`/`outputs.ron` from `~/.local/share/lume-bancada/ref/` if modified/empty, cleans leftover `/tmp/t-*/*.antes`, ensures the graphical session is alive, and names any script that left the VM dirty.
+Before and after every VM visit, `vm-guard.sh` checks `/tmp >= 800 MB` free (refusing in `pre` and listing top consumers without deleting other fronts' files), verifies `~/.local/bin/lume-comp` is ELF matching `lume-comp.antes`, restores `~/.local/bin/lume-bar` from `~/.local/share/lume-bancada/bench-backup/lume-bar.bak` (ELF only) if left as a `bench-wrapper` (e.g. after a reboot clears `/tmp/lume-bench-cache/*`), restores `motion.json`/`outputs.ron` from `~/.local/share/lume-bancada/ref/` if modified/empty, cleans leftover `/tmp/t-*/*.antes`, ensures the graphical session is alive, and names any script that left the VM dirty.
 
 ## 2. Compare two versions (`bench/compare`)
 
@@ -43,9 +43,10 @@ Before and after every VM visit, `vm-guard.sh` checks `/tmp >= 800 MB` free (ref
 bench/compare <base> <new> [-n 3] [--scenes ...] [--out diff.json]
 ```
 
-`<base>` and `<new>` can each be a directory containing `lume-bar` + `lume-comp` (e.g., `~/.local/share/lume-fluido/antes` and `novo`) or `bar_bin:comp_bin[:launcher_bin]`. Runs alternating counterbalanced pairs (`AB, BA, AB`) with at least 2 pairs, prints the detection limit (`≤limit`) for every metric, and returns one of four verdicts per scene:
+`<base>` and `<new>` can each be a directory containing `lume-bar` + `lume-comp` (e.g., `~/.local/share/lume-fluido/antes` and `novo`) or `bar_bin:comp_bin[:launcher_bin]`. Runs alternating counterbalanced pairs (`AB, BA, AB`) with at least 2 pairs, prints the total limit (`<=base+threshold`) for every metric, and returns one of five verdicts per scene:
 
-- `better` (`melhor`) / `same` (`igual`, no regression larger than the shown limit) → passes (exit `0`).
+- `better` (`melhor`) / `same` (`igual`, no regression larger than the floor or total limit) → passes (exit `0`).
+- `review` (`olhar`) → candidate worsened past the metric floor inside wide noise (`floor < delta <= threshold`); inspect or re-run with more pairs (`-n 3`). Passes with warning (`PORTAO: OLHAR`, exit `0`).
 - `worse` (`pior`) → fails (exit `1`). Minimum floors: latency **17 ms** (1 frame at 60 Hz), worst frame **5 ms**, late frames **2**, CPU/frame **15%**. Increase `-n` if VM noise widens a limit.
 - `no_data` (`sem dados`) → missing scene/metric, fewer than 2 pairs, or mismatched `frame_stats_source` (`ipc` vs `capture`). Never passes (exit `1`).
 

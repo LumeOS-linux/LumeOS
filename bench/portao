@@ -21,6 +21,12 @@ from lib.leak import evaluate_leak
 from lib.stats import compare_runs
 
 
+def _total_limit(m: dict) -> float:
+    if m.get("total_limit") is not None:
+        return float(m["total_limit"])
+    return float(m.get("base_median") or 0.0) + float(m.get("threshold") or 0.0)
+
+
 def format_one_screen(
     bar: Path,
     comp_base: Path,
@@ -31,7 +37,13 @@ def format_one_screen(
     elapsed_s: float,
     vm_elapsed_s: float,
 ) -> str:
-    pt = {"better": "melhor", "same": "igual", "worse": "pior", "no_data": "sem dados"}
+    pt = {
+        "better": "melhor",
+        "same": "igual",
+        "review": "olhar",
+        "worse": "pior",
+        "no_data": "sem dados",
+    }
     vm_meta = leak_data.get("vm_meta", {})
     lines = [
         "=== BENCH PORTAO ===",
@@ -54,31 +66,46 @@ def format_one_screen(
         lines.append(
             f"COMPARE ({cmp_rep['repeats']} pairs): {ov} ({pt[ov]}) | panics base={cmp_rep['panics']['base']} new={cmp_rep['panics']['new']}"
         )
-        lines.append(f"{'SCENE':16} {'VERDICT':18} {'KEY METRICS (base/new <=limit)'}")
+        lines.append(f"{'SCENE':16} {'VERDICT':18} {'KEY METRICS (base/new <=total)'}")
         for sc, info in cmp_rep["scenes"].items():
             v = info["verdict"]
             ms = {m["label"]: m for m in info.get("metrics", [])}
             flagged = [m for m in info.get("metrics", []) if m["verdict"] != "same"]
             if flagged:
-                detail = "; ".join(
-                    f"{m['label']} {m['base_median']:.1f}->{m['new_median']:.1f}{m['unit']} (lim {m['threshold']:.1f})"
-                    if m["verdict"] != "no_data"
-                    else f"{m['label']}=NO_DATA({m.get('reason', '?')})"
-                    for m in flagged
-                )
+                parts = []
+                for m in flagged:
+                    if m["verdict"] == "no_data":
+                        parts.append(f"{m['label']}=NO_DATA({m.get('reason', '?')})")
+                    elif m["verdict"] == "review":
+                        fl = float(m.get("floor") or 0.0)
+                        parts.append(
+                            f"{m['label']} {m['base_median']:.1f}->{m['new_median']:.1f}{m['unit']} "
+                            f"(+{m['delta']:.1f}, floor {fl:.1f}, <={_total_limit(m):.1f})"
+                        )
+                    else:
+                        parts.append(
+                            f"{m['label']} {m['base_median']:.1f}->{m['new_median']:.1f}{m['unit']} "
+                            f"(<={_total_limit(m):.1f})"
+                        )
+                detail = "; ".join(parts)
             else:
                 parts = []
-                for k in ("late", "worst", "cpu/f", "lat", "fill"):
+                for k in ("late", "worst", "cpu/f", "lat", "fill", "empty_V1", "empty_V2", "empty_tot"):
                     if k in ms:
                         m = ms[k]
-                        parts.append(f"{k}={m['base_median']:.1f}/{m['new_median']:.1f}(<={m['threshold']:.1f})")
+                        parts.append(f"{k}={m['base_median']:.1f}/{m['new_median']:.1f}(<={_total_limit(m):.1f})")
                 detail = " ".join(parts)
             lines.append(f"{sc:16} {v + ' (' + pt[v] + ')':18} {detail}")
     else:
         lines.append("COMPARE: skipped (leak gate failed; pass --full to run compare anyway)")
 
     overall_ok = leak_ev["passed"] and (cmp_rep is not None and cmp_rep["passed"])
-    verdict_line = "PORTAO: APROVADO (exit 0)" if overall_ok else "PORTAO: REPROVADO (exit 1)"
+    if not overall_ok:
+        verdict_line = "PORTAO: REPROVADO (exit 1)"
+    elif cmp_rep is not None and cmp_rep["overall"] == "review":
+        verdict_line = "PORTAO: OLHAR (exit 0)"
+    else:
+        verdict_line = "PORTAO: APROVADO (exit 0)"
     lines.append(verdict_line)
     return "\n".join(lines)
 

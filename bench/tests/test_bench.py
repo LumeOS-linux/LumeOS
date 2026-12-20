@@ -145,9 +145,9 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(rep["scenes"]["tiling"]["verdict"], "worse")
         self.assertEqual(rep["scenes"]["island"]["verdict"], "same")
         table = format_compare_table(rep)
-        self.assertIn("≤17.0ms", table)
-        self.assertIn("≤5.0ms", table)
-        self.assertIn("≤2.0f", table)
+        self.assertIn("<=37.0ms", table)
+        self.assertIn("<=23.0ms", table)
+        self.assertIn("<=3.0f", table)
 
 
 class FrameLogTests(unittest.TestCase):
@@ -507,6 +507,175 @@ class VmGuardTests(unittest.TestCase):
             r3 = subprocess.run([guard, "pre", "blocked.sh"], capture_output=True, text=True, env=env_low)
             self.assertEqual(r3.returncode, 8)
             self.assertIn("REFUSING", r3.stderr)
+
+    def test_guard_restores_lume_bar_bench_wrapper_only_from_elf_backup(self):
+        guard = str(BENCH_DIR / "vm-guard.sh")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            h = td_p / "home"
+            tmp_dir = td_p / "tmp"
+            (h / ".local/bin").mkdir(parents=True)
+            (h / ".config/lumeos").mkdir(parents=True)
+            (h / ".local/state/cosmic-comp").mkdir(parents=True)
+            (h / ".local/share/lume-bancada/bench-backup").mkdir(parents=True)
+            tmp_dir.mkdir()
+
+            comp_elf = b"\x7fELF" + b"\x01" * 60
+            bar_elf_old = b"\x7fELF" + b"\x02" * 60
+            bar_elf_new = b"\x7fELF" + b"\x03" * 60
+            (h / ".local/bin/lume-comp").write_bytes(comp_elf)
+            (h / ".local/bin/lume-comp.antes").write_bytes(comp_elf)
+            bar_bin = h / ".local/bin/lume-bar"
+            bar_bak = h / ".local/share/lume-bancada/bench-backup/lume-bar.bak"
+            bar_bin.write_bytes(bar_elf_new)
+            bar_bak.write_bytes(bar_elf_old)
+            (h / ".config/lumeos/motion.json").write_text('{"enabled":true,"global_speed":1.0}\n')
+            (h / ".local/state/cosmic-comp/outputs.ron").write_text('(mode: ((3840, 2160), Some(60000)),)\n')
+
+            env = dict(
+                os.environ,
+                HOME=str(h),
+                LUME_VM_GUARD_LOCAL="1",
+                LUME_GUARD_TMP_DIR=str(tmp_dir),
+                LUME_GUARD_SKIP_SESSION="1",
+                LUME_VM_MIN_TMP_MB="1",
+            )
+
+            # 1. Real ELF lume-bar (even if newer than lume-bar.bak) MUST NOT be overwritten.
+            r1 = subprocess.run([guard, "pre", "real-bar.sh"], capture_output=True, text=True, env=env)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(bar_bin.read_bytes(), bar_elf_new)
+
+            # 2. Broken bench-wrapper pointing to vanished /tmp/lume-bench-cache/... MUST be restored from ELF backup.
+            bar_bin.write_text("#!/usr/bin/env bash\n# bench-wrapper\nexec /tmp/lume-bench-cache/gone \"$@\"\n")
+            r2 = subprocess.run([guard, "pre", "after-reboot.sh"], capture_output=True, text=True, env=env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("lume-bar restored from bench-backup", r2.stderr)
+            self.assertEqual(bar_bin.read_bytes(), bar_elf_old)
+
+            # 3. Broken bench-wrapper when backup is NOT ELF MUST fail (exit 8) and NOT copy garbage.
+            bar_bin.write_text("#!/usr/bin/env bash\n# bench-wrapper\nexec /tmp/lume-bench-cache/gone \"$@\"\n")
+            bar_bak.write_text("not-an-elf-file")
+            r3 = subprocess.run([guard, "pre", "bad-bak.sh"], capture_output=True, text=True, env=env)
+            self.assertEqual(r3.returncode, 8)
+            self.assertIn("missing or not ELF", r3.stderr)
+            self.assertIn("bench-wrapper", bar_bin.read_text())
+
+
+class PortaoVerdictTests(unittest.TestCase):
+    def test_review_olhar_verdict_and_total_limit(self):
+        import importlib.machinery
+        import importlib.util
+
+        # Construct n=2 runs where cpu/f jumps +8.5 ms (past 15% floor = 1.9 ms),
+        # while noise at n=2 (t=12.71) inflates threshold above 8.5 -> verdict must be `review` ("olhar"),
+        # and total_limit must equal base_median + threshold.
+        def mk_run(cpu_tot: float, lat: float = 50.0):
+            return {
+                "panics": {"lume-comp": 0, "lume-bar": 0},
+                "scenes": {
+                    "launcher": {
+                        "frame_stats_source": "ipc",
+                        "late_frames": 1,
+                        "worst_frame_ms": 20.0,
+                        "cpu_ms_per_frame": {"lume-comp": cpu_tot * 0.6, "lume-bar": cpu_tot * 0.4, "total": cpu_tot},
+                        "jitter": {"p95_px": 2.0, "reversals": 0},
+                        "input_to_first_frame_ms": lat,
+                        "fill_color_pixels": {"max_frame_px": 10},
+                    }
+                },
+            }
+
+        base_runs = [mk_run(11.7), mk_run(13.7)]  # med = 12.7
+        new_runs = [mk_run(20.0), mk_run(22.4)]   # med = 21.2, diffs = [+8.3, +8.7], med_d = +8.5
+        rep = compare_runs(base_runs, new_runs)
+        self.assertTrue(rep["passed"])
+        self.assertEqual(rep["overall"], "review")
+        self.assertEqual(rep["scenes"]["launcher"]["verdict"], "review")
+        cpu_m = next(m for m in rep["scenes"]["launcher"]["metrics"] if m["label"] == "cpu/f")
+        self.assertEqual(cpu_m["verdict"], "review")
+        self.assertAlmostEqual(cpu_m["total_limit"], cpu_m["base_median"] + cpu_m["threshold"], places=3)
+        self.assertGreater(cpu_m["total_limit"], cpu_m["new_median"])
+
+        # Load bench/portao module and verify one-screen formatter displays total limit and PORTAO: OLHAR.
+        loader = importlib.machinery.SourceFileLoader("bench_portao_mod", str(BENCH_DIR / "portao"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        leak_data = {"local_time": "2026-12-20T00:25:00-03:00", "vm_meta": {"vm_cpus": 8, "host_cpu_affinity": "yyyy"}}
+        leak_ev = {
+            "passed": True,
+            "reasons": [],
+            "vram_budget_mb": 100.0,
+            "summary": {
+                "comp_vram_before_mb": None,
+                "comp_vram_after_mb": None,
+                "live_textures_at_50": 0,
+                "live_textures_at_100": 1,
+                "live_textures_after_idle_2s": 0,
+                "comp_rss_delta_mb": 1.0,
+                "bar_rss_delta_mb": 0.5,
+            },
+        }
+        txt = mod.format_one_screen(
+            Path("lume-bar"), Path("comp-base"), Path("comp-new"), leak_data, leak_ev, rep, 300.0, 290.0
+        )
+        self.assertIn("KEY METRICS (base/new <=total)", txt)
+        self.assertIn("review (olhar)", txt)
+        self.assertIn(f"<={cpu_m['total_limit']:.1f}", txt)
+        self.assertIn("PORTAO: OLHAR (exit 0)", txt)
+
+
+class QuadrosAToaTests(unittest.TestCase):
+    def _run_with_empty(self, v1: int | None, v2: int | None, source: str = "ipc") -> dict:
+        tot = (v1 + v2) if (v1 is not None and v2 is not None) else None
+        return {
+            "panics": {"lume-comp": 0, "lume-bar": 0},
+            "scenes": {
+                "quadros-a-toa": {
+                    "frame_stats_source": source,
+                    "empty_frames": {
+                        "per_output": {"Virtual-1": v1, "Virtual-2": v2},
+                        "total": tot,
+                    },
+                }
+            },
+        }
+
+    def test_zero_extra_empty_frames_limit(self):
+        # 0 vs 0 -> same (passes)
+        rep_same = compare_runs(
+            [self._run_with_empty(0, 0), self._run_with_empty(0, 0)],
+            [self._run_with_empty(0, 0), self._run_with_empty(0, 0)],
+        )
+        self.assertTrue(rep_same["passed"])
+        self.assertEqual(rep_same["scenes"]["quadros-a-toa"]["verdict"], "same")
+
+        # +1 extra empty frame on Virtual-1 -> worse (fails immediately; limit = 0)
+        rep_worse = compare_runs(
+            [self._run_with_empty(0, 0), self._run_with_empty(0, 0)],
+            [self._run_with_empty(1, 0), self._run_with_empty(1, 0)],
+        )
+        self.assertFalse(rep_worse["passed"])
+        self.assertEqual(rep_worse["scenes"]["quadros-a-toa"]["verdict"], "worse")
+
+        # 20 -> 0 empty frames -> better (passes)
+        rep_better = compare_runs(
+            [self._run_with_empty(20, 10), self._run_with_empty(22, 8)],
+            [self._run_with_empty(0, 0), self._run_with_empty(0, 0)],
+        )
+        self.assertTrue(rep_better["passed"])
+        self.assertEqual(rep_better["scenes"]["quadros-a-toa"]["verdict"], "better")
+
+        # Missing empty counter -> no_data (fails)
+        rep_nodata = compare_runs(
+            [self._run_with_empty(0, 0), self._run_with_empty(0, 0)],
+            [self._run_with_empty(None, None), self._run_with_empty(None, None)],
+        )
+        self.assertFalse(rep_nodata["passed"])
+        self.assertEqual(rep_nodata["scenes"]["quadros-a-toa"]["verdict"], "no_data")
 
 
 if __name__ == "__main__":

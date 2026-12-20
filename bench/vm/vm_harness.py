@@ -38,7 +38,7 @@ PERF_SCENES = [
     "workspace_switch",
 ]
 
-ALL_SCENES = PERF_SCENES + ["leak"]
+ALL_SCENES = PERF_SCENES + ["leak", "quadros-a-toa"]
 
 GABRIEL_OUTPUTS_RON = """(
     config: {
@@ -480,7 +480,7 @@ class VmHarness:
         return e
 
     def kill_test_apps(self) -> None:
-        for proc_name in ("window", "page", "chromium", "foot"):
+        for proc_name in ("window", "page", "chromium", "foot", "ffplay"):
             subprocess.run(["pkill", "-x", proc_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if self.env:
             try:
@@ -1525,6 +1525,219 @@ class VmHarness:
             "leak_raw": leak_raw,
         }
 
+    def scene_quadros_a_toa(self) -> dict:
+        """Two-screen empty-frame scene (Q1): 30fps video on Virtual-2 + typing/wheel on Virtual-1.
+
+        Counts empty frames (`frame_stats.outputs[name].empty`) per screen during typing
+        (40 keys) and pointer wheel scrolling (20 notches). Limit in compare: 0 extra
+        empty frames over baseline.
+        """
+        assert self.mouse
+        self.kill_test_apps()
+        time.sleep(0.3)
+
+        snap0 = self.snapshot()
+        outs0 = {o["name"]: o for o in snap0.get("outputs", [])}
+        if "Virtual-1" not in outs0 or "Virtual-2" not in outs0:
+            raise RuntimeError(f"quadros-a-toa: expected 2 outputs, got {sorted(outs0)}")
+        ws_v1 = outs0["Virtual-1"]["active_workspace"]
+        ws_v2 = outs0["Virtual-2"]["active_workspace"]
+
+        # Clean Wayland-only env (matching Z7's q1-vm-two-screens.sh) so SDL2 uses Wayland cleanly.
+        vid_env = {
+            k: v
+            for k, v in self.wayland_env().items()
+            if k in ("HOME", "PATH", "USER", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "LUME_COMP_SOCK")
+        }
+        vid_env["SDL_VIDEODRIVER"] = "wayland"
+        vid_env["SDL_VIDEO_DRIVER"] = "wayland"
+
+        ff_log_path = self.work_dir / "ffplay.log"
+        ff_log = ff_log_path.open("wb")
+        ff_proc = subprocess.Popen(
+            [
+                "ffplay",
+                "-loglevel",
+                "info",
+                "-hide_banner",
+                "-an",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=30",
+            ],
+            env=vid_env,
+            stdin=subprocess.DEVNULL,
+            stdout=ff_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        ff_win = self.wait_window("ffplay", timeout=6.0) or self.wait_window("testsrc", timeout=3.0)
+        if not ff_win:
+            rc = ff_proc.poll()
+            ff_proc.kill()
+            ff_log.close()
+            raw_log = ff_log_path.read_text(errors="replace")
+            cur = self.snapshot()
+            wins = [(w.get("app_id"), w.get("title"), w.get("output")) for w in cur.get("windows", [])]
+            raise RuntimeError(
+                f"quadros-a-toa: ffplay window did not appear (rc={rc}, foc={cur.get('focused_output')}, "
+                f"wd={vid_env.get('WAYLAND_DISPLAY')}, wins={wins})\nHEAD:\n{raw_log[:500]}\nTAIL:\n{raw_log[-300:]}"
+            )
+        # Place ffplay deterministically on Virtual-2's active workspace.
+        if ff_win.get("output") != "Virtual-2":
+            self.ipc(
+                {
+                    "op": "action",
+                    "action": {
+                        "type": "move_window_to_workspace",
+                        "id": ff_win["id"],
+                        "workspace": ws_v2,
+                    },
+                }
+            )
+            time.sleep(0.3)
+
+        # Ensure Virtual-1 is focused and spawn type_app.py on Virtual-1.
+        self.ensure_focus_virtual1()
+        ready_path = self.work_dir / "type-app.ready"
+        out_path = self.work_dir / "type-app.json"
+        ready_path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+        app_proc = subprocess.Popen(
+            ["python3", "-u", str(self.work_dir / "type_app.py"), str(ready_path), str(out_path)],
+            env=self.wayland_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        t_dead = time.monotonic() + 5.0
+        while not ready_path.exists() and time.monotonic() < t_dead:
+            time.sleep(0.05)
+        app_win = self.wait_window("bench.type-app", timeout=5.0)
+        if not app_win:
+            app_proc.kill()
+            ff_proc.kill()
+            raise RuntimeError("quadros-a-toa: bench.type-app window did not appear")
+        if app_win.get("output") != "Virtual-1":
+            self.ipc(
+                {
+                    "op": "action",
+                    "action": {
+                        "type": "move_window_to_workspace",
+                        "id": app_win["id"],
+                        "workspace": ws_v1,
+                    },
+                }
+            )
+            time.sleep(0.25)
+            app_win = self.wait_window("bench.type-app", timeout=3.0) or app_win
+        self.ipc({"op": "action", "action": {"type": "focus_window", "id": app_win["id"]}})
+        time.sleep(0.3)
+
+        # Position pointer inside type_app on Virtual-1 for wheel test.
+        ax, ay = self.logical_to_out4k_abs(app_win["x"] + app_win["width"] * 0.5, app_win["y"] + app_win["height"] * 0.5)
+        self.mouse.send({"op": "abs", "x": ax, "y": ay, "steps": 4, "step_ms": 8})
+        time.sleep(0.15)
+
+        extra = {"ffplay"}
+        try:
+            # Phase A: 40 keystrokes in Virtual-1 while 30fps video plays on Virtual-2.
+            self.frame_stats()
+            cpu_before = snapshot_cpu_ms(self.comm_aliases, extra)
+            t0 = time.monotonic()
+            keycodes = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36]  # a..j
+            codes = [keycodes[i % len(keycodes)] for i in range(40)]
+            self.mouse.send({"op": "type_keys", "codes": codes, "hold_ms": 12.0, "gap_ms": 48.0})
+            time.sleep(0.18)
+            fs_typing = self.frame_stats() or {}
+
+            # Phase B: 20 wheel notches over Virtual-1 while 30fps video plays on Virtual-2.
+            self.mouse.send({"op": "scroll", "steps": 10, "delta": -1, "interval_ms": 30.0, "reverse": True})
+            time.sleep(0.18)
+            fs_wheel = self.frame_stats() or {}
+
+            elapsed_s = round(time.monotonic() - t0, 3)
+            cpu_after = snapshot_cpu_ms(self.comm_aliases, extra)
+            cpu_diff = diff_cpu_ms(cpu_before, cpu_after)
+
+            # Quit type_app cleanly via 'q' (keycode 16) to collect wp_presentation latencies.
+            self.mouse.send({"op": "type_keys", "codes": [16], "hold_ms": 15.0, "gap_ms": 0.0})
+            try:
+                app_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                app_proc.kill()
+        finally:
+            if app_proc.poll() is None:
+                app_proc.kill()
+            ff_proc.terminate()
+            try:
+                ff_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                ff_proc.kill()
+            try:
+                ff_log.close()
+            except Exception:
+                pass
+            self.kill_test_apps()
+
+        type_info = {}
+        if out_path.exists():
+            try:
+                type_info = json.loads(out_path.read_text())
+            except Exception:
+                pass
+
+        t_outs = fs_typing.get("outputs", {})
+        w_outs = fs_wheel.get("outputs", {})
+        has_empty = any("empty" in o for o in list(t_outs.values()) + list(w_outs.values()))
+
+        def get_stat(outs_d: dict, out_name: str, field: str) -> int:
+            return int(outs_d.get(out_name, {}).get(field, 0))
+
+        t_v1_empty = get_stat(t_outs, "Virtual-1", "empty")
+        t_v2_empty = get_stat(t_outs, "Virtual-2", "empty")
+        w_v1_empty = get_stat(w_outs, "Virtual-1", "empty")
+        w_v2_empty = get_stat(w_outs, "Virtual-2", "empty")
+        v1_empty = t_v1_empty + w_v1_empty
+        v2_empty = t_v2_empty + w_v2_empty
+
+        all_outs = list(t_outs.values()) + list(w_outs.values())
+        frames_tot = sum(int(o.get("frames", 0)) for o in all_outs)
+        late_tot = sum(int(o.get("late", 0)) for o in all_outs)
+        worst_ms = round(max((float(o.get("longest_ms", 0.0)) for o in all_outs), default=0.0), 3)
+        denom = max(frames_tot, 1)
+        cpu_per_frame = {k: round(v / denom, 4) for k, v in cpu_diff.items()}
+        pres_med = type_info.get("key_ev_pres_ms", {}).get("med")
+
+        return {
+            "scene": "quadros-a-toa",
+            "duration_s": elapsed_s,
+            "frame_stats_source": "ipc" if all_outs else "missing",
+            "empty_counter_available": has_empty,
+            "frames": frames_tot,
+            "late_frames": late_tot,
+            "worst_frame_ms": worst_ms,
+            "cpu_ms": cpu_diff,
+            "cpu_ms_per_frame": cpu_per_frame,
+            "input_to_first_frame_ms": pres_med,
+            "empty_frames": {
+                "typing_v1": t_v1_empty if has_empty else None,
+                "typing_v2": t_v2_empty if has_empty else None,
+                "wheel_v1": w_v1_empty if has_empty else None,
+                "wheel_v2": w_v2_empty if has_empty else None,
+                "per_output": {
+                    "Virtual-1": v1_empty if has_empty else None,
+                    "Virtual-2": v2_empty if has_empty else None,
+                },
+                "total": (v1_empty + v2_empty) if has_empty else None,
+            },
+            "typing_outputs": t_outs,
+            "wheel_outputs": w_outs,
+            "type_app": type_info,
+        }
+
     def count_panics(self) -> dict[str, int]:
         bar_p = 0
         if self.bar_log.exists():
@@ -1550,6 +1763,7 @@ class VmHarness:
             "resize_chromium": self.scene_resize_chromium,
             "workspace_switch": self.scene_workspace_switch,
             "leak": self.scene_leak,
+            "quadros-a-toa": self.scene_quadros_a_toa,
         }
         results = {}
         try:
