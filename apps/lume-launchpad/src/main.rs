@@ -3080,21 +3080,7 @@ fn spawn(args: &[&str]) {
 }
 
 fn copy_clipboard(text: &str) {
-    let s = text.to_string();
-    std::thread::spawn(move || {
-        use std::io::Write;
-        if let Ok(mut child) = std::process::Command::new("wl-copy")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(s.as_bytes());
-            }
-            let _ = child.wait();
-        }
-    });
+    lume_shell_core::detached::copy_text(text);
 }
 
 #[cfg(test)]

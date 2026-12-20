@@ -2876,7 +2876,7 @@ impl Surface for Island {
                 cx.remeasure();
             }
             Msg::ShelfCopy(path) => {
-                detached::launch("sh", ["-c", "printf %s \"$1\" | wl-copy", "sh", &path]);
+                detached::copy_text(&path);
                 self.status_hint = Some("Path copied to clipboard.".to_string());
             }
             Msg::ShelfOpen(path) => {
@@ -2907,7 +2907,7 @@ impl Surface for Island {
                 cx.remeasure();
             }
             Msg::ClipCopy(raw) => {
-                detached::launch("sh", ["-c", "printf %s \"$1\" | cliphist decode | wl-copy", "sh", &raw]);
+                detached::launch_with_input("sh", ["-c", "cliphist decode | wl-copy"], raw.as_bytes());
                 self.status_hint = Some("Copied entry back to clipboard.".to_string());
             }
             Msg::PomoToggle => {

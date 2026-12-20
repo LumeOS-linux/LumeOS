@@ -18,7 +18,6 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How a command ended, and what it had written by then.
 #[derive(Debug)]
@@ -32,15 +31,23 @@ fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
-/// A file with no name left: it goes away with its last descriptor.
+/// An anonymous in-memory descriptor (no filesystem path, gone on close).
 fn anonymous() -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = format!("lume-detached-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-    let path = runtime_dir().join(name);
-    let file = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
-    let _ = std::fs::remove_file(&path);
-    Ok(file)
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: memfd_create(2) returns a freshly owned fd with MFD_CLOEXEC, or -1.
+    let fd = unsafe { libc::memfd_create(c"lume-detached".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is valid and owned exclusively here.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn memfd_with(data: &[u8]) -> io::Result<File> {
+    let mut f = anonymous()?;
+    f.write_all(data)?;
+    f.rewind()?;
+    Ok(f)
 }
 
 fn read_back(mut file: File) -> String {
@@ -80,27 +87,46 @@ fn scope_failed(done: &io::Result<Finished>) -> bool {
     }
 }
 
-/// Runs `program` in `app.slice`, `input` on its stdin, and returns when IT
-/// ends, whatever it leaves running. Without a user systemd (or if the scope
-/// is refused) it runs as a plain child: the capture still works.
+/// Runs `program` in `app.slice`, `input` on its stdin (via `memfd_create`),
+/// and returns when IT ends, whatever it leaves running.
 pub async fn run(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
     run_in_slice(APP_SLICE, program, args, input).await
 }
 
+/// Runs `program` in `app.slice` with an already-open `File` on stdin (e.g. a
+/// PNG on disk passed straight to `wl-copy` without copying it through RAM).
+pub async fn run_with_file(program: &str, args: &[&str], stdin: Option<File>) -> io::Result<Finished> {
+    run_in_slice_with_file(APP_SLICE, program, args, stdin).await
+}
+
 /// Runs `program` in `slice` (`APP_SLICE` or `UI_SLICE`) with `input` on stdin.
 pub async fn run_in_slice(slice: &str, program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
+    let file = if input.is_empty() { None } else { Some(memfd_with(input)?) };
+    run_in_slice_with_file(slice, program, args, file).await
+}
+
+async fn run_in_slice_with_file(
+    slice: &str,
+    program: &str,
+    args: &[&str],
+    mut stdin: Option<File>,
+) -> io::Result<Finished> {
     if has_user_manager() {
         let slice_arg = format!("--slice={slice}");
         let desc_arg = unit_description_arg(program);
         let mut all = vec!["--user", "--scope", &slice_arg, "--collect", "--quiet", &desc_arg, "--", program];
         all.extend_from_slice(args);
-        let done = spawn("systemd-run", &all, input).await;
+        let scoped_in = stdin.as_ref().map(File::try_clone).transpose()?;
+        let done = spawn_with_file("systemd-run", &all, scoped_in).await;
         if !scope_failed(&done) {
             return done;
         }
+        if let Some(f) = stdin.as_mut() {
+            let _ = f.rewind();
+        }
         eprintln!("detached: no scope for {}, running inline", program_basename(program));
     }
-    spawn(program, args, input).await
+    spawn_with_file(program, args, stdin).await
 }
 
 /// close_range(2)'s flag: mark the range close-on-exec instead of closing it
@@ -146,73 +172,94 @@ where
     launch_in_slice(APP_SLICE, program, args);
 }
 
-/// Starts `program` in its own transient scope under `slice` (`APP_SLICE` or
-/// `UI_SLICE`) and returns at once. A thread waits for it; failures log only
-/// the executable basename (never arguments).
+fn run_launch_thread(program: String, f: impl FnOnce() -> Option<io::Result<Finished>> + Send + 'static) {
+    if let Err(err) = std::thread::Builder::new().name("lume-launch".into()).spawn(move || match f() {
+        None => {}
+        Some(Ok(done)) if done.status.success() => {}
+        Some(Ok(done)) => eprintln!("detached: {} exited with {}", program_basename(&program), done.status),
+        Some(Err(err)) => eprintln!("detached: {}: {err}", program_basename(&program)),
+    }) {
+        eprintln!("detached: no thread to launch with: {err}");
+    }
+}
+
+/// Starts `program` detached in `app.slice` with `input` on stdin via `memfd_create`.
+pub fn launch_with_input<I, S>(program: &str, args: I, input: &[u8])
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let prog = program.to_string();
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let input = input.to_vec();
+    run_launch_thread(prog.clone(), move || {
+        let mut stdin = if input.is_empty() { None } else { match memfd_with(&input) { Ok(f) => Some(f), Err(e) => return Some(Err(e)) } };
+        Some(launch_in_scope(APP_SLICE, &prog, &args, stdin.as_mut()))
+    });
+}
+
+/// Copies UTF-8 `text` to the Wayland clipboard in `app.slice` via `memfd_create` stdin.
+pub fn copy_text(text: &str) {
+    launch_with_input("wl-copy", ["--type", "text/plain;charset=utf-8"], text.as_bytes());
+}
+
+/// Starts `program` detached in `slice` (`APP_SLICE` or `UI_SLICE`) and returns at once.
 pub fn launch_in_slice<I, S>(slice: &str, program: &str, args: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let slice = slice.to_string();
-    let program = program.to_string();
+    let (slice, prog) = (slice.to_string(), program.to_string());
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-    let spawned = std::thread::Builder::new().name("lume-launch".into()).spawn(move || {
-        if slice == APP_SLICE && lume_wm::lume_comp::try_exec_command(&program, &args).handled() {
-            return;
+    run_launch_thread(prog.clone(), move || {
+        if slice == APP_SLICE && lume_wm::lume_comp::try_exec_command(&prog, &args).handled() {
+            return None;
         }
-        let done = if has_user_manager() {
-            let slice_arg = format!("--slice={slice}");
-            let desc_arg = unit_description_arg(&program);
-            let mut all: Vec<std::ffi::OsString> =
-                ["--user", "--scope", &slice_arg, "--collect", "--quiet", &desc_arg, "--", &program]
-                    .iter()
-                    .map(Into::into)
-                    .collect();
-            all.extend(args.iter().cloned());
-            let done = launch_blocking("systemd-run".as_ref(), &all);
-            if scope_failed(&done) {
-                eprintln!("detached: no scope for {}, launching inline", program_basename(&program));
-                launch_blocking(program.as_ref(), &args)
-            } else {
-                done
-            }
-        } else {
-            launch_blocking(program.as_ref(), &args)
-        };
-        match done {
-            Ok(f) if f.status.success() => {}
-            Ok(f) => eprintln!("detached: {} exited with {}", program_basename(&program), f.status),
-            Err(err) => eprintln!("detached: {}: {err}", program_basename(&program)),
-        }
+        Some(launch_in_scope(&slice, &prog, &args, None))
     });
-    if let Err(err) = spawned {
-        eprintln!("detached: no thread to launch with: {err}");
-    }
 }
 
-fn launch_blocking(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<Finished> {
+fn launch_in_scope(slice: &str, program: &str, args: &[std::ffi::OsString], mut stdin: Option<&mut File>) -> io::Result<Finished> {
+    if has_user_manager() {
+        let slice_arg = format!("--slice={slice}");
+        let desc_arg = unit_description_arg(program);
+        let mut all: Vec<std::ffi::OsString> =
+            ["--user", "--scope", &slice_arg, "--collect", "--quiet", &desc_arg, "--", program]
+                .iter()
+                .map(Into::into)
+                .collect();
+        all.extend(args.iter().cloned());
+        let done = launch_blocking("systemd-run".as_ref(), &all, stdin.as_deref());
+        if !scope_failed(&done) {
+            return done;
+        }
+        if let Some(f) = stdin.as_deref_mut() {
+            let _ = f.rewind();
+        }
+        eprintln!("detached: no scope for {}, launching inline", program_basename(program));
+    }
+    launch_blocking(program.as_ref(), args, stdin.as_deref())
+}
+
+fn launch_blocking(program: &std::ffi::OsStr, args: &[std::ffi::OsString], stdin: Option<&File>) -> io::Result<Finished> {
     let err = anonymous()?;
+    let stdin = match stdin {
+        Some(f) => Stdio::from(f.try_clone()?),
+        None => Stdio::null(),
+    };
     let mut cmd = std::process::Command::new(program);
     detach_std(&mut cmd);
     let status = cmd
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(err.try_clone()?)
         .status()?;
     Ok(Finished { status, stdout: String::new(), stderr: read_back(err) })
 }
 
-async fn spawn(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
-    let stdin = if input.is_empty() {
-        Stdio::null()
-    } else {
-        let mut file = anonymous()?;
-        file.write_all(input)?;
-        file.rewind()?;
-        file.into()
-    };
+async fn spawn_with_file(program: &str, args: &[&str], stdin: Option<File>) -> io::Result<Finished> {
+    let stdin = stdin.map(Stdio::from).unwrap_or_else(Stdio::null);
     let (out, err) = (anonymous()?, anonymous()?);
     let mut cmd = tokio::process::Command::new(program);
     only_stdio(&mut cmd);
@@ -225,6 +272,12 @@ async fn spawn(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finishe
         .status()
         .await?;
     Ok(Finished { status, stdout: read_back(out), stderr: read_back(err) })
+}
+
+#[cfg(test)]
+async fn spawn(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
+    let file = if input.is_empty() { None } else { Some(memfd_with(input)?) };
+    spawn_with_file(program, args, file).await
 }
 
 #[cfg(test)]
@@ -363,5 +416,24 @@ mod tests {
         let done = run("cat", &["/proc/self/cgroup"], b"").await.unwrap();
         assert!(done.stdout.trim_end().ends_with(".scope"), "{done:?}");
         assert_ne!(done.stdout, std::fs::read_to_string("/proc/self/cgroup").unwrap());
+    }
+
+    #[tokio::test]
+    async fn memfd_stdin_handles_large_payload_and_raw_file_without_argv_leak() {
+        let marker = "LUME_SECRET_CLIP_MARKER_991";
+        let payload = format!("{marker}{}", "a".repeat(1024 * 1024 - marker.len()));
+        let done = run("sh", &["-c", "tr '\\0' ' ' < /proc/self/cmdline; printf '\\n'; wc -c"], payload.as_bytes()).await.unwrap();
+        assert!(done.status.success());
+        let mut lines = done.stdout.lines();
+        assert!(!lines.next().unwrap_or("").contains(marker), "secret leaked to cmdline");
+        assert_eq!(lines.next().unwrap_or("").trim().parse::<usize>().unwrap(), 1024 * 1024);
+
+        let path = std::env::temp_dir().join(format!("lume-raw-png-{}.bin", std::process::id()));
+        std::fs::write(&path, b"PNG_RAW_PAYLOAD").unwrap();
+        let raw = run_with_file("sh", &["-c", "readlink /proc/self/fd/0; cat"], Some(File::open(&path).unwrap())).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        let path_s = path.to_string_lossy();
+        assert!(raw.status.success() && raw.stdout.starts_with(path_s.as_ref()), "file was copied: {:?}", raw.stdout);
+        assert!(raw.stdout.ends_with("PNG_RAW_PAYLOAD"));
     }
 }

@@ -1332,48 +1332,17 @@ fn png_ihdr_size(path: &Path) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-/// Copies a PNG file to the Wayland clipboard via `wl-copy --type image/png`
-/// in its own process group so the clipboard daemon outlives the bar.
+/// Copies a PNG file to the Wayland clipboard in `app.slice` passing the open fd straight to `wl-copy`.
 async fn copy_png_file(png_path: &Path) -> bool {
     let Ok(file) = File::open(png_path) else { return false };
-    let Ok(mut child) = Command::new("wl-copy")
-        .args(["--type", "image/png"])
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-    else {
-        return false;
-    };
-    tokio::time::timeout(WL_COPY_TIMEOUT, child.wait())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .is_some_and(|s| s.success())
+    tokio::time::timeout(WL_COPY_TIMEOUT, detached::run_with_file("wl-copy", &["--type", "image/png"], Some(file)))
+        .await.ok().and_then(Result::ok).is_some_and(|f| f.status.success())
 }
 
-/// Copies UTF-8 text to the Wayland clipboard in its own process group.
+/// Copies UTF-8 text to the Wayland clipboard in `app.slice` via `memfd_create` stdin.
 async fn copy_text(text: &str) -> bool {
-    let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(text.as_bytes()).await.is_err() {
-            return false;
-        }
-    }
-    tokio::time::timeout(WL_COPY_TIMEOUT, child.wait())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .is_some_and(|s| s.success())
+    tokio::time::timeout(WL_COPY_TIMEOUT, detached::run("wl-copy", &["--type", "text/plain;charset=utf-8"], text.as_bytes()))
+        .await.ok().and_then(Result::ok).is_some_and(|f| f.status.success())
 }
 
 /// Pipes a PNG into `tesseract stdin stdout -l <langs>` and reads stdout.
