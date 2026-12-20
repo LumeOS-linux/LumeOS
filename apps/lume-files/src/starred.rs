@@ -9,9 +9,9 @@
 //! warn once and fall back to a plain URI-per-line file at
 //! `~/.local/share/lume-files/starred`.
 //!
-//! External edits (e.g. from Nautilus) are detected via `notify-debouncer-full`
+//! External edits (e.g. from Nautilus) are detected via `notify` (inotify)
 //! watching the database directory for `meta.db` / `meta.db-wal` changes —
-//! event-driven only, zero polling at rest.
+//! event-driven only, zero timers or wakeups at rest.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -21,10 +21,8 @@ use std::sync::{LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use cosmic::app::Task;
-use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc, executor};
+use cosmic::iced::futures::channel::mpsc as futures_mpsc;
 use cosmic::iced::{Subscription, stream};
-use notify_debouncer_full::notify::{self};
-use notify_debouncer_full::new_debouncer;
 
 use crate::Message;
 
@@ -217,7 +215,7 @@ impl Starred {
         };
         Subscription::run_with(backend, |backend| {
             let backend = backend.clone();
-            stream::channel(8, move |mut out: futures_mpsc::Sender<Event>| async move {
+            stream::channel(8, move |out: futures_mpsc::Sender<Event>| async move {
                 let (watch_dir, wanted): (PathBuf, Vec<String>) = match &backend {
                     Backend::TinySparql(dir) => (
                         dir.clone(),
@@ -239,47 +237,24 @@ impl Starred {
                     std::future::pending::<()>().await;
                     return;
                 }
-                let mut cb_out = out.clone();
-                let debouncer = new_debouncer(
+                crate::watch::run_flag_watcher(
+                    watch_dir,
                     WATCH_DEBOUNCE,
-                    Some(WATCH_DEBOUNCE),
-                    move |res: notify_debouncer_full::DebounceEventResult| match res {
-                        Ok(events) => {
-                            let relevant = events.into_iter().any(|ev| {
-                                if matches!(ev.kind, notify::EventKind::Access(_)) {
-                                    return false;
-                                }
-                                ev.event.paths.iter().any(|p| {
-                                    p.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_some_and(|n| wanted.iter().any(|w| w == n))
-                                })
-                            });
-                            if relevant {
-                                let _ = executor::block_on(cb_out.send(Event::Changed));
-                            }
+                    "starred",
+                    move |ev| {
+                        if matches!(ev.kind, notify::EventKind::Access(_)) {
+                            return false;
                         }
-                        Err(errs) => {
-                            log::warn!("starred watch error: {errs:?}");
-                        }
+                        ev.paths.iter().any(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| wanted.iter().any(|w| w == n))
+                        })
                     },
-                );
-                let _guard = match debouncer {
-                    Ok(mut d) => {
-                        if let Err(err) = d.watch(&watch_dir, notify::RecursiveMode::NonRecursive) {
-                            log::debug!("failed to watch starred dir {}: {err}", watch_dir.display());
-                        }
-                        Some(d)
-                    }
-                    Err(err) => {
-                        log::warn!("failed to create starred watcher: {err:?}");
-                        None
-                    }
-                };
-                // Keep `_guard` alive for the lifetime of this subscription.
-                let _ = &mut out;
-                std::future::pending::<()>().await;
-                drop(_guard);
+                    out,
+                    || Event::Changed,
+                )
+                .await;
             })
         })
     }
