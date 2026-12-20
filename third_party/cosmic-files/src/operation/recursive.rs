@@ -11,7 +11,6 @@ use compio::driver::op::AsyncifyFd;
 use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
 use futures::{FutureExt, StreamExt};
-use sha2::Digest as _;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -263,6 +262,19 @@ async fn cleanup_staged_on_cancel(
     }
     OperationError::from_state(state, controller).into()
 }
+
+/// A moved source file left in place on purpose because its filesystem
+/// (`vfat`/`exfat`) cannot prove it was not edited during the move.
+#[derive(Debug)]
+struct SourceKeptUnverifiable(PathBuf);
+
+impl std::fmt::Display for SourceKeptUnverifiable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "source file {} kept: FAT/exFAT cannot prove it unchanged", self.0.display())
+    }
+}
+
+impl Error for SourceKeptUnverifiable {}
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -1299,7 +1311,7 @@ impl Context {
                     }
                 };
 
-                let mut initial_source_check = None;
+                let mut initial_source_id = None;
                 let kind = if file_type.is_dir() {
                     OpKind::Mkdir
                 } else if file_type.is_file() {
@@ -1308,8 +1320,7 @@ impl Context {
                         Method::Move { cross_device_copy } => OpKind::Move { cross_device_copy },
                     }
                 } else if file_type.is_symlink() {
-                    initial_source_check = fs_safe::entry_id(&from)
-                        .map(|id| fs_safe::SourceCheck::from_id(id.without_ctime()));
+                    initial_source_id = fs_safe::entry_id(&from).map(|id| id.without_ctime());
                     let target = match fs::read_link(&from) {
                         Ok(t) => t,
                         Err(err) => {
@@ -1335,7 +1346,7 @@ impl Context {
                         normal: Cell::new(false),
                         cleanup: Cell::new(false),
                     }),
-                    source_check: Rc::new(Cell::new(initial_source_check)),
+                    source_id: Rc::new(Cell::new(initial_source_id)),
                     is_cleanup: false,
                 };
                 if matches!(entry_method, Method::Move { .. })
@@ -1373,6 +1384,8 @@ impl Context {
         let mut cleanup_started = false;
         let mut cleanup_failed: usize = 0;
         let mut first_cleanup_err: Option<String> = None;
+        let mut kept_unverifiable: usize = 0;
+        let mut first_kept_unverifiable: Option<PathBuf> = None;
 
         let total_ops = ops.len();
         for (current_ops, mut op) in ops.into_iter().enumerate() {
@@ -1438,10 +1451,15 @@ impl Context {
                     if cleanup_started {
                         // Continue cleaning the remaining source items and
                         // report the failure count at the end.
-                        cleanup_failed += 1;
-                        first_cleanup_err.get_or_insert_with(|| {
-                            format!("failed to {:?} {}: {err}", op.kind, op.from.display())
-                        });
+                        if let Some(kept) = err.downcast_ref::<SourceKeptUnverifiable>() {
+                            kept_unverifiable += 1;
+                            first_kept_unverifiable.get_or_insert_with(|| kept.0.clone());
+                        } else {
+                            cleanup_failed += 1;
+                            first_cleanup_err.get_or_insert_with(|| {
+                                format!("failed to {:?} {}: {err}", op.kind, op.from.display())
+                            });
+                        }
                         if matches!(op.kind, OpKind::Remove) {
                             for anc in op.from.ancestors().skip(1) {
                                 if !preserved_source_dirs.insert(anc.to_path_buf()) {
@@ -1601,14 +1619,23 @@ impl Context {
                 &self.controller,
             );
             rollback_log.clear();
-        } else if cleanup_failed > 0 {
-            return Err(OperationError::incomplete(
-                format!(
+        } else if cleanup_failed > 0 || kept_unverifiable > 0 {
+            let mut parts = Vec::new();
+            if let Some(first) = first_kept_unverifiable {
+                parts.push(format!(
+                    "Copied to destination; {kept_unverifiable} original file(s) were kept on the \
+                     source drive (first: {}) because FAT/exFAT cannot prove a file was not \
+                     edited during the move. Delete them yourself once you have checked the copy.",
+                    first.display()
+                ));
+            }
+            if cleanup_failed > 0 {
+                parts.push(format!(
                     "Moved files to destination, but failed to remove {cleanup_failed} source item(s): {}",
                     first_cleanup_err.unwrap_or_default()
-                ),
-                &self.controller,
-            ));
+                ));
+            }
+            return Err(OperationError::incomplete(parts.join(" "), &self.controller));
         }
 
         Ok(OpFlow::Continue)
@@ -1772,11 +1799,10 @@ pub struct Op {
     pub from: PathBuf,
     pub to: PathBuf,
     pub skipped: Rc<Skip>,
-    /// Source entry identity (and optional vfat copy-time SHA-256 digest)
-    /// captured while reading/linking `from`, shared with the paired
+    /// Source entry identity captured while reading/linking `from`, shared with the paired
     /// `OpKind::Remove` cleanup op so source files edited during or after copy
     /// are never silently deleted during cleanup.
-    source_check: Rc<Cell<Option<fs_safe::SourceCheck>>>,
+    source_id: Rc<Cell<Option<fs_safe::EntryId>>>,
     pub is_cleanup: bool,
 }
 
@@ -1793,7 +1819,7 @@ impl Op {
             //TODO: it is strange to have `to` here
             to: self.to.clone(),
             skipped: self.skipped.clone(),
-            source_check: self.source_check.clone(),
+            source_id: self.source_id.clone(),
             is_cleanup: true,
         })
     }
@@ -1843,7 +1869,7 @@ impl Op {
                 // destination already holds the exact file; leave `self.to`
                 // untouched and let the cleanup phase unlink `self.from`.
                 let src_id = fs_safe::entry_id(&self.from).map(|id| id.without_ctime());
-                self.source_check.set(src_id.map(fs_safe::SourceCheck::from_id));
+                self.source_id.set(src_id);
                 if replace_existing && fs_safe::is_safe_duplicate_hard_link(&self.from, &self.to) {
                     return Ok(OpResult::continue_with(None));
                 }
@@ -1971,23 +1997,29 @@ impl Op {
                         .into());
                     }
                 } else {
-                    let expected = self.source_check.get();
+                    let expected = self.source_id.get();
                     let rem = self.from.clone();
                     let assume_unstable = ctx.assume_unstable_inodes;
-                    let removed = compio::runtime::spawn_blocking(move || match expected {
-                        Some(check) => {
-                            fs_safe::unlink_source_if_matches(&rem, check, assume_unstable)
-                        }
-                        None => false,
+                    let outcome = compio::runtime::spawn_blocking(move || match expected {
+                        Some(id) => fs_safe::unlink_source_if_matches(&rem, id, assume_unstable),
+                        None => fs_safe::SourceUnlink::Changed,
                     })
                     .await
                     .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-                    if !removed && fs_safe::path_exists_no_follow(&self.from) {
-                        return Err(std::io::Error::other(format!(
-                            "source file {} changed after copy and was kept",
-                            self.from.display()
-                        ))
-                        .into());
+                    match outcome {
+                        fs_safe::SourceUnlink::Removed => {}
+                        fs_safe::SourceUnlink::Unverifiable => {
+                            return Err(Box::new(SourceKeptUnverifiable(self.from.clone())));
+                        }
+                        fs_safe::SourceUnlink::Changed => {
+                            if fs_safe::path_exists_no_follow(&self.from) {
+                                return Err(std::io::Error::other(format!(
+                                    "source file {} changed after copy and was kept",
+                                    self.from.display()
+                                ))
+                                .into());
+                            }
+                        }
                     }
                 }
             }
@@ -2115,13 +2147,6 @@ impl Op {
         };
 
         let from_pre = file_entry_id(&from_file);
-        // Taken BEFORE the first read so any later same-size edit on `vfat`
-        // (where it changes neither ino, mtime nor ctime) falls inside
-        // `fs_safe::vfat_needs_content_check`'s window.
-        let read_started_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_secs()).ok());
 
         let mut to_file = match to_file_open_result {
             Ok(file) => file,
@@ -2156,25 +2181,6 @@ impl Op {
 
         let to_open_dev = file_entry_id(&to_file).map(|(id, _)| id.dev);
 
-        // Compute a streaming SHA-256 digest of `from` ONLY when moving out of
-        // a `vfat` source (where 2-second mtime resolution plus synthetic inode
-        // eviction can otherwise mask a same-size edit right after the copy).
-        // Non-vfat mounts and regular Copy operations pay zero hashing cost.
-        let need_source_hash = matches!(self.kind, OpKind::Move { .. })
-            && !self.skipped.cleanup.get()
-            && {
-                #[cfg(unix)]
-                {
-                    use std::os::fd::AsRawFd;
-                    ctx.assume_unstable_inodes || fs_safe::fd_is_vfat(from_file.as_raw_fd())
-                }
-                #[cfg(not(unix))]
-                {
-                    false
-                }
-            };
-        let mut source_hasher = need_source_hash.then(sha2::Sha256::new);
-
         // Try O(1) server/filesystem CoW reflink first (`FICLONE` on Linux,
         // e.g. btrfs / xfs / bcachefs, including across btrfs subvolumes) so
         // chunked writeback never degrades a reflink into a regular copy.
@@ -2192,7 +2198,6 @@ impl Op {
                 }
             };
             if !skip_gvfs
-                && !need_source_hash
                 && progress
                     .total_bytes
                     .is_some_and(|t| t > 0 && t >= ctx.reflink_min_bytes)
@@ -2323,10 +2328,6 @@ impl Op {
                         return Err(why).context("failed to read")?;
                     }
                 };
-
-                if let Some(hasher) = source_hasher.as_mut() {
-                    hasher.update(&buf_out[..count]);
-                }
 
                 let BufResult(result, buf_out_slice) =
                     to_file.write_all_at(buf_out.slice(..count), pos).await;
@@ -2723,7 +2724,6 @@ impl Op {
         // before cleanup are detected; multi-link files clear `ctime` because
         // unlinking a sibling hard link in the same batch legitimately updates `ctime`.
         let from_post = file_entry_id(&from_file);
-        let content_sha256: Option<[u8; 32]> = source_hasher.map(|h| h.finalize().into());
         let verified_src = match (from_pre, from_post) {
             (Some((pre_id, _)), Some((post_id, nlink))) if pre_id.same_exact_content(post_id) => {
                 let id = if nlink <= 1 {
@@ -2731,15 +2731,11 @@ impl Op {
                 } else {
                     post_id.without_ctime()
                 };
-                Some(fs_safe::SourceCheck {
-                    id,
-                    content_sha256,
-                    read_started_sec,
-                })
+                Some(id)
             }
             _ => None,
         };
-        self.source_check.set(verified_src);
+        self.source_id.set(verified_src);
         _ = from_file.close().await;
 
         if let Some(metadata) = metadata.as_ref() {
@@ -2818,12 +2814,10 @@ impl Op {
         if res.is_ok() {
             let gio_post = fs_safe::entry_id(&self.from).map(|id| id.without_ctime());
             let kept = match (gio_pre, gio_post) {
-                (Some(a), Some(b)) if a.same_exact_content(b) => {
-                    Some(fs_safe::SourceCheck::from_id(b))
-                }
+                (Some(a), Some(b)) if a.same_exact_content(b) => Some(b),
                 _ => None,
             };
-            self.source_check.set(kept);
+            self.source_id.set(kept);
         }
         res
     }

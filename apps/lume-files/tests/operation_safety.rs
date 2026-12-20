@@ -3996,143 +3996,184 @@ fn chunk_sync_device_policy_classifies_removable_slow_and_fast_targets() {
     }
 }
 
-/// Regression test (fails on `7feb14c`): moving 40 files out of an unstable-inode
-/// filesystem (`vfat`/`exfat`) when synthetic inodes change between copy and
-/// source cleanup must still remove every unchanged source file, while keeping
-/// any source file whose content/size/mtime changed AND still rejecting swapped
-/// inodes on stable-inode filesystems (`ext4`/`tmpfs`).
+/// Move out of an unstable-inode filesystem (`vfat`/`exfat`): neither the
+/// synthetic inode numbers nor the 2 s / 10 ms timestamps (where `ctime` equals
+/// `mtime`) can prove a source was not edited during the move, so the move
+/// copies everything and keeps every original, with ONE typed `Incomplete`
+/// warning that names FAT/exFAT. Nothing on the card is ever deleted: untouched
+/// files, files whose inode was renumbered, files edited in place or replaced
+/// atomically with the same size and mtime, and the folders holding them.
 #[test]
-fn vfat_source_cleanup_removes_unchanged_source_after_inode_change_but_keeps_edited_source() {
+fn fat_exfat_move_copies_and_keeps_every_source_with_typed_warning() {
     use cosmic_files::operation::fs_safe;
+    use std::io::{Seek, Write};
     use std::sync::atomic::AtomicBool;
 
-    let (src_dev, dst_dev) = two_device_tempdirs("vfat-src-cleanup");
-    let src_dir = src_dev.path().join("card");
-    let dst_dir = dst_dev.path().join("disk");
-    fs::create_dir_all(&src_dir).unwrap();
-    fs::create_dir_all(&dst_dir).unwrap();
-
-    // Create 40 source files on device A.
-    let mut pairs = Vec::new();
-    let mut src_files = Vec::new();
-    for i in 0..40usize {
-        let name = format!("photo_{i:02}.jpg");
-        let s = src_dir.join(&name);
-        let d = dst_dir.join(&name);
-        fs::write(&s, format!("photo-bytes-{i:02}\n")).unwrap();
-        src_files.push(s.clone());
-        pairs.push((s, d));
+    let (src_dev, dst_dev) = two_device_tempdirs("fat-keep");
+    let card = src_dev.path().join("DCIM");
+    let disk = dst_dev.path().join("Fotos");
+    fs::create_dir_all(card.join("sub")).unwrap();
+    fs::create_dir_all(&disk).unwrap();
+    let mut originals = Vec::new();
+    for i in 0..12usize {
+        let rel = if i % 3 == 0 { format!("sub/p{i:02}.jpg") } else { format!("p{i:02}.jpg") };
+        let bytes = format!("photo-bytes-{i:02}-xxxxxxxx").into_bytes();
+        fs::write(card.join(&rel), &bytes).unwrap();
+        originals.push((rel, bytes));
     }
-
-    // Simulate kernel icache eviction changing all 40 inodes on vfat/exfat right
-    // after the last copy finishes and BEFORE cleanup starts: replace each source
-    // file with a fresh inode having identical bytes and identical mtime.
-    // On file #0..39 we preserve exact bytes + mtime; on file #39 we keep it
-    // untouched in this first run so all 40 must be cleanly removed!
-    let swapped = Arc::new(AtomicBool::new(false));
-    let swapped_cb = swapped.clone();
-    let src_files_cb = src_files.clone();
-    let ctrl = Controller::default();
+    let card_cb = card.clone();
+    let edited = Arc::new(AtomicBool::new(false));
+    let edited_cb = edited.clone();
     let res = run_compio(async {
-        let mut ctx = CopyContext::new(ctrl.clone())
+        let mut ctx = CopyContext::new(Controller::default())
             .assume_unstable_inodes_for_test(true)
-            .on_progress(move |op, _p| {
-                if op.is_cleanup && !swapped_cb.swap(true, Ordering::SeqCst) {
-                    for s in &src_files_cb {
-                        let bytes = fs::read(s).unwrap();
-                        let meta = fs::metadata(s).unwrap();
-                        let mtime = meta.modified().unwrap();
-                        let tmp = s.with_extension("reino");
-                        fs::write(&tmp, &bytes).unwrap();
-                        let f = fs::OpenOptions::new().write(true).open(&tmp).unwrap();
-                        f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
-                        drop(f);
-                        let old_ino = meta.ino();
-                        fs::rename(&tmp, s).unwrap();
-                        assert_ne!(
-                            fs::metadata(s).unwrap().ino(),
-                            old_ino,
-                            "expected fresh inode to simulate FAT/exFAT eviction"
-                        );
-                    }
+            .on_progress(move |op, _| {
+                if op.is_cleanup && !edited_cb.swap(true, Ordering::SeqCst) {
+                    // p01: in place, same size, old mtime put back.
+                    let p = card_cb.join("p01.jpg");
+                    let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+                    let mut h = fs::OpenOptions::new().write(true).open(&p).unwrap();
+                    h.seek(std::io::SeekFrom::Start(0)).unwrap();
+                    h.write_all(b"PHOTO").unwrap();
+                    h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+                    // p02: atomic replace, same size and mtime (new inode).
+                    let p = card_cb.join("p02.jpg");
+                    let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+                    let tmp = card_cb.join("p02.tmp");
+                    fs::write(&tmp, b"PHOTO-bytes-02-xxxxxxxx").unwrap();
+                    fs::File::options()
+                        .write(true)
+                        .open(&tmp)
+                        .unwrap()
+                        .set_times(fs::FileTimes::new().set_modified(mtime))
+                        .unwrap();
+                    fs::rename(&tmp, &p).unwrap();
+                    // p04: untouched bytes, renumbered inode (cache eviction).
+                    replace_file_with_new_inode_same_metadata(&card_cb.join("p04.jpg"));
                 }
             });
         ctx.recursive_copy_or_move(
-            pairs.clone(),
-            CopyMethod::Move {
-                cross_device_copy: false,
-            },
+            vec![(card.clone(), disk.join("DCIM"))],
+            CopyMethod::Move { cross_device_copy: false },
         )
         .await
     });
-    assert!(
-        res.is_ok(),
-        "vfat/exfat move with evicted inodes must clean all 40 unchanged sources: {:?}",
-        res.err()
-    );
-    for (s, d) in &pairs {
-        assert!(!s.exists(), "unchanged source {} was left behind", s.display());
-        assert!(d.exists(), "destination {} missing", d.display());
+    assert!(edited.load(Ordering::SeqCst), "cleanup hook must have run");
+    let Err(err) = res else {
+        panic!("keeping originals on FAT/exFAT must be reported");
+    };
+    assert!(err.is_incomplete(), "warning must be typed Incomplete: {err}");
+    let msg = err.to_string();
+    assert!(msg.contains("FAT/exFAT") && msg.contains("12 original"), "message: {msg}");
+    for (rel, bytes) in &originals {
+        let on_card = fs::read(card.join(rel)).unwrap_or_else(|e| panic!("{rel} deleted: {e}"));
+        let copied = fs::read(disk.join("DCIM").join(rel)).unwrap();
+        assert_eq!(&copied, bytes, "{rel}: destination must hold the copied bytes");
+        match rel.as_str() {
+            "p01.jpg" => assert_eq!(&on_card[..5], b"PHOTO"),
+            "p02.jpg" => assert_eq!(on_card, b"PHOTO-bytes-02-xxxxxxxx"),
+            _ => assert_eq!(&on_card, bytes),
+        }
     }
+    assert!(card.join("sub").is_dir(), "folders holding kept originals stay");
+    assert!(leftover_temp_or_backup(&disk.join("DCIM")).is_empty());
 
-    // Now test that an edited source on vfat/exfat (different size/content) is
-    // STILL kept safe, and that on a stable-inode filesystem (`assume_unstable = false`)
-    // an inode-swapped file with identical size+mtime is STILL NOT removed.
-    let src_edit = src_dev.path().join("card_edit");
-    let dst_edit = dst_dev.path().join("disk_edit");
-    fs::create_dir_all(&src_edit).unwrap();
-    fs::create_dir_all(&dst_edit).unwrap();
-    let s_keep = src_edit.join("edited.txt");
-    let d_keep = dst_edit.join("edited.txt");
-    fs::write(&s_keep, b"original-10").unwrap();
-    let s_keep_cb = s_keep.clone();
-    let did_edit = Arc::new(AtomicBool::new(false));
-    let did_edit_cb = did_edit.clone();
-    let ctrl_edit = Controller::default();
-    let res_edit = run_compio(async {
-        let mut ctx = CopyContext::new(ctrl_edit.clone())
-            .assume_unstable_inodes_for_test(true)
-            .on_progress(move |op, _p| {
-                if op.is_cleanup && !did_edit_cb.swap(true, Ordering::SeqCst) {
-                    fs::write(&s_keep_cb, b"edited-after-copy-longer").unwrap();
-                }
-            });
+    // Direct call: unverifiable even when nothing changed, and the file stays.
+    let lone = card.join("lone.txt");
+    fs::write(&lone, b"x").unwrap();
+    let id = fs_safe::entry_id(&lone).unwrap();
+    assert_eq!(
+        fs_safe::unlink_source_if_matches(&lone, id, true),
+        fs_safe::SourceUnlink::Unverifiable
+    );
+    assert!(lone.exists());
+}
+
+/// Stable-inode filesystems keep the base rule: the source is removed only if
+/// `fstatat`, taken right before `unlinkat`, still shows the same `(dev, ino)`
+/// with the same type, size, mtime and ctime. An atomic replace with the same
+/// size and mtime (new inode) and an in-place edit with the old mtime put back
+/// (new ctime) are both kept with a typed warning; untouched files are moved.
+#[test]
+fn stable_fs_move_cleanup_requires_same_inode_and_unchanged_ctime() {
+    use cosmic_files::operation::fs_safe;
+    use std::io::{Seek, Write};
+    use std::sync::atomic::AtomicBool;
+
+    // Direct calls.
+    let dir = TempDir::new("stable-unlink");
+    let f = dir.path().join("a.txt");
+    fs::write(&f, b"same-bytes").unwrap();
+    let id = fs_safe::entry_id(&f).unwrap();
+    replace_file_with_new_inode_same_metadata(&f);
+    assert_eq!(fs_safe::unlink_source_if_matches(&f, id, false), fs_safe::SourceUnlink::Changed);
+    assert!(f.exists(), "swapped inode must be kept");
+    let id = fs_safe::entry_id(&f).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    {
+        let mtime = fs::metadata(&f).unwrap().modified().unwrap();
+        let mut h = fs::OpenOptions::new().write(true).open(&f).unwrap();
+        h.write_all(b"EDIT").unwrap();
+        h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+    }
+    assert_eq!(fs_safe::unlink_source_if_matches(&f, id, false), fs_safe::SourceUnlink::Changed);
+    assert_eq!(fs::read(&f).unwrap(), b"EDIT-bytes");
+    let id = fs_safe::entry_id(&f).unwrap();
+    assert_eq!(fs_safe::unlink_source_if_matches(&f, id, false), fs_safe::SourceUnlink::Removed);
+    assert!(!f.exists());
+
+    // End to end across two devices.
+    let (src_dev, dst_dev) = two_device_tempdirs("stable-move");
+    let src = src_dev.path().join("s");
+    let dst = dst_dev.path().join("d");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    let names = ["keep-swap.txt", "keep-inplace.txt", "move-a.txt", "move-b.txt"];
+    for n in names {
+        fs::write(src.join(n), b"0123456789").unwrap();
+    }
+    let src_cb = src.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_cb = done.clone();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(Controller::default()).on_progress(move |op, _| {
+            if op.is_cleanup && !done_cb.swap(true, Ordering::SeqCst) {
+                let p = src_cb.join("keep-swap.txt");
+                let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+                let tmp = src_cb.join("swap.tmp");
+                fs::write(&tmp, b"ABCDEFGHIJ").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&tmp)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(mtime))
+                    .unwrap();
+                fs::rename(&tmp, &p).unwrap();
+                let p = src_cb.join("keep-inplace.txt");
+                let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+                let mut h = fs::OpenOptions::new().write(true).open(&p).unwrap();
+                h.seek(std::io::SeekFrom::Start(0)).unwrap();
+                h.write_all(b"ZZ").unwrap();
+                h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+            }
+        });
         ctx.recursive_copy_or_move(
-            vec![(s_keep.clone(), d_keep.clone())],
-            CopyMethod::Move {
-                cross_device_copy: false,
-            },
+            names.iter().map(|n| (src.join(n), dst.join(n))).collect::<Vec<_>>(),
+            CopyMethod::Move { cross_device_copy: false },
         )
         .await
     });
-    assert!(
-        res_edit.is_err(),
-        "edited source on vfat/exfat must still fail cleanup and stay intact"
-    );
-    assert!(
-        res_edit.err().unwrap().is_incomplete(),
-        "incomplete source cleanup must carry typed OperationErrorType::Incomplete"
-    );
-    assert_eq!(fs::read(&s_keep).unwrap(), b"edited-after-copy-longer");
-    assert_eq!(fs::read(&d_keep).unwrap(), b"original-10");
-
-    // Stable-inode control (`unstable_inode_fs = false`): inode swap with same
-    // metadata signature must NOT match.
-    let s_stable = src_edit.join("stable.txt");
-    fs::write(&s_stable, b"same-bytes").unwrap();
-    let expected = fs_safe::entry_id(&s_stable).unwrap();
-    let mtime = fs::metadata(&s_stable).unwrap().modified().unwrap();
-    let tmp = src_edit.join("stable.new");
-    fs::write(&tmp, b"same-bytes").unwrap();
-    let f = fs::OpenOptions::new().write(true).open(&tmp).unwrap();
-    f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
-    drop(f);
-    fs::rename(&tmp, &s_stable).unwrap();
-    assert!(
-        !fs_safe::unlink_source_if_matches(&s_stable, fs_safe::SourceCheck::from_id(expected), false),
-        "stable-inode filesystem must reject inode-swapped source file"
-    );
-    assert!(s_stable.exists());
+    let Err(err) = res else {
+        panic!("edited sources must be reported");
+    };
+    assert!(err.is_incomplete() && err.to_string().contains("2 source item"), "{err}");
+    assert!(!err.to_string().contains("FAT/exFAT"), "{err}");
+    assert_eq!(fs::read(src.join("keep-swap.txt")).unwrap(), b"ABCDEFGHIJ");
+    assert_eq!(fs::read(src.join("keep-inplace.txt")).unwrap(), b"ZZ23456789");
+    assert!(!src.join("move-a.txt").exists() && !src.join("move-b.txt").exists());
+    for n in names {
+        assert_eq!(fs::read(dst.join(n)).unwrap(), b"0123456789");
+    }
 }
 
 /// Regression test for `restored_inodes` ctime tracking: if a file created in
@@ -4242,434 +4283,6 @@ fn restored_inodes_preserves_same_size_same_mtime_edit_in_intra_batch_replace() 
     );
     assert!(!dst_clean.join("twin.txt").exists());
     assert!(leftover_temp_or_backup(&dst_clean).is_empty());
-}
-
-/// Regression test for Defect 1 (vfat 2-second mtime window data loss):
-/// - same inode with changed `ctime` MUST be preserved even on vfat/exfat;
-/// - swapped inode within 2 s of copy end with same size+mtime but edited bytes
-///   MUST be preserved (detected via copy-time SHA-256);
-/// - swapped inode within 2 s with UNEDITED bytes MUST be removed cleanly EVEN
-///   when another twin file in the same batch already replaced the destination
-///   (proving comparison uses the copy-time digest, not the destination file);
-/// - swapped inode within 2 s that cannot be read MUST be preserved with warning.
-#[test]
-fn vfat_move_preserves_same_size_2s_window_edits_same_and_swapped_inode() {
-    use cosmic_files::operation::fs_safe;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::AtomicBool;
-
-    // 0. Pure predicate checks: same inode with different ctime MUST fail even
-    //    when unstable_inode_fs = true; the 2 s content check applies ONLY on
-    //    vfat, with or without an inode change.
-    let base = fs_safe::EntryId {
-        dev: 1,
-        ino: 42,
-        file_type: 0o100_000, // S_IFREG
-        size: 10,
-        mtime_sec: 1_700_000_000,
-        mtime_nsec: 0,
-        ctime: Some((1_700_000_000, 100)),
-    };
-    let same_ino_new_ctime = fs_safe::EntryId {
-        ctime: Some((1_700_000_000, 999)),
-        ..base
-    };
-    assert!(
-        !fs_safe::entry_matches_source(same_ino_new_ctime, base, true),
-        "same inode with different ctime must NEVER match on vfat/exfat"
-    );
-    let swapped_ino = fs_safe::EntryId {
-        ino: 99,
-        ctime: Some((1_700_000_000, 999)),
-        ..base
-    };
-    assert!(fs_safe::entry_matches_source(swapped_ino, base, true));
-    assert!(!fs_safe::entry_matches_source(swapped_ino, base, false));
-    // The window is anchored at the instant reading started: any later edit
-    // has mtime >= read_started - 2 s. It applies with the SAME inode too,
-    // because on Linux vfat `ctime` is the truncated mtime (kernel 7.3.9: an
-    // in-place rewrite inside the window keeps ino, mtime and ctime).
-    assert!(fs_safe::vfat_needs_content_check(swapped_ino, Some(1_700_000_002), true));
-    assert!(fs_safe::vfat_needs_content_check(swapped_ino, Some(1_699_999_990), true));
-    assert!(!fs_safe::vfat_needs_content_check(swapped_ino, Some(1_700_000_003), true));
-    assert!(!fs_safe::vfat_needs_content_check(swapped_ino, Some(1_700_000_000), false));
-    assert!(fs_safe::vfat_needs_content_check(base, Some(1_700_000_000), true));
-    assert!(fs_safe::vfat_needs_content_check(base, Some(1_700_000_002), true));
-    assert!(!fs_safe::vfat_needs_content_check(base, Some(1_700_000_003), true));
-    assert!(fs_safe::vfat_needs_content_check(base, None, true));
-
-    // 0b. Real-vfat metadata, simulated: same inode, same size, mtime AND
-    //     ctime unchanged after an in-place edit inside the window. Metadata
-    //     alone matches, so only the copy-time digest can keep the edit.
-    {
-        use sha2::Digest as _;
-        let dir = TempDir::new("vfat-same-ino-ctime");
-        let f = dir.path().join("photo.jpg");
-        fs::write(&f, b"ORIGINAL-BYTES-16").unwrap();
-        let orig_digest: [u8; 32] = sha2::Sha256::digest(b"ORIGINAL-BYTES-16").into();
-        let started = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let mtime = fs::metadata(&f).unwrap().modified().unwrap();
-        {
-            use std::io::{Seek, Write};
-            let mut h = fs::OpenOptions::new().write(true).open(&f).unwrap();
-            h.seek(std::io::SeekFrom::Start(0)).unwrap();
-            h.write_all(b"EDITED!!-BYTES-16").unwrap();
-            h.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
-        }
-        // What vfat reports after the edit is what it reported before it.
-        let seen = fs_safe::entry_id(&f).unwrap();
-        let check = fs_safe::SourceCheck {
-            id: seen,
-            content_sha256: Some(orig_digest),
-            read_started_sec: Some(started),
-        };
-        assert!(fs_safe::entry_matches_source(seen, seen, true));
-        assert!(
-            !fs_safe::unlink_source_if_matches(&f, check, true),
-            "same-inode, same-ctime vfat edit inside the window must be kept"
-        );
-        assert_eq!(fs::read(&f).unwrap(), b"EDITED!!-BYTES-16");
-        // Digest of what is on disk now: unchanged since the copy, removed.
-        let check_now = fs_safe::SourceCheck {
-            content_sha256: Some(sha2::Sha256::digest(b"EDITED!!-BYTES-16").into()),
-            ..check
-        };
-        assert!(fs_safe::unlink_source_if_matches(&f, check_now, true));
-        assert!(!f.exists());
-    }
-
-    let (src_dev, dst_dev) = two_device_tempdirs("vfat-2s-edit");
-
-    // A. In-place edit on SAME inode with exact same size and restored mtime
-    //    (simulates FAT's 2 s mtime quantization without cache eviction).
-    let src_a = src_dev.path().join("case_a");
-    let dst_a = dst_dev.path().join("case_a");
-    fs::create_dir_all(&src_a).unwrap();
-    fs::create_dir_all(&dst_a).unwrap();
-    let fa = src_a.join("note.txt");
-    let da = dst_a.join("note.txt");
-    fs::write(&fa, b"ORIG--10B!").unwrap();
-    let fa_cb = fa.clone();
-    let edited_a = Arc::new(AtomicBool::new(false));
-    let edited_a_cb = edited_a.clone();
-    let res_a = run_compio(async {
-        let mut ctx = CopyContext::new(Controller::default())
-            .assume_unstable_inodes_for_test(true)
-            .on_progress(move |op, _| {
-                if op.is_cleanup && !edited_a_cb.swap(true, Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                    let mtime = fs::metadata(&fa_cb).unwrap().modified().unwrap();
-                    let mut f = fs::OpenOptions::new().write(true).open(&fa_cb).unwrap();
-                    f.write_all(b"EDIT--10B!").unwrap();
-                    f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
-                }
-            });
-        ctx.recursive_copy_or_move(
-            vec![(fa.clone(), da.clone())],
-            CopyMethod::Move { cross_device_copy: false },
-        )
-        .await
-    });
-    assert!(
-        res_a.is_err() && res_a.as_ref().err().unwrap().is_incomplete(),
-        "same-inode 2 s window edit on vfat must be kept with Incomplete error, err={:?}",
-        res_a.as_ref().err()
-    );
-    assert_eq!(fs::read(&fa).unwrap(), b"EDIT--10B!");
-    assert_eq!(fs::read(&da).unwrap(), b"ORIG--10B!");
-
-    // B. Atomic-replace edit (SWAPPED inode) within 2 s, exact same size and
-    //    exact same mtime, different bytes -> caught by copy-time SHA-256!
-    let src_b = src_dev.path().join("case_b");
-    let dst_b = dst_dev.path().join("case_b");
-    fs::create_dir_all(&src_b).unwrap();
-    fs::create_dir_all(&dst_b).unwrap();
-    let fb = src_b.join("swap.txt");
-    let db = dst_b.join("swap.txt");
-    fs::write(&fb, b"BEFORE-10!").unwrap();
-    let fb_cb = fb.clone();
-    let edited_b = Arc::new(AtomicBool::new(false));
-    let edited_b_cb = edited_b.clone();
-    let res_b = run_compio(async {
-        let mut ctx = CopyContext::new(Controller::default())
-            .assume_unstable_inodes_for_test(true)
-            .on_progress(move |op, _| {
-                if op.is_cleanup && !edited_b_cb.swap(true, Ordering::SeqCst) {
-                    let meta = fs::metadata(&fb_cb).unwrap();
-                    let mtime = meta.modified().unwrap();
-                    let old_ino = meta.ino();
-                    let tmp = fb_cb.with_extension("new");
-                    fs::write(&tmp, b"AFTER--10!").unwrap();
-                    let f = fs::OpenOptions::new().write(true).open(&tmp).unwrap();
-                    f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
-                    drop(f);
-                    fs::rename(&tmp, &fb_cb).unwrap();
-                    assert_ne!(fs::metadata(&fb_cb).unwrap().ino(), old_ino);
-                }
-            });
-        ctx.recursive_copy_or_move(
-            vec![(fb.clone(), db.clone())],
-            CopyMethod::Move { cross_device_copy: false },
-        )
-        .await
-    });
-    assert!(
-        res_b.is_err() && res_b.as_ref().err().unwrap().is_incomplete(),
-        "swapped-inode 2 s window edit on vfat must be kept with Incomplete error, err={:?}",
-        res_b.as_ref().err()
-    );
-    assert_eq!(fs::read(&fb).unwrap(), b"AFTER--10!");
-    assert_eq!(fs::read(&db).unwrap(), b"BEFORE-10!");
-
-    // C. Swapped inode within 2 s, UNEDITED, while a twin file in the SAME batch
-    //    replaced the destination: comparing against the copy-time SHA-256 (NOT
-    //    the destination) still removes both untouched sources with Ok!
-    let src_c1 = src_dev.path().join("case_c1");
-    let src_c2 = src_dev.path().join("case_c2");
-    let dst_c = dst_dev.path().join("case_c");
-    fs::create_dir_all(&src_c1).unwrap();
-    fs::create_dir_all(&src_c2).unwrap();
-    fs::create_dir_all(&dst_c).unwrap();
-    let fc1 = src_c1.join("twin.txt");
-    let fc2 = src_c2.join("twin.txt");
-    let dc = dst_c.join("twin.txt");
-    fs::write(&fc1, b"FIRST--10!").unwrap();
-    fs::write(&fc2, b"SECOND-10!").unwrap();
-    let fc1_cb = fc1.clone();
-    let swapped_c = Arc::new(AtomicBool::new(false));
-    let swapped_c_cb = swapped_c.clone();
-    let res_c = run_compio(async {
-        let mut ctx = CopyContext::new(Controller::default())
-            .assume_unstable_inodes_for_test(true)
-            .on_replace(|_, _| Box::pin(async { ReplaceResult::Replace(true) }))
-            .on_progress(move |op, _| {
-                if op.is_cleanup && !swapped_c_cb.swap(true, Ordering::SeqCst) {
-                    replace_file_with_new_inode_same_metadata(&fc1_cb);
-                }
-            });
-        ctx.recursive_copy_or_move(
-            vec![(fc1.clone(), dc.clone()), (fc2.clone(), dc.clone())],
-            CopyMethod::Move { cross_device_copy: false },
-        )
-        .await
-    });
-    assert!(
-        res_c.is_ok(),
-        "unedited twin with swapped inode must clean via copy-time SHA-256, err={:?}",
-        res_c.as_ref().err()
-    );
-    assert!(!fc1.exists(), "first untouched source must be removed");
-    assert!(!fc2.exists(), "second untouched source must be removed");
-    assert_eq!(fs::read(&dc).unwrap(), b"SECOND-10!");
-
-    // D. Swapped inode within 2 s that becomes unreadable before cleanup MUST
-    //    be preserved with an Incomplete warning (non-root only).
-    if !running_as_root() {
-        let src_d = src_dev.path().join("case_d");
-        let dst_d = dst_dev.path().join("case_d");
-        fs::create_dir_all(&src_d).unwrap();
-        fs::create_dir_all(&dst_d).unwrap();
-        let fd_path = src_d.join("unreadable.txt");
-        let dd_path = dst_d.join("unreadable.txt");
-        fs::write(&fd_path, b"SECRET-10!").unwrap();
-        let fd_cb = fd_path.clone();
-        let locked_d = Arc::new(AtomicBool::new(false));
-        let locked_d_cb = locked_d.clone();
-        let res_d = run_compio(async {
-            let mut ctx = CopyContext::new(Controller::default())
-                .assume_unstable_inodes_for_test(true)
-                .on_progress(move |op, _| {
-                    if op.is_cleanup && !locked_d_cb.swap(true, Ordering::SeqCst) {
-                        replace_file_with_new_inode_same_metadata(&fd_cb);
-                        fs::set_permissions(&fd_cb, fs::Permissions::from_mode(0o000)).unwrap();
-                    }
-                });
-            ctx.recursive_copy_or_move(
-                vec![(fd_path.clone(), dd_path.clone())],
-                CopyMethod::Move { cross_device_copy: false },
-            )
-            .await
-        });
-        fs::set_permissions(&fd_path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(
-            res_d.is_err() && res_d.as_ref().err().unwrap().is_incomplete(),
-            "unreadable inode-swapped vfat source must be kept with warning, err={:?}",
-            res_d.as_ref().err()
-        );
-        assert_eq!(fs::read(&fd_path).unwrap(), b"SECRET-10!");
-    }
-}
-
-/// Randomized 400-round vfat source-edit stress test with fixed seed:
-/// mixes same-inode edits (same size & mtime), swapped-inode edits (same size
-/// & mtime), untouched inode-evicted files, old mtimes, and intra-batch twin
-/// filename replacements. Invariants:
-/// - ZERO edits are ever lost (every edited file remains on source and cleanup
-///   returns a typed Incomplete error);
-/// - ZERO untouched files are falsely left behind on clean rounds (even when
-///   another twin replaced the destination).
-#[test]
-fn vfat_randomized_400_rounds_same_size_2s_window_edits_zero_loss() {
-    use std::io::Write;
-    use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, SystemTime};
-
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        }
-        fn range(&mut self, n: usize) -> usize {
-            (self.next() as usize) % n
-        }
-    }
-
-    let (src_dev, dst_dev) = two_device_tempdirs("vfat-fuzz-400");
-    let mut rng = Rng(0x2026_1220_FA70_5AFEu64);
-    let tokio_rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let _guard = tokio_rt.enter();
-    let compio_rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
-
-    for round in 0..400usize {
-        let s_root = src_dev.path().join(format!("r{round}_s"));
-        let d_root = dst_dev.path().join(format!("r{round}_d"));
-        fs::create_dir_all(&s_root).unwrap();
-        fs::create_dir_all(&d_root).unwrap();
-
-        let count = 2 + rng.range(4);
-        let use_twin = rng.range(3) == 0;
-        let mut pairs = Vec::with_capacity(count);
-        let mut actions = Vec::with_capacity(count);
-
-        // Action per file:
-        // 0 = untouched, 1 = untouched + inode swap (recent),
-        // 2 = untouched + inode swap (old mtime > 10 s),
-        // 3 = in-place same-size + same-mtime edit (same inode),
-        // 4 = atomic-rename same-size + same-mtime edit (swapped inode).
-        let any_edit_round = rng.range(2) == 0;
-        for idx in 0..count {
-            let sub = s_root.join(format!("g{idx}"));
-            fs::create_dir_all(&sub).unwrap();
-            let fname = if use_twin && idx < 2 {
-                "twin.txt".to_string()
-            } else {
-                format!("f{idx}.txt")
-            };
-            let s = sub.join(&fname);
-            let d = d_root.join(&fname);
-            let orig = format!("R{round:03}-I{idx:02}-ORIG!");
-            fs::write(&s, orig.as_bytes()).unwrap();
-            let act = if any_edit_round && idx == 0 {
-                3 + rng.range(2)
-            } else {
-                rng.range(3)
-            };
-            if act == 2 {
-                let old = SystemTime::now() - Duration::from_secs(30);
-                let f = fs::OpenOptions::new().write(true).open(&s).unwrap();
-                f.set_times(fs::FileTimes::new().set_modified(old)).unwrap();
-            }
-            pairs.push((s.clone(), d));
-            actions.push((s, act, orig));
-        }
-
-        let actions_cb = actions.clone();
-        let triggered = Arc::new(AtomicBool::new(false));
-        let triggered_cb = triggered.clone();
-        let res = compio_rt.block_on(async {
-            let mut ctx = CopyContext::new(Controller::default())
-                .assume_unstable_inodes_for_test(true)
-                .on_replace(|_, _| Box::pin(async { ReplaceResult::Replace(true) }))
-                .on_progress(move |op, _| {
-                    if op.is_cleanup && !triggered_cb.swap(true, Ordering::SeqCst) {
-                        let needs_sleep = actions_cb.iter().any(|(_, a, _)| *a == 3);
-                        if needs_sleep {
-                            std::thread::sleep(Duration::from_millis(12));
-                        }
-                        for (s, act, orig) in &actions_cb {
-                            match *act {
-                                0 => {}
-                                1 | 2 => replace_file_with_new_inode_same_metadata(s),
-                                3 => {
-                                    let edited = orig.replace("ORIG!", "EDIT!");
-                                    assert_eq!(edited.len(), orig.len());
-                                    let mtime = fs::metadata(s).unwrap().modified().unwrap();
-                                    let mut f = fs::OpenOptions::new().write(true).open(s).unwrap();
-                                    f.write_all(edited.as_bytes()).unwrap();
-                                    f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
-                                }
-                                4 => {
-                                    let edited = orig.replace("ORIG!", "SWAP!");
-                                    assert_eq!(edited.len(), orig.len());
-                                    let mtime = fs::metadata(s).unwrap().modified().unwrap();
-                                    let tmp = s.with_extension("swap");
-                                    fs::write(&tmp, edited.as_bytes()).unwrap();
-                                    let f = fs::OpenOptions::new().write(true).open(&tmp).unwrap();
-                                    f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
-                                    drop(f);
-                                    fs::rename(&tmp, s).unwrap();
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                    }
-                });
-            ctx.recursive_copy_or_move(
-                pairs.clone(),
-                CopyMethod::Move { cross_device_copy: false },
-            )
-            .await
-        });
-
-        let expected_edits = actions.iter().any(|(_, a, _)| *a == 3 || *a == 4);
-        if expected_edits {
-            assert!(
-                res.is_err() && res.as_ref().err().unwrap().is_incomplete(),
-                "round {round}: edited vfat source must return Incomplete error, err={:?}",
-                res.as_ref().err()
-            );
-        } else {
-            assert!(
-                res.is_ok(),
-                "round {round}: clean vfat move (use_twin={use_twin}) must succeed, err={:?}",
-                res.as_ref().err()
-            );
-        }
-        for (s, act, orig) in &actions {
-            match *act {
-                0 | 1 | 2 => assert!(
-                    !s.exists(),
-                    "round {round}: untouched vfat file (act={act}) left behind at {}",
-                    s.display()
-                ),
-                3 => assert_eq!(
-                    fs::read(s).unwrap(),
-                    orig.replace("ORIG!", "EDIT!").as_bytes(),
-                    "round {round}: same-inode vfat edit LOST!"
-                ),
-                4 => assert_eq!(
-                    fs::read(s).unwrap(),
-                    orig.replace("ORIG!", "SWAP!").as_bytes(),
-                    "round {round}: swapped-inode vfat edit LOST!"
-                ),
-                _ => unreachable!(),
-            }
-        }
-
-        let _ = fs::remove_dir_all(&s_root);
-        let _ = fs::remove_dir_all(&d_root);
-    }
 }
 
 /// Regression test for Defect 3 (`restored_inodes` with `nlink > 1`):
