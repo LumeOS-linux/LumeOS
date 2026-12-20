@@ -484,7 +484,7 @@ pub struct SctkState {
     pub(crate) cursor_requests: HashMap<ObjectId, CursorRequest>,
     /// Surfaces that closed and whose window is still to be dropped.
     pub(crate) destroyed: HashSet<ObjectId>,
-    pub(crate) pending_popup: Option<(SctkPopupSettings, usize)>,
+    pub(crate) pending_popup: Option<PendingPopup>,
     pub(crate) overlap_notify: Option<OverlapNotifyV1>,
     pub(crate) toplevel_info: Option<ToplevelInfoState>,
     pub(crate) toplevel_manager: Option<ToplevelManagerState>,
@@ -1415,26 +1415,45 @@ impl SctkState {
                             if self.popmgr.popup_id(settings.id).is_some() {
                                 _ = self.destroy_popup(settings.id, false, settings.id);
                             }
-                            if self.pending_popup.replace((settings, 0)).is_none() {
+                            let pending = PendingPopup {
+                                parent: self.surface_of(settings.parent),
+                                settings,
+                                attempt: 0,
+                            };
+                            let popup = pending.settings.id;
+                            let replaced = self.pending_popup.replace(pending);
+                            if let Some(replaced) = &replaced
+                                && replaced.settings.id != popup
+                            {
+                                self.forget_pending(replaced.settings.id);
+                            }
+                            if replaced.is_none() {
                                 let timer = cctk::sctk::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(30));
                                 let queue_handle = self.queue_handle.clone();
                                 _ = self.loop_handle.insert_source(timer, move |_, _, state| {
-                                    let Some((settings, attempt)) = state.pending_popup.take() else {
+                                    let Some(pending) = state.pending_popup.take() else {
                                         return TimeoutAction::Drop;
                                     };
+                                    if pending.is_orphan(state.surface_of(pending.settings.parent).as_ref()) {
+                                        state.forget_pending(pending.settings.id);
+                                        return TimeoutAction::Drop;
+                                    }
+                                    let PendingPopup { settings, attempt, parent } = pending;
                                     // check if the mismatch still exists...
                                     if !state.destroyed.is_empty() || state.popmgr.popup_id(settings.id).is_some_and(|p|
                                     state.popmgr.popups().any(|parent| parent.popup.wl_surface() == p.data.parent.wl_surface() && parent.data.id == settings.parent))
                                     {
                                         if attempt < 5 {
-                                            state.pending_popup = Some((settings, attempt+1));
+                                            state.pending_popup = Some(PendingPopup { settings, attempt: attempt + 1, parent });
                                             TimeoutAction::ToDuration(Duration::from_millis(30))
                                         }
                                         else {
+                                            state.forget_pending(settings.id);
                                             TimeoutAction::Drop
                                         }
                                     } else {
                                         let parent_window = settings.parent;
+                                        let popup = settings.id;
                                         match state.get_popup(settings) {
                                             Ok((id, parent_id, toplevel_id, surface, common)) => {
                                                 let wl_surface = surface.wl_surface().clone();
@@ -1446,6 +1465,7 @@ impl SctkState {
                                             }
                                             Err(err) => {
                                                 log::error!("Failed to create popup. {err:?}");
+                                                state.forget_pending(popup);
                                             }
                                         };
                                         TimeoutAction::Drop
@@ -1454,6 +1474,9 @@ impl SctkState {
                             }
                         } else {
                             let parent_window = settings.parent;
+                            let popup = settings.id;
+                            // Or it would be created once more.
+                            _ = cancel_pending(&mut self.pending_popup, popup);
                             match self.get_popup(settings) {
                                 Ok((id, parent_id, toplevel_id, surface, common)) => {
                                     let wl_surface = surface.wl_surface().clone();
@@ -1467,6 +1490,7 @@ impl SctkState {
                                 }
                                 Err(err) => {
                                     log::error!("Failed to create popup. {err:?}");
+                                    self.forget_pending(popup);
                                 }
                             }
                         }
@@ -1911,6 +1935,22 @@ impl SctkState {
         _ = self.pending_corner_radius.remove(&id);
     }
 
+    /// lume: the surface a popup opened from this window has for a parent.
+    fn surface_of(&self, id: core::window::Id) -> Option<WlSurface> {
+        let layer = self.layer_surfaces.iter().find(|l| l.id == id);
+        let window = self.windows.iter().find(|w| w.id == id);
+        let subsurface = self.subsurfaces.iter().find(|s| s.id == id);
+
+        layer
+            .map(|l| l.surface.wl_surface().clone())
+            .or_else(|| window.map(|w| w.wl_surface(&self.connection)))
+            .or_else(|| {
+                let popup = self.popmgr.popup_id(id)?;
+                Some(popup.popup.wl_surface().clone())
+            })
+            .or_else(|| subsurface.map(|s| s.instance.wl_surface.clone()))
+    }
+
     /// lume: closes every popup opened from a surface that is about to go, the
     /// last of each chain first. The program asked for none of it.
     pub(crate) fn close_popups(&mut self, parent: &WlSurface) {
@@ -2309,12 +2349,29 @@ pub(crate) fn send_event(
     proxy.wake_up();
 }
 
+/// lume: a popup that waits to be created, until others are gone.
+#[derive(Debug)]
+pub(crate) struct PendingPopup<S = WlSurface> {
+    settings: SctkPopupSettings,
+    attempt: usize,
+    /// The surface it was to be opened from when it was asked for.
+    parent: Option<S>,
+}
+
+impl<S: PartialEq> PendingPopup<S> {
+    /// Whether that surface closed meanwhile, `parent` being the one that has
+    /// its window id by now: a menu that is opened again has the same id.
+    fn is_orphan(&self, parent: Option<&S>) -> bool {
+        self.parent.is_some() && self.parent.as_ref() != parent
+    }
+}
+
 /// lume: lets go of the popup that waits to be created, if it is this one.
-fn cancel_pending(
-    pending: &mut Option<(SctkPopupSettings, usize)>,
+fn cancel_pending<S>(
+    pending: &mut Option<PendingPopup<S>>,
     id: core::window::Id,
 ) -> bool {
-    pending.take_if(|(popup, _)| popup.id == id).is_some()
+    pending.take_if(|popup| popup.settings.id == id).is_some()
 }
 
 delegate_noop!(SctkState: ignore WlSubsurface);
@@ -2325,28 +2382,47 @@ delegate_noop!(SctkState: CosmicSessionLockLayerManagerV1);
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_the_popup_that_waits_is_cancelled() {
-        let [waiting, gone] =
-            std::array::from_fn(|_| core::window::Id::unique());
-        let mut pending = Some((
-            SctkPopupSettings {
+    fn pending_popup(parent: Option<u32>) -> PendingPopup<u32> {
+        PendingPopup {
+            settings: SctkPopupSettings {
                 parent: core::window::Id::unique(),
-                id: waiting,
+                id: core::window::Id::unique(),
                 positioner: Default::default(),
                 parent_size: None,
                 grab: true,
                 close_with_children: false,
                 input_zone: None,
             },
-            0,
-        ));
+            attempt: 0,
+            parent,
+        }
+    }
+
+    #[test]
+    fn a_popup_that_waits_does_not_outlive_its_parent() {
+        let submenu = pending_popup(Some(1));
+        assert!(!submenu.is_orphan(Some(&1)));
+        assert!(submenu.is_orphan(None));
+        // The menu was closed and opened again, with the same window id.
+        assert!(submenu.is_orphan(Some(&2)));
+
+        // Its parent was still to be created.
+        let early = pending_popup(None);
+        assert!(!early.is_orphan(None) && !early.is_orphan(Some(&1)));
+    }
+
+    #[test]
+    fn only_the_popup_that_waits_is_cancelled() {
+        let waiting = pending_popup(Some(1));
+        let gone = core::window::Id::unique();
+        let id = waiting.settings.id;
+        let mut pending = Some(waiting);
 
         // A menu that closed on its own, and is closed again by the program.
         assert!(!cancel_pending(&mut pending, gone));
         assert!(pending.is_some());
 
-        assert!(cancel_pending(&mut pending, waiting));
+        assert!(cancel_pending(&mut pending, id));
         assert!(pending.is_none());
     }
 }
