@@ -135,30 +135,88 @@ fn spawn_direct_detached(program: &std::ffi::OsStr, args: &[std::ffi::OsString])
     let _ = c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
+const UI_SCOPE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(600);
+
+enum StartLock {
+    Acquired(Option<File>),
+    Busy,
+}
+
+fn try_lock_ui_start(lock_path: &std::path::Path) -> StartLock {
+    use std::os::unix::io::AsRawFd;
+    let Ok(file) = std::fs::OpenOptions::new().create(true).read(true).write(true).open(lock_path) else {
+        return StartLock::Acquired(None);
+    };
+    // SAFETY: flock(2) on an open fd with LOCK_NB never blocks.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        StartLock::Acquired(Some(file))
+    } else if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+        StartLock::Busy
+    } else {
+        StartLock::Acquired(None)
+    }
+}
+
+/// Waits up to `timeout` for `systemd-run ... -- setsid -f -- <prog>`. On
+/// timeout, kills and reaps `systemd-run` before returning so a late response
+/// cannot spawn a second copy after the direct fallback runs.
+fn run_ui_scope_bounded(srun_bin: &std::ffi::OsStr, all: &[std::ffi::OsString], timeout: std::time::Duration) -> bool {
+    let mut cmd = std::process::Command::new(srun_bin);
+    detach_std(&mut cmd);
+    let Ok(mut child) = cmd.args(all).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                return child.wait().is_ok_and(|st| st.success());
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Starts a UI daemon in `lume-ui.slice` as a transient `.scope` (keeping the
-/// caller's session env and `oom_score_adj`), checking the result off the
-/// caller thread and falling back to a direct detached spawn once on
-/// `systemd-run` failure. Short CLI callers (`toggle`/`open`) should join the
-/// returned handle so fallback completes before process exit.
+/// caller's session env and `oom_score_adj`), bounded to ~0.6 s off the caller
+/// thread with a per-daemon flock so repeated shortcuts during slow systemd
+/// never spawn two copies. On failure or timeout, kills `systemd-run` first
+/// and falls back to a direct detached spawn once.
 pub fn spawn_ui_scope<I, S>(program: &std::ffi::OsStr, args: I) -> Option<std::thread::JoinHandle<()>>
 where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
+    let prog_str = program.to_string_lossy();
+    let lock_path = runtime_dir().join(format!("lume-ui-start-{}.lock", program_basename(&prog_str)));
     let srun = has_user_manager().then_some(std::ffi::OsStr::new("systemd-run"));
-    spawn_ui_scope_using(srun, program, args.into_iter().map(|a| a.as_ref().to_owned()).collect())
+    spawn_ui_scope_using(srun, program, args.into_iter().map(|a| a.as_ref().to_owned()).collect(), &lock_path, UI_SCOPE_TIMEOUT)
 }
 
 fn spawn_ui_scope_using(
     srun: Option<&std::ffi::OsStr>,
     program: &std::ffi::OsStr,
     args: Vec<std::ffi::OsString>,
+    lock_path: &std::path::Path,
+    timeout: std::time::Duration,
 ) -> Option<std::thread::JoinHandle<()>> {
+    let lock_guard = match try_lock_ui_start(lock_path) {
+        StartLock::Acquired(f) => f,
+        StartLock::Busy => return None,
+    };
     let (srun, prog, args_t) = (srun.map(std::ffi::OsStr::to_owned), program.to_owned(), args.clone());
     match std::thread::Builder::new().name("lume-ui-scope".into()).spawn(move || {
+        let _lock = lock_guard;
         if let Some(srun_bin) = srun {
             let prog_str = prog.to_string_lossy();
             let mut all: Vec<std::ffi::OsString> = scope_prefix(UI_SLICE, &prog_str).into_iter().map(Into::into).collect();
             all.extend(["setsid".into(), "-f".into(), "--".into(), prog.clone()]);
             all.extend(args_t.iter().cloned());
-            if matches!(launch_blocking(&srun_bin, &all, None), Ok(done) if done.status.success()) { return; }
+            if run_ui_scope_bounded(&srun_bin, &all, timeout) { return; }
             eprintln!("detached: no UI scope for {}, launching inline", program_basename(&prog_str));
         }
         spawn_direct_detached(&prog, &args_t);
@@ -392,11 +450,13 @@ mod tests {
         ));
         let fail_srun = write_exe("srun-fail", "#!/bin/sh\necho 'Failed to connect to user scope bus' >&2\nexit 1\n");
         let script = r#"printf 'run path=%s oom=%s tty=%s\n' "$PATH" "$(cat /proc/self/oom_score_adj)" "$(awk '{print $7}' /proc/self/stat)" >> "$1""#;
-        let run_case = |srun: &PathBuf, out: &PathBuf| {
+        let run_case = |srun: &PathBuf, out: &PathBuf, lock: &PathBuf| {
             let h = spawn_ui_scope_using(
                 Some(srun.as_os_str()),
                 std::ffi::OsStr::new("/bin/sh"),
                 vec!["-c".into(), script.into(), "_".into(), out.as_os_str().to_owned()],
+                lock,
+                UI_SCOPE_TIMEOUT,
             );
             h.expect("watcher thread").join().unwrap();
             let dl = std::time::Instant::now() + Duration::from_secs(5);
@@ -408,10 +468,51 @@ mod tests {
             assert_eq!(body.lines().count(), 1, "expected exactly 1 launch, got:\n{body}");
             assert!(body.contains(&format!("path={path} ")) && body.contains(&format!("oom={} ", oom.trim())) && body.contains("tty=0"), "{body}");
         };
-        run_case(&ok_srun, &dir.join("ok.out"));
+        run_case(&ok_srun, &dir.join("ok.out"), &dir.join("ok.lock"));
         let flags = std::fs::read_to_string(&flags_log).unwrap();
         assert!(flags.starts_with("--user --scope --slice=lume-ui.slice --collect --quiet --description=sh -- setsid -f -- /bin/sh"), "{flags}");
-        run_case(&fail_srun, &dir.join("fail.out"));
+        run_case(&fail_srun, &dir.join("fail.out"), &dir.join("fail.lock"));
+
+        // Hung systemd-run (simulating stopped/slow systemd): two taps during the
+        // 600 ms window must kill the hung systemd-run and launch exactly once.
+        let hung_pid_f = dir.join("hung.pid");
+        let hung_srun = write_exe("srun-hung", &format!(
+            "#!/bin/sh\necho $$ > '{}'\ntrap '' TERM\nexec sleep 60\n",
+            hung_pid_f.display()
+        ));
+        let hung_out = dir.join("hung.out");
+        let hung_lock = dir.join("hung.lock");
+        let t0 = std::time::Instant::now();
+        let h1 = spawn_ui_scope_using(
+            Some(hung_srun.as_os_str()),
+            std::ffi::OsStr::new("/bin/sh"),
+            vec!["-c".into(), script.into(), "_".into(), hung_out.as_os_str().to_owned()],
+            &hung_lock,
+            UI_SCOPE_TIMEOUT,
+        );
+        // Second tap while the first holds the startup lock: skipped (returns None).
+        let h2 = spawn_ui_scope_using(
+            Some(hung_srun.as_os_str()),
+            std::ffi::OsStr::new("/bin/sh"),
+            vec!["-c".into(), script.into(), "_".into(), hung_out.as_os_str().to_owned()],
+            &hung_lock,
+            UI_SCOPE_TIMEOUT,
+        );
+        assert!(h2.is_none(), "second concurrent tap must be deduped by startup lock");
+        h1.expect("first watcher thread").join().unwrap();
+        let elapsed = t0.elapsed();
+        assert!(elapsed >= Duration::from_millis(550) && elapsed < Duration::from_secs(3), "unexpected timeout elapsed: {elapsed:?}");
+        if let Ok(pid_s) = std::fs::read_to_string(&hung_pid_f) {
+            let pid = pid_s.trim();
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "hung systemd-run {pid} must be killed before fallback");
+        }
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&hung_out).map_or(true, |s| s.is_empty()) && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let body = std::fs::read_to_string(&hung_out).expect("hung fallback output missing");
+        assert_eq!(body.lines().count(), 1, "expected exactly 1 launch on two taps, got:\n{body}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
