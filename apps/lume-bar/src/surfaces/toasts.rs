@@ -322,6 +322,7 @@ impl Overlay for Toasts {
                         hover_veil: false,
                         color_copied: copied(toast, latest.id),
                         stack_hint: None,
+                        framed: false,
                     },
                     Msgs {
                         activate: Msg::ToggleDeck,
@@ -418,6 +419,7 @@ impl Overlay for Toasts {
                     hover_veil: false,
                     color_copied: copied(toast, latest.id),
                     stack_hint: None,
+                    framed: false,
                 },
                 Msgs {
                     activate: Msg::Activate { key: key.clone(), id: latest.id },
@@ -447,6 +449,7 @@ impl Overlay for Toasts {
                             hover_veil: false,
                             color_copied: copied(toast, older.id),
                             stack_hint: None,
+                            framed: false,
                         },
                         Msgs {
                             activate: Msg::Activate { key: key.clone(), id: older.id },

@@ -28,6 +28,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Font, Lengt
 use cosmic::widget::{self, container, mouse_area, svg};
 use lume_shell_core::icons;
 use lume_shell_core::notifications::{Image, Notification, Urgency, apps};
+use lume_ui::palette::FrameColors;
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 
 use crate::{Look, symbols};
@@ -102,6 +103,9 @@ pub struct Opts {
     /// Optional animated `"+N notificações"` stack hint `(total_count, factor 0..=1)`.
     /// When `None`, falls back to `(count, 1.0)` whenever `count > 1`.
     pub stack_hint: Option<(usize, f32)>,
+    /// In the opaque frame of the shell's cards (the Notification Center's),
+    /// instead of the translucent hairline (a toast's).
+    pub framed: bool,
 }
 
 /// The card's messages.
@@ -408,14 +412,27 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         blur_radius: if o.hovered { 22.0 } else { 18.0 },
     };
 
-    let card = container(card_body)
-        .width(Length::Fill)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(veil.map_or(bg, |v| over(bg, v)))),
-            border: Border { radius: RADIUS.into(), width: 1.0, color: edge },
+    let panel = veil.map_or(bg, |v| over(bg, v));
+    let card: Element<'a, M> = if o.framed {
+        lume_ui::frame::framed(
+            container(card_body).width(Length::Fill),
+            panel,
+            RADIUS,
+            FrameColors::new(look.dark, panel),
             shadow,
-            ..Default::default()
-        })));
+        )
+        .into()
+    } else {
+        container(card_body)
+            .width(Length::Fill)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(panel)),
+                border: Border { radius: RADIUS.into(), width: 1.0, color: edge },
+                shadow,
+                ..Default::default()
+            })))
+            .into()
+    };
 
     let press_msg = if slot_count {
         m.slot.unwrap_or(m.activate)
