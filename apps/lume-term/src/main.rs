@@ -1295,14 +1295,7 @@ impl App {
             } else {
                 widget::Space::new().width(Length::Fill).height(Length::Fill).into()
             };
-            let pane_body: Element<'_, Message> = if self.find {
-                iced::widget::Stack::with_children(vec![body, self.find_bar(chrome)])
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            } else {
-                body
-            };
+            let pane_body = layered(body, self.find.then(|| self.find_bar(chrome)));
             let drop_lit = self.tab_drop_hover == Some(tab_dnd::DropTarget::Pane(focused_pane));
             let wrapped: Element<'_, Message> = if drop_lit {
                 widget::container(pane_body)
@@ -1420,14 +1413,7 @@ impl App {
                     widget::Space::new().width(Length::Fill).height(Length::Fill).into()
                 };
 
-                let content: Element<'_, Message> = if find_active {
-                    iced::widget::Stack::with_children(vec![raw_term, self.find_bar(chrome)])
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into()
-                } else {
-                    raw_term
-                };
+                let content = layered(raw_term, find_active.then(|| self.find_bar(chrome)));
                 let content = tab_dnd::drop_zone(content, 3000 + pane_slot as u64, tab_dnd::DropTarget::Pane(pane));
 
                 pane_grid::Content::new(content).title_bar(title_bar)
@@ -2153,7 +2139,7 @@ fn hairline_h<'a>(color: Color) -> Element<'a, Message> {
 }
 
 /// `base` with `top`, when there is one, as a layer above it (the `⋯` menu
-/// over the window).
+/// over the window, the find bar over a terminal).
 ///
 /// Always a [`Stack`](iced::widget::Stack), with a top layer or not: the
 /// widget tree keeps its shape and only gains or loses the last layer.
