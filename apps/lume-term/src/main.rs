@@ -2210,7 +2210,9 @@ fn header_icon_btn<'a>(
             }),
             pressed: Box::new(move |_, _| style(Some(chrome.ctl_hover), chrome.fg)),
         })
-        .on_press(on_press)
+        // On the press, as menus open (and as the bar's popovers do): on the
+        // release it would wait the whole click, ~0.1 s, before moving.
+        .on_press_down(on_press)
         .into()
 }
 
