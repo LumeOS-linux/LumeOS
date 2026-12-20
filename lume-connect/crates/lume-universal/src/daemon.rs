@@ -32,23 +32,56 @@ const HID_SETTLE: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// Empty when there is no private runtime directory: then nothing connects.
     pub comp_socket: PathBuf,
     pub config: PathBuf,
+    /// Executables accepted as the compositor besides `lume-comp`
+    /// (`LUME_UNIVERSAL_COMP_EXE`, `:`-separated; for test benches).
+    pub comp_exes: Vec<PathBuf>,
 }
 
 impl Default for Options {
     fn default() -> Self {
+        // No fallback to a shared directory such as /tmp: whoever binds there
+        // first would get the keystrokes.
         let rt = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+            .map(PathBuf::from);
         Self {
             comp_socket: std::env::var_os("LUME_UNIVERSAL_SOCK")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| rt.join("lume-universal.sock")),
+                .or_else(|| rt.map(|rt| rt.join("lume-universal.sock")))
+                .unwrap_or_default(),
             config: crate::config::default_path(),
+            comp_exes: std::env::var_os("LUME_UNIVERSAL_COMP_EXE")
+                .map(|v| std::env::split_paths(&v).collect())
+                .unwrap_or_default(),
         }
     }
+}
+
+/// The socket's other end must be our own user's `lume-comp`: anything else
+/// could pose as the compositor and read what we send (or feed us events).
+fn check_comp_peer(stream: &UnixStream, extra: &[PathBuf]) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let cred = stream.peer_cred().map_err(|e| e.to_string())?;
+    let me = std::fs::metadata("/proc/self")
+        .map_err(|e| e.to_string())?
+        .uid();
+    if cred.uid() != me {
+        return Err(format!("peer uid {} is not ours", cred.uid()));
+    }
+    let pid = cred.pid().ok_or("peer pid unknown")?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())?;
+    if comp_exe_allowed(&exe, extra) {
+        Ok(())
+    } else {
+        Err(format!("peer {} is not lume-comp", exe.display()))
+    }
+}
+
+fn comp_exe_allowed(exe: &std::path::Path, extra: &[PathBuf]) -> bool {
+    extra.iter().any(|e| e == exe) || exe.file_name().is_some_and(|n| n == "lume-comp")
 }
 
 enum Internal {
@@ -224,7 +257,21 @@ impl Daemon {
         if self.comp.is_some() {
             return;
         }
-        match UnixStream::connect(&self.opts.comp_socket).await {
+        if self.opts.comp_socket.as_os_str().is_empty() {
+            warn!("XDG_RUNTIME_DIR is not set: not connecting to the compositor");
+            return;
+        }
+        let stream = match UnixStream::connect(&self.opts.comp_socket).await {
+            Ok(stream) => match check_comp_peer(&stream, &self.opts.comp_exes) {
+                Ok(()) => Ok(stream),
+                Err(why) => {
+                    warn!(why, "refusing the compositor socket");
+                    Err(())
+                }
+            },
+            Err(_) => Err(()),
+        };
+        match stream {
             Ok(stream) => {
                 self.comp_retry = None;
                 self.comp_gen += 1;
@@ -330,7 +377,7 @@ impl Daemon {
             edge,
             width: w,
             height: h,
-            resist: d.cfg.resist as f32,
+            resist: d.cfg.resist.clamp(crate::config::MIN_RESIST, crate::config::MAX_RESIST) as f32,
             accel: d.cfg.accel(),
         });
         let mut register = hid::register_line(
@@ -518,7 +565,7 @@ fn arm_of(d: &Dev) -> Option<ToComp> {
     Some(ToComp::Arm {
         link: d.link,
         edge: d.cfg.edge()?,
-        resist_px: d.cfg.resist,
+        resist_px: d.cfg.resist.clamp(crate::config::MIN_RESIST, crate::config::MAX_RESIST),
         output: d.cfg.output.clone(),
     })
 }
@@ -550,6 +597,25 @@ mod tests {
         let mut b = Vec::new();
         m.encode(&mut b);
         s.write_all(&b).await.unwrap();
+    }
+
+    #[test]
+    fn only_lume_comp_is_the_compositor() {
+        use std::path::Path;
+        assert!(comp_exe_allowed(Path::new("/usr/local/bin/lume-comp"), &[]));
+        assert!(comp_exe_allowed(Path::new("/home/u/.local/bin/lume-comp"), &[]));
+        assert!(!comp_exe_allowed(Path::new("/usr/bin/python3"), &[]));
+        assert!(!comp_exe_allowed(Path::new("/tmp/lume-comp-evil"), &[]));
+        let bench = [PathBuf::from("/usr/bin/python3")];
+        assert!(comp_exe_allowed(Path::new("/usr/bin/python3"), &bench));
+    }
+
+    /// A process that is not the compositor gets nothing, not even an Arm.
+    #[tokio::test]
+    async fn an_impostor_socket_is_refused() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert!(check_comp_peer(&a, &[]).is_err());
+        assert!(check_comp_peer(&a, &[std::env::current_exe().unwrap()]).is_ok());
     }
 
     /// The whole desktop path with a fake `adb` (shell script) and a fake
@@ -590,6 +656,8 @@ mod tests {
         let opts = Options {
             comp_socket: sock,
             config: cfg_path,
+            // The fake compositor is this test binary.
+            comp_exes: vec![std::env::current_exe().unwrap()],
         };
         let daemon = tokio::spawn(run(opts));
 

@@ -160,7 +160,8 @@ impl Controller {
         self.acc = (0.0, 0.0);
         self.wheel = (0.0, 0.0);
         let len = self.est.len_along(self.facing());
-        self.place = Some(frac.clamp(0.0, 1.0) * (len - 1.0));
+        let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.5 };
+        self.place = Some(frac * (len - 1.0));
         out.extend(self.tick(now));
         out
     }
@@ -397,6 +398,14 @@ mod tests {
         // The waiting motion goes out 4 ms later.
         let moved = mice(&c.tick(ms(49)));
         assert_eq!((moved[0].dx, moved[0].dy), (5, 0));
+    }
+
+    #[test]
+    fn a_fraction_that_is_not_a_number_places_in_the_middle() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        c.enter(f32::NAN, ms(100));
+        assert_eq!(c.estimate(), (0.0, 800.0));
     }
 
     #[test]

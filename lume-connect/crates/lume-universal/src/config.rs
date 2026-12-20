@@ -45,6 +45,11 @@ pub struct DeviceLink {
     pub pointer_speed: i32,
 }
 
+/// Below this a brush of the edge would take the pointer; above it, nobody
+/// gets across. The compositor refuses anything outside.
+pub const MIN_RESIST: u16 = 8;
+pub const MAX_RESIST: u16 = 2000;
+
 fn default_resist() -> u16 {
     24
 }
